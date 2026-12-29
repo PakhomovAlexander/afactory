@@ -245,8 +245,9 @@ def rewrite_lock(lock, members, old, version):
 
 
 def workspace_members(source):
-    """The package names of the workspace at `source`; each must inherit the workspace
-    version, so rewriting [workspace.package] moves all of them."""
+    """The package names of the workspace at `source` that inherit the workspace version,
+    so rewriting [workspace.package] moves them. Members pinned to an explicit version
+    (such as the AFL reference crate closure) stay at their pinned version in Cargo.lock."""
     def load(path):
         with open(path, "rb") as stream:
             return toml_file.loads(stream.read(toml_file.MAX_TOML_BYTES + 1), path)
@@ -258,9 +259,14 @@ def workspace_members(source):
         require(isinstance(member, str) and "*" not in member and "?" not in member,
                 "Cargo.toml: workspace member %r is not a plain path" % (member,))
         package = load(os.path.join(source, member, "Cargo.toml")).get("package", {})
-        require(package.get("version") == {"workspace": True},
-                "%s/Cargo.toml: the package does not inherit the workspace version" % member)
-        names.append(package["name"])
+        version = package.get("version")
+        if version == {"workspace": True}:
+            names.append(package["name"])
+        else:
+            require(isinstance(version, str) and bool(version),
+                    "%s/Cargo.toml: the package must inherit the workspace version or pin a version"
+                    % member)
+    require(bool(names), "Cargo.toml: no workspace members inherit the workspace version")
     return names
 
 

@@ -1,0 +1,83 @@
+# Independent release queue reconciliation controller (B1).
+# Uses its own `release-reconcile-singleton` concurrency group so 5-minute cron and
+# CI/Release completions never evict pending `publish`/`pin` jobs in `release.yml`'s
+# `release-executor-singleton` group; cross-workflow safety is enforced atomically
+# via GraphQL updateRefs(beforeOid) CAS and lease fencing on refs/af-release/state.
+name: Reconcile Release
+
+on:
+  workflow_run:
+    workflows: ["CI", "Release"]
+    types: [completed]
+  schedule:
+    - cron: '*/5 * * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-reconcile-singleton
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    name: reconcile durable release queue
+    if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true'
+    environment: release-reconcile
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # update refs/af-release/state via GraphQL updateRefs beforeOid CAS
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - name: Mint least-privilege release App token (when configured)
+        id: app-token
+        if: vars.AF_RELEASE_APP_ID != ''
+        env:
+          AF_RELEASE_APP_ID: ${{ vars.AF_RELEASE_APP_ID }}
+          AF_RELEASE_APP_PRIVATE_KEY: ${{ secrets.AF_RELEASE_APP_PRIVATE_KEY }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AF_RELEASE_APP_PRIVATE_KEY:-}" ]]; then
+            echo "reconcile-release: AF_RELEASE_APP_ID is configured but AF_RELEASE_APP_PRIVATE_KEY is missing in protected environment release-reconcile" >&2
+            exit 1
+          fi
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
+            --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
+      - name: Verify durable state commit parent chain
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" verify-chain
+      - name: Reconcile expired leases, stalled triggers, lost responses, and failed pins
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_REPO: ${{ github.repository }}
+          STALLED_THRESHOLD: ${{ vars.AF_RELEASE_STALLED_THRESHOLD_SECONDS || '120' }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/release-queue
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" reconcile \
+            --stalled-threshold-seconds "$STALLED_THRESHOLD" \
+            --output target/release-queue/reconcile-report.json
+      - name: Retain reconciliation report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-reconcile-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/release-queue/reconcile-report.json
+          if-no-files-found: warn
+          retention-days: 14

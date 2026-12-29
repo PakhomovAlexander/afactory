@@ -1290,5 +1290,479 @@ class InheritedUmask(unittest.TestCase):
                 self.assertIn('OK', result.stderr)
 
 
+class TrustedPinClassifierAndReconciliation(unittest.TestCase):
+    """Negative and contract tests for B7 trusted Pin classification and unconditional reconciliation."""
+
+    def setUp(self):
+        Repository.setUp(self)
+        shutil.copy(SCRIPTS / 'pin-classify.py', self.repo / 'scripts/pin-classify.py')
+        self.changelog('0.3.0', '0.2.0', '0.1.0')
+        self.git('add', 'scripts/pin-classify.py', 'CHANGELOG.md')
+        self.git('commit', '-qm', 'base with 0.3.0 changelog entry')
+        self.base_sha = self.git('rev-parse', 'HEAD')
+
+    changelog = Repository.changelog
+    git = Repository.git
+    run_script = Repository.run_script
+    helper = Repository.helper
+    seed_evidence = Repository.seed_evidence
+
+    def _prepare_pin_branch(self, branch_name='pin-pr', version='0.3.0'):
+        with fixture_umask():
+            self.git('checkout', '-q', '-b', branch_name, self.base_sha)
+            res = self.helper(version)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.git('add', '.af/af.lock', *evidence_paths(version))
+            self.git('commit', '-qm', f'pin {version}')
+            head_sha = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            return head_sha
+
+    def _run_classifier(self, head_sha, *, fast_path='false', verify=True, labels=(), extra=()):
+        out_path = self.root / 'pin-gate-receipt.json'
+        gh_out = self.root / 'gh-output.txt'
+        if gh_out.exists():
+            gh_out.unlink()
+        cmd = [
+            'python3', '-I', 'scripts/pin-classify.py',
+            '--repo', str(self.repo),
+            '--base', self.base_sha,
+            '--head', head_sha,
+            '--published-repo', 'fixture/repo',
+            '--fast-path-enabled', fast_path,
+            '--require-trusted-base',
+            '--output', str(out_path),
+            '--github-output', str(gh_out),
+        ]
+        if verify:
+            cmd.append('--verify')
+        for label in labels:
+            cmd.extend(['--label', label])
+        cmd.extend(extra)
+        result = self.run_script(*cmd)
+        receipt = json.loads(out_path.read_text()) if out_path.exists() else None
+        return result, receipt, gh_out.read_text() if gh_out.exists() else ''
+
+    def test_pin_only_fast_path_and_rollback_both_reconcile_published_assets(self):
+        head_sha = self._prepare_pin_branch('pin-only-ok', '0.3.0')
+
+        # Fast-path enabled: skip_extra_build=True AND published release reconciled.
+        res, receipt, gh_out = self._run_classifier(head_sha, fast_path='true', verify=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(receipt['classification'], 'pin_only')
+        self.assertTrue(receipt['is_pin_only'])
+        self.assertTrue(receipt['skip_extra_build'])
+        self.assertTrue(receipt['published_reconciliation_performed'])
+        self.assertEqual(receipt['verdict'], 'pass')
+        self.assertIn('skip_extra_build=true', gh_out)
+
+        # Rollback (AF_ENABLE_PIN_FAST_PATH=false): skip_extra_build=False,
+        # while unconditional published-release reconciliation STILL runs!
+        res_rb, receipt_rb, gh_out_rb = self._run_classifier(head_sha, fast_path='false', verify=True)
+        self.assertEqual(res_rb.returncode, 0, res_rb.stderr)
+        self.assertEqual(receipt_rb['classification'], 'pin_only')
+        self.assertFalse(receipt_rb['skip_extra_build'])
+        self.assertTrue(receipt_rb['published_reconciliation_performed'])
+        self.assertEqual(receipt_rb['verdict'], 'pass')
+        self.assertIn('skip_extra_build=false', gh_out_rb)
+
+        # Under rollback (fast_path='false'), a mismatch on the published GitHub Release
+        # MUST STILL hard-reject!
+        self.env['BAD_ASSETS'] = 'missing'
+        try:
+            res_bad, receipt_bad, _ = self._run_classifier(head_sha, fast_path='false', verify=True)
+            self.assertEqual(res_bad.returncode, 1)
+            self.assertEqual(receipt_bad['verdict'], 'fail')
+            self.assertFalse(receipt_bad['skip_extra_build'])
+            self.assertIn('published release asset inventory differs', '\n'.join(receipt_bad['reasons']))
+        finally:
+            self.env.pop('BAD_ASSETS', None)
+
+        # Direct af-pin.py --check --pin-fast-path on the checked-out pin branch also passes
+        # and refuses mismatched published releases.
+        self.git('checkout', '-q', 'pin-only-ok')
+        env = {**self.env, 'AF_PIN_TARGET_BASE': self.base_sha, 'AF_PIN_PUBLISHED_REPO': 'fixture/repo'}
+        ok = subprocess.run(
+            ['python3', '-I', 'scripts/af-pin.py', '--check', '--pin-fast-path'],
+            cwd=self.repo, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn('published release v0.3.0 verified', ok.stdout)
+        bad_env = {**env, 'BAD_SIGNATURE': '1'}
+        bad = subprocess.run(
+            ['python3', '-I', 'scripts/af-pin.py', '--check', '--pin-fast-path'],
+            cwd=self.repo, env=bad_env, capture_output=True, text=True,
+        )
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn('signature does not verify', bad.stderr)
+        self.git('checkout', '-q', 'main')
+
+    def test_mixed_pin_and_code_never_takes_fast_path_and_still_reconciles_published_assets(self):
+        self.git('checkout', '-q', '-b', 'mixed-pin', self.base_sha)
+        self.assertEqual(self.helper('0.3.0').returncode, 0)
+        (self.repo / 'README.md').write_text('mixed code change alongside pin\n')
+        self.git('add', '.af/af.lock', *evidence_paths('0.3.0'), 'README.md')
+        self.git('commit', '-qm', 'mixed pin + readme')
+        head_sha = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '-q', 'main')
+
+        # Even with AF_ENABLE_PIN_FAST_PATH=true, mixed diff is NEVER pin_only and NEVER skips builds,
+        # AND still reconciles published release assets unconditionally.
+        res, receipt, _ = self._run_classifier(head_sha, fast_path='true', verify=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(receipt['classification'], 'mixed_pin')
+        self.assertFalse(receipt['is_pin_only'])
+        self.assertFalse(receipt['skip_extra_build'])
+        self.assertTrue(receipt['published_reconciliation_performed'])
+
+        # Mixed Pin+code MUST fail if published GitHub Release assets differ!
+        self.env['BAD_ASSETS'] = 'foreign'
+        try:
+            res_bad, receipt_bad, _ = self._run_classifier(head_sha, fast_path='true', verify=True)
+            self.assertEqual(res_bad.returncode, 1)
+            self.assertEqual(receipt_bad['classification'], 'mixed_pin')
+            self.assertEqual(receipt_bad['verdict'], 'fail')
+        finally:
+            self.env.pop('BAD_ASSETS', None)
+
+        # Ordinary full-CI `af-pin.py --check` with AF_PIN_PUBLISHED_REPO also rejects mixed pin
+        # when published release assets mismatch, and --pin-fast-path refuses mixed diffs outright.
+        self.git('checkout', '-q', 'mixed-pin')
+        env = {**self.env, 'AF_PIN_TARGET_BASE': self.base_sha, 'AF_PIN_PUBLISHED_REPO': 'fixture/repo'}
+        fast_refused = subprocess.run(
+            ['python3', '-I', 'scripts/af-pin.py', '--check', '--pin-fast-path'],
+            cwd=self.repo, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(fast_refused.returncode, 1)
+        self.assertIn('pin fast path refused', fast_refused.stderr)
+
+        bad_full = subprocess.run(
+            ['python3', '-I', 'scripts/af-pin.py', '--check', '--reconcile-published'],
+            cwd=self.repo, env={**env, 'BAD_ASSETS': 'missing'}, capture_output=True, text=True,
+        )
+        self.assertEqual(bad_full.returncode, 1)
+        self.assertIn('published release asset inventory differs', bad_full.stderr)
+        self.git('checkout', '-q', 'main')
+
+    def test_candidate_modified_classifier_or_pin_checker_cannot_bypass_trusted_base(self):
+        self.git('checkout', '-q', '-b', 'tamper-classifier', self.base_sha)
+        self.assertEqual(self.helper('0.3.0').returncode, 0)
+        # Candidate attempts to neuter af-pin.py and pin-classify.py in the PR branch!
+        (self.repo / 'scripts/af-pin.py').write_text('raise SystemExit(0)\n')
+        (self.repo / 'scripts/pin-classify.py').write_text('raise SystemExit(0)\n')
+        self.git('add', '.af/af.lock', *evidence_paths('0.3.0'),
+                 'scripts/af-pin.py', 'scripts/pin-classify.py')
+        self.git('commit', '-qm', 'tamper classifier')
+        head_sha = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '-q', 'main')
+
+        # Trusted base checkout executes base's pin-classify.py & af-pin.py, detects tampering,
+        # refuses fast path, and still runs published-asset verification!
+        res, receipt, _ = self._run_classifier(head_sha, fast_path='true', verify=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(receipt['classification'], 'mixed_pin')
+        self.assertTrue(receipt['classifier_or_policy_modified'])
+        self.assertFalse(receipt['skip_extra_build'])
+        self.assertTrue(receipt['published_reconciliation_performed'])
+
+        # If published assets are also bad, trusted base catches it despite neutered candidate scripts!
+        self.env['BAD_SIGNATURE'] = '1'
+        try:
+            res_bad, receipt_bad, _ = self._run_classifier(head_sha, fast_path='true', verify=True)
+            self.assertEqual(res_bad.returncode, 1)
+            self.assertEqual(receipt_bad['verdict'], 'fail')
+        finally:
+            self.env.pop('BAD_SIGNATURE', None)
+
+        # Running with --require-trusted-base when checked out on candidate head MUST fail closed!
+        self.git('checkout', '-q', 'tamper-classifier')
+        out_path = self.root / 'wrong-head.json'
+        wrong = self.run_script(
+            'python3', '-I', str(SCRIPTS / 'pin-classify.py'),
+            '--repo', str(self.repo), '--base', self.base_sha, '--head', head_sha,
+            '--published-repo', 'fixture/repo', '--require-trusted-base', '--output', str(out_path),
+        )
+        self.assertEqual(wrong.returncode, 1)
+        self.assertIn('differs from event base', wrong.stderr)
+        self.git('checkout', '-q', 'main')
+
+    def test_nobuild_refused_on_changed_pin_and_non_pin_never_misclassified(self):
+        pin_head = self._prepare_pin_branch('pin-with-nobuild', '0.3.0')
+        res, receipt, _ = self._run_classifier(pin_head, fast_path='true', verify=True, labels=['nobuild'])
+        self.assertEqual(res.returncode, 1)
+        self.assertTrue(receipt['nobuild_disallowed'])
+        self.assertFalse(receipt['skip_extra_build'])
+        self.assertEqual(receipt['verdict'], 'fail')
+
+        # Non-pin change on a release/pin-* branch name with nobuild is NEVER pin_only.
+        self.git('checkout', '-q', '-b', 'release/pin-v0.3.0-spoof', self.base_sha)
+        (self.repo / 'src.txt').write_text('spoofed change\n')
+        self.git('add', 'src.txt')
+        self.git('commit', '-qm', 'non-pin change on pin branch name')
+        spoof_head = self.git('rev-parse', 'HEAD')
+        self.git('checkout', '-q', 'main')
+
+        res_spoof, receipt_spoof, _ = self._run_classifier(
+            spoof_head, fast_path='true', verify=True, labels=['nobuild'],
+        )
+        self.assertEqual(res_spoof.returncode, 0, res_spoof.stderr)
+        self.assertEqual(receipt_spoof['classification'], 'non_pin')
+        self.assertFalse(receipt_spoof['is_pin_only'])
+        self.assertFalse(receipt_spoof['skip_extra_build'])
+
+    def test_raw_mode_tricks_symlinks_executables_and_downgrade_refused(self):
+        with fixture_umask():
+            # 1. Executable mode (100755) on .af/af.lock refused as pin_only.
+            self.git('checkout', '-q', '-b', 'exec-lock', self.base_sha)
+            self.assertEqual(self.helper('0.3.0').returncode, 0)
+            (self.repo / '.af/af.lock').chmod(0o755)
+            self.git('add', '.af/af.lock', *evidence_paths('0.3.0'))
+            self.git('commit', '-qm', 'executable lock')
+            exec_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+
+            res_exec, receipt_exec, _ = self._run_classifier(exec_head, fast_path='true', verify=True)
+            self.assertEqual(res_exec.returncode, 1)
+            self.assertFalse(receipt_exec['is_pin_only'])
+            self.assertFalse(receipt_exec['skip_extra_build'])
+            self.assertEqual(receipt_exec['verdict'], 'fail')
+
+            # 2. Symlink mode (120000) in checksum evidence refused.
+            self.git('checkout', '-q', '-b', 'symlink-ev', self.base_sha)
+            self.assertEqual(self.helper('0.3.0').returncode, 0)
+            ev_sum = self.repo / evidence_paths('0.3.0')[0]
+            ev_sum.unlink()
+            ev_sum.symlink_to('../../af.lock')
+            self.git('add', '.af/af.lock', *evidence_paths('0.3.0'))
+            self.git('commit', '-qm', 'symlink evidence')
+            sym_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+
+            res_sym, receipt_sym, _ = self._run_classifier(sym_head, fast_path='true', verify=True)
+            self.assertEqual(res_sym.returncode, 1)
+            self.assertFalse(receipt_sym['is_pin_only'])
+            self.assertEqual(receipt_sym['verdict'], 'fail')
+
+            # 3. Downgrade attempt (base pins 0.3.0, PR tries to revert to 0.2.0) refused.
+            self.git('checkout', '-q', '-b', 'upgrade-base', self.base_sha)
+            self.assertEqual(self.helper('0.3.0').returncode, 0)
+            self.git('add', '.af/af.lock', *evidence_paths('0.3.0'))
+            self.git('commit', '-qm', 'base at 0.3.0')
+            base_030 = self.git('rev-parse', 'HEAD')
+            (self.repo / '.af/af.lock').write_text(lock('0.2.0'))
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'downgrade to 0.2.0')
+            down_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', base_030)
+            out_down = self.root / 'down.json'
+            res_down = self.run_script(
+                'python3', '-I', 'scripts/pin-classify.py',
+                '--repo', str(self.repo), '--base', base_030, '--head', down_head,
+                '--published-repo', 'fixture/repo', '--fast-path-enabled', 'true',
+                '--require-trusted-base', '--verify', '--output', str(out_down),
+            )
+            self.assertEqual(res_down.returncode, 1)
+            down_receipt = json.loads(out_down.read_text())
+            self.assertEqual(down_receipt['verdict'], 'fail')
+            self.assertFalse(down_receipt['skip_extra_build'])
+            self.git('checkout', '-q', 'main')
+
+    def test_published_release_content_mismatch_and_missing_repo_fail_closed(self):
+        head_sha = self._prepare_pin_branch('pin-for-mismatch', '0.3.0')
+        # Published GitHub Release has different provenance/content than PR evidence -> reject!
+        self.env['PROVENANCE'] = 'present'
+        try:
+            res_diff, receipt_diff, _ = self._run_classifier(head_sha, fast_path='true', verify=True)
+            self.assertEqual(res_diff.returncode, 1)
+            self.assertEqual(receipt_diff['verdict'], 'fail')
+            self.assertIn('PR checksum evidence differs from the published GitHub Release',
+                          '\n'.join(receipt_diff['reasons']))
+        finally:
+            self.env.pop('PROVENANCE', None)
+
+        # Missing published repo fails closed under --pin-fast-path, --reconcile-published,
+        # object-level --head check, and full CI (GITHUB_ACTIONS=true).
+        self.git('checkout', '-q', 'pin-for-mismatch')
+        no_repo_env = {k: v for k, v in self.env.items()
+                       if k not in ('GH_REPO', 'AF_PIN_PUBLISHED_REPO', 'GITHUB_REPOSITORY', 'GITHUB_ACTIONS')}
+        no_repo_env['AF_PIN_TARGET_BASE'] = self.base_sha
+        for flag in ('--pin-fast-path', '--reconcile-published'):
+            res_nr = subprocess.run(
+                ['python3', '-I', 'scripts/af-pin.py', '--check', flag],
+                cwd=self.repo, env=no_repo_env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_nr.returncode, 1, flag)
+            self.assertIn('valid GitHub OWNER/REPO', res_nr.stderr)
+        res_gha = subprocess.run(
+            ['python3', '-I', 'scripts/af-pin.py', '--check'],
+            cwd=self.repo, env={**no_repo_env, 'GITHUB_ACTIONS': 'true'}, capture_output=True, text=True,
+        )
+        self.assertEqual(res_gha.returncode, 1)
+        self.assertIn('valid GitHub OWNER/REPO', res_gha.stderr)
+        self.git('checkout', '-q', 'main')
+        res_rev = subprocess.run(
+            ['python3', '-I', 'scripts/af-pin.py', '--check', '--base', self.base_sha, '--head', head_sha],
+            cwd=self.repo, env=no_repo_env, capture_output=True, text=True,
+        )
+        self.assertEqual(res_rev.returncode, 1)
+        self.assertIn('valid GitHub OWNER/REPO', res_rev.stderr)
+
+    def test_worker_and_pipeline_only_lock_edits_are_non_pin_while_af_or_mode_tamper_fails_closed(self):
+        with fixture_umask():
+            # 1. Legitimate [workers.*] / [pipelines.*]-only edit to .af/af.lock MUST pass as non_pin!
+            self.git('checkout', '-q', '-b', 'worker-lock-update', self.base_sha)
+            lock_path = self.repo / '.af/af.lock'
+            updated = lock_path.read_text().replace('version = "1.0.0"', 'version = "1.2.0"')
+            updated += '\n[pipelines.review]\nversion = "2.0.0"\n'
+            lock_path.write_text(updated)
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'update worker and pipeline lock entries')
+            worker_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+
+            res, receipt, _ = self._run_classifier(
+                worker_head,
+                fast_path='true',
+                verify=True,
+                extra=('--run-id', '777', '--run-attempt', '2'),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(receipt['classification'], 'non_pin')
+            self.assertFalse(receipt['pin_changed'])
+            self.assertFalse(receipt['is_pin_only'])
+            self.assertFalse(receipt['skip_extra_build'])
+            self.assertFalse(receipt['published_reconciliation_performed'])
+            self.assertEqual(receipt['verdict'], 'pass')
+            self.assertEqual(receipt['run_id'], 777)
+            self.assertEqual(receipt['run_attempt'], 2)
+
+            # Direct object-level af-pin.py check_rev also accepts [workers.*]-only lock edits.
+            res_rev = self.run_script(
+                'python3', '-I', 'scripts/af-pin.py',
+                '--check', '--base', self.base_sha, '--head', worker_head,
+                '--published-repo', 'fixture/repo',
+            )
+            self.assertEqual(res_rev.returncode, 0, res_rev.stderr)
+
+            # 2. Mutating [af] without moving version (e.g. adding unknown key) MUST still fail closed!
+            self.git('checkout', '-q', '-b', 'af-extra-key', self.base_sha)
+            lock_path.write_text(lock_path.read_text().replace('[af]\n', '[af]\nextra = "tamper"\n'))
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'tamper [af] table without version bump')
+            extra_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            res_extra, rec_extra, _ = self._run_classifier(extra_head, fast_path='true', verify=True)
+            self.assertEqual(res_extra.returncode, 1)
+            self.assertTrue(rec_extra['pin_changed'])
+            self.assertEqual(rec_extra['verdict'], 'fail')
+
+            # 3. Invalid TOML in .af/af.lock MUST fail closed!
+            self.git('checkout', '-q', '-b', 'invalid-toml-lock', self.base_sha)
+            lock_path.write_text(lock_path.read_text() + '\nbroken = "unterminated\n')
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'invalid toml in lock')
+            bad_toml_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            res_toml, rec_toml, _ = self._run_classifier(bad_toml_head, fast_path='true', verify=True)
+            self.assertEqual(res_toml.returncode, 1)
+            self.assertTrue(rec_toml['pin_changed'])
+            self.assertEqual(rec_toml['verdict'], 'fail')
+
+            # 4. Unsafe executable mode (100755) on .af/af.lock even with unchanged [af] MUST fail closed!
+            self.git('checkout', '-q', '-b', 'exec-worker-lock', self.base_sha)
+            lock_path.write_text(updated)
+            lock_path.chmod(0o755)
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'executable worker lock')
+            exec_worker_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            res_ew, rec_ew, _ = self._run_classifier(exec_worker_head, fast_path='true', verify=True)
+            self.assertEqual(res_ew.returncode, 1)
+            self.assertTrue(rec_ew['pin_changed'])
+            self.assertEqual(rec_ew['verdict'], 'fail')
+
+            # 5. Moving [af] version AND modifying [workers.*] in the same PR MUST NOT be pin_only and MUST fail closed!
+            self.git('checkout', '-q', '-b', 'pin-plus-worker', self.base_sha)
+            self.assertEqual(self.helper('0.3.0').returncode, 0)
+            lock_path.write_text(lock_path.read_text().replace('version = "1.0.0"', 'version = "9.9.9"'))
+            self.git('add', '.af/af.lock', *evidence_paths('0.3.0'))
+            self.git('commit', '-qm', 'pin bump plus worker lock tamper')
+            pw_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+            res_pw, rec_pw, _ = self._run_classifier(pw_head, fast_path='true', verify=True)
+            self.assertEqual(res_pw.returncode, 1)
+            self.assertTrue(rec_pw['pin_changed'])
+            self.assertFalse(rec_pw['is_pin_only'])
+            self.assertFalse(rec_pw['skip_extra_build'])
+            self.assertEqual(rec_pw['verdict'], 'fail')
+
+    def test_unrebased_non_pin_pr_after_pin_bump_is_non_pin_while_real_downgrade_fails(self):
+        with fixture_umask():
+            # 1. Ordinary feature PR branches off base (0.2.0) and touches only README.md.
+            self.git('checkout', '-q', '-b', 'unrebased-feature', self.base_sha)
+            (self.repo / 'README.md').write_text('ordinary feature change\n')
+            self.git('add', 'README.md')
+            self.git('commit', '-qm', 'ordinary feature before pin bump')
+            feature_head = self.git('rev-parse', 'HEAD')
+
+            # 2. Main advances with a release pin bump (0.2.0 -> 0.3.0).
+            self.git('checkout', '-q', 'main')
+            self.assertEqual(self.helper('0.3.0').returncode, 0)
+            self.git('add', '.af/af.lock', *evidence_paths('0.3.0'))
+            self.git('commit', '-qm', 'main pin bump to 0.3.0')
+            new_main_sha = self.git('rev-parse', 'HEAD')
+
+            # 3. Trusted Pin Gate on new_main_sha MUST classify the un-rebased feature PR as non_pin
+            #    (never false-failing as a pin downgrade!), while never taking fast path.
+            out_ok = self.root / 'unrebased-ok.json'
+            res_ok = self.run_script(
+                'python3', '-I', 'scripts/pin-classify.py',
+                '--repo', str(self.repo), '--base', new_main_sha, '--head', feature_head,
+                '--published-repo', 'fixture/repo', '--fast-path-enabled', 'true',
+                '--require-trusted-base', '--verify', '--output', str(out_ok),
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            rec_ok = json.loads(out_ok.read_text())
+            self.assertEqual(rec_ok['classification'], 'non_pin')
+            self.assertFalse(rec_ok['pin_changed'])
+            self.assertFalse(rec_ok['skip_extra_build'])
+            self.assertEqual(rec_ok['verdict'], 'pass')
+
+            # 4. A PR that merges new_main_sha and reverts .af/af.lock back to 0.2.0 MUST STILL fail closed!
+            self.git('checkout', '-q', '-b', 'real-revert-after-merge', new_main_sha)
+            (self.repo / '.af/af.lock').write_text(lock('0.2.0'))
+            self.git('add', '.af/af.lock')
+            self.git('commit', '-qm', 'revert pin after merging main')
+            revert_head = self.git('rev-parse', 'HEAD')
+            self.git('checkout', '-q', 'main')
+
+            out_bad = self.root / 'unrebased-bad.json'
+            res_bad = self.run_script(
+                'python3', '-I', 'scripts/pin-classify.py',
+                '--repo', str(self.repo), '--base', new_main_sha, '--head', revert_head,
+                '--published-repo', 'fixture/repo', '--fast-path-enabled', 'true',
+                '--require-trusted-base', '--verify', '--output', str(out_bad),
+            )
+            self.assertEqual(res_bad.returncode, 1)
+            rec_bad = json.loads(out_bad.read_text())
+            self.assertTrue(rec_bad['pin_changed'])
+            self.assertEqual(rec_bad['verdict'], 'fail')
+
+    def test_pin_gate_workflow_enforces_trusted_base_and_object_only_fetch(self):
+        wf = (SCRIPTS.parent / '.github/workflows/pin-gate.yml').read_text()
+        self.assertIn('pull_request_target:', wf)
+        self.assertIn('merge_group:', wf)
+        self.assertIn('persist-credentials: false', wf)
+        self.assertIn("github.event.merge_group.base_sha || github.sha", wf)
+        self.assertNotIn('github.event.pull_request.base.sha', wf)
+        self.assertIn('--base "$BASE_SHA"', wf)
+        self.assertIn('--run-id "$GITHUB_RUN_ID"', wf)
+        self.assertIn('--run-attempt "$GITHUB_RUN_ATTEMPT"', wf)
+        self.assertIn('--require-trusted-base', wf)
+        self.assertIn('--verify', wf)
+        self.assertIn('AF_ENABLE_PIN_FAST_PATH', wf)
+        self.assertNotIn('git checkout "$HEAD_SHA"', wf)
+
+
 if __name__ == '__main__':
     unittest.main()

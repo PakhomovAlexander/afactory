@@ -318,7 +318,8 @@ disk_bytes = 268435456
         # Local builds stay in the checkout's target/. verify.sh supplies its owned
         # gate target explicitly because a gate's source Snapshot is read-only.
         # The fixture's child build directory is removed on every exit.
-        target = Path(os.environ.get('AF_GATE_NEXTEST_TARGET', ROOT / 'target'))
+        target = Path(os.environ.get('AF_GATE_NEXTEST_TARGET')
+                      or os.environ.get('CARGO_TARGET_DIR') or ROOT / 'target')
         target.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='worker-development-fixture-', dir=target) as build:
             env = {'PATH': str(tool_bin) + os.pathsep + os.defpath, 'HOME': str(state),

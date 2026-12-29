@@ -367,7 +367,10 @@ class CiDisk(unittest.TestCase):
                     self.assertLess(body.index('scripts/ci-disk.py'), body.index('rustup toolchain install'))
                 if './.github/actions/cargo-cache' in body:
                     self.assertLess(body.index('scripts/ci-disk.py'), body.index('./.github/actions/cargo-cache'))
-        self.assertEqual(prepared, {'base', 'classes', 'container-probes', 'telemetry-runtime-smoke'})
+        self.assertEqual(prepared, {
+            'base', 'classes', 'container-probes', 'telemetry-runtime-smoke',
+            'base-lint-policy', 'build-test-archive', 'classes-sharded', 'build-release-bin',
+        })
         self.assertNotIn('ci-disk.py', (ROOT / 'scripts/verify.sh').read_text())
 
         release_wf = (ROOT / '.github/workflows/release.yml').read_text()

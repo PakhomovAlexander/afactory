@@ -41,6 +41,11 @@ jobs:
       selected: ${{ steps.plan.outputs.selected }}
       e2e: ${{ steps.plan.outputs.e2e }}
       perf: ${{ steps.plan.outputs.perf }}
+      archive_mode: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' }}
+      shard_matrix: ${{ steps.shard-matrix.outputs.shard_matrix }}
+      has_shards: ${{ steps.shard-matrix.outputs.has_shards }}
+      release_build: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release && inputs.test_plan == '' && !inputs.exact_release && github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'nobuild') }}
+      release_build_matrix: ${{ steps.release-matrix.outputs.build_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,12 +68,31 @@ jobs:
             python3 scripts/test-classes.py plan --bound "$BOUND_PLAN" --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = pull_request ]; then
             python3 scripts/test-classes.py plan --context pr --event "$GITHUB_EVENT_PATH" --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = merge_group ]; then
+            python3 scripts/test-classes.py plan --context merge_group --event "$GITHUB_EVENT_PATH" --sha "${GITHUB_SHA:-}" --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
           elif [ "$RELEASE" = true ]; then
             echo 'Release validation requires a bound plan' >&2
             exit 1
           else
             python3 scripts/test-classes.py plan --context local --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
           fi
+      - name: Resolve post-archive shard matrix shape
+        id: shard-matrix
+        if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          set -eu
+          set -- Linux
+          if [ "$RELEASE" = true ]; then set -- Linux macOS; fi
+          python3 scripts/test-classes.py shard-matrix --plan target/test-classes/plan.json --platforms "$@" --github-output "$GITHUB_OUTPUT"
+      - name: Resolve reviewed parallel release build matrix
+        id: release-matrix
+        if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && inputs.release && inputs.test_plan == '' && !inputs.exact_release && github.event_name == 'pull_request' && env.NOBUILD != 'true'
+        run: |
+          set -eu
+          matrix="$(python3 -I scripts/release_policy.py --matrix | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin), separators=(",", ":")))')"
+          printf 'build_matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
       - name: Retain the plan
         id: retain
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -79,6 +103,7 @@ jobs:
 
   base:
     needs: resolve
+    if: vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -151,9 +176,15 @@ jobs:
       - name: Always-on format, lint, policy and binary smoke
         env:
           AF_CI_METRICS: target/base-metrics.jsonl
-          AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha }}
+          AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           AF_HARNESS_EXACT_RELEASE: ${{ inputs.exact_release }}
+          AF_PIN_PUBLISHED_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [ "$EVENT_NAME" = merge_group ] && [ -n "$AF_HARNESS_PR_BASE" ]; then
+            git cat-file -e "$AF_HARNESS_PR_BASE^{commit}" || git fetch --no-tags origin "$AF_HARNESS_PR_BASE"
+          fi
           python3 -I scripts/worker-admission.py supervise -- bash -euo pipefail -c '
             make fmt lint base-check
             python3 scripts/ci-step.py --stage release cli-smoke cargo run --locked --bin af -- --version
@@ -230,6 +261,7 @@ jobs:
   classes:
     name: class ${{ matrix.class }} (${{ matrix.os }})
     needs: resolve
+    if: vars.AF_ENABLE_NEXTEST_ARCHIVE != 'true'
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.release && 2 || 6 }}
@@ -518,7 +550,7 @@ jobs:
 
   lint:
     name: lint
-    needs: [resolve, base, classes, container-probes, telemetry-build-smoke, telemetry-runtime-smoke]
+    needs: [resolve, base, classes, container-probes, telemetry-build-smoke, telemetry-runtime-smoke, base-lint-policy, build-test-archive, base-smoke, classes-sharded, build-release-bin]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -585,6 +617,18 @@ jobs:
         with:
           pattern: validation-telemetry-*-${{ github.run_id }}-*
           path: target/class-metrics
+      - name: Fetch archive verification metadata
+        if: env.NOBUILD != 'true' && vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: validation-archive-meta-*-${{ github.run_attempt }}
+          path: target/class-receipts
+      - name: Fetch archive shard evidence
+        if: env.NOBUILD != 'true' && vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: validation-shard-*-${{ github.run_attempt }}
+          path: target/class-receipts
       - name: Require resolver, base and every selected class
         if: env.NOBUILD != 'true'
         env:
@@ -594,6 +638,8 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           RELEASE: ${{ inputs.release }}
           CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RELEASE_BUILD: ${{ needs.resolve.outputs.release_build }}
+          ARCHIVE_MODE: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' }}
         run: |
           set -eu
           mkdir -p target/test-classes
@@ -611,15 +657,23 @@ jobs:
           set -- Linux
           if [ "$RELEASE" = true ]; then set -- Linux macOS; fi
           python3 -c 'import json; p=json.load(open("target/test-classes/plan.json")); print("\n".join(c+": "+p["classes"][c]["state"]+" ("+p["classes"][c]["reason"]+")" for c in p["classes"]))' >> "$GITHUB_STEP_SUMMARY"
-          python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
-            --needs target/test-classes/needs.json --evidence target/class-receipts \
-            --metrics-dir target/class-metrics --ledger-repo "$GITHUB_REPOSITORY" \
-            --run-id "$GITHUB_RUN_ID" --current-attempt "$GITHUB_RUN_ATTEMPT" \
-            --run-attempt "$RUN_ATTEMPT" \
-            --candidate-sha "$CANDIDATE_SHA" \
-            --workflow-ref-sha "${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}" \
-            --harness-digest "$AF_HARNESS_DIGEST" \
-            --ledger-output target/test-classes/attempt-ledger-verdict.json --platforms "$@"
+          if [ "$ARCHIVE_MODE" = true ]; then
+            extra="--archive-mode"
+            if [ "$RELEASE_BUILD" = true ]; then extra="$extra --release-build"; fi
+            # shellcheck disable=SC2086
+            python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
+              --needs target/test-classes/needs.json --evidence target/class-receipts --platforms "$@" $extra
+          else
+            python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
+              --needs target/test-classes/needs.json --evidence target/class-receipts \
+              --metrics-dir target/class-metrics --ledger-repo "$GITHUB_REPOSITORY" \
+              --run-id "$GITHUB_RUN_ID" --current-attempt "$GITHUB_RUN_ATTEMPT" \
+              --run-attempt "$RUN_ATTEMPT" \
+              --candidate-sha "$CANDIDATE_SHA" \
+              --workflow-ref-sha "${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}" \
+              --harness-digest "$AF_HARNESS_DIGEST" \
+              --ledger-output target/test-classes/attempt-ledger-verdict.json --platforms "$@"
+          fi
 
       - name: Retain aggregate metrics
         if: always() && env.NOBUILD != 'true'
@@ -633,12 +687,12 @@ jobs:
 
   check:
     name: check (${{ matrix.os }})
-    needs: [resolve, base, classes, container-probes, telemetry-build-smoke, telemetry-runtime-smoke]
+    needs: [resolve, base, classes, container-probes, telemetry-build-smoke, telemetry-runtime-smoke, base-lint-policy, build-test-archive, base-smoke, classes-sharded, build-release-bin]
     if: always() && !cancelled()
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.release && (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'nobuild')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        os: ${{ fromJSON(inputs.release && needs.resolve.outputs.release_build != 'true' && (github.event_name != 'pull_request' || !contains(github.event.pull_request.labels.*.name, 'nobuild')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     env:
@@ -684,6 +738,18 @@ jobs:
         with:
           pattern: validation-telemetry-*-${{ github.run_id }}-*
           path: target/class-metrics
+      - name: Fetch archive verification metadata
+        if: env.NOBUILD != 'true' && vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: validation-archive-meta-*-${{ github.run_attempt }}
+          path: target/class-receipts
+      - name: Fetch archive shard evidence
+        if: env.NOBUILD != 'true' && vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: validation-shard-*-${{ github.run_attempt }}
+          path: target/class-receipts
       - name: Require resolver, base and every selected class
         if: env.NOBUILD != 'true'
         env:
@@ -693,6 +759,8 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           RELEASE: ${{ inputs.release }}
           CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RELEASE_BUILD: ${{ needs.resolve.outputs.release_build }}
+          ARCHIVE_MODE: ${{ vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' }}
         run: |
           set -eu
           mkdir -p target/test-classes
@@ -710,15 +778,23 @@ jobs:
           set -- Linux
           if [ "$RELEASE" = true ]; then set -- Linux macOS; fi
           python3 -c 'import json; p=json.load(open("target/test-classes/plan.json")); print("\n".join(c+": "+p["classes"][c]["state"]+" ("+p["classes"][c]["reason"]+")" for c in p["classes"]))' >> "$GITHUB_STEP_SUMMARY"
-          python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
-            --needs target/test-classes/needs.json --evidence target/class-receipts \
-            --metrics-dir target/class-metrics --ledger-repo "$GITHUB_REPOSITORY" \
-            --run-id "$GITHUB_RUN_ID" --current-attempt "$GITHUB_RUN_ATTEMPT" \
-            --run-attempt "$RUN_ATTEMPT" \
-            --candidate-sha "$CANDIDATE_SHA" \
-            --workflow-ref-sha "${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}" \
-            --harness-digest "$AF_HARNESS_DIGEST" \
-            --ledger-output target/test-classes/attempt-ledger-verdict.json --platforms "$@"
+          if [ "$ARCHIVE_MODE" = true ]; then
+            extra="--archive-mode"
+            if [ "$RELEASE_BUILD" = true ]; then extra="$extra --release-build"; fi
+            # shellcheck disable=SC2086
+            python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
+              --needs target/test-classes/needs.json --evidence target/class-receipts --platforms "$@" $extra
+          else
+            python3 scripts/test-classes.py aggregate --plan target/test-classes/plan.json \
+              --needs target/test-classes/needs.json --evidence target/class-receipts \
+              --metrics-dir target/class-metrics --ledger-repo "$GITHUB_REPOSITORY" \
+              --run-id "$GITHUB_RUN_ID" --current-attempt "$GITHUB_RUN_ATTEMPT" \
+              --run-attempt "$RUN_ATTEMPT" \
+              --candidate-sha "$CANDIDATE_SHA" \
+              --workflow-ref-sha "${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}" \
+              --harness-digest "$AF_HARNESS_DIGEST" \
+              --ledger-output target/test-classes/attempt-ledger-verdict.json --platforms "$@"
+          fi
 
       - name: Retain aggregate metrics
         if: always() && env.NOBUILD != 'true'
@@ -901,3 +977,434 @@ jobs:
           name: validation-telemetry-runtime-smoke-${{ github.run_id }}-${{ github.run_attempt }}
           path: target/telemetry-runtime-smoke-metrics.jsonl
           if-no-files-found: error
+
+  # Phase 2 (B2): Compile-once nextest archive, Linux-only base-lint-policy, LPT sharding,
+  # and parallel unprivileged release binary builds, gated by AF_ENABLE_NEXTEST_ARCHIVE.
+  base-lint-policy:
+    name: base-lint-policy (ubuntu-latest)
+    needs: resolve
+    if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # harness preflight verifies exact PR merge base
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - name: Prepare hosted Linux disk capacity
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-disk.py
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: env.AF_ENABLE_SCCACHE != 'false'
+        with:
+          version: v0.19.0
+          disable_annotations: true
+      - uses: ./.github/actions/sccache-cache
+        id: sccache-cache
+        with:
+          scope: base-lint-policy
+      - name: Probe optional compiler cache
+        if: env.AF_ENABLE_SCCACHE != 'false'
+        shell: bash
+        run: |
+          if ! sccache rustc -vV; then
+            rustc -vV
+            echo '::warning::sccache probe failed. Using rustc without a compiler cache.'
+            echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
+          fi
+      - uses: ./.github/actions/cargo-cache
+        id: cargo-cache
+      - name: Install the pinned test runner
+        run: bash scripts/install-nextest.sh
+      - name: Link with pinned rust-lld
+        if: runner.os == 'Linux'
+        run: |
+          linker="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$linker"
+          mkdir -p "$RUNNER_TEMP/af-linker"
+          ln -s "$linker" "$RUNNER_TEMP/af-linker/ld.lld"
+          echo "$RUNNER_TEMP/af-linker" >> "$GITHUB_PATH"
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2' >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$PWD/scripts/ci-linker-wrapper.sh" >> "$GITHUB_ENV"
+      - name: Install release-check signature verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+      - name: Always-on Linux format, lint and policy checks
+        env:
+          AF_CI_METRICS: target/base-metrics.jsonl
+          AF_HARNESS_PR_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          AF_HARNESS_EXACT_RELEASE: ${{ inputs.exact_release }}
+          AF_PIN_PUBLISHED_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$EVENT_NAME" = merge_group ] && [ -n "$AF_HARNESS_PR_BASE" ]; then
+            git cat-file -e "$AF_HARNESS_PR_BASE^{commit}" || git fetch --no-tags origin "$AF_HARNESS_PR_BASE"
+          fi
+          make fmt lint base-check
+      - name: Release contract tests under AF sandbox conditions
+        shell: bash
+        run: python3 -I scripts/run-sandbox-release-contract.py
+      - name: Save sccache cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/sccache-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.sccache-cache.outputs.primary-key }}
+          matched-key: ${{ steps.sccache-cache.outputs.matched-key }}
+      - name: Save Cargo cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/cargo-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.primary-key }}
+          matched-key: ${{ steps.cargo-cache.outputs.matched-key }}
+      - name: Retain base-lint-policy costs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validation-base-lint-policy-${{ runner.os }}-${{ github.run_attempt }}
+          path: |
+            target/base-metrics.jsonl
+            target/base-evidence/
+          if-no-files-found: error
+
+  build-test-archive:
+    name: build-test-archive (${{ matrix.os }})
+    needs: resolve
+    if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.release && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - name: Prepare hosted Linux disk capacity
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-disk.py
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: env.AF_ENABLE_SCCACHE != 'false'
+        with:
+          version: v0.19.0
+          disable_annotations: true
+      - uses: ./.github/actions/sccache-cache
+        id: sccache-cache
+        with:
+          scope: build-test-archive
+      - name: Probe optional compiler cache
+        if: env.AF_ENABLE_SCCACHE != 'false'
+        shell: bash
+        run: |
+          if ! sccache rustc -vV; then
+            rustc -vV
+            echo '::warning::sccache probe failed. Using rustc without a compiler cache.'
+            echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
+          fi
+      - uses: ./.github/actions/cargo-cache
+        id: cargo-cache
+      - name: Install the pinned test runner
+        run: bash scripts/install-nextest.sh
+      - name: Link with pinned rust-lld
+        if: runner.os == 'Linux'
+        run: |
+          linker="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+          test -x "$linker"
+          mkdir -p "$RUNNER_TEMP/af-linker"
+          ln -s "$linker" "$RUNNER_TEMP/af-linker/ld.lld"
+          echo "$RUNNER_TEMP/af-linker" >> "$GITHUB_PATH"
+          echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--threads=2' >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$PWD/scripts/ci-linker-wrapper.sh" >> "$GITHUB_ENV"
+      - name: Configure portable linker semaphore (macOS)
+        if: runner.os == 'macOS'
+        run: echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$PWD/scripts/ci-linker-wrapper.sh" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/test-classes
+      - name: Compile workspace test archive, af binary, and LPT shard plan
+        env:
+          AF_CI_METRICS: target/archive-build-metrics.jsonl
+        run: |
+          python3 scripts/ci-step.py --stage build build-test-archive \
+            python3 scripts/test-classes.py build-archive \
+            --plan target/test-classes/plan.json \
+            --output target/test-archive \
+            --platform "$RUNNER_OS" \
+            --runner-os "${{ matrix.os }}"
+      - name: Save sccache cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/sccache-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.sccache-cache.outputs.primary-key }}
+          matched-key: ${{ steps.sccache-cache.outputs.matched-key }}
+      - name: Save Cargo cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/cargo-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.primary-key }}
+          matched-key: ${{ steps.cargo-cache.outputs.matched-key }}
+      - name: Upload verified test archive payload (consumed by base-smoke and shards only)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}
+          path: target/test-archive/
+          if-no-files-found: error
+      - name: Upload archive verification metadata for aggregate gates
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validation-archive-meta-${{ runner.os }}-${{ github.run_attempt }}
+          path: |
+            target/test-archive/archive-manifest.json
+            target/test-archive/shard-plan.json
+            target/test-archive/nextest-list.json
+            target/test-archive/feature-*-list.json
+            target/archive-build-metrics.jsonl
+          if-no-files-found: error
+
+  base-smoke:
+    name: base-smoke (${{ matrix.os }})
+    needs: [resolve, build-test-archive]
+    if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.release && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/test-classes
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-archive-payload-${{ runner.os }}-${{ github.run_attempt }}
+          path: target/test-archive
+      - name: Install Linux smoke dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/prepare-linux-release-smoke.sh
+      - name: Verify prebuilt af binary digest and run release smoke
+        env:
+          AF_CI_METRICS: target/base-smoke-metrics.jsonl
+        run: |
+          set -euo pipefail
+          python3 scripts/test-classes.py verify-archive \
+            --plan target/test-classes/plan.json \
+            --platform "$RUNNER_OS" \
+            --manifest target/test-archive/archive-manifest.json \
+            --archive-dir target/test-archive
+          chmod +x target/test-archive/bin/af
+          python3 scripts/ci-step.py --stage release cli-smoke target/test-archive/bin/af --version
+          python3 scripts/ci-step.py --stage release release-smoke bash scripts/release-smoke.sh target/test-archive/bin/af
+      - name: Retain base-smoke costs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validation-base-smoke-${{ runner.os }}-${{ github.run_attempt }}
+          path: target/base-smoke-metrics.jsonl
+          if-no-files-found: error
+
+  classes-sharded:
+    name: class ${{ matrix.class }} shard ${{ matrix.shard_id }}/${{ matrix.shard_count }} (${{ matrix.os }})
+    needs: [resolve, build-test-archive]
+    if: vars.AF_ENABLE_NEXTEST_ARCHIVE == 'true' && needs.resolve.outputs.has_shards == 'true' && needs.resolve.outputs.shard_matrix != '' && needs.resolve.outputs.shard_matrix != '{"include":[]}'
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.release && 4 || 6 }}
+      matrix: ${{ fromJSON(needs.resolve.outputs.shard_matrix || '{"include":[]}') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # perf preflight checks release paths against first parent
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - name: Prepare hosted Linux disk capacity
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-disk.py
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
+      - uses: ./.github/actions/cargo-cache
+        id: cargo-cache
+      - name: Install the pinned test runner
+        run: bash scripts/install-nextest.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/test-classes
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-archive-payload-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: target/test-archive
+      - name: Provide OpenSSH for authenticated Fleet acceptance
+        if: matrix.class == 'e2e'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            if [[ ! -x /usr/bin/ssh || ! -x /usr/sbin/sshd ]]; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends openssh-client openssh-server
+            fi
+            sudo install -d -m 0755 /run/sshd
+          fi
+          test -x /usr/bin/ssh
+          test -x /usr/sbin/sshd
+      - name: Run assigned LPT shard from verified test archive
+        env:
+          TEST_CLASS: ${{ matrix.class }}
+          SHARD_ID: ${{ matrix.shard_id }}
+          PLATFORM: ${{ matrix.platform }}
+          AF_CI_METRICS: target/shard-metrics.jsonl
+          AF_PERF_REQUIRE_TOMLLIB: '1'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            export TMPDIR="$RUNNER_TEMP"
+          fi
+          chmod +x target/test-archive/bin/af
+          python3 scripts/ci-step.py --stage tests "class-$TEST_CLASS-shard-$SHARD_ID" \
+            python3 scripts/test-classes.py run-shard \
+            --plan target/test-classes/plan.json \
+            --platform "$PLATFORM" \
+            --class "$TEST_CLASS" \
+            --shard-id "$SHARD_ID" \
+            --archive-dir target/test-archive \
+            --workspace-remap "$PWD" \
+            --output target/shard-evidence
+      - name: Retain shard evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: validation-shard-${{ matrix.platform }}-${{ matrix.class }}-${{ matrix.shard_id }}-${{ github.run_attempt }}
+          path: |
+            target/shard-evidence/
+            target/shard-metrics.jsonl
+          if-no-files-found: error
+
+  build-release-bin:
+    name: build-release-bin ${{ matrix.target }}
+    needs: resolve
+    if: needs.resolve.outputs.release_build == 'true' && needs.resolve.outputs.release_build_matrix != '' && needs.resolve.outputs.release_build_matrix != '{"include":[]}'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.release_build_matrix || '{"include":[]}') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.x'
+          check-latest: true
+      - name: Prepare hosted Linux disk capacity
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-disk.py
+      - name: Install pinned Rust toolchain and release target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt --target "$TARGET"
+      - uses: ./.github/actions/cargo-cache
+        id: cargo-cache
+      - name: Install zig (static Linux builds)
+        if: matrix.cross != 'none'
+        run: |
+          pip install --user --require-hashes --only-binary=:all: -r scripts/release-toolchain.txt
+      - name: Install Linux smoke dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/prepare-linux-release-smoke.sh
+      - name: Install qemu for cross-target smoke
+        if: matrix.cross == 'zig-qemu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+      - name: Build candidate release binary (unprivileged Track B)
+        env:
+          AF_CI_METRICS: ${{ runner.temp }}/release-bin-metrics.jsonl
+          TARGET: ${{ matrix.target }}
+          CROSS: ${{ matrix.cross }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$CROSS" == "none" ]]; then
+            python3 scripts/ci-step.py release-build cargo build --release --locked --bin af --target "$TARGET"
+          else
+            python3 scripts/ci-step.py release-build cargo zigbuild --release --locked --bin af --target "$TARGET"
+          fi
+      - name: Smoke and package candidate release tarball
+        shell: bash
+        env:
+          AF_SELF_OFFLINE: "1"
+          TARGET: ${{ matrix.target }}
+          RUNNER_LABEL: ${{ matrix.os }}
+          CROSS: ${{ matrix.cross }}
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/$TARGET/release/af"
+          run="$RUNNER_TEMP/run-af"
+          python3 -I scripts/release_policy.py --write-package-runner "$run" "$TARGET" "$RUNNER_LABEL" "$CROSS"
+          "$run" --version --json | tee version.json
+          grep -q '"release_key": "embedded"' version.json
+          scripts/release-smoke.sh "$run" "$RUNNER_TEMP/smoke"
+          rm -rf dist && mkdir -p dist/completions dist/man
+          cp "$bin" dist/af
+          for shell in bash zsh fish elvish powershell; do
+            "$run" completions "$shell" > "dist/completions/af.$shell"
+          done
+          "$run" self man dist/man
+          tar -czf "candidate-release-bin-${GITHUB_SHA}-${TARGET}.tar.gz" -C dist af completions man
+      - name: Upload unprivileged candidate release tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}-${{ github.run_attempt }}
+          path: candidate-release-bin-${{ github.sha }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      - name: Save Cargo cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/cargo-cache
+        with:
+          mode: save
+          primary-key: ${{ steps.cargo-cache.outputs.primary-key }}
+          matched-key: ${{ steps.cargo-cache.outputs.matched-key }}

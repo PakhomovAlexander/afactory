@@ -21,6 +21,195 @@ from perflab.values import ContractError, canonical_digest, document_bytes, load
 LIMIT = 65536
 OPS, CONDITIONS = wire.OPERATIONS, wire.CONDITIONS
 REVERSE = {v: k for k, v in CONDITIONS.items()}
+RELEASE_PREEMPTION_LOCK_ENV = 'AF_RELEASE_TRAIN_LOCK'
+RELEASE_PREEMPTION_LOCK_NAME = 'af-release-train.lock'
+RELEASE_PREEMPTION_ACQUIRE_TIMEOUT_S = 0.2
+
+
+def default_preemption_lock_path(env=None):
+    """Resolve the default per-user private release-train preemption lock path under
+    `$XDG_STATE_HOME/af/locks/af-release-train.lock` (never directly in shared `/tmp`)."""
+    source = os.environ if env is None else env
+    state_home = source.get('XDG_STATE_HOME', '').strip()
+    if state_home and Path(state_home).is_absolute():
+        base = Path(state_home)
+    else:
+        home = source.get('HOME', '').strip()
+        base = (Path(home) / '.local' / 'state') if (home and Path(home).is_absolute()) else (Path.home() / '.local' / 'state')
+    return os.path.join(os.path.realpath(str(base)), 'af', 'locks', RELEASE_PREEMPTION_LOCK_NAME)
+
+
+DEFAULT_RELEASE_PREEMPTION_LOCK = default_preemption_lock_path()
+
+
+def preemption_lock_path(preemption_lock=None):
+    """Resolve the active release-train preemption lock path: explicit argument, then
+    `AF_RELEASE_TRAIN_LOCK`, then the private per-user state lock path."""
+    if preemption_lock is not None:
+        value = str(preemption_lock).strip()
+        require(bool(value), 'missing release preemption lock path')
+        return value
+    env_value = os.environ.get(RELEASE_PREEMPTION_LOCK_ENV, '').strip()
+    return env_value or default_preemption_lock_path()
+
+
+def _check_ancestor_dir(ancestor):
+    try:
+        info = ancestor.lstat()
+    except OSError as error:
+        raise ContractError('unsafe release preemption lock path') from error
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid())
+            and (not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)),
+            'unsafe release preemption lock path')
+
+
+def _validate_lock_target(target):
+    path = Path(target)
+    require(path.is_absolute() and path.name not in ('', '.', '..')
+            and '..' not in path.parts and path.parent != path,
+            'unsafe release preemption lock path')
+    return path
+
+
+def _open_private_lock_dir(directory, *, create):
+    chain = list(reversed([directory, *directory.parents]))
+    existing_end = 0
+    for idx, entry in enumerate(chain):
+        try:
+            info = entry.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as error:
+            raise ContractError('unsafe release preemption lock path') from error
+        if idx < len(chain) - 1:
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.getuid())
+                    and (not info.st_mode & 0o022 or bool(info.st_mode & stat.S_ISVTX)),
+                    'unsafe release preemption lock path')
+        existing_end = idx + 1
+    if existing_end < len(chain):
+        if not create:
+            return None
+        for entry in chain[existing_end:]:
+            try:
+                os.mkdir(entry, 0o700)
+            except FileExistsError:
+                pass
+            except OSError as error:
+                raise ContractError('unsafe release preemption lock path') from error
+            if entry != directory:
+                _check_ancestor_dir(entry)
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise ContractError('unsafe release preemption lock path')
+    except OSError as error:
+        raise ContractError('unsafe release preemption lock path') from error
+    try:
+        info = os.fstat(dir_fd)
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and stat.S_IMODE(info.st_mode) == 0o700,
+                'unsafe release preemption lock path')
+        named = directory.lstat()
+        require((named.st_dev, named.st_ino) == (info.st_dev, info.st_ino),
+                'unsafe release preemption lock path')
+        return dir_fd
+    except BaseException:
+        os.close(dir_fd)
+        raise
+
+
+def _validate_lock_fd(fd):
+    info = os.fstat(fd)
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+            'unsafe release preemption lock path')
+    return info
+
+
+def release_train_active(preemption_lock=None):
+    """Return True when an active release train holds an exclusive flock on the
+    preemption lock file (so nightly work yields and never starves release capacity).
+    A crashed release process has its flock released by the kernel, so nightly resumes."""
+    target = preemption_lock_path(preemption_lock)
+    require(bool(target), 'missing release preemption lock path')
+    path = _validate_lock_target(target)
+    dir_fd = _open_private_lock_dir(path.parent, create=False)
+    if dir_fd is None:
+        return False
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+        except OSError as error:
+            raise ContractError('unsafe release preemption lock path') from error
+        try:
+            _validate_lock_fd(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+@contextlib.contextmanager
+def hold_release_train_lock(preemption_lock=None, *, acquire_timeout_s=RELEASE_PREEMPTION_ACQUIRE_TIMEOUT_S):
+    """Acquire an exclusive flock on the release-train preemption lock so concurrent nightly
+    workers yield cleanly while a release train is active; released automatically on exit or crash."""
+    target = preemption_lock_path(preemption_lock)
+    require(bool(target), 'missing release preemption lock path')
+    require(isinstance(acquire_timeout_s, (int, float)) and acquire_timeout_s >= 0,
+            'invalid release preemption acquire timeout')
+    path = _validate_lock_target(target)
+    dir_fd = _open_private_lock_dir(path.parent, create=True)
+    fd = None
+    locked = False
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=dir_fd)
+        except OSError as error:
+            raise ContractError('unsafe release preemption lock path') from error
+        held = _validate_lock_fd(fd)
+        # Retry briefly over a bounded window so a transient LOCK_SH probe from
+        # `release_train_active()` never aborts release-train acquisition with JournalBusy.
+        deadline = time.monotonic() + acquire_timeout_s
+        backoff = 0.002
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError as error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise executor.JournalBusy('release train lock already held') from error
+                time.sleep(min(backoff, remaining))
+                backoff = min(backoff * 2, 0.02)
+        try:
+            named = os.lstat(path.name, dir_fd=dir_fd)
+        except OSError as error:
+            raise ContractError('unsafe release preemption lock path') from error
+        require((named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
+                and stat.S_ISREG(named.st_mode) and named.st_uid == os.getuid()
+                and stat.S_IMODE(named.st_mode) == 0o600 and named.st_nlink == 1,
+                'unsafe release preemption lock path')
+        yield path
+    finally:
+        try:
+            if locked and fd is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            os.close(dir_fd)
 
 
 def now_ms():
@@ -207,15 +396,30 @@ class Service:
         job['phases'][op].update(state='done', evidence=canonical_digest(completion), detail=detail)
         self.save(job)
 
-    def worker(self, backend=None):
+    def worker(self, backend=None, preemption_lock=None):
         # Bounded cycle; systemd invokes again. Never spawn a detached child from an adapter.
         with lock(self.root / 'worker.lock'):
+            if release_train_active(preemption_lock):
+                for path in sorted((self.root / 'jobs').glob('nightly-????.??.??.json')):
+                    job = self.job(path.stem)
+                    for op in OPS:
+                        phase = job['phases'].get(op)
+                        if phase is None or phase['state'] in ('failed', 'uncertain'):
+                            break
+                        if phase['state'] == 'done':
+                            continue
+                        phase['detail'] = 'preempted by active release train; phase retained'
+                        self.save(job)
+                        return 'preempted'
+                return 'preempted'
             backend = backend or Native(self)
             for path in sorted((self.root / 'jobs').glob('nightly-????.??.??.json')):
                 job = self.job(path.stem)
                 for op in OPS:
                     phase = job['phases'].get(op)
-                    if phase is None or phase['state'] in ('done', 'failed', 'uncertain'):
+                    if phase is None or phase['state'] in ('failed', 'uncertain'):
+                        break
+                    if phase['state'] == 'done':
                         continue
                     resumed = phase['state'] == 'running'
                     if now_ms() > job['deadline_unix_ms']:
@@ -256,12 +460,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('adapter', 'worker'))
     parser.add_argument('--service', required=True)
+    parser.add_argument('--preemption-lock', default=None)
     args = parser.parse_args()
     os.umask(0o077)
     try:
+        if args.preemption_lock is not None:
+            require(bool(args.preemption_lock.strip()), 'missing release preemption lock path')
         service = Service(args.service)
         if args.command == 'worker':
-            print(service.worker())
+            print(service.worker(preemption_lock=args.preemption_lock))
         else:
             request = loads_strict(sys.stdin.buffer.read(LIMIT + 1), 'nightly request', LIMIT)
             try:

@@ -1,0 +1,266 @@
+{
+  "$id": "urn:af:schema:test-shard-receipt:1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "class": {
+      "enum": [
+        "functional",
+        "e2e",
+        "uix",
+        "perf"
+      ]
+    },
+    "executable_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "feature_variants": {
+      "additionalProperties": {
+        "items": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "type": "array"
+      },
+      "type": "object"
+    },
+    "manifest_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "observed_tests": {
+      "items": {
+        "items": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 2,
+        "minItems": 2,
+        "type": "array"
+      },
+      "type": "array"
+    },
+    "plan": {
+      "additionalProperties": false,
+      "properties": {
+        "catalog_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "classes": {
+          "additionalProperties": false,
+          "properties": {
+            "e2e": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selected": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "SELECTED",
+                    "NOT RUN"
+                  ]
+                }
+              },
+              "required": [
+                "selected",
+                "reason",
+                "state"
+              ],
+              "type": "object"
+            },
+            "functional": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selected": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "SELECTED",
+                    "NOT RUN"
+                  ]
+                }
+              },
+              "required": [
+                "selected",
+                "reason",
+                "state"
+              ],
+              "type": "object"
+            },
+            "perf": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selected": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "SELECTED",
+                    "NOT RUN"
+                  ]
+                }
+              },
+              "required": [
+                "selected",
+                "reason",
+                "state"
+              ],
+              "type": "object"
+            },
+            "uix": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selected": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "SELECTED",
+                    "NOT RUN"
+                  ]
+                }
+              },
+              "required": [
+                "selected",
+                "reason",
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "functional",
+            "e2e",
+            "uix",
+            "perf"
+          ],
+          "type": "object"
+        },
+        "context": {
+          "enum": [
+            "pr",
+            "gate",
+            "release_pr",
+            "merge_group",
+            "local",
+            "release",
+            "tagged_release",
+            "tagged_release_pr"
+          ]
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "profile": {
+          "enum": [
+            "full",
+            "fast",
+            "custom"
+          ]
+        },
+        "schema": {
+          "const": "af.test-plan/4"
+        },
+        "selected": {
+          "items": {
+            "enum": [
+              "functional",
+              "e2e",
+              "uix",
+              "perf"
+            ]
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "profile",
+        "context",
+        "sha",
+        "version",
+        "labels",
+        "selected",
+        "catalog_sha256",
+        "classes"
+      ],
+      "type": "object"
+    },
+    "platform": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "schema": {
+      "const": "af.test-shard-receipt/1"
+    },
+    "shard_count": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "shard_id": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "shard_plan_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "status": {
+      "const": "success"
+    }
+  },
+  "required": [
+    "schema",
+    "plan",
+    "platform",
+    "class",
+    "shard_id",
+    "shard_count",
+    "shard_plan_sha256",
+    "manifest_sha256",
+    "executable_sha256",
+    "observed_tests",
+    "feature_variants",
+    "status"
+  ],
+  "type": "object"
+}

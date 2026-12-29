@@ -444,7 +444,7 @@ def _strip_reusable_prefix(job_name):
 
 def parse_job_cell(job_name):
     """Map a GitHub Actions job name to (platform, kind, shard_id) or None if not a receipt cell."""
-    if not isinstance(job_name, str) or not job_name.strip():
+    if not isinstance(job_name, str) or not job_name.strip() or "${{" in job_name:
         return None
     leaf = _strip_reusable_prefix(job_name)
     if leaf == 'base-lint-policy':
@@ -461,6 +461,15 @@ def parse_job_cell(job_name):
     match = re.fullmatch(r'base-smoke \(([^()]+)\)', leaf)
     if match:
         return (os_to_platform(match.group(1)), 'base-smoke', '0')
+
+    # class functional shard 1/2 (ubuntu-latest)
+    match = re.fullmatch(
+        r"class (functional|e2e|uix|perf) shard ([A-Za-z0-9._-]+)/[0-9]+ \(([^()]+)\)",
+        leaf,
+    )
+    if match:
+        kind, shard, runner_os = match.groups()
+        return (os_to_platform(runner_os), kind, shard)
 
     # class functional (ubuntu-latest)
     # class functional (ubuntu-latest, shard 1)
@@ -479,7 +488,7 @@ def parse_job_cell(job_name):
 
 def job_is_producer(job_name, producer_kind, platform=None):
     """Return True if job_name is the producer job for `plan` or `archive`."""
-    if not isinstance(job_name, str) or not job_name.strip():
+    if not isinstance(job_name, str) or not job_name.strip() or "${{" in job_name:
         return False
     leaf = _strip_reusable_prefix(job_name)
     if producer_kind == 'plan':

@@ -1,0 +1,30 @@
+{
+  "$id": "urn:af:schema:test-durations:1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "default_seconds": {
+      "exclusiveMinimum": 0,
+      "type": "number"
+    },
+    "durations": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Za-z0-9_:./-]+ [A-Za-z0-9_:]+$": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "schema": {
+      "const": "af.test-durations/1"
+    }
+  },
+  "required": [
+    "schema",
+    "default_seconds",
+    "durations"
+  ],
+  "type": "object"
+}

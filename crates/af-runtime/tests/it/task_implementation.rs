@@ -852,3 +852,512 @@ fn export_fixture(
     )
     .unwrap();
 }
+
+/// Deterministic fault injection (B9, #1098 / #1006): forcing `lease_expired` mid-check-attempt
+/// must fail closed with `WRITER_LOST`, never silently omit or fabricate a `TaskCheckReceiptV2`,
+/// and leave the pending check attempt for successor recovery to execute and record completely.
+#[test]
+fn forced_lease_expiry_mid_check_attempt_never_omits_check_receipt_and_recovers_on_successor() {
+    use af_contracts::task::execution::TaskAttemptResultV1;
+    use af_runtime::task::lease::{LeaseTiming, WRITER_LOST};
+    use af_store::store::task::execution::TaskAbandonCause;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    const LEASE_MS: u64 = 3_000;
+    let dir = tempfile::tempdir().unwrap();
+    let markers = tempfile::tempdir().unwrap();
+    let ready = markers.path().join("check-ready");
+    let proceed = markers.path().join("check-proceed");
+    let db_path = dir.path().join("events.sqlite");
+    let cas = Cas::open(dir.path().join("cas")).unwrap();
+    let mut store = EventStore::open(&db_path).unwrap();
+
+    let check_script = format!(
+        concat!(
+            "import os, pathlib, time, pagination\n",
+            "ready = pathlib.Path({ready:?})\n",
+            "proceed = pathlib.Path({proceed:?})\n",
+            "ready.write_text(str(os.getpid()))\n",
+            "deadline = time.monotonic() + 30.0\n",
+            "while not proceed.exists() and time.monotonic() < deadline:\n",
+            "    time.sleep(0.02)\n",
+            "assert proceed.exists(), 'check did not receive proceed marker'\n",
+            "assert pagination.paginate(list(range(7)), 2, 3) == [2, 3, 4]\n",
+        ),
+        ready = ready.to_str().unwrap(),
+        proceed = proceed.to_str().unwrap(),
+    );
+    let command: af_contracts::Command = af_contracts::Command::new(
+        "/usr/bin/python3",
+        vec![
+            af_contracts::Arg::literal("-B"),
+            af_contracts::Arg::literal("-c"),
+            af_contracts::Arg::literal(check_script),
+        ],
+    );
+    let policy = CodeTaskPolicy {
+        check_process_wall_ms: None,
+        schema: "af.code-task-policy/1".into(),
+        checks: BTreeMap::from([(
+            "pagination".into(),
+            af_check::CheckDefinition::new("pagination", command),
+        )]),
+        check_wall_ms: 30_000,
+        require_container: false,
+        warm: None,
+        measures: BTreeMap::new(),
+        objectives: BTreeMap::new(),
+        rust_toolchain: None,
+    };
+    let policy_id = cas
+        .put_json(&serde_json::to_value(&policy).unwrap())
+        .unwrap();
+    let source = b"def paginate(items, offset=0, limit=2):\n    return items\n";
+    let file = cas.put(source).unwrap();
+    let original = Manifest::new(vec![Entry {
+        path: "pagination.py".into(),
+        kind: EntryKind::File,
+        content: file,
+        size: source.len() as u64,
+    }])
+    .unwrap();
+    let origin = cas
+        .put_json(&json!({"schema":"af.task-source-origin/3","kind":"captured","repository_id":"fixture","source_revision":null,"content_digest":original.content_digest()}))
+        .unwrap();
+    let s0 = capture_snapshot(&cas, &original, &origin, None).unwrap();
+    let source_input = source_tree(&cas, producer(), &s0, vec![]).unwrap();
+    let requirements = cas
+        .put_artifact(
+            "af/Requirements@1",
+            producer(),
+            vec![],
+            None,
+            json!({"text":"Implement offset/limit pagination"}),
+        )
+        .unwrap()
+        .0;
+    let task = TaskRevisionV1 {
+        previous_revision_id: None,
+        task_id: "pagination-lease-expired-check".into(),
+        revision: 1,
+        kind: "implement".into(),
+        goal: "Implement offset/limit pagination with lease-expiry recovery".into(),
+        inputs: BTreeMap::from([
+            ("source".into(), source_input),
+            (
+                "requirements".into(),
+                ArtifactInputV1 {
+                    artifact_ids: vec![requirements.clone()],
+                    artifact_type: "af/Requirements@1".into(),
+                    cardinality: PortCardinality::One,
+                    snapshot_id: None,
+                },
+            ),
+        ]),
+        required_outputs: serde_json::from_value(json!({
+            "snapshot":{"artifact_type":SOURCE_TREE_V1,"cardinality":"one"},
+            "verification":{"artifact_type":VERIFICATION_RESULT_V1,"cardinality":"one"}
+        }))
+        .unwrap(),
+        acceptance: serde_json::from_value(json!({
+            "verified":{"evidence_type":VERIFICATION_RESULT_V1,"verifier_policy":policy_id}
+        }))
+        .unwrap(),
+        provenance: TaskProvenanceV1 {
+            adapter_id: origin,
+            input_artifact_ids: vec![requirements],
+        },
+        authority: TaskAuthorityV1 {
+            policy_id: policy_id.clone(),
+            allowed_effects: BTreeSet::from([
+                "read-source".into(),
+                "write-source".into(),
+                "execute-checks".into(),
+            ]),
+            data_destinations: BTreeSet::new(),
+        },
+        limits: TaskLimitsV1 {
+            tokens: 1000,
+            max_attempts: 4,
+            deadline_unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 120_000,
+            verification: VerificationReserveV1 {
+                tokens: 200,
+                attempts: 2,
+                wall_ms: 45_000,
+            },
+        },
+        strategy: "small".into(),
+        pipeline: serde_json::from_value(
+            json!({"name":"fixture/implementation","fallback":"refuse"}),
+        )
+        .unwrap(),
+        facts: BTreeMap::new(),
+    };
+    let implement = OperatorSignature {
+        unbound_allowed: Default::default(),
+        contract: PipelineContractV1 {
+            inputs: BTreeMap::from([
+                (
+                    "source".into(),
+                    port(SOURCE_TREE_V1, PortAffinityV1::Unbound {}),
+                ),
+                (
+                    "requirements".into(),
+                    port("af/Requirements@1", PortAffinityV1::Unbound {}),
+                ),
+            ]),
+            outputs: BTreeMap::from([
+                (
+                    "report".into(),
+                    port("af/ImplementationReport@1", same("source")),
+                ),
+                ("candidate".into(), port(CANDIDATE_TREE_V1, same("source"))),
+            ]),
+        },
+        effects: BTreeSet::from(["write-source".into()]),
+        evidence: BTreeMap::new(),
+        retains: BTreeMap::new(),
+        roles: BTreeSet::from(["implement".into()]),
+        worker_input_type: Some("af/ImplementationInput@1".into()),
+        worker_output_type: Some("af/ImplementationReport@1".into()),
+        outcome_port: None,
+        attempt: Some(OperatorAttemptCost {
+            tokens: 0,
+            wall_ms: 10_000,
+        }),
+    };
+    let mut evaluate = implement.clone();
+    evaluate
+        .contract
+        .inputs
+        .insert("checks".into(), port(TASK_CHECK_RECEIPT_V2, same("source")));
+    evaluate.contract.outputs =
+        BTreeMap::from([("result".into(), port(TASK_EVALUATION_V1, same("source")))]);
+    evaluate.effects = BTreeSet::from(["read-source".into()]);
+    evaluate.evidence = BTreeMap::from([("result".into(), BTreeSet::from([policy_id.clone()]))]);
+    evaluate.roles = BTreeSet::from(["evaluate".into()]);
+    evaluate.worker_input_type = Some("af/EvaluationInput@1".into());
+    evaluate.worker_output_type = Some(TASK_EVALUATION_V1.into());
+    evaluate.outcome_port = Some("result".into());
+    evaluate.retains = BTreeMap::from([(
+        "result".into(),
+        BTreeSet::from(["requirements".into(), "checks".into()]),
+    )]);
+    let pipeline_def = pipeline(&implement, &evaluate);
+    let mut compiler = TaskPlanCompiler::new(
+        policy_id.clone(),
+        policy_id.clone(),
+        code_signatures(&policy_id, &policy).unwrap(),
+        task.acceptance
+            .keys()
+            .map(|name| (name.clone(), "snapshot".into()))
+            .collect(),
+        IndependencePolicyV1::default(),
+    )
+    .unwrap();
+    let mut packages = vec![(
+        pipeline_def.name.clone(),
+        BTreeMap::from([(
+            "pipeline.toml".into(),
+            toml::to_string(&pipeline_def).unwrap().into_bytes(),
+        )]),
+    )];
+    for (name, signature, script, output_port, output_schema) in [
+        (
+            "implementer",
+            implement,
+            r#"import json,sys
+json.load(sys.stdin)
+open('pagination.py','w').write('def paginate(items, offset=0, limit=2):\n    return items[offset:offset+limit]\n')
+print(json.dumps({'schema':'af.worker-reply/1','outputs':{'report':[{'summary':'Implemented pagination'}]}}))
+"#,
+            "report",
+            json!({"type":"object","additionalProperties":false,"required":["summary"],"properties":{"summary":{"type":"string"}}}),
+        ),
+        (
+            "evaluator",
+            evaluate,
+            r#"import json,sys,runpy
+request=json.load(sys.stdin)
+assert request['inputs']['checks'][0]['payload']['outcome']=='passed'
+scope=runpy.run_path('pagination.py')
+assert scope['paginate'](list(range(7)),2,3)==[2,3,4]
+print(json.dumps({'schema':'af.worker-reply/1','outputs':{'result':[{'outcome':'passed','reason':'Verified pagination check receipt'}]}}))
+"#,
+            "result",
+            json!({"type":"object","additionalProperties":false,"required":["outcome","reason"],"properties":{"outcome":{"enum":["passed","failed","inconclusive"]},"reason":{"type":"string","minLength":1}}}),
+        ),
+    ] {
+        let inputs: Vec<_> = signature
+            .contract
+            .inputs
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let input_schema = worker_inputs(&inputs);
+        let manifest = TaskWorkerManifest {
+            schema: "af.worker/1".into(),
+            name: format!("fixture/{name}"),
+            version: "1.0.0".into(),
+            signature,
+            runner: TaskWorkerRunner::Command {
+                command: serde_json::from_value(json!({
+                    "program":"/usr/bin/python3",
+                    "args":[{"value":"-B","provenance":"literal"},{"value":"@package/worker.py","provenance":"literal"}]
+                }))
+                .unwrap(),
+            },
+        };
+        packages.push((
+            manifest.name.clone(),
+            BTreeMap::from([
+                (
+                    "worker.toml".into(),
+                    toml::to_string(&manifest).unwrap().into_bytes(),
+                ),
+                (
+                    "input.schema.json".into(),
+                    serde_json::to_vec(&input_schema).unwrap(),
+                ),
+                (
+                    format!("outputs/{output_port}.schema.json"),
+                    serde_json::to_vec(&output_schema).unwrap(),
+                ),
+                ("worker.py".into(), script.as_bytes().to_vec()),
+            ]),
+        ));
+    }
+    for (name, files) in packages {
+        let pin = TaskPackagePin {
+            version: "1.0.0".into(),
+            path: "package".into(),
+            digest: af_pipeline_config::lock::package_digest_from_files(&files),
+        };
+        compiler
+            .capture_package(
+                &cas,
+                &name,
+                &pin,
+                &files
+                    .into_iter()
+                    .map(|(p, b)| (format!("package/{p}"), b))
+                    .collect(),
+            )
+            .unwrap();
+        if name != pipeline_def.name {
+            compiler
+                .bind_worker(
+                    &name,
+                    AdmittedWorkerSettings {
+                        execution: WorkerExecutionV4::Command {},
+                        invocation_policy_id: policy_id.clone(),
+                    },
+                )
+                .unwrap();
+        }
+    }
+    let revision = cas
+        .put_artifact(
+            TASK_REVISION_V1,
+            producer(),
+            vec![],
+            None,
+            serde_json::to_value(&task).unwrap(),
+        )
+        .unwrap()
+        .0;
+    let (plan, graph) = compiler
+        .compile(&cas, &revision, &pipeline_def.name)
+        .unwrap();
+    let plan_id = cas
+        .put_artifact(
+            EXECUTION_PLAN_V6,
+            producer(),
+            vec![],
+            None,
+            serde_json::to_value(&plan).unwrap(),
+        )
+        .unwrap()
+        .0;
+    let domain = CodeTaskDomain::captured(&cas, &policy_id, graph.clone()).unwrap();
+    let environment = SnapshotTaskEnvironment {
+        policy: policy.isolation(),
+    };
+    let host = CapturedTaskHost::capture_with_models(
+        &cas,
+        &compiler,
+        &task,
+        &plan,
+        graph,
+        &environment,
+        &domain,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let authority = CapturedTaskAuthority::new(&compiler, &host, &NoTaskDeveloper);
+    // Run un-heartbeated plan setup under a generous 60 s lease so slow CI scheduling
+    // never races setup against the tighter execution lease below.
+    let setup_lease = store
+        .open_task(&cas, &revision, "setup-writer", 60_000)
+        .unwrap();
+    store
+        .propose_task_plan(&cas, &setup_lease, &plan_id, &authority)
+        .unwrap();
+    store
+        .admit_task_plan(&cas, &setup_lease, &authority)
+        .unwrap();
+    store.release_task_lease(&cas, &setup_lease).unwrap();
+    let lease = store
+        .take_task_lease(&cas, &task.task_id, "lost-check-writer", LEASE_MS)
+        .unwrap();
+
+    let cancellation = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let fault_injected = AtomicBool::new(false);
+    struct SignalDone<'a>(&'a AtomicBool);
+    impl Drop for SignalDone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let runtime = TaskRuntime::new(&mut store, &cas, lease.clone(), &authority, &host)
+        .unwrap()
+        .with_cancellation(&cancellation)
+        .with_lease_timing(LeaseTiming::for_test_lease(LEASE_MS, 150));
+
+    let error = std::thread::scope(|scope| {
+        let blocker = scope.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(60);
+            while !ready.exists() {
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+                assert!(Instant::now() < until, "check attempt never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Hold a real SQLite write lock across the lease expiry to force `lease_expired`
+            // right in the middle of the check attempt. Use an explicit busy_timeout + retry
+            // so concurrent 150 ms heartbeat renewals never cause a spurious SQLITE_BUSY panic.
+            let lock = rusqlite::Connection::open(&db_path).unwrap();
+            lock.busy_timeout(Duration::from_secs(5)).unwrap();
+            loop {
+                match lock.execute_batch("BEGIN IMMEDIATE") {
+                    Ok(()) => break,
+                    Err(rusqlite::Error::SqliteFailure(err, _))
+                        if err.code == rusqlite::ErrorCode::DatabaseBusy
+                            || err.code == rusqlite::ErrorCode::DatabaseLocked =>
+                    {
+                        if done.load(Ordering::Acquire) {
+                            return;
+                        }
+                        assert!(
+                            Instant::now() < until,
+                            "could not acquire SQLite write lock before deadline"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => panic!("failed to acquire SQLite write lock: {err}"),
+                }
+            }
+            fault_injected.store(true, Ordering::Release);
+            while !cancellation.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < until,
+                    "writer_lost cancellation never fired"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            lock.execute_batch("ROLLBACK").unwrap();
+        });
+        let result = {
+            let _finish = SignalDone(&done);
+            runtime.execute()
+        };
+        blocker.join().unwrap();
+        result.unwrap_err()
+    });
+
+    assert!(
+        fault_injected.load(Ordering::Acquire),
+        "SQLite write-lock fault injection must have run during the check attempt"
+    );
+
+    assert!(error.starts_with(WRITER_LOST), "{error}");
+    assert!(runtime.writer_lost());
+    assert!(cancellation.load(Ordering::Acquire));
+    {
+        let state = runtime.projection().unwrap();
+        let execution = state.execution.as_ref().unwrap();
+        assert!(
+            !execution.outputs.contains_key("root.nodes.check"),
+            "lost writer must never record or omit a check receipt silently"
+        );
+        assert!(!execution.outputs.contains_key("root.nodes.accept"));
+        assert_eq!(
+            execution.pending_attempts().len(),
+            1,
+            "the interrupted check attempt stays pending for successor settlement"
+        );
+    }
+    drop(runtime);
+
+    // Allow the recovered check attempt to finish, take over the expired lease on a successor,
+    // recover the interrupted attempt, and verify the real `TaskCheckReceiptV2` is recorded.
+    std::fs::write(&proceed, b"ok").unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let successor = loop {
+        if let Ok(next) = store.take_task_lease(&cas, &task.task_id, "successor-writer", 60_000) {
+            break next;
+        }
+        assert!(
+            Instant::now() < until,
+            "expired lease never became available"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    store.recover_task_attempts(&cas, &successor).unwrap();
+    {
+        let recovered_state = store.task_projection(&cas, &task.task_id).unwrap().unwrap();
+        let recovered_exec = recovered_state.execution.as_ref().unwrap();
+        let abandoned_check = recovered_exec
+            .attempt_accounting()
+            .into_iter()
+            .find(|row| row.reservation.node == "root.nodes.check")
+            .expect("abandoned check attempt must be accounted");
+        assert_eq!(
+            abandoned_check.abandoned,
+            Some(TaskAbandonCause::WriterLost)
+        );
+        assert!(matches!(
+            abandoned_check.result,
+            Some(TaskAttemptResultV1::Abandoned { .. })
+        ));
+    }
+
+    let recovered = TaskRuntime::new(&mut store, &cas, successor, &authority, &host).unwrap();
+    let report = recovered.execute().unwrap();
+    assert!(report.complete(), "successor must complete the Task");
+    let final_state = recovered.projection().unwrap();
+    let final_exec = final_state.execution.as_ref().unwrap();
+    let (_, check_output) = final_exec
+        .outputs
+        .get("root.nodes.check")
+        .expect("check receipt output must be recorded after recovery");
+    let check_receipt_id = &check_output.outputs["result"].artifact_ids[0];
+    let check_envelope = cas.get_artifact(check_receipt_id).unwrap();
+    assert_eq!(check_envelope.artifact_type, TASK_CHECK_RECEIPT_V2);
+    let check_receipt: TaskCheckReceiptV2 = serde_json::from_value(check_envelope.payload).unwrap();
+    assert_eq!(check_receipt.outcome, ReceiptOutcomeV1::Passed);
+    assert!(
+        check_receipt.checks.contains_key("pagination"),
+        "expected pagination check inside TaskCheckReceiptV2: {check_receipt:#?}"
+    );
+    let result = domain.result(&cas, &final_state, &report).unwrap();
+    assert_eq!(result.acceptance, TaskAcceptanceV1::Satisfied);
+}

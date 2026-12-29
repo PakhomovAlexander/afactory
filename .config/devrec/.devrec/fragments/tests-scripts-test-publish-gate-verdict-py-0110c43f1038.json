@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "tests-scripts-test-publish-gate-verdict-py-0110c43f1038",
+  "name": "tests-scripts-test-publish-gate-verdict-py-0110c43f1038",
+  "kind": "docs",
+  "title": "tests-scripts test-publish-gate-verdict.py",
+  "body": "\"functional\"",
+  "metadata": {
+    "family": "tests-scripts",
+    "key": "test-publish-gate-verdict.py"
+  }
+}

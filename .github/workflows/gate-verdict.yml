@@ -1,0 +1,89 @@
+# Trusted `ci / gate-verdict` check-run publisher for pull_request and merge_group (B4 + B7).
+#
+# Runs strictly from the trusted default branch (`main`). Serializes updates per candidate SHA
+# and reconciles Pin Gate, CI (`validate.yml`), and PR report (`pr-report.yml`) into a single
+# canonical `ci / gate-verdict` check-run. Controlled by `vars.AF_ENABLE_CANONICAL_VERDICT`
+# (`shadow` | `true` | `false`) and `vars.AF_ENABLE_PIN_FAST_PATH` (`true` | `false`).
+name: Gate Verdict
+
+on:
+  workflow_run:
+    workflows: ["CI", "PR report", "Pin Gate"]
+    types: [requested, in_progress, completed]
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  resolve-candidate:
+    name: resolve candidate SHA
+    if: (vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow') != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      candidate_sha: ${{ steps.resolve.outputs.candidate_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          sparse-checkout: |
+            scripts/publish-gate-verdict.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Resolve canonical candidate head SHA
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          sha="$(python3 -I scripts/publish-gate-verdict.py resolve-sha \
+            --event "$GITHUB_EVENT_PATH" \
+            --event-name "$EVENT_NAME" \
+            --repo "$GITHUB_REPOSITORY")"
+          echo "candidate_sha=$sha" >> "$GITHUB_OUTPUT"
+
+  publish-gate-verdict:
+    name: publish ci / gate-verdict
+    needs: resolve-candidate
+    if: needs.resolve-candidate.outputs.candidate_sha != ''
+    concurrency:
+      group: gate-verdict-${{ needs.resolve-candidate.outputs.candidate_sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      checks: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          sparse-checkout: |
+            scripts/publish-gate-verdict.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Evaluate and publish canonical ci / gate-verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AF_ENABLE_CANONICAL_VERDICT: ${{ vars.AF_ENABLE_CANONICAL_VERDICT || 'shadow' }}
+          AF_ENABLE_PIN_FAST_PATH: ${{ vars.AF_ENABLE_PIN_FAST_PATH || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+          EXPECTED_HEAD_SHA: ${{ needs.resolve-candidate.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/publish-gate-verdict.py publish \
+            --event "$GITHUB_EVENT_PATH" \
+            --event-name "$EVENT_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --expected-head-sha "$EXPECTED_HEAD_SHA" \
+            --output "$RUNNER_TEMP/gate-verdict.json"

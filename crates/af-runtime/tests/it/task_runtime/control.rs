@@ -808,3 +808,97 @@ fn a_writer_that_cannot_renew_stops_its_worker_within_one_lease_and_leaves_it_to
     );
     assert!(execution.budget.recovery(&row.reservation.node).is_some());
 }
+
+/// Deterministic fault injection (B9): repeated SQLite write-lock contention stalls the shared
+/// Store connection across multiple renewal margins while the heartbeat renews via its
+/// dedicated connection without cancelling or fencing the live writer.
+#[test]
+fn shared_store_and_sqlite_contention_renews_via_dedicated_connection_during_execution() {
+    use af_runtime::task::lease::{HeartbeatControl, LeaseTiming};
+
+    const LEASE_MS: u64 = 3_000;
+    let timing = LeaseTiming::for_test_lease(LEASE_MS, 300);
+    let mut f = Fixture::new(SUCCESS);
+    let path = f._directory.path().join("events.sqlite");
+    let host = CapturedTaskHost::capture_with_models(
+        &f.cas,
+        &f.compiler,
+        &f.task,
+        &f.plan,
+        f.graph.clone(),
+        &EmptyTaskEnvironment,
+        &DocumentDomain,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let authority = CapturedTaskAuthority::new(&f.compiler, &host, &NoTaskDeveloper);
+    let lease = f
+        .store
+        .open_task(&f.cas, &f.revision_id, "contended-writer", LEASE_MS)
+        .unwrap();
+    f.store
+        .propose_task_plan(&f.cas, &lease, &f.plan_id, &authority)
+        .unwrap();
+    f.store.admit_task_plan(&f.cas, &lease, &authority).unwrap();
+    let original = f.store.task_lease_state(&lease).unwrap();
+    let cancellation = AtomicBool::new(false);
+    let writer_lost = AtomicBool::new(false);
+    let stop_contention = AtomicBool::new(false);
+    let shared = af_store::SharedEventStore::new(&mut f.store);
+
+    struct StopContention<'a>(&'a AtomicBool);
+    impl Drop for StopContention<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let renewed = std::thread::scope(|scope| {
+        let contender = scope.spawn(|| {
+            while !stop_contention.load(Ordering::Acquire) {
+                let lock = sqlite_write_lock(&path);
+                std::thread::sleep(Duration::from_millis(100));
+                lock.execute_batch("ROLLBACK").unwrap();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        });
+        let result = {
+            let _stop = StopContention(&stop_contention);
+            af_runtime::task::lease::with_heartbeat_supervised(
+                &shared,
+                &f.cas,
+                &lease,
+                HeartbeatControl {
+                    cancellation: Some(&cancellation),
+                    writer_lost: Some(&writer_lost),
+                    timing,
+                },
+                || {
+                    let held = shared.lock().unwrap();
+                    wait_until_unix_ms(original + 700);
+                    drop(held);
+                    let store = shared.lock().unwrap();
+                    store.task_lease_state(&lease).map_err(|e| e.to_string())
+                },
+            )
+        };
+        contender.join().unwrap();
+        result
+    })
+    .expect("dedicated heartbeat connection must survive intermittent SQLite lock contention");
+
+    assert!(renewed > original, "renewed={renewed} original={original}");
+    assert!(!cancellation.load(Ordering::Acquire));
+    assert!(!writer_lost.load(Ordering::Acquire));
+    // Re-extend and complete the Task under the same surviving writer lease.
+    shared
+        .lock()
+        .unwrap()
+        .renew_task_lease(&f.cas, &lease, 60_000)
+        .unwrap();
+    let runtime = TaskRuntime::with_store(shared.clone(), &f.cas, lease, &authority, &host)
+        .unwrap()
+        .with_cancellation(&cancellation);
+    assert!(runtime.execute().unwrap().complete());
+    assert!(!runtime.writer_lost());
+}
