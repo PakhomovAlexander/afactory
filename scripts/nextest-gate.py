@@ -2,16 +2,21 @@
 """Give every nextest run a private report store, outside sealed sources when verify.sh selects
 a target, and report the JUnit that run wrote.
 
-    nextest-gate.py [--repeat N] [--filterset-file PATH] NEXTEST_RUN_ARGUMENTS...
+    nextest-gate.py [--repeat N] [--filterset-file PATH] [--strict-flakes]
+                    [--diagnostics-dir PATH] [--offline] NEXTEST_RUN_ARGUMENTS...
 
 A gate run reruns the tests that failed in its parallel run once each, alone, before it fails
 (ADR-0124): one at a time, with no other test alive. A test that passes alone is reported
-`flaky` with both outcomes and does not fail the gate; one that fails both times fails it as
-before. The rerun is bounded: more than 25 failed tests, or 15 minutes of reruns, and the gate
-fails with the whole list. When `AF_CHECK_REPORT` names a file, as a Task check sets it, the run
-appends one `af.check-report/1` tests line to it: the thread count, what failed and what was
-flaky. Under verify.sh those lines go to AF_GATE_TEST_REPORT in the gate's private run
-directory; ci-step.py folds them into one tests record when the gate ends.
+`flaky` with both outcomes and does not fail an ordinary gate; under `--strict-flakes`
+(automatically enabled for all release and merge-group contexts), isolated reruns run for
+diagnostics only and any parallel failure exits 100. First-failure JUnit and structured flake
+evidence are preserved under `<diagnostics-dir>/diagnostics/first-failure/` so authoritative
+top-level JUnit discovery never confuses diagnostic artifacts with primary shard outputs. The
+rerun is bounded: more than 25 failed tests, or 15 minutes of reruns, and the gate fails with
+the whole list. When `AF_CHECK_REPORT` names a file, as a Task check sets it, the run appends
+one `af.check-report/1` tests line to it: the thread count, what failed and what was flaky.
+Under verify.sh those lines go to AF_GATE_TEST_REPORT in the gate's private run directory;
+ci-step.py folds them into one tests record when the gate ends.
 
 `--filterset-file PATH` reads the exact nextest filter from retained class evidence, so the
 reported command stays bounded without truncating the selection. It becomes `-E` before nextest
@@ -19,8 +24,9 @@ runs, including before isolation reruns replace the original selection.
 
 `--repeat N` runs the same selection N times in a row instead, each a whole parallel run, and
 stops at the first that fails; it never reruns anything, because its purpose is to find the
-flakes the rerun would forgive (`make test-repeat`). It is an argument only, never read from the
-environment, so no variable left in a shell changes what `make check` runs."""
+flakes the rerun would forgive (`make test-repeat`). `--repeat` and `--strict-flakes` are
+arguments only, never read from the environment, so no variable left in a shell changes what
+`make check` runs."""
 from contextlib import contextmanager
 import fcntl
 import json
@@ -38,11 +44,14 @@ import xml.etree.ElementTree as ET
 sys.dont_write_bytecode = True
 
 REPORT = Path(__file__).resolve().parent / 'test-time-report.py'
+OFFLINE_WRAPPER = Path(__file__).resolve().parent / 'offline-isolation.py'
 # nextest's exit status when tests failed and nothing else did: only then is there a failed set
 # to rerun. Any other status (a build that failed, say) stands as it is.
 TESTS_FAILED = 100
 RERUN_MAX_TESTS = 25
 RERUN_MAX_SECONDS = 15 * 60
+FLAKE_EVIDENCE_SCHEMA = 'af.flake-evidence/1'
+MAX_FAILURE_OUTPUT_CHARS = 8192
 # Options that select or schedule tests: an isolated rerun replaces them with its own.
 SELECTION_OPTIONS = ('--test-threads', '-j', '-E', '--filterset', '--filter-expr', '--partition')
 
@@ -192,16 +201,39 @@ def run_nextest(command, reports, named, junit, announce):
     return code, run, junit
 
 
-def own_options(arguments):
-    """Return the repeat count and nextest arguments, expanding retained filter files."""
-    repeat, rest, index = None, [], 0
+def parse_gate_options(arguments):
+    """Parse nextest-gate.py's own options and return `(options_dict, nextest_arguments)`."""
+    repeat, strict_flakes, diagnostics_dir, offline = None, False, None, False
+    rest, index = [], 0
     while index < len(arguments):
         argument = arguments[index]
-        if argument == '--repeat' and index + 1 < len(arguments):
+        if argument == '--':
+            rest.extend(arguments[index:])
+            break
+        if argument == '--repeat':
+            if index + 1 == len(arguments):
+                raise SystemExit('nextest-gate.py: --repeat needs a whole number of runs')
             repeat, index = arguments[index + 1], index + 2
             continue
         if argument.startswith('--repeat='):
             repeat, index = argument.split('=', 1)[1], index + 1
+            continue
+        if argument == '--strict-flakes':
+            strict_flakes, index = True, index + 1
+            continue
+        if argument == '--offline':
+            offline, index = True, index + 1
+            continue
+        if argument == '--diagnostics-dir':
+            if index + 1 == len(arguments):
+                raise SystemExit('nextest-gate.py: --diagnostics-dir needs a path')
+            diagnostics_dir, index = Path(arguments[index + 1]), index + 2
+            continue
+        if argument.startswith('--diagnostics-dir='):
+            value = argument.split('=', 1)[1]
+            if not value:
+                raise SystemExit('nextest-gate.py: --diagnostics-dir needs a path')
+            diagnostics_dir, index = Path(value), index + 1
             continue
         if argument == '--filterset-file':
             if index + 1 == len(arguments):
@@ -216,7 +248,21 @@ def own_options(arguments):
             raise SystemExit(f'nextest-gate.py: --repeat takes a whole number of runs, not '
                              f'{repeat!r}')
         repeat = int(repeat)
-    return repeat, rest
+    return ({'repeat': repeat, 'strict_flakes': strict_flakes,
+             'diagnostics_dir': diagnostics_dir, 'offline': offline}, rest)
+
+
+def own_options(arguments):
+    """Return the repeat count and nextest arguments, expanding retained filter files."""
+    options, rest = parse_gate_options(arguments)
+    return options['repeat'], rest
+
+
+def wrap_offline(command, offline):
+    """Wrap `command` through OS-level offline isolation when `offline` is enabled."""
+    if not offline:
+        return list(command)
+    return [sys.executable, str(OFFLINE_WRAPPER), '--', *command]
 
 
 def test_threads(arguments):
@@ -301,11 +347,94 @@ def run_supervised(command, seconds):
         return None
 
 
-def isolated_runner(arguments, run):
+def failed_test_details(junit):
+    """Map `(binary, test)` -> `{'message': str, 'output': str}` from a failing JUnit XML."""
+    try:
+        root = ET.parse(junit).getroot()
+    except (OSError, ET.ParseError):
+        return {}
+    details = {}
+    for suite in root.iter('testsuite'):
+        for case in suite.iter('testcase'):
+            node = case.find('failure')
+            if node is None:
+                node = case.find('error')
+            if node is None:
+                continue
+            key = (case.get('classname') or suite.get('name') or '', case.get('name') or '')
+            parts = [node.text or '', case.findtext('system-out') or '',
+                     case.findtext('system-err') or '']
+            combined = '\n'.join(part for part in parts if part)
+            if len(combined) > MAX_FAILURE_OUTPUT_CHARS:
+                combined = combined[:MAX_FAILURE_OUTPUT_CHARS]
+            details[key] = {'message': node.get('message') or '', 'output': combined}
+    return details
+
+
+def preserve_first_failure_junit(junit, diagnostics_root):
+    """Copy initial failing JUnit to `<diagnostics_root>/diagnostics/first-failure/junit.xml`.
+
+    Keeping diagnostic artifacts inside a dedicated subdirectory ensures authoritative top-level
+    JUnit discovery (`out.glob('*.xml')`) never treats first-failure evidence as a shard result.
+    """
+    if not junit.is_file():
+        return None
+    destination = Path(diagnostics_root) / 'diagnostics' / 'first-failure' / 'junit.xml'
+    error = publish(junit, destination)
+    if error:
+        warn(f'cannot preserve first-failure JUnit: {error}')
+        return None
+    return destination
+
+
+def write_flake_evidence(diagnostics_root, *, threads, failed, flaky, again, rerun,
+                         strict_flakes, exit_code, details, first_failure_junit):
+    """Atomically write structured first-failure & flake diagnostics to
+    `<diagnostics_root>/diagnostics/first-failure/flake-evidence.json`."""
+    destination = Path(diagnostics_root) / 'diagnostics' / 'first-failure' / 'flake-evidence.json'
+    payload = {
+        'schema': FLAKE_EVIDENCE_SCHEMA,
+        'strict_flakes': bool(strict_flakes),
+        'exit_code': exit_code,
+        'test_threads': threads or os.cpu_count() or 1,
+        'rerun': rerun,
+        'first_failure_junit': first_failure_junit.name if first_failure_junit else None,
+        'parallel_failed': [test_name(test) for test in failed],
+        'flaky': [{
+            'binary': test[0],
+            'test': test[1],
+            'name': test_name(test),
+            'parallel': 'failed',
+            'isolated': 'passed',
+            'message': details.get(test, {}).get('message', ''),
+            'output': details.get(test, {}).get('output', ''),
+        } for test in flaky],
+        'failed_twice': [test_name(test) for test in again],
+    }
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        handle, partial = tempfile.mkstemp(prefix='.flake-evidence-', dir=destination.parent)
+        os.close(handle)
+        try:
+            Path(partial).write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n',
+                                     encoding='utf-8')
+            os.replace(partial, destination)
+        finally:
+            Path(partial).unlink(missing_ok=True)
+    except OSError as error:
+        warn(f'cannot write flake evidence to {destination}: {error}')
+        return None
+    return destination
+
+
+def isolated_runner(arguments, run, *, offline=False):
     """`run_one` for `rerun_alone`: one nextest run of exactly `test`, one thread, with its own
     report store below `run`. It passed only if nextest exited 0 and recorded exactly that one
     test, passing."""
-    base = ['cargo', 'nextest', 'run', *without_selection(arguments), '--test-threads', '1']
+    base = wrap_offline(
+        ['cargo', 'nextest', 'run', *without_selection(arguments), '--test-threads', '1'],
+        offline,
+    )
     junit = Path(profile(arguments)) / 'junit.xml'
     counter = iter(range(1, RERUN_MAX_TESTS + 1))
 
@@ -355,9 +484,16 @@ def report_tests(threads, failed, flaky, rerun):
         warn(f'cannot append the test run to {path}: {error}')
 
 
-def settle_failures(code, arguments, run, junit):
+def settle_failures(code, arguments, run, junit, *, strict_flakes=False, diagnostics_dir=None,
+                    offline=False):
     """The gate's status once the tests that failed in parallel (exit `code`) ran again alone,
-    with what it printed and reported."""
+    with what it printed and reported.
+
+    First-failure JUnit and structured flake evidence are written under
+    `<diagnostics_dir>/diagnostics/first-failure/` (defaulting to `run`). Under
+    `strict_flakes=True`, isolated reruns run for diagnostics only and any parallel failure
+    returns exit status 100 (`TESTS_FAILED`).
+    """
     threads = test_threads(arguments)
     if code == 0:
         report_tests(threads, [], [], 'not_needed')
@@ -366,13 +502,16 @@ def settle_failures(code, arguments, run, junit):
     if not failed:
         report_tests(threads, [], [], 'not_run')
         return code
+    diag_root = Path(diagnostics_dir) if diagnostics_dir is not None else Path(run)
+    first_failure_junit = preserve_first_failure_junit(junit, diag_root)
+    details = failed_test_details(junit)
     if len(failed) > RERUN_MAX_TESTS:
         print(f'isolation rerun: {len(failed)} tests failed, more than the {RERUN_MAX_TESTS} '
               f'it reruns; none ran again', flush=True)
     else:
         print(f'isolation rerun: {len(failed)} failed in the parallel run; each runs again '
               f'alone', flush=True)
-    flaky, again, rerun = rerun_alone(failed, isolated_runner(arguments, run))
+    flaky, again, rerun = rerun_alone(failed, isolated_runner(arguments, run, offline=offline))
     if flaky:
         print('flaky: ' + ', '.join(test_name(test) for test in flaky), flush=True)
     if again:
@@ -381,8 +520,19 @@ def settle_failures(code, arguments, run, junit):
     if rerun == 'over_bound' and len(failed) <= RERUN_MAX_TESTS:
         print(f'isolation rerun: stopped at its {RERUN_MAX_SECONDS // 60}-minute bound',
               flush=True)
+    if strict_flakes and (flaky or again):
+        if flaky and not again:
+            print('strict-flakes: failing gate (exit 100) because parallel failure(s) passed '
+                  'only in isolation: ' + ', '.join(test_name(test) for test in flaky),
+                  flush=True)
+        final_code = TESTS_FAILED
+    else:
+        final_code = 0 if not again else code
+    write_flake_evidence(diag_root, threads=threads, failed=failed, flaky=flaky, again=again,
+                         rerun=rerun, strict_flakes=strict_flakes, exit_code=final_code,
+                         details=details, first_failure_junit=first_failure_junit)
     report_tests(threads, again, flaky, rerun)
-    return 0 if not again else code
+    return final_code
 
 
 def repeat_runs(repeat, command, reports, named_run, junit_name, announce):
@@ -404,8 +554,12 @@ def repeat_runs(repeat, command, reports, named_run, junit_name, announce):
 
 
 def main():
-    repeat, arguments = own_options(sys.argv[1:])
-    command = ['cargo', 'nextest', 'run', *arguments]
+    options, arguments = parse_gate_options(sys.argv[1:])
+    repeat = options['repeat']
+    strict_flakes = options['strict_flakes']
+    diagnostics_dir = options['diagnostics_dir']
+    offline = options['offline']
+    command = wrap_offline(['cargo', 'nextest', 'run', *arguments], offline)
     junit = Path(profile(arguments)) / 'junit.xml'
     target = os.environ.get('AF_GATE_NEXTEST_TARGET')
     if not target:
@@ -427,7 +581,8 @@ def main():
             code, run, junit = repeat_runs(repeat, command, reports, None, junit, False)
         else:
             code, run, junit = run_nextest(command, reports, None, junit, announce=False)
-            code = settle_failures(code, arguments, run, junit)
+            code = settle_failures(code, arguments, run, junit, strict_flakes=strict_flakes,
+                                   diagnostics_dir=diagnostics_dir or reports, offline=offline)
         if settle(junit, shared, lock):
             shutil.rmtree(run, ignore_errors=True)
         return code
@@ -441,7 +596,8 @@ def main():
         return code
     code, run, junit = run_nextest(command, reports, os.environ.get('AF_GATE_NEXTEST_RUN'), junit,
                                    announce=True)
-    return settle_failures(code, arguments, run, junit)
+    return settle_failures(code, arguments, run, junit, strict_flakes=strict_flakes,
+                           diagnostics_dir=diagnostics_dir, offline=offline)
 
 
 if __name__ == '__main__':

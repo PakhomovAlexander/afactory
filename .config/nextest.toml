@@ -3,9 +3,16 @@
 test-threads = 4
 slow-timeout = { period = "120s" }
 
+# Bounded resource groups limit concurrency among tests that share heavy subprocess,
+# publication, or SQLite/CAS store pressure without serializing the entire suite.
+[test-groups]
+heavy-publish = { max-threads = 1 }
+heavy-process = { max-threads = 2 }
+heavy-store = { max-threads = 2 }
+
 [profile.ci]
 # One test per process, scheduled across every test binary at once (ADR-0124). `make test`
-# passes `TEST_THREADS`: four on a four-core CI runner, half the cores on a developer machine.
+# passes `TEST_THREADS`: four on a four-core CI runner, half the cores elsewhere.
 # These tests spawn real process trees, so the host CPU count itself is not a suitable bound.
 test-threads = 4
 retries = 0
@@ -13,6 +20,18 @@ fail-fast = false
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[[profile.ci.overrides]]
+filter = 'binary_id(=af-runtime::perf_probe) | (binary_id(=af::it) & test(/^scenario::performance::/))'
+test-group = "heavy-publish"
+
+[[profile.ci.overrides]]
+filter = 'binary_id(=af::it) & (test(/^task_heavy::/) | test(/^task_starters::/) | test(/^task_agent_loop::/) | test(/^fleet::/))'
+test-group = "heavy-process"
+
+[[profile.ci.overrides]]
+filter = 'binary_id(=af-store) & test(/concurrent|lease|publication/)'
+test-group = "heavy-store"
 
 # Tests that assert against a fixed real-time budget or measure real elapsed time run alone:
 # nothing else is scheduled while they hold every test thread. That keeps them honest under any

@@ -230,11 +230,14 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
         validate = (workflows / 'validate.yml').read_text()
         val_jobs = workflow_text.jobs(validate)
         self.assertIn('plan_artifact: ${{ steps.retain.outputs.artifact-id }}', '\n'.join(val_jobs['resolve']))
-        self.assertIn('artifact-ids: ${{ needs.resolve.outputs.plan_artifact }}', '\n'.join(val_jobs['classes']))
+        self.assertIn('scripts/attempt-ledger.py resolve-producer', '\n'.join(val_jobs['classes']))
         for gate in ('lint', 'check'):
             self.assertEqual(workflow_text.key(val_jobs[gate], 'if'), 'always() && !cancelled()')
             job = '\n'.join(val_jobs[gate])
-            self.assertIn("pattern: 'validation-{base,class,container,telemetry-smoke,telemetry-runtime-smoke}-*'", job)
+            self.assertIn('pattern: validation-receipt-*-${{ github.run_id }}-*', job)
+            self.assertIn('pattern: validation-base-*-${{ github.run_id }}-*', job)
+            self.assertIn('pattern: validation-container-${{ github.run_id }}-*', job)
+            self.assertIn('pattern: validation-telemetry-*-${{ github.run_id }}-*', job)
             self.assertIn('RUN_ATTEMPT: ${{ github.run_attempt }}', job)
             self.assertIn('--run-attempt "$RUN_ATTEMPT"', job)
 
@@ -721,6 +724,67 @@ else:
         self.assertEqual(policy['pr_validation']['source_files']['.github/workflows/validate.yml'],
                          hashlib.sha256(workflow.strip().encode()).hexdigest())
 
+    def test_release_publish_deduplicates_minisign_install_and_checks_presence(self):
+        workflow = (ROOT / '.github/workflows/release.yml').read_text()
+        jobs = workflow_text.jobs(workflow)
+        publish_text = '\n'.join(jobs['publish'])
+        self.assertEqual(
+            publish_text.count('sudo apt-get install -y --no-install-recommends minisign'),
+            1,
+            'publish job must not install minisign twice',
+        )
+        publish_steps = workflow_text.steps(jobs['publish'])
+        install_step = next(s for s in publish_steps if 'Install signature verifier' in s[0])
+        sign_step = next(s for s in publish_steps if 'Checksum and sign' in s[0])
+        self.assertNotIn('apt-get install', '\n'.join(sign_step))
+        self.assertIn('minisign -v', '\n'.join(sign_step))
+
+        script = workflow_text.block(install_step, 'run')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / 'commands'
+            sudo = root / 'sudo'
+            sudo.write_text('#!/bin/bash\nprintf "%s\\n" "sudo $*" >> "$COMMAND_LOG"\n')
+            sudo.chmod(0o755)
+            # When minisign is absent, fallback apt-get install runs.
+            log.write_text('')
+            res_absent = subprocess.run(
+                [shutil.which('bash'), '-c', script],
+                env={'PATH': str(root), 'COMMAND_LOG': str(log)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_absent.returncode, 0, res_absent.stderr)
+            self.assertEqual(
+                log.read_text().splitlines(),
+                ['sudo apt-get update', 'sudo apt-get install -y --no-install-recommends minisign'],
+            )
+            # When minisign -v succeeds (e.g., pre-baked image), apt-get is skipped.
+            minisign_stub = root / 'minisign'
+            minisign_stub.write_text('#!/bin/bash\nprintf "minisign 0.11\\n"\n')
+            minisign_stub.chmod(0o755)
+            log.write_text('')
+            res_present = subprocess.run(
+                [shutil.which('bash'), '-c', script],
+                env={'PATH': str(root), 'COMMAND_LOG': str(log)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_present.returncode, 0, res_present.stderr)
+            self.assertEqual(log.read_text().splitlines(), [])
+
+        # Confirm release.yml cargo-cache kind input is declared and used by cargo-cache/action.yml,
+        # release.yml build uses sccache-cache, and repository rollback switches are wired from vars.*
+        # in both release.yml and validate.yml.
+        validate_workflow = (ROOT / '.github/workflows/validate.yml').read_text()
+        for wf in (workflow, validate_workflow):
+            self.assertIn("AF_ENABLE_SCCACHE: ${{ vars.AF_ENABLE_SCCACHE || 'true' }}", wf)
+            self.assertIn("AF_ENABLE_OFFLINE_MIRROR: ${{ vars.AF_ENABLE_OFFLINE_MIRROR || 'true' }}", wf)
+        build_text = '\n'.join(jobs['build'])
+        self.assertIn('./.github/actions/sccache-cache', build_text)
+        self.assertIn("kind: release-${{ matrix.target }}-${{ hashFiles('scripts/release-toolchain.txt') }}", build_text)
+        cargo_cache = (ROOT / '.github/actions/cargo-cache/action.yml').read_text()
+        self.assertIn('  kind:\n', cargo_cache)
+        self.assertIn('${{ inputs.kind }}', cargo_cache)
+
     def test_reviewed_release_validation_binds_the_current_source_files(self):
         policy = reviewed_policy()
         for path, checksum in policy['pr_validation']['source_files'].items():
@@ -784,6 +848,9 @@ else:
 
             executable(scripts / 'release-smoke.sh',
                        'os.execv(sys.argv[1], [sys.argv[1], *' + repr(smoke_args) + '])\n')
+            executable(scripts / 'worker-admission.py',
+                       'idx = sys.argv.index("--")\n'
+                       'os.execvp(sys.argv[idx + 1], sys.argv[idx + 1:])\n')
             executable(scripts / 'ci-step.py', '')
 
             def run(body, target, runner, cross, **overrides):
@@ -809,11 +876,27 @@ sys.exit(int(os.environ['BINARY_EXIT']))
                         executable(bin_dir / emulator, 'os.execv(sys.argv[1], sys.argv[1:])\n')
                     result, calls = run(workflow_text.block(build, 'run'), target, runner, cross)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(calls, [[
-                        'scripts/ci-step.py', 'release-build', 'cargo',
-                        'build' if cross == 'none' else 'zigbuild',
-                        '--release', '--locked', '--bin', 'af', '--target', target,
-                    ]])
+                    if cross == 'none':
+                        expected_step = [
+                            'scripts/ci-step.py', 'release-build', 'cargo', 'build',
+                            '--release', '--locked', '--bin', 'af', '--target', target,
+                        ]
+                        expected_build_calls = [
+                            ['scripts/worker-admission.py', 'supervise', '--', 'python3', *expected_step],
+                            expected_step,
+                        ]
+                    else:
+                        expected_step = [
+                            'scripts/ci-step.py', 'release-build',
+                            'python3', '-I', 'scripts/ci-linker-wrapper.py', '--exec', '--',
+                            'cargo', 'zigbuild', '--release', '--locked', '--bin', 'af', '--target', target,
+                        ]
+                        expected_build_calls = [
+                            ['scripts/worker-admission.py', 'supervise', '--no-configure-linker',
+                             '--', 'python3', *expected_step],
+                            expected_step,
+                        ]
+                    self.assertEqual(calls, expected_build_calls)
                     result, calls = run(recipe, target, runner, cross)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     wrapper = runner_temp / 'run-af'

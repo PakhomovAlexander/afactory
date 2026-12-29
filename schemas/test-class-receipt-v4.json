@@ -1,14 +1,86 @@
 {
-  "$id": "urn:af:schema:test-class-receipt:3",
+  "$id": "urn:af:schema:test-class-receipt:4",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
+    "artifact_digest": {
+      "anyOf": [
+        {
+          "pattern": "^sha256:[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "candidate_sha": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{40,64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "class": {
+      "anyOf": [
+        {
+          "enum": [
+            "functional",
+            "e2e",
+            "uix",
+            "perf"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "harness_digest": {
+      "anyOf": [
+        {
+          "pattern": "^sha256:[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "job_id": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "job_name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kind": {
       "enum": [
         "functional",
         "e2e",
         "uix",
-        "perf"
+        "perf",
+        "base",
+        "base-lint-policy",
+        "base-smoke",
+        "container-probes",
+        "telemetry-build-smoke",
+        "telemetry-runtime-smoke",
+        "afl-native-reference"
       ]
     },
     "plan": {
@@ -189,21 +261,74 @@
       ],
       "type": "object"
     },
-    "platform": {
+    "plan_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
       "type": "string"
     },
+    "platform": {
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "type": "string"
+    },
+    "run_attempt": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "run_id": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "schema": {
-      "const": "af.test-class-receipt/3"
+      "const": "af.test-class-receipt/4"
+    },
+    "shard_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "type": "string"
     },
     "status": {
       "const": "success"
+    },
+    "workflow_ref_sha": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{40,64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "required": [
     "schema",
     "plan",
+    "plan_sha256",
     "platform",
+    "kind",
     "class",
+    "shard_id",
+    "run_id",
+    "run_attempt",
+    "job_id",
+    "job_name",
+    "candidate_sha",
+    "workflow_ref_sha",
+    "harness_digest",
+    "artifact_digest",
     "status"
   ],
   "type": "object"

@@ -318,9 +318,9 @@ The controller fingerprints the reviewed workflow inputs and rendered catalog fr
 checkout and compares them with fetched source. The release workflow uses the reviewed
 target records for its build matrix and publication archive inventory.
 The controller waits for the latest exact-head `pull_request` CI run associated with this PR and
-approved main base. It downloads the newest `validation-plan-ATTEMPT` artifact through the
-current attempt of that run, verifies the advertised archive SHA256, and validates the plan
-through the existing resolver and source-bound catalog. The
+approved main base. It downloads the newest verified `validation-plan-RUN_ID-ATTEMPT` artifact
+through the current attempt of that run, verifies the advertised archive SHA256, and validates
+the plan through the existing resolver and source-bound catalog. The
 retained event plan must name this release version, context, authorized profile and exact classes;
 current PR labels cannot establish what an earlier run executed. An opened fast run while a full
 label event has yet to arrive remains waiting, as does a run awaiting its plan. A cancelled or

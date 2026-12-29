@@ -34,9 +34,30 @@ QUARANTINE_LIMIT = 20
 QUARANTINE_DAYS = 14
 SCHEMA = 'af.test-plan/3'
 BINDING = 'af.release-tests/3'
-RECEIPT = 'af.test-class-receipt/3'
+RECEIPT = 'af.test-class-receipt/4'
+RECEIPT_KINDS = (
+    'functional',
+    'e2e',
+    'uix',
+    'perf',
+    'base',
+    'base-lint-policy',
+    'base-smoke',
+    'container-probes',
+    'telemetry-build-smoke',
+    'telemetry-runtime-smoke',
+    'afl-native-reference',
+)
+RECEIPT_FIELDS = frozenset({
+    'schema', 'plan', 'plan_sha256', 'platform', 'kind', 'class', 'shard_id',
+    'run_id', 'run_attempt', 'job_id', 'job_name', 'candidate_sha',
+    'workflow_ref_sha', 'harness_digest', 'artifact_digest', 'status',
+})
 TAGGED_CONTEXT = {'release': 'tagged_release', 'release_pr': 'tagged_release_pr'}
 CONTEXTS = ('pr', 'gate', 'release_pr', 'local', 'release', *TAGGED_CONTEXT.values())
+STRICT_FLAKE_CONTEXTS = frozenset({
+    'release_pr', 'release', 'tagged_release', 'tagged_release_pr',
+})
 PERF_VARIANTS = (
     ('trace', 'af-contracts/perf-trace,af-contracts/perf-calibration',
      'binary_id(=af-contracts) & test(perf_)'),
@@ -191,14 +212,58 @@ def quarantine_exclusion(held):
     return 'not (' + ' | '.join(clauses) + ')'
 
 
-def gate_arguments(arguments, held):
+def strict_flakes_enabled(plan, *, strict_flakes=False):
+    """Return True when strict flake enforcement applies to `plan`."""
+    return bool(strict_flakes) or plan['context'] in STRICT_FLAKE_CONTEXTS
+
+
+def is_stable_version(version):
+    """Return True for a non-RC semantic release version (`X.Y.Z`)."""
+    return isinstance(version, str) and bool(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version))
+
+
+def quarantine_disallowed(plan):
+    """Return True when channel policy forbids omitting active quarantined tests.
+
+    Stable releases (including Stable release PRs and tagged releases) and full
+    release-channel runs must not omit quarantined tests.
+    """
+    context = plan['context']
+    if context not in STRICT_FLAKE_CONTEXTS:
+        return False
+    if plan['profile'] == 'full':
+        return True
+    return is_stable_version(plan.get('version'))
+
+
+def check_channel_quarantine(plan, held=None, cat=None):
+    """Enforce channel quarantine policy before partitioning, execution, or aggregation."""
+    held = quarantine(cat) if held is None else held
+    if held and quarantine_disallowed(plan):
+        raise ValueError(
+            f'.config/test-quarantine.json: active quarantined tests {sorted(held)} '
+            f'are disallowed for {plan["context"]} ({plan["profile"]}); '
+            'fix: fix and remove quarantined entries before a Stable or full release')
+    return held
+
+
+def gate_arguments(arguments, held, *, strict_flakes=False, offline=False, diagnostics_dir=None):
     """nextest-gate.py's arguments for the full gate's unplanned run (`make test`): the caller's,
-    plus the quarantine exclusion when an entry is held, so an empty file changes nothing."""
+    plus strict/offline/diagnostics options and the quarantine exclusion when an entry is held,
+    so an empty file with default options changes nothing."""
     if any(a in FILTER_OPTIONS or a.startswith(tuple(o + '=' for o in FILTER_OPTIONS)) for a in arguments):
         raise ValueError('nextest-gate: the quarantine exclusion is this run\'s only filter; fix: run '
                          'scripts/nextest-gate.py with an explicit filter instead (make test-repeat)')
+    prefix = []
+    if diagnostics_dir is not None and '--diagnostics-dir' not in arguments and not any(
+            a.startswith('--diagnostics-dir=') for a in arguments):
+        prefix.extend(['--diagnostics-dir', str(diagnostics_dir)])
+    if strict_flakes and '--strict-flakes' not in arguments:
+        prefix.append('--strict-flakes')
+    if offline and '--offline' not in arguments:
+        prefix.append('--offline')
     exclusion = quarantine_exclusion(held)
-    return [*arguments, '-E', exclusion] if exclusion else list(arguments)
+    return [*prefix, *arguments, '-E', exclusion] if exclusion else [*prefix, *arguments]
 
 
 def schema_documents():
@@ -230,8 +295,30 @@ def schema_documents():
                    'source_pr': {'anyOf': [{'type': 'null'}, obj({'repository': text,
                        'number': {'type': 'integer', 'minimum': 1}, 'merge_commit_sha': text,
                        'base': text, 'head': text, 'merged_at': text})]}, 'plan': plan})
-    receipt = obj({'schema': {'const': RECEIPT}, 'plan': plan,
-                   'platform': text, 'class': kind, 'status': {'const': 'success'}})
+    receipt_kind = {'enum': list(RECEIPT_KINDS)}
+    hex64 = {'type': 'string', 'pattern': '^[a-f0-9]{64}$'}
+    sha_or_null = {'anyOf': [{'type': 'string', 'pattern': '^[a-f0-9]{40,64}$'}, {'type': 'null'}]}
+    digest_or_null = {'anyOf': [{'type': 'string', 'pattern': '^sha256:[a-f0-9]{64}$'}, {'type': 'null'}]}
+    positive = {'type': 'integer', 'minimum': 1}
+    pos_or_null = {'anyOf': [positive, {'type': 'null'}]}
+    receipt = obj({
+        'schema': {'const': RECEIPT},
+        'plan': plan,
+        'plan_sha256': hex64,
+        'platform': {'type': 'string', 'pattern': '^[A-Za-z0-9._-]+$'},
+        'kind': receipt_kind,
+        'class': {'anyOf': [kind, {'type': 'null'}]},
+        'shard_id': {'type': 'string', 'pattern': '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'},
+        'run_id': pos_or_null,
+        'run_attempt': pos_or_null,
+        'job_id': pos_or_null,
+        'job_name': nullable,
+        'candidate_sha': sha_or_null,
+        'workflow_ref_sha': sha_or_null,
+        'harness_digest': digest_or_null,
+        'artifact_digest': digest_or_null,
+        'status': {'const': 'success'},
+    })
     day = {'type': 'string', 'pattern': r'^\d{4}-\d{2}-\d{2}$'}
     held = obj({'state': {'enum': ['quarantined', 'flaky']}, 'since': day, 'expires': day,
                 'evidence': {'type': 'array', 'minItems': 1, 'items': {
@@ -243,7 +330,6 @@ def schema_documents():
                                  'additionalProperties': held}})
     # scripts/test-quarantine.py confirm writes it and its apply reads it.
     count = {'type': 'integer', 'minimum': 0}
-    positive = {'type': 'integer', 'minimum': 1}
     result = obj({'failures': count, 'failed_runs': {'type': 'array', 'items': positive, 'uniqueItems': True},
                   'classification': {'enum': ['flaky', 'always_fails', 'clean']},
                   'first_failure': {'anyOf': [{'type': 'null'}, obj({
@@ -267,7 +353,7 @@ def schema_documents():
             for name, version, document in [('task-gate', 1, gate_cfg),
                                             ('test-class-catalog', 1, cat), ('test-class-plan', 3, plan),
                                             ('release-test-binding', 3, binding),
-                                            ('test-class-receipt', 3, receipt),
+                                            ('test-class-receipt', 4, receipt),
                                             ('test-quarantine', 1, quarantined),
                                             ('test-quarantine-confirm', 1, confirmed)]}
 
@@ -356,6 +442,8 @@ def event_context(event):
 
 
 def check_release_pr(event):
+    if 'pull_request' not in event:
+        return
     branch = event['pull_request'].get('head', {}).get('ref', '')
     if not branch.startswith('release/v'):
         return
@@ -427,9 +515,11 @@ def classify(binary, name, cat=None, held=None):
     return matches[0] if matches else cat['binaries'][binary]
 
 
-def partition(inventory, cat=None, held=None):
+def partition(inventory, cat=None, held=None, *, plan=None):
     cat = cat or catalog()
     held = quarantine(cat) if held is None else held
+    if plan is not None:
+        held = check_channel_quarantine(plan, held=held, cat=cat)
     entries = []
     for binary, suite in inventory['rust-suites'].items():
         if binary not in cat['binaries'] and binary not in cat['modules']:
@@ -830,9 +920,107 @@ def audit_source(cat=None):
     task_gate(makefile=makefile)
 
 
+def plan_digest(plan):
+    if not isinstance(plan, dict):
+        raise ValueError('plan must be an object')
+    raw = json.dumps(plan, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _evidence_digest(directory):
+    root = Path(directory)
+    hasher = hashlib.sha256()
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink():
+            raise ValueError(f'refusing symlink in class evidence: {path}')
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == 'receipt.json':
+            continue
+        data = path.read_bytes()
+        hasher.update(f'{rel}\0{len(data)}\0'.encode('utf-8'))
+        hasher.update(data)
+    return 'sha256:' + hasher.hexdigest()
+
+
+def make_receipt(plan, *, platform, kind, shard_id='0', run_id=None, run_attempt=None,
+                 job_id=None, job_name=None, candidate_sha=None, workflow_ref_sha=None,
+                 harness_digest=None, artifact_digest=None, status='success'):
+    receipt = {
+        'schema': RECEIPT,
+        'plan': plan,
+        'plan_sha256': plan_digest(plan),
+        'platform': platform,
+        'kind': kind,
+        'class': kind if kind in CLASSES else None,
+        'shard_id': str(shard_id),
+        'run_id': run_id,
+        'run_attempt': run_attempt,
+        'job_id': job_id,
+        'job_name': job_name,
+        'candidate_sha': candidate_sha,
+        'workflow_ref_sha': workflow_ref_sha,
+        'harness_digest': harness_digest,
+        'artifact_digest': artifact_digest,
+        'status': status,
+    }
+    return validate_receipt(receipt)
+
+
+def validate_receipt(value, *, expected_plan=None):
+    if not isinstance(value, dict) or set(value) != RECEIPT_FIELDS or value.get('schema') != RECEIPT:
+        raise ValueError('unknown receipt shape')
+    if value['status'] != 'success':
+        raise ValueError('receipt status is not success')
+    if not isinstance(value['platform'], str) or not re.fullmatch(r'[A-Za-z0-9._-]+', value['platform']):
+        raise ValueError('invalid receipt platform')
+    if value['kind'] not in RECEIPT_KINDS:
+        raise ValueError('unknown receipt kind')
+    expected_class = value['kind'] if value['kind'] in CLASSES else None
+    if value['class'] != expected_class:
+        raise ValueError('receipt class disagrees with kind')
+    if not isinstance(value['shard_id'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', value['shard_id']):
+        raise ValueError('invalid receipt shard_id')
+    if not isinstance(value['plan'], dict):
+        raise ValueError('receipt plan must be an object')
+    if (not isinstance(value['plan_sha256'], str)
+            or not re.fullmatch(r'[a-f0-9]{64}', value['plan_sha256'])
+            or value['plan_sha256'] != plan_digest(value['plan'])):
+        raise ValueError('receipt plan_sha256 disagrees with embedded plan')
+    for field in ('run_id', 'run_attempt', 'job_id'):
+        item = value[field]
+        if item is not None and (type(item) is not int or item < 1):
+            raise ValueError(f'invalid receipt {field}')
+    if value['job_name'] is not None and (not isinstance(value['job_name'], str) or not value['job_name'].strip()):
+        raise ValueError('invalid receipt job_name')
+    for field in ('candidate_sha', 'workflow_ref_sha'):
+        item = value[field]
+        if item is not None and (not isinstance(item, str) or not re.fullmatch(r'[a-f0-9]{40,64}', item)):
+            raise ValueError(f'invalid receipt {field}')
+    for field in ('harness_digest', 'artifact_digest'):
+        item = value[field]
+        if item is not None and (not isinstance(item, str) or not re.fullmatch(r'sha256:[a-f0-9]{64}', item)):
+            raise ValueError(f'invalid receipt {field}')
+    if expected_plan is not None and (value['plan'] != expected_plan or value['plan_sha256'] != plan_digest(expected_plan)):
+        raise ValueError('receipt plan differs from expected plan')
+    return value
+
+
+def _load_attempt_ledger():
+    ledger_path = Path(__file__).with_name('attempt-ledger.py')
+    if not ledger_path.is_file():
+        ledger_path = ROOT / 'scripts/attempt-ledger.py'
+    spec = importlib.util.spec_from_file_location('af_attempt_ledger', ledger_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def aggregate(plan, needs):
     """Missing/skipped/cancelled selected output is failure, never an empty green gate."""
     validate_plan(plan)
+    check_channel_quarantine(plan)
     for job in ('resolve', 'base', 'classes'):
         if needs.get(job, {}).get('result') != 'success':
             raise ValueError(f'{job} did not succeed')
@@ -867,23 +1055,80 @@ def class_receipt_paths(directory, run_attempt):
             for receipt in artifact.rglob('receipt.json')]
 
 
-def receipts(plan, directory, platforms, run_attempt=None):
+def receipts(plan, directory, platforms, run_attempt=None, *, ledger_verdict=None):
     expected = {(platform, kind) for platform in platforms for kind in plan['selected']}
+    if ledger_verdict is not None:
+        if (ledger_verdict.get('schema') != 'af.attempt-ledger-verdict/1'
+                or ledger_verdict.get('status') != 'verified'
+                or ledger_verdict.get('plan_sha256') != plan_digest(plan)):
+            raise ValueError('invalid or unverified attempt ledger verdict')
+        cells = ledger_verdict.get('cells') or {}
+        for platform, kind in sorted(expected):
+            cell_key = f'{platform}:{kind}:0'
+            entry = cells.get(cell_key)
+            if not entry or entry.get('status') != 'verified' or not entry.get('receipt_path'):
+                raise ValueError(f'missing verified ledger cell: {cell_key}')
+            value = validate_receipt(read(entry['receipt_path']), expected_plan=plan)
+            if (value['platform'], value['kind'], value['run_attempt']) != (
+                    platform, kind, entry['latest_attempt']):
+                raise ValueError(f'ledger receipt mismatch for {cell_key}')
+        return
     observed = set()
-    for path in class_receipt_paths(directory, run_attempt):
+    observed_all = set()
+    for path in sorted(class_receipt_paths(directory, run_attempt)):
         value = read(path)
-        key = value['platform'], value['class']
-        if set(value) != {'schema', 'plan', 'platform', 'class', 'status'} or value['schema'] != RECEIPT:
-            raise ValueError('unknown receipt shape')
-        if key not in expected or key in observed or value['plan'] != plan or value['status'] != 'success':
+        try:
+            validate_receipt(value, expected_plan=plan)
+        except ValueError as error:
+            if str(error) == 'unknown receipt shape':
+                raise
+            raise ValueError(f'invalid/duplicate class receipt: {path}: {error}') from error
+        cell_key = (value['platform'], value['kind'], value['shard_id'])
+        if cell_key in observed_all:
             raise ValueError(f'invalid/duplicate class receipt: {path}')
-        observed.add(key)
+        observed_all.add(cell_key)
+        if value['class'] is not None:
+            key = value['platform'], value['class']
+            if key not in expected or key in observed:
+                raise ValueError(f'invalid/duplicate class receipt: {path}')
+            observed.add(key)
     if observed != expected:
         raise ValueError(f'missing class receipts: {sorted(expected - observed)}')
 
 
-def aggregate_metrics(plan, directory, platforms, run_attempt=None):
+def _latest_attempt_paths(paths, root=None):
+    """When multiple attempt directories exist on disk, keep only the highest numeric attempt."""
+    if len(paths) <= 1:
+        return list(paths)
+    root_path = Path(root) if root is not None else None
+    by_prefix = {}
+    for path in paths:
+        if root_path is not None:
+            try:
+                artifact_dir = path.relative_to(root_path).parts[0]
+            except (ValueError, IndexError):
+                artifact_dir = path.parent.name
+        else:
+            artifact_dir = path.parent.name
+        match = re.fullmatch(r'(.+)-([0-9]+)', artifact_dir)
+        if match:
+            prefix, attempt = match.group(1), int(match.group(2))
+        else:
+            prefix, attempt = artifact_dir, 0
+        prev = by_prefix.get(prefix)
+        if prev is None or attempt > prev[0]:
+            by_prefix[prefix] = (attempt, [path])
+        elif attempt == prev[0]:
+            prev[1].append(path)
+    selected = []
+    for _, (_, items) in sorted(by_prefix.items()):
+        selected.extend(items)
+    return selected
+
+
+def aggregate_metrics(plan, directory, platforms, run_attempt=None, *, metrics_dir=None, ledger_verdict=None):
     """Combine disjoint class jobs; base/container/perf-smoke command intervals remain separate."""
+    metrics_root = Path(metrics_dir) if metrics_dir is not None else Path(directory)
     result = {'schema': 'af.test-validation-metrics/1', 'sha': plan['sha'], 'platforms': {},
               'note': 'Observed command envelope excludes resolver, runner setup and final aggregation. '
                       'Runner seconds sum outer class commands only; base/container/perf-smoke costs are separate. '
@@ -895,11 +1140,17 @@ def aggregate_metrics(plan, directory, platforms, run_attempt=None):
             if kind not in plan['selected']:
                 classes[kind] = {'state': 'NOT RUN', 'reason': plan['classes'][kind]['reason']}
                 continue
-            roots = [p.parent for p in receipt_paths
-                     if read(p)['platform'] == platform and read(p)['class'] == kind]
-            if len(roots) != 1:
-                raise ValueError('metrics require exactly one selected class receipt')
-            root = roots[0]
+            if ledger_verdict is not None:
+                entry = (ledger_verdict.get('cells') or {}).get(f'{platform}:{kind}:0')
+                if not entry or not entry.get('receipt_path'):
+                    raise ValueError(f'metrics require verified ledger receipt for {platform}:{kind}')
+                root = Path(entry['receipt_path']).parent
+            else:
+                roots = [p.parent for p in sorted(receipt_paths)
+                         if read(p).get('platform') == platform and read(p).get('class') == kind]
+                if len(roots) != 1:
+                    raise ValueError('metrics require exactly one selected class receipt')
+                root = roots[0]
             report_path = root / 'report.json'
             metrics_path = root.parent / 'class-metrics.jsonl'
             records = [json.loads(line) for line in metrics_path.read_text().splitlines()]
@@ -917,20 +1168,36 @@ def aggregate_metrics(plan, directory, platforms, run_attempt=None):
             classes[kind] = dict(row, state='RAN', command_seconds=seconds)
             class_intervals.append(dict(outer[0], elapsed_seconds=seconds))
         intervals = list(class_intervals)
-        base_dirs = artifact_dirs(directory, f'validation-base-{platform}-*', run_attempt)
-        container_dirs = (artifact_dirs(directory, 'validation-container-*', run_attempt)
-                          if platform == 'Linux' and 'e2e' in plan['selected'] else [])
-        for name, dirs in (('base', base_dirs), ('container', container_dirs)):
-            paths = [path for artifact in dirs for path in artifact.glob(f'{name}-metrics.jsonl')]
-            records = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
-            separate[name + '_command_seconds'] = sum(r['elapsed_seconds'] for r in records) if records else None
-            intervals.extend(records)
-        smoke_paths = []
-        if platform == 'Linux' and 'perf' in plan['selected']:
-            for name in ('telemetry-smoke', 'telemetry-runtime-smoke'):
-                smoke_paths.extend(path for artifact in artifact_dirs(directory, f'validation-{name}-*', run_attempt)
-                                   for path in artifact.glob(f'{name}-metrics.jsonl'))
-        smoke_records = [json.loads(line) for path in smoke_paths for line in path.read_text().splitlines()]
+        if run_attempt is not None:
+            base_dirs = artifact_dirs(metrics_root, f'validation-base-{platform}-*', run_attempt)
+            container_dirs = (artifact_dirs(metrics_root, 'validation-container-*', run_attempt)
+                              if platform == 'Linux' and 'e2e' in plan['selected'] else [])
+            for name, dirs in (('base', base_dirs), ('container', container_dirs)):
+                paths = [path for artifact in dirs for path in artifact.glob(f'{name}-metrics.jsonl')]
+                records = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
+                separate[name + '_command_seconds'] = sum(r['elapsed_seconds'] for r in records) if records else None
+                intervals.extend(records)
+            smoke_paths = []
+            if platform == 'Linux' and 'perf' in plan['selected']:
+                for name in ('telemetry-smoke', 'telemetry-runtime-smoke'):
+                    smoke_paths.extend(path for artifact in artifact_dirs(metrics_root, f'validation-{name}-*', run_attempt)
+                                       for path in artifact.glob(f'{name}-metrics.jsonl'))
+            smoke_records = [json.loads(line) for path in smoke_paths for line in path.read_text().splitlines()]
+        else:
+            for name in ('base', 'container'):
+                raw_paths = list(metrics_root.glob(f'validation-{name}-{platform}-*/base-metrics.jsonl')) if name == 'base' else (
+                    list(metrics_root.glob('validation-container-*/container-metrics.jsonl'))
+                    if platform == 'Linux' and 'e2e' in plan['selected'] else [])
+                paths = _latest_attempt_paths(raw_paths, metrics_root)
+                records = [json.loads(line) for path in paths for line in path.read_text().splitlines()]
+                separate[name + '_command_seconds'] = sum(r['elapsed_seconds'] for r in records) if records else None
+                intervals.extend(records)
+            smoke_raw = (
+                _latest_attempt_paths(list(metrics_root.glob('validation-telemetry-smoke-*/telemetry-smoke-metrics.jsonl')), metrics_root)
+                + _latest_attempt_paths(list(metrics_root.glob('validation-telemetry-runtime-smoke-*/telemetry-runtime-smoke-metrics.jsonl')), metrics_root)
+                if platform == 'Linux' and 'perf' in plan['selected'] else []
+            )
+            smoke_records = [json.loads(line) for path in smoke_raw for line in path.read_text().splitlines()]
         separate['perf_smoke'] = {
             'state': ('RAN' if smoke_records else 'NO EVIDENCE') if 'perf' in plan['selected'] and platform == 'Linux'
                      else 'NOT RUN',
@@ -944,7 +1211,13 @@ def aggregate_metrics(plan, directory, platforms, run_attempt=None):
                 row['runner_cost_share'] = row['command_seconds'] / runner if runner else None
             else:
                 row['not_run'] = inventory_counts.get(kind)
-        base_junit = [path for artifact in base_dirs for path in artifact.glob('base-evidence/*.xml')]
+        if run_attempt is not None:
+            base_junit = [path for artifact in base_dirs for path in artifact.glob('base-evidence/*.xml')]
+        else:
+            base_junit = _latest_attempt_paths(
+                list(metrics_root.glob(f'validation-base-{platform}-*/base-evidence/*.xml')),
+                metrics_root,
+            )
         base_counts = report(plan, base_junit)['classes']['functional'] if base_junit else None
         if base_counts:
             base_counts.update(selected=True, state='ALWAYS ON (functional)')
@@ -991,6 +1264,8 @@ def report(plan, junit_paths, step_paths=(), inventory=None, provenance=None, re
     validate_plan(plan)
     cat = catalog()
     held = quarantine(cat)
+    if not replay:
+        check_channel_quarantine(plan, held=held, cat=cat)
     rows = {c: {'selected': c in plan['selected'], 'state': 'NO EVIDENCE' if c in plan['selected'] else 'NOT RUN', 'count': 0,
                 'executed': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'not_run': None,
                 'test_seconds': None, 'step_seconds': None} for c in CLASSES}
@@ -1260,14 +1535,17 @@ def non_rust_only_diff_env(env_name, root=ROOT):
 
 
 def run_class(plan, kind, out, threads, build_scope='class', *, development_preflight=False,
-              skip_rust=False, skip_rust_reason='non-Rust-only diff'):
+              skip_rust=False, skip_rust_reason='non-Rust-only diff', strict_flakes=False,
+              offline=False):
     validate_plan(plan)
     audit_source()
+    held = check_channel_quarantine(plan)
     if kind not in plan['selected']:
         raise ValueError(f'{kind} is NOT RUN in this plan')
     out.mkdir(parents=True, exist_ok=True)
     for path in [*out.glob('*.xml'), out / 'receipt.json', out / 'report.json', out / 'rust-skipped.json']:
         path.unlink(missing_ok=True)
+    shutil.rmtree(out / 'diagnostics' / 'first-failure', ignore_errors=True)
     write(out / 'plan.json', plan)
     # Ownership is mandatory even for a single selected class, before any Cargo process.
     call([sys.executable, 'scripts/test-class-python.py', 'test-gate-owner.py',
@@ -1279,9 +1557,10 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
         call([sys.executable, str(Path(__file__)), 'build-inventory',
               '--plan', str(out / 'plan.json'), '--class', kind, '--build-scope', build_scope,
               '--output', str(out)], 'class-build', 'build')
-        entries = partition(read(out / 'nextest-list.json'))
+        entries = partition(read(out / 'nextest-list.json'), held=held, plan=plan)
         write(out / 'inventory.json', entries)
         expression = filterset(entries, [kind])
+    use_strict_flakes = strict_flakes_enabled(plan, strict_flakes=strict_flakes)
     failure = None
     def rust_run(arguments, label, destination, expected):
         shared = (Path(os.environ['AF_GATE_NEXTEST_RUN']) / 'store/ci/junit.xml'
@@ -1294,9 +1573,15 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
         position = arguments.index('-E')
         filter_path.write_text(arguments[position + 1])
         arguments[position:position + 2] = ['--filterset-file', str(filter_path)]
+        gate_command = [sys.executable, 'scripts/nextest-gate.py', '--diagnostics-dir', str(out)]
+        if use_strict_flakes:
+            gate_command.append('--strict-flakes')
+        if offline:
+            gate_command.append('--offline')
+        gate_command.extend(['--workspace', '--locked', '--profile', 'ci',
+                             '--test-threads', str(threads), *arguments])
         try:
-            call([sys.executable, 'scripts/nextest-gate.py', '--workspace', '--locked',
-                  '--profile', 'ci', '--test-threads', str(threads), *arguments], label)
+            call(gate_command, label)
         finally:
             if shared.is_file():
                 shutil.copyfile(shared, destination)
@@ -1357,7 +1642,7 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
     if failure:
         raise failure
     if skip_rust:
-        # Do not emit a full `af.test-class-receipt/3` when Rust tests were omitted; record
+        # Do not emit a full `af.test-class-receipt/4` when Rust tests were omitted; record
         # the omission in a dedicated sidecar so receipt consumers never misread it.
         write(out / 'rust-skipped.json', {
             'schema': 'af.test-class-rust-skipped/1',
@@ -1367,9 +1652,34 @@ def run_class(plan, kind, out, threads, build_scope='class', *, development_pref
             'skipped_binary_scripts': sorted(skipped_binary_scripts),
         })
     else:
-        write(out / 'receipt.json', {'schema': RECEIPT, 'plan': plan,
-                                     'platform': os.getenv('RUNNER_OS', sys.platform),
-                                     'class': kind, 'status': 'success'})
+        def _env_pos_int(name):
+            raw = os.getenv(name)
+            return int(raw) if raw and raw.isdigit() and int(raw) >= 1 else None
+
+        candidate_sha = (os.getenv('AF_CANDIDATE_SHA') or os.getenv('GITHUB_SHA')
+                         or (plan['sha'] if isinstance(plan.get('sha'), str)
+                             and re.fullmatch(r'[a-f0-9]{40,64}', plan['sha']) else None))
+        workflow_ref_sha = os.getenv('GITHUB_WORKFLOW_SHA') or os.getenv('GITHUB_SHA')
+        if workflow_ref_sha and not re.fullmatch(r'[a-f0-9]{40,64}', workflow_ref_sha):
+            workflow_ref_sha = None
+        harness_digest = os.getenv('AF_HARNESS_DIGEST')
+        if harness_digest and not re.fullmatch(r'sha256:[a-f0-9]{64}', harness_digest):
+            harness_digest = None
+        write(out / 'receipt.json', make_receipt(
+            plan,
+            platform=os.getenv('RUNNER_OS', sys.platform),
+            kind=kind,
+            shard_id=os.getenv('AF_RECEIPT_SHARD_ID', '0'),
+            run_id=_env_pos_int('GITHUB_RUN_ID'),
+            run_attempt=_env_pos_int('GITHUB_RUN_ATTEMPT'),
+            job_id=_env_pos_int('AF_JOB_ID'),
+            job_name=os.getenv('AF_JOB_NAME') or None,
+            candidate_sha=candidate_sha,
+            workflow_ref_sha=workflow_ref_sha,
+            harness_digest=harness_digest,
+            artifact_digest=_evidence_digest(out),
+            status='success',
+        ))
 
 
 def main():
@@ -1413,6 +1723,8 @@ def main():
     run.add_argument('--development-preflight', action='store_true')
     run.add_argument('--skip-rust', action='store_true')
     run.add_argument('--skip-rust-reason', default='non-Rust-only diff')
+    run.add_argument('--strict-flakes', action='store_true')
+    run.add_argument('--offline', action='store_true')
     build = sub.add_parser('build-inventory')
     build.add_argument('--plan', required=True)
     build.add_argument('--output', required=True)
@@ -1424,6 +1736,8 @@ def main():
     execute.add_argument('--development-preflight', action='store_true')
     execute.add_argument('--skip-rust', action='store_true')
     execute.add_argument('--skip-rust-reason', default='non-Rust-only diff')
+    execute.add_argument('--strict-flakes', action='store_true')
+    execute.add_argument('--offline', action='store_true')
     non_rust = sub.add_parser('non-rust-only')
     non_rust_source = non_rust.add_mutually_exclusive_group(required=True)
     non_rust_source.add_argument('--changed-files')
@@ -1437,9 +1751,22 @@ def main():
     gate.add_argument('--plan', required=True)
     gate.add_argument('--needs', required=True)
     gate.add_argument('--evidence', required=True)
+    gate.add_argument('--metrics-dir')
     gate.add_argument('--run-attempt', type=int)
     gate.add_argument('--platforms', nargs='+', required=True)
+    gate.add_argument('--ledger-repo')
+    gate.add_argument('--run-id', type=int)
+    gate.add_argument('--current-attempt', type=int)
+    gate.add_argument('--candidate-sha')
+    gate.add_argument('--workflow-ref-sha')
+    gate.add_argument('--harness-digest')
+    gate.add_argument('--api-fixture')
+    gate.add_argument('--ledger-output')
     gate_run = sub.add_parser('nextest-gate', help='run scripts/nextest-gate.py without the quarantined tests')
+    gate_run.add_argument('--plan')
+    gate_run.add_argument('--strict-flakes', action='store_true')
+    gate_run.add_argument('--offline', action='store_true')
+    gate_run.add_argument('--diagnostics-dir')
     gate_run.add_argument('arguments', nargs=argparse.REMAINDER)
     metrics = sub.add_parser('report')
     metrics.add_argument('--plan', required=True)
@@ -1494,8 +1821,17 @@ def main():
         print(json.dumps({'plan': resolved, 'exclude_release_steps': excluded}, indent=2))
     elif args.command == 'nextest-gate':
         arguments = args.arguments[1:] if args.arguments[:1] == ['--'] else args.arguments
+        strict_flakes = args.strict_flakes
+        if args.plan:
+            plan = validate_plan(read(args.plan))
+            held = check_channel_quarantine(plan)
+            strict_flakes = strict_flakes_enabled(plan, strict_flakes=strict_flakes)
+        else:
+            held = quarantine()
         gate = str(ROOT / 'scripts/nextest-gate.py')
-        os.execv(sys.executable, [sys.executable, gate, *gate_arguments(arguments, quarantine())])
+        os.execv(sys.executable, [sys.executable, gate, *gate_arguments(
+            arguments, held, strict_flakes=strict_flakes, offline=args.offline,
+            diagnostics_dir=args.diagnostics_dir)])
     elif args.command == 'schemas':
         schema_parity(args.write)
     elif args.command == 'measurement-scope':
@@ -1510,7 +1846,8 @@ def main():
     elif args.command == 'run':
         run_class(read(args.plan), args.kind, Path(args.output).resolve(), args.threads,
                   args.build_scope, development_preflight=args.development_preflight,
-                  skip_rust=args.skip_rust, skip_rust_reason=args.skip_rust_reason)
+                  skip_rust=args.skip_rust, skip_rust_reason=args.skip_rust_reason,
+                  strict_flakes=args.strict_flakes, offline=args.offline)
     elif args.command == 'non-rust-only':
         if args.changed_files_env is not None:
             return 0 if non_rust_only_diff_env(args.changed_files_env) else 1
@@ -1529,6 +1866,10 @@ def main():
                 command.append('--development-preflight')
             if args.skip_rust:
                 command.extend(['--skip-rust', '--skip-rust-reason', args.skip_rust_reason])
+            if args.strict_flakes:
+                command.append('--strict-flakes')
+            if args.offline:
+                command.append('--offline')
             call(command, 'class-' + kind)
             print(summary(read(evidence_root / kind / 'report.json')))
         if 'e2e' in plan['selected'] and not args.skip_rust:
@@ -1538,8 +1879,36 @@ def main():
     elif args.command == 'aggregate':
         plan = read(args.plan)
         aggregate(plan, read(args.needs))
-        receipts(plan, args.evidence, args.platforms, args.run_attempt)
-        value = aggregate_metrics(plan, args.evidence, args.platforms, args.run_attempt)
+        ledger_verdict = None
+        if args.run_id is not None or args.current_attempt is not None or args.ledger_repo or args.api_fixture:
+            if args.run_id is None or args.current_attempt is None or not args.candidate_sha:
+                raise ValueError('attempt ledger verification requires --run-id, --current-attempt and --candidate-sha')
+            ledger = _load_attempt_ledger()
+            client = (ledger.FixtureApiClient(read(args.api_fixture))
+                      if args.api_fixture else ledger.GhApiClient(args.ledger_repo))
+            jobs_by_attempt = client.list_all_attempt_jobs(args.run_id, args.current_attempt)
+            artifacts = client.list_run_artifacts(args.run_id)
+            expected_cells = ledger.expected_cells_for_plan(
+                plan, args.platforms, hosted_checks=catalog()['hosted_checks'],
+                include_base=True, include_hosted=True,
+            )
+            ledger_verdict = ledger.verify_attempt_ledger(
+                run_id=args.run_id,
+                current_attempt=args.current_attempt,
+                plan=plan,
+                expected_cells=expected_cells,
+                jobs_by_attempt=jobs_by_attempt,
+                receipt_records=ledger.discover_receipts(args.evidence),
+                candidate_sha=args.candidate_sha,
+                workflow_ref_sha=args.workflow_ref_sha,
+                harness_digest=args.harness_digest,
+                artifacts=artifacts,
+            )
+            if args.ledger_output:
+                write(args.ledger_output, ledger_verdict)
+        receipts(plan, args.evidence, args.platforms, args.run_attempt, ledger_verdict=ledger_verdict)
+        value = aggregate_metrics(plan, args.evidence, args.platforms, args.run_attempt,
+                                  metrics_dir=args.metrics_dir, ledger_verdict=ledger_verdict)
         write('target/test-classes/validation-metrics.json', value)
         print(aggregate_summary(value))
         if os.getenv('GITHUB_STEP_SUMMARY'):

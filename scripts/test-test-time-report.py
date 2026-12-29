@@ -172,7 +172,16 @@ def check_toml_subset():
     assert (ci['retries'], ci['fail-fast'], ci['junit']) == (0, False, {'path': 'junit.xml'}), ci
     assert (default['test-threads'], ci['test-threads']) == (4, 4), real
     assert default['slow-timeout'] == {'period': '120s'}, default
-    assert 'overrides' not in ci, ci
+    assert real['test-groups'] == {
+        'heavy-publish': {'max-threads': 1},
+        'heavy-process': {'max-threads': 2},
+        'heavy-store': {'max-threads': 2},
+    }, real
+    ci_overrides = ci['overrides']
+    assert len(ci_overrides) == 3, ci_overrides
+    assert [o['test-group'] for o in ci_overrides] == [
+        'heavy-publish', 'heavy-process', 'heavy-store'], ci_overrides
+    assert all(o.get('threads-required') != 'num-test-threads' for o in ci_overrides), ci_overrides
     [override] = default['overrides']
     assert (override['threads-required'], override['priority']) == ('num-test-threads', 100)
     # The multi-line literal filter keeps its text byte for byte, without the leading newline,
@@ -467,10 +476,33 @@ def project(base, *, script=True):
     repo = base / 'repo'
     (repo / 'scripts').mkdir(parents=True)
     (repo / '.config').mkdir()
-    names = ['verify.sh', 'verify-body.sh', 'gate-owner.py', 'nextest-gate.py',
+    names = ['verify.sh', 'verify-body.sh', 'gate-owner.py',
+             'ci-linker-wrapper.py', 'ci-linker-wrapper.sh', 'nextest-gate.py',
              'ci-step.py', 'test-classes.py'] + (['test-time-report.py'] * script)
     for name in names:
-        shutil.copyfile(ROOT / 'scripts' / name, repo / 'scripts' / name)
+        shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
+    (repo / 'scripts' / 'worker-admission.py').write_text('\n'.join([
+        '#!/usr/bin/env python3',
+        'import os, pathlib, sys',
+        'sys.dont_write_bytecode = True',
+        'def detect_vcpus(): return max(1, os.cpu_count() or 1)',
+        'def detect_usable_ram_gib(): return 16.0',
+        'def compute_cargo_build_jobs(v, r): return min(max(1, int(v)), max(1, int(r // 2)))',
+        'if __name__ == "__main__":',
+        '    args = sys.argv[1:]',
+        '    assert args and args[0] == "supervise" and "--" in args, args',
+        '    sep = args.index("--")',
+        '    opts, cmd = args[1:sep], args[sep + 1:]',
+        '    gate_owner = pathlib.Path(opts[opts.index("--gate-owner") + 1]) if "--gate-owner" in opts else None',
+        '    cur = os.umask(0o022); os.umask(cur | 0o022)',
+        '    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"',
+        '    os.environ.setdefault("CARGO_BUILD_JOBS", str(compute_cargo_build_jobs(detect_vcpus(), 16.0)))',
+        '    if sys.platform == "linux" and gate_owner and gate_owner.is_file():',
+        '        os.execvp(sys.executable, [sys.executable, str(gate_owner), *cmd])',
+        '    os.execvp(cmd[0], cmd)',
+        '',
+    ]), encoding='utf-8')
+    (repo / 'scripts' / 'worker-admission.py').chmod(0o755)
     # The test recipe starts nextest through the quarantine exclusion, which reads these.
     shutil.copyfile(ROOT / '.config/nextest.toml', repo / '.config/nextest.toml')
     shutil.copyfile(ROOT / 'scripts/devrec_records.py', repo / 'scripts/devrec_records.py')

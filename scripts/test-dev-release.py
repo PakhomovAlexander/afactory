@@ -364,7 +364,7 @@ if a[0]=='api':
    record(plan, 'plan');sys.stdout.buffer.write(archive);sys.exit(0)
   if '/artifacts?' in endpoint:
    missing=d.get('ci_plan_missing') and not (observed_run_id==10 and d.get('ci_superseded'))
-   rows=[] if missing else [{'id':observed_run_id*1000+d.get('artifact_attempt',attempt),'name':'validation-plan-'+str(d.get('artifact_attempt',attempt)),'expired':False,'digest':(d.get('plan_digest') or 'sha256:'+hashlib.sha256(archive).hexdigest()),'workflow_run':{'id':observed_run_id,'head_sha':head}}]
+   rows=[] if missing else [{'id':observed_run_id*1000+d.get('artifact_attempt',attempt),'name':'validation-plan-'+str(observed_run_id)+'-'+str(d.get('artifact_attempt',attempt)),'expired':False,'digest':(d.get('plan_digest') or 'sha256:'+hashlib.sha256(archive).hexdigest()),'workflow_run':{'id':observed_run_id,'head_sha':head}}]
    d.setdefault('ci_plan_reads',[]).append({'run_id':observed_run_id,'profile':plan['profile'],'missing':not rows});save()
    out({'total_count':len(rows)+(1 if d.get('ci_artifacts_partial_page') else 0),'artifacts':rows}, 'artifacts')
   state='pass' if observed_run_id==10 and d.get('ci_superseded') else d.get('checks','pass')
@@ -1560,12 +1560,14 @@ def _release_cli_template(root):
            'GIT_CONFIG_COUNT': '2',
            'GIT_CONFIG_KEY_0': 'maintenance.autoDetach', 'GIT_CONFIG_VALUE_0': 'false',
            'GIT_CONFIG_KEY_1': 'gc.autoDetach', 'GIT_CONFIG_VALUE_1': 'false'}
-    for name in ('dev', 'scripts/dev-release.py', 'scripts/release-contract.py',
+    for name in ('dev', 'scripts/dev-release.py', 'scripts/attempt-ledger.py',
+                 'scripts/release-contract.py',
                  'scripts/release-contract.json', 'scripts/release-observation.py',
                  'scripts/release_policy.py', 'scripts/devrec_records.py', 'scripts/af-pin.py',
                  '.github/workflows/release.yml', 'scripts/changelog-notes.py',
                  'CHANGELOG.md', 'rust-toolchain.toml', '.github/workflows/ci.yml',
-                 '.github/workflows/validate.yml', 'scripts/test-classes.py'):
+                 '.github/workflows/validate.yml', 'scripts/test-classes.py',
+                 '.config/test-quarantine.json'):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(key / name, target)
@@ -4036,7 +4038,7 @@ class ReleasePRReruns(unittest.TestCase):
         with zipfile.ZipFile(buf, 'w') as bundle:
             bundle.writestr('plan.json', json.dumps(plan))
         self.archive = buf.getvalue()
-        self.artifact = {'id': 201, 'name': 'validation-plan-1', 'expired': False,
+        self.artifact = {'id': 201, 'name': 'validation-plan-20-1', 'expired': False,
                          'workflow_run': {'id': 20, 'head_sha': head},
                          'digest': 'sha256:' + hashlib.sha256(self.archive).hexdigest()}
         self.artifacts = [self.artifact]
@@ -4072,7 +4074,7 @@ class ReleasePRReruns(unittest.TestCase):
 
     def gh(self, argv, **kwargs):
         if argv[:2] == ['gh', 'api']:
-            self.assertEqual(argv[2], 'repos/o/r/actions/artifacts/201/zip')
+            self.assertIn(argv[2], ('repos/o/r/actions/artifacts/201/zip', 'repos/o/r/actions/artifacts/202/zip'))
             return subprocess.CompletedProcess(argv, 0, stdout=self.archive)
         self.assertEqual(argv[:4], ['gh', 'pr', 'checks', '1'])
         return subprocess.CompletedProcess(argv, 0, stdout='[]')
@@ -4081,7 +4083,7 @@ class ReleasePRReruns(unittest.TestCase):
         evidence, = self.controller.pr_checks(self.pr)
         self.assertEqual(evidence['run_id'], 20)
         self.assertEqual(evidence['attempt'], 2)
-        self.assertEqual(evidence['plan_artifact']['name'], 'validation-plan-1')
+        self.assertEqual(evidence['plan_artifact']['name'], 'validation-plan-20-1')
         results = {job['name']: job for job in evidence['jobs']}
         self.assertEqual(results['validation / resolve']['id'], 1)
         self.assertEqual(results['validation / lint']['id'], 100)
@@ -4099,11 +4101,17 @@ class ReleasePRReruns(unittest.TestCase):
         self.assertEqual(self.controller.latest_pr_run(self.pr, self.workflow), self.prior_run)
 
     def test_latest_plan_within_current_attempt_takes_precedence(self):
-        latest = dict(self.artifact, id=202, name='validation-plan-2')
-        self.artifacts.extend([latest, dict(latest, id=203, name='validation-plan-3')])
-        self.assertEqual(self.controller.validation_plan_artifact(self.ci_run), (latest, 2))
+        self.jobs[2].append({
+            'id': 101, 'name': 'validation / resolve', 'run_id': 20,
+            'head_sha': self.ci_run['head_sha'], 'run_attempt': 2,
+            'status': 'completed', 'conclusion': 'success',
+        })
+        latest = dict(self.artifact, id=202, name='validation-plan-20-2')
+        self.artifacts.extend([latest, dict(latest, id=203, name='validation-plan-20-3')])
+        self.assertEqual(self.controller._resolve_validation_plan_artifact(self.ci_run), (latest, 2))
+        self.assertEqual(self.controller.validation_plan_artifact(self.ci_run), latest)
         latest['expired'] = True
-        with self.assertRaisesRegex(self.refusal, 'expired validation plan'):
+        with self.assertRaisesRegex(self.refusal, 'expired'):
             self.controller.validation_plan_artifact(self.ci_run)
 
     def test_newer_failure_or_foreign_job_cannot_reuse_success(self):
@@ -4112,12 +4120,19 @@ class ReleasePRReruns(unittest.TestCase):
         earlier['conclusion'] = 'success'
         for field, value, error in (('conclusion', 'failure', 'rejected or skipped'),
                                     ('run_id', 10, 'foreign CI job'),
-                                    ('run_attempt', 1, 'foreign CI job'),
-                                    ('head_sha', '0' * 40, 'foreign CI job'),
-                                    ('name', 'validation / resolve', 'predates the latest resolver')):
-            with self.subTest(field=field), mock.patch.dict(job, {field: value}):
+                                    ('run_attempt', 1, 'duplicate job'),
+                                    ('run_attempt', 3, 'exceeding listing attempt'),
+                                    ('head_sha', '0' * 40, 'foreign CI job')):
+            with self.subTest(field=field, value=value), mock.patch.dict(job, {field: value}):
                 with self.assertRaisesRegex(self.refusal, error):
                     self.controller.pr_checks(self.pr)
+        # When resolve reran in attempt 2 without an attempt-2 plan, attempt 1's plan cannot pass.
+        with mock.patch.dict(job, {'name': 'validation / resolve'}):
+            self.assertIsNone(self.controller.pr_checks(self.pr))
+            # Even with an attempt-2 plan, attempt-1 downstream jobs are rejected as stale.
+            self.artifacts.append(dict(self.artifact, id=202, name='validation-plan-20-2'))
+            with self.assertRaisesRegex(self.refusal, 'stale downstream job'):
+                self.controller.pr_checks(self.pr)
 
 
 class MetadataObservation(unittest.TestCase):
