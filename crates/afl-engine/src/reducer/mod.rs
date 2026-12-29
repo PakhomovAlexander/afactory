@@ -21,7 +21,13 @@ pub(crate) use effects::{
     call_checkpoint, check_call_checkpoint, completed_call_value, read_call_checkpoint,
 };
 pub use monitor::MonitorWait;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 
 use afl_ir::{Ir, package::LoadedSource};
 use serde::{Deserialize, Serialize};
@@ -267,6 +273,11 @@ impl Program {
         self.ir
     }
 
+    #[cfg(test)]
+    pub(crate) fn ir_mut(&mut self) -> &mut Ir {
+        &mut self.ir
+    }
+
     pub fn validate_bindings(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<()> {
         self.bind_with_env(inputs, policy, env).map(drop)
     }
@@ -503,6 +514,18 @@ impl Program {
         &self,
         store: &mut Store,
         run_id: &str,
+        state: State,
+        admission: Option<&approval::Admission<'_>>,
+        execution: Option<&execution::Execution<'_>>,
+    ) -> Result<Outcome> {
+        let shared = SharedStore::new(store);
+        self.reduce_shared(&shared, run_id, state, admission, execution)
+    }
+
+    fn reduce_shared(
+        &self,
+        store: &SharedStore<'_>,
+        run_id: &str,
         mut state: State,
         admission: Option<&approval::Admission<'_>>,
         execution: Option<&execution::Execution<'_>>,
@@ -511,30 +534,21 @@ impl Program {
         let ops: Vec<_> = self.ir.opcodes.iter().map(Step::from).collect();
         let teardown_frame = FrameKey::new(TEARDOWN_FAILURE_FRAME)?;
         let saved_failure = store
-            .checkpoint(run_id, &teardown_frame)?
+            .with(|store| store.checkpoint(run_id, &teardown_frame))?
             .map(|bytes| serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(&bytes))
             .transpose()?;
         let body_failure_key = FrameKey::new(BODY_FAILURE_FRAME)?;
         let saved_body_failure = store
-            .checkpoint(run_id, &body_failure_key)?
+            .with(|store| store.checkpoint(run_id, &body_failure_key))?
             .map(|bytes| serde_json::from_slice::<(FrameKey, String)>(&bytes))
             .transpose()?;
-        let mut journal = Some(Journal {
+        let mut journal = Some(Journal::new_root(
             store,
             run_id,
-            execution,
             admission,
-            cleanups: Vec::new(),
-            obligations: Vec::new(),
-            decision_hooks: Vec::new(),
-            event_hooks: Vec::new(),
-            drain_hooks: Vec::new(),
-            barriers: Vec::new(),
-            pending_barrier_commit: None,
-            in_teardown: false,
-            body_failure: None,
-            saved_body_failure: saved_body_failure.as_ref(),
-        });
+            execution,
+            saved_body_failure.as_ref(),
+        ));
         let reducer = Reducer::default();
         let mut first_failure = None;
         let mut failures = Vec::new();
@@ -557,7 +571,7 @@ impl Program {
                 let drain_frame = FrameKey::new("fk1:$drain")?;
                 let mut handled_failures = BTreeSet::new();
                 let skip_failed = |frame: &FrameKey,
-                                   entry: &mut Journal<'_, '_>,
+                                   entry: &mut Journal<'_, '_, '_>,
                                    handled: &mut BTreeSet<FrameKey>|
                  -> Result<bool> {
                     if handled.contains(frame) {
@@ -568,13 +582,16 @@ impl Program {
                     };
                     let registrations = if saved_frame == frame {
                         registrations.clone()
-                    } else if let Some(bytes) = entry
-                        .store
-                        .checkpoint(run_id, &teardown_failure_key(frame)?)?
-                    {
-                        serde_json::from_slice(&bytes)?
                     } else {
-                        return Ok(false);
+                        let failure_key = teardown_failure_key(frame)?;
+                        if let Some(bytes) = entry
+                            .store
+                            .with(|store| store.checkpoint(run_id, &failure_key))?
+                        {
+                            serde_json::from_slice(&bytes)?
+                        } else {
+                            return Ok(false);
+                        }
                     };
                     if let Some(bytes) = registrations {
                         entry.restore_registrations(&bytes)?;
@@ -669,25 +686,27 @@ impl Program {
         {
             // Only an interrupted teardown needs to remember the failures.
             let entry = journal.as_mut().expect("run journal");
-            let store = &mut *entry.store;
-            if let Some(failure) = body_failure {
-                let bytes = serde_json::to_vec(&failure)?;
-                store.record_checkpoint(run_id, &body_failure_key, &bytes)?;
-            }
-            for (index, (frame, message, registrations)) in failures.iter().enumerate() {
-                let (key, bytes) = if index == 0 && saved_failure.is_none() {
-                    (
-                        teardown_frame.clone(),
-                        serde_json::to_vec(&(frame, message, registrations))?,
-                    )
-                } else {
-                    (
-                        teardown_failure_key(frame)?,
-                        serde_json::to_vec(registrations)?,
-                    )
-                };
-                store.record_checkpoint(run_id, &key, &bytes)?;
-            }
+            entry.store.with(|store| {
+                if let Some(failure) = &body_failure {
+                    let bytes = serde_json::to_vec(failure)?;
+                    store.record_checkpoint(run_id, &body_failure_key, &bytes)?;
+                }
+                for (index, (frame, message, registrations)) in failures.iter().enumerate() {
+                    let (key, bytes) = if index == 0 && saved_failure.is_none() {
+                        (
+                            teardown_frame.clone(),
+                            serde_json::to_vec(&(frame, message, registrations))?,
+                        )
+                    } else {
+                        (
+                            teardown_failure_key(frame)?,
+                            serde_json::to_vec(registrations)?,
+                        )
+                    };
+                    store.record_checkpoint(run_id, &key, &bytes)?;
+                }
+                Ok::<_, Error>(())
+            })?;
         }
         let control = match result {
             Err(Error::Waiting(key)) => return Ok(Outcome::Waiting(key)),
@@ -699,7 +718,9 @@ impl Program {
             && let Some(exec) = entry.execution.as_ref()
             && exec.subruns.is_some()
         {
-            exec.with_admission(entry.store, |_, _, _| Ok(()))?;
+            entry
+                .store
+                .with(|store| exec.with_admission(store, |_, _, _| Ok(())))?;
         }
         match control {
             Control::Next => Ok(Outcome::Succeeded(
@@ -1789,11 +1810,79 @@ pub fn inspect_revise_states_with_ir(
     Ok(out)
 }
 
+#[derive(Default)]
+struct BarrierReads {
+    kv: BarrierMemoryTargets,
+    event: BarrierMemoryTargets,
+    snapshot: BarrierMemoryTargets,
+}
+
+impl BarrierReads {
+    fn extend(&mut self, other: Self) {
+        self.kv.extend(other.kv);
+        self.event.extend(other.event);
+        self.snapshot.extend(other.snapshot);
+    }
+}
+
+#[derive(Default)]
+struct LiveBarrierWrites {
+    kv_dirty: Mutex<BarrierMemoryTargets>,
+    event_dirty: Mutex<BarrierMemoryTargets>,
+}
+
+impl LiveBarrierWrites {
+    fn record_kv(&self, scope: &crate::storage::MemoryScopeKey, memory_name: &str) {
+        self.kv_dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((scope.clone(), memory_name.to_owned()));
+    }
+
+    fn record_event(&self, scope: &crate::storage::MemoryScopeKey, memory_name: &str) {
+        self.event_dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((scope.clone(), memory_name.to_owned()));
+    }
+
+    fn has_kv(&self, scope: &crate::storage::MemoryScopeKey, memory_name: &str) -> bool {
+        self.kv_dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(s, name)| s == scope && name == memory_name)
+    }
+
+    fn has_event(&self, scope: &crate::storage::MemoryScopeKey, memory_name: &str) -> bool {
+        self.event_dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(s, name)| s == scope && name == memory_name)
+    }
+
+    fn has_any(&self, scope_key: &str, memory_name: &str) -> bool {
+        self.kv_dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(s, name)| s.as_str() == scope_key && name == memory_name)
+            || self
+                .event_dirty
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(s, name)| s.as_str() == scope_key && name == memory_name)
+    }
+}
+
 struct BarrierScope {
     epoch: u64,
     next_seq: u64,
     outbox: BarrierOutbox,
     hook_failed: Option<bool>,
+    reads: BarrierReads,
 }
 
 impl BarrierScope {
@@ -1803,6 +1892,7 @@ impl BarrierScope {
             next_seq: 0,
             outbox: BarrierOutbox::default(),
             hook_failed: None,
+            reads: BarrierReads::default(),
         }
     }
 
@@ -1812,6 +1902,7 @@ impl BarrierScope {
             next_seq: parent.next_seq,
             outbox: BarrierOutbox::default(),
             hook_failed: None,
+            reads: BarrierReads::default(),
         }
     }
 
@@ -1860,8 +1951,30 @@ struct Cleanup {
     captured: State,
 }
 
-struct Journal<'a, 'host> {
-    store: &'a mut Store,
+struct SharedStore<'store> {
+    inner: Mutex<&'store mut Store>,
+}
+
+impl<'store> SharedStore<'store> {
+    fn new(store: &'store mut Store) -> Self {
+        Self {
+            inner: Mutex::new(store),
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+}
+
+type BarrierMemoryTargets = BTreeSet<(crate::storage::MemoryScopeKey, String)>;
+
+struct Journal<'a, 'store, 'host> {
+    store: &'a SharedStore<'store>,
     run_id: &'a str,
     admission: Option<&'a approval::Admission<'a>>,
     execution: Option<&'host execution::Execution<'host>>,
@@ -1872,13 +1985,18 @@ struct Journal<'a, 'host> {
     // Like obligations, terminal drain hooks outlive the block that registered them.
     drain_hooks: Vec<DrainHook>,
     barriers: Vec<BarrierScope>,
+    // Enclosing barrier deferred writes visible to nested concurrent lanes for read-after-write checks.
+    inherited_kv_dirty: BarrierMemoryTargets,
+    inherited_event_dirty: BarrierMemoryTargets,
+    // Live deferred-write trackers shared across sibling lanes of active concurrent barriers.
+    live_barrier_writes: Vec<Arc<LiveBarrierWrites>>,
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
     in_teardown: bool,
     body_failure: Option<(FrameKey, String)>,
     saved_body_failure: Option<&'a (FrameKey, String)>,
 }
 
-impl Journal<'_, '_> {
+impl Journal<'_, '_, '_> {
     fn parallel_arm_hook_failed(&mut self) -> Option<&mut bool> {
         self.barriers
             .iter_mut()
@@ -1974,6 +2092,488 @@ impl Journal<'_, '_> {
         self.cleanups.extend(checkpoint.cleanups);
         Ok(())
     }
+}
+
+impl<'a, 'store, 'host> Journal<'a, 'store, 'host> {
+    fn new_root(
+        store: &'a SharedStore<'store>,
+        run_id: &'a str,
+        admission: Option<&'a approval::Admission<'a>>,
+        execution: Option<&'host execution::Execution<'host>>,
+        saved_body_failure: Option<&'a (FrameKey, String)>,
+    ) -> Self {
+        Self {
+            store,
+            run_id,
+            admission,
+            execution,
+            cleanups: Vec::new(),
+            obligations: Vec::new(),
+            decision_hooks: Vec::new(),
+            event_hooks: Vec::new(),
+            drain_hooks: Vec::new(),
+            barriers: Vec::new(),
+            inherited_kv_dirty: BTreeSet::new(),
+            inherited_event_dirty: BTreeSet::new(),
+            live_barrier_writes: Vec::new(),
+            pending_barrier_commit: None,
+            in_teardown: false,
+            body_failure: None,
+            saved_body_failure,
+        }
+    }
+
+    pub(super) fn has_deferred_kv_write(
+        &self,
+        scope: &crate::storage::MemoryScopeKey,
+        memory_name: &str,
+    ) -> bool {
+        self.inherited_kv_dirty
+            .iter()
+            .any(|(s, name)| s == scope && name == memory_name)
+            || self.barriers.iter().any(|barrier| {
+                barrier
+                    .outbox
+                    .kv_puts
+                    .iter()
+                    .any(|put| &put.scope == scope && put.memory_name == memory_name)
+            })
+            || self
+                .live_barrier_writes
+                .iter()
+                .any(|live| live.has_kv(scope, memory_name))
+    }
+
+    pub(super) fn has_deferred_event_write(
+        &self,
+        scope: &crate::storage::MemoryScopeKey,
+        memory_name: &str,
+    ) -> bool {
+        self.inherited_event_dirty
+            .iter()
+            .any(|(s, name)| s == scope && name == memory_name)
+            || self.barriers.iter().any(|barrier| {
+                barrier
+                    .outbox
+                    .event_appends
+                    .iter()
+                    .any(|ev| &ev.scope == scope && ev.memory_name == memory_name)
+            })
+            || self
+                .live_barrier_writes
+                .iter()
+                .any(|live| live.has_event(scope, memory_name))
+    }
+
+    pub(super) fn has_deferred_memory_write(&self, scope_key: &str, memory_name: &str) -> bool {
+        self.inherited_kv_dirty
+            .iter()
+            .any(|(s, name)| s.as_str() == scope_key && name == memory_name)
+            || self
+                .inherited_event_dirty
+                .iter()
+                .any(|(s, name)| s.as_str() == scope_key && name == memory_name)
+            || self.barriers.iter().any(|barrier| {
+                barrier
+                    .outbox
+                    .kv_puts
+                    .iter()
+                    .any(|put| put.scope.as_str() == scope_key && put.memory_name == memory_name)
+                    || barrier
+                        .outbox
+                        .event_appends
+                        .iter()
+                        .any(|ev| ev.scope.as_str() == scope_key && ev.memory_name == memory_name)
+            })
+            || self
+                .live_barrier_writes
+                .iter()
+                .any(|live| live.has_any(scope_key, memory_name))
+    }
+
+    pub(super) fn record_live_kv_write(
+        &self,
+        scope: &crate::storage::MemoryScopeKey,
+        memory_name: &str,
+    ) {
+        for live in &self.live_barrier_writes {
+            live.record_kv(scope, memory_name);
+        }
+    }
+
+    pub(super) fn record_live_event_write(
+        &self,
+        scope: &crate::storage::MemoryScopeKey,
+        memory_name: &str,
+    ) {
+        for live in &self.live_barrier_writes {
+            live.record_event(scope, memory_name);
+        }
+    }
+
+    fn record_live_outbox(&self, outbox: &BarrierOutbox) {
+        if self.live_barrier_writes.is_empty() {
+            return;
+        }
+        for put in &outbox.kv_puts {
+            self.record_live_kv_write(&put.scope, &put.memory_name);
+        }
+        for append in &outbox.event_appends {
+            self.record_live_event_write(&append.scope, &append.memory_name);
+        }
+    }
+
+    pub(super) fn record_barrier_kv_read(
+        &mut self,
+        scope: &crate::storage::MemoryScopeKey,
+        memory_name: &str,
+    ) {
+        if let Some(barrier) = self.barriers.last_mut() {
+            barrier
+                .reads
+                .kv
+                .insert((scope.clone(), memory_name.to_owned()));
+        }
+    }
+
+    pub(super) fn record_barrier_event_read(
+        &mut self,
+        scope: &crate::storage::MemoryScopeKey,
+        memory_name: &str,
+    ) {
+        if let Some(barrier) = self.barriers.last_mut() {
+            barrier
+                .reads
+                .event
+                .insert((scope.clone(), memory_name.to_owned()));
+        }
+    }
+
+    pub(super) fn record_barrier_snapshot_read(
+        &mut self,
+        scope: &crate::storage::MemoryScopeKey,
+        memory_name: &str,
+    ) {
+        if let Some(barrier) = self.barriers.last_mut() {
+            barrier
+                .reads
+                .snapshot
+                .insert((scope.clone(), memory_name.to_owned()));
+        }
+    }
+
+    fn snapshot_dirty_sets(&self) -> (BarrierMemoryTargets, BarrierMemoryTargets) {
+        let mut kv = self.inherited_kv_dirty.clone();
+        let mut ev = self.inherited_event_dirty.clone();
+        for barrier in &self.barriers {
+            for put in &barrier.outbox.kv_puts {
+                kv.insert((put.scope.clone(), put.memory_name.clone()));
+            }
+            for append in &barrier.outbox.event_appends {
+                ev.insert((append.scope.clone(), append.memory_name.clone()));
+            }
+        }
+        (kv, ev)
+    }
+
+    fn host_cancelled(&self) -> bool {
+        self.execution
+            .is_some_and(|exec| exec.host.cancellation().load(Ordering::Acquire))
+    }
+
+    fn has_local_subruns(&self) -> bool {
+        self.execution.is_some_and(|exec| exec.subruns.is_some())
+    }
+
+    fn active_hook_paths(&self) -> Vec<&str> {
+        let mut paths = Vec::with_capacity(self.decision_hooks.len() + self.event_hooks.len());
+        for (path, _) in &self.decision_hooks {
+            paths.push(path.as_str());
+        }
+        for (path, _, _) in &self.event_hooks {
+            paths.push(path.as_str());
+        }
+        paths
+    }
+}
+
+struct LaneShared<'a, 'store, 'host> {
+    store: &'a SharedStore<'store>,
+    run_id: &'a str,
+    admission: Option<&'a approval::Admission<'a>>,
+    execution: Option<&'host execution::Execution<'host>>,
+    decision_hooks: &'a [(String, State)],
+    event_hooks: &'a [(String, String, State)],
+    inherited_kv_dirty: BarrierMemoryTargets,
+    inherited_event_dirty: BarrierMemoryTargets,
+    live_barrier_writes: Vec<Arc<LiveBarrierWrites>>,
+    barrier_epoch: u64,
+    in_teardown: bool,
+    saved_body_failure: Option<&'a (FrameKey, String)>,
+}
+
+impl<'a, 'store, 'host> LaneShared<'a, 'store, 'host> {
+    fn from_journal(parent: &'a Journal<'a, 'store, 'host>, barrier_epoch: u64) -> Self {
+        let (inherited_kv_dirty, inherited_event_dirty) = parent.snapshot_dirty_sets();
+        let mut live_barrier_writes = parent.live_barrier_writes.clone();
+        live_barrier_writes.push(Arc::new(LiveBarrierWrites::default()));
+        Self {
+            store: parent.store,
+            run_id: parent.run_id,
+            admission: parent.admission,
+            execution: parent.execution,
+            decision_hooks: &parent.decision_hooks,
+            event_hooks: &parent.event_hooks,
+            inherited_kv_dirty,
+            inherited_event_dirty,
+            live_barrier_writes,
+            barrier_epoch,
+            in_teardown: parent.in_teardown,
+            saved_body_failure: parent.saved_body_failure,
+        }
+    }
+
+    fn make_lane_journal(&self, is_parallel: bool) -> Journal<'_, 'store, 'host> {
+        let mut scope = BarrierScope::new(self.barrier_epoch);
+        if is_parallel {
+            scope.hook_failed = Some(false);
+        }
+        Journal {
+            store: self.store,
+            run_id: self.run_id,
+            admission: self.admission,
+            execution: self.execution,
+            cleanups: Vec::new(),
+            obligations: Vec::new(),
+            decision_hooks: self.decision_hooks.to_vec(),
+            event_hooks: self.event_hooks.to_vec(),
+            drain_hooks: Vec::new(),
+            barriers: vec![scope],
+            inherited_kv_dirty: self.inherited_kv_dirty.clone(),
+            inherited_event_dirty: self.inherited_event_dirty.clone(),
+            live_barrier_writes: self.live_barrier_writes.clone(),
+            pending_barrier_commit: None,
+            in_teardown: self.in_teardown,
+            body_failure: None,
+            saved_body_failure: self.saved_body_failure,
+        }
+    }
+
+    fn host_cancelled(&self) -> bool {
+        self.execution
+            .is_some_and(|exec| exec.host.cancellation().load(Ordering::Acquire))
+    }
+}
+
+fn check_cross_lane_barrier_conflicts(lanes: &[(&BarrierReads, &BarrierOutbox)]) -> Result<()> {
+    let mut kv_writers: BTreeMap<(crate::storage::MemoryScopeKey, String), usize> = BTreeMap::new();
+    let mut ev_writers: BTreeMap<(crate::storage::MemoryScopeKey, String), usize> = BTreeMap::new();
+    let mut lane_kv_sets: Vec<BarrierMemoryTargets> = Vec::with_capacity(lanes.len());
+    let mut lane_ev_sets: Vec<BarrierMemoryTargets> = Vec::with_capacity(lanes.len());
+
+    for (_, outbox) in lanes {
+        let mut kv_set = BarrierMemoryTargets::new();
+        for put in &outbox.kv_puts {
+            kv_set.insert((put.scope.clone(), put.memory_name.clone()));
+        }
+        for key in &kv_set {
+            *kv_writers.entry(key.clone()).or_insert(0) += 1;
+        }
+        lane_kv_sets.push(kv_set);
+
+        let mut ev_set = BarrierMemoryTargets::new();
+        for append in &outbox.event_appends {
+            ev_set.insert((append.scope.clone(), append.memory_name.clone()));
+        }
+        for key in &ev_set {
+            *ev_writers.entry(key.clone()).or_insert(0) += 1;
+        }
+        lane_ev_sets.push(ev_set);
+    }
+
+    for (idx, (reads, _)) in lanes.iter().enumerate() {
+        let own_kv = &lane_kv_sets[idx];
+        let own_ev = &lane_ev_sets[idx];
+        for target in &reads.kv {
+            let sibling_writes = kv_writers
+                .get(target)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(usize::from(own_kv.contains(target)));
+            if sibling_writes > 0 {
+                return Err(Error::Invalid(
+                    "cannot read memory inside a concurrent barrier with uncommitted deferred writes",
+                ));
+            }
+        }
+        for target in &reads.event {
+            let sibling_writes = ev_writers
+                .get(target)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(usize::from(own_ev.contains(target)));
+            if sibling_writes > 0 {
+                return Err(Error::Invalid(
+                    "cannot read memory inside a concurrent barrier with uncommitted deferred writes",
+                ));
+            }
+        }
+        for target in &reads.snapshot {
+            let sibling_kv = kv_writers
+                .get(target)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(usize::from(own_kv.contains(target)));
+            let sibling_ev = ev_writers
+                .get(target)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(usize::from(own_ev.contains(target)));
+            if sibling_kv > 0 || sibling_ev > 0 {
+                return Err(Error::Invalid(
+                    "cannot snapshot memory inside a concurrent barrier with uncommitted deferred writes",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn subtree_contains_subrun(ops: &[Step<'_>], roots: &[&str]) -> bool {
+    let mut pending: Vec<&str> = roots.to_vec();
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    while let Some(root) = pending.pop() {
+        if !visited.insert(root) {
+            continue;
+        }
+        let prefix = format!("{root}/");
+        for op in ops {
+            if op.path != root && !op.path.starts_with(&prefix) {
+                continue;
+            }
+            if op.opcode == "call"
+                && op.operands["operation"].as_str() == Some(crate::subrun::SUBRUN_OP_ID)
+            {
+                return true;
+            }
+            if matches!(op.opcode, "branch" | "match")
+                && let Some(arms) = op.operands["arms"].as_array()
+            {
+                for arm in arms {
+                    if let Some(body) = arm["body"].as_str()
+                        && !visited.contains(body)
+                    {
+                        pending.push(body);
+                    }
+                }
+            } else if op.opcode == "parallel"
+                && let Some(arms) = op.operands["arms"].as_array()
+            {
+                for arm in arms {
+                    if let Some(arm_path) = arm["path"].as_str()
+                        && !visited.contains(arm_path)
+                    {
+                        pending.push(arm_path);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+enum LaneStop {
+    Err(Error),
+    Exit(Control),
+}
+
+fn lane_stop_priority(stop: &LaneStop) -> u8 {
+    match stop {
+        LaneStop::Err(Error::UnknownOutcome(_) | Error::UncertainDispatch { .. }) => 5,
+        LaneStop::Err(
+            Error::Store(
+                crate::storage::Error::Budget
+                | crate::storage::Error::BudgetExceeded
+                | crate::storage::Error::PaidKeyDoubleSpend
+                | crate::storage::Error::RunFenced
+                | crate::storage::Error::JournalFence,
+            )
+            | Error::Deadline
+            | Error::Approval(_)
+            | Error::PinMismatch,
+        ) => 4,
+        LaneStop::Err(
+            Error::Store(_)
+            | Error::Json(_)
+            | Error::Subrun(_)
+            | Error::SubrunCapacity
+            | Error::DecisionRequired(_)
+            | Error::ObligationUnsettled(_),
+        ) => 3,
+        LaneStop::Err(Error::Waiting(_) | Error::WaitingMonitor(_) | Error::Suspended(_)) => 1,
+        LaneStop::Err(error) if error.stops_teardown() => 3,
+        LaneStop::Err(_) | LaneStop::Exit(_) => 2,
+    }
+}
+
+fn is_run_fatal_stop(stop: &LaneStop) -> bool {
+    matches!(
+        stop,
+        LaneStop::Err(
+            Error::Deadline
+                | Error::Approval(_)
+                | Error::PinMismatch
+                | Error::Store(
+                    crate::storage::Error::Budget
+                        | crate::storage::Error::BudgetExceeded
+                        | crate::storage::Error::PaidKeyDoubleSpend
+                        | crate::storage::Error::RunFenced
+                        | crate::storage::Error::JournalFence
+                )
+        )
+    )
+}
+
+fn should_abort_parallel_queue(stop: &LaneStop, fail_fast: bool) -> bool {
+    fail_fast || is_run_fatal_stop(stop)
+}
+
+fn pick_higher_priority_stop(best: &mut Option<LaneStop>, candidate: LaneStop) -> bool {
+    let replace = best
+        .as_ref()
+        .is_none_or(|current| lane_stop_priority(&candidate) > lane_stop_priority(current));
+    if replace {
+        *best = Some(candidate);
+    }
+    replace
+}
+
+struct ParallelArmSpec<'a> {
+    name: &'a str,
+    step: Step<'a>,
+    optional: bool,
+}
+
+struct ParallelLaneOutcome {
+    outcome: std::result::Result<Value, LaneStop>,
+    exit_bench_roots: BTreeMap<String, String>,
+    cleanups: Vec<Cleanup>,
+    obligations: Vec<Obligation>,
+    drain_hooks: Vec<DrainHook>,
+    body_failure: Option<(FrameKey, String)>,
+    from_hook: bool,
+    outbox: BarrierOutbox,
+    reads: BarrierReads,
+}
+
+struct ForEachLaneOutcome {
+    outcome: std::result::Result<Option<Value>, LaneStop>,
+    cleanups: Vec<Cleanup>,
+    obligations: Vec<Obligation>,
+    drain_hooks: Vec<DrainHook>,
+    body_failure: Option<(FrameKey, String)>,
+    outbox: BarrierOutbox,
+    reads: BarrierReads,
 }
 
 #[derive(Clone, Copy)]
@@ -2091,7 +2691,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         obligation: Obligation,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<()> {
         let Obligation {
             path,
@@ -2101,11 +2701,15 @@ impl Reducer<'_> {
             ..
         } = obligation;
         let entry = journal.as_mut().expect("run journal");
-        let settled = entry
-            .store
-            .obligation_settled(entry.run_id, &frame)?
-            .ok_or(storage::Error::Missing("obligation"))?;
-        if let Some(bytes) = entry.store.checkpoint(entry.run_id, &frame)? {
+        let run_id = entry.run_id;
+        let (settled, saved_checkpoint) = entry.store.with(|store| {
+            let settled = store
+                .obligation_settled(run_id, &frame)?
+                .ok_or(storage::Error::Missing("obligation"))?;
+            let saved = store.checkpoint(run_id, &frame)?;
+            Ok::<_, Error>((settled, saved))
+        })?;
+        if let Some(bytes) = saved_checkpoint {
             entry.restore_registrations(&bytes)?;
         } else if !settled {
             let registrations = entry.registration_counts();
@@ -2117,14 +2721,18 @@ impl Reducer<'_> {
             }
             let entry = journal.as_mut().expect("run journal");
             if let Some(bytes) = entry.checkpoint_registrations(registrations)? {
+                let run_id = entry.run_id;
                 entry
                     .store
-                    .record_checkpoint(entry.run_id, &frame, &bytes)?;
+                    .with(|store| store.record_checkpoint(run_id, &frame, &bytes))?;
             }
         }
         if !settled {
             let entry = journal.as_mut().expect("run journal");
-            entry.store.mark_obligation_settled(entry.run_id, &frame)?;
+            let run_id = entry.run_id;
+            entry
+                .store
+                .with(|store| store.mark_obligation_settled(run_id, &frame))?;
         }
         state.settled_obligations.insert(frame);
         Ok(())
@@ -2135,7 +2743,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         path: &str,
         captured: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<()> {
         check_teardown_registration(ops, path, "cleanup")?;
         match self.block(ops, path, captured, journal)? {
@@ -2149,7 +2757,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         prefix: &str,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let hook_count = journal
             .as_ref()
@@ -2181,7 +2789,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         prefix: &str,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let nested = if prefix.is_empty() {
             String::new()
@@ -2240,14 +2848,12 @@ impl Reducer<'_> {
                 let on_mode = string(&step.operands["on"])?;
                 if let Some(journal) = journal.as_mut() {
                     let frame = state.frame(step.path)?;
-                    journal
-                        .store
-                        .register_obligation(journal.run_id, name, &frame, on_mode)?;
-                    if journal
-                        .store
-                        .obligation_settled(journal.run_id, &frame)?
-                        .unwrap_or(false)
-                    {
+                    let run_id = journal.run_id;
+                    let settled = journal.store.with(|store| {
+                        store.register_obligation(run_id, name, &frame, on_mode)?;
+                        store.obligation_settled(run_id, &frame)
+                    })?;
+                    if settled.unwrap_or(false) {
                         state.settled_obligations.insert(frame.clone());
                     }
                     let captured = state.clone();
@@ -2403,7 +3009,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let key = state.frame(step.path)?;
         if !step.is_step() || state.hook_trigger.is_some() || state.decision_hook.is_some() {
@@ -2411,7 +3017,7 @@ impl Reducer<'_> {
         }
 
         let target = step.path.rsplit('/').next().unwrap_or(step.path);
-        let fire = |event: &str, state: &State, journal: &mut Option<Journal<'_, '_>>| {
+        let fire = |event: &str, state: &State, journal: &mut Option<Journal<'_, '_, '_>>| {
             let result = self.fire_step_hooks(ops, event, &key, target, state, journal);
             if event != "on_error"
                 && !matches!(&result, Ok(Control::Next))
@@ -2478,7 +3084,7 @@ impl Reducer<'_> {
         frame: &FrameKey,
         target: &str,
         state: &State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let Some(entry) = journal
             .as_ref()
@@ -2504,6 +3110,7 @@ impl Reducer<'_> {
                 continue;
             }
             let entry = journal.as_mut().expect("step hook journal");
+            let run_id = entry.run_id;
             captured.path.clone_from(&path);
             if !hook.operands["filter"].is_null() {
                 let declaration = registration
@@ -2512,7 +3119,10 @@ impl Reducer<'_> {
                     .expect("frame key");
                 let filter =
                     FrameKey::new(format!("{}/$hook/{declaration}/$filter", trigger.as_str()))?;
-                let matched = if let Some(bytes) = entry.store.checkpoint(entry.run_id, &filter)? {
+                let saved = entry
+                    .store
+                    .with(|store| store.checkpoint(run_id, &filter))?;
+                let matched = if let Some(bytes) = saved {
                     read_step_hook_filter(&bytes)?
                 } else {
                     let matched = self.hook_matches(ops, &path, &captured, target)?;
@@ -2523,7 +3133,7 @@ impl Reducer<'_> {
                     };
                     entry
                         .store
-                        .record_checkpoint(entry.run_id, &filter, bytes)?;
+                        .with(|store| store.record_checkpoint(run_id, &filter, bytes))?;
                     matched
                 };
                 if !matched {
@@ -2535,7 +3145,7 @@ impl Reducer<'_> {
                 let evidence = captured.frame(&format!("{path}/$error"))?;
                 entry
                     .store
-                    .record_checkpoint(entry.run_id, &evidence, b"true")?;
+                    .with(|store| store.record_checkpoint(run_id, &evidence, b"true"))?;
             }
             captured.inherit_settlement(state);
             match self.block(ops, &path, &mut captured, journal)? {
@@ -2552,7 +3162,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
         key: &FrameKey,
         approval: Option<std::result::Result<State, Control>>,
     ) -> Result<Control> {
@@ -2562,16 +3172,21 @@ impl Reducer<'_> {
             return Ok(control);
         }
         if let Some(journal) = journal.as_mut()
-            && let Some(bytes) = journal.store.checkpoint(journal.run_id, key)?
+            && let Some(bytes) = journal
+                .store
+                .with(|store| store.checkpoint(journal.run_id, key))?
         {
             let checkpoint = Checkpoint::decode(&bytes)?;
             if let Some(Err(exit)) = approval {
                 return Ok(exit);
             }
-            if let (Some(outbox), Some(barrier)) =
-                (checkpoint.deferred_writes, journal.barriers.last_mut())
+            if let Some(outbox) = checkpoint.deferred_writes
+                && journal.barriers.last().is_some()
             {
-                barrier.restore_outbox(outbox);
+                journal.record_live_outbox(&outbox);
+                if let Some(barrier) = journal.barriers.last_mut() {
+                    barrier.restore_outbox(outbox);
+                }
             }
             journal.obligations.extend(checkpoint.obligations);
             journal.drain_hooks.extend(checkpoint.drain_hooks);
@@ -2583,7 +3198,9 @@ impl Reducer<'_> {
             && let Some(exec) = entry.execution.as_ref()
             && exec.subruns.is_some()
         {
-            exec.with_admission(entry.store, |_, _, _| Ok(()))?;
+            entry
+                .store
+                .with(|store| exec.with_admission(store, |_, _, _| Ok(())))?;
         }
         let barrier_snapshot = journal.as_ref().and_then(|j| j.barriers.last()).map(|b| {
             (
@@ -2596,7 +3213,7 @@ impl Reducer<'_> {
         let drain_hook_start = journal.as_ref().map_or(0, |entry| entry.drain_hooks.len());
         let cleanup_start = journal.as_ref().map_or(0, |entry| entry.cleanups.len());
         // The checkpoint of another process restores its own registrations and writes.
-        let undo_attempt = |entry: &mut Journal<'_, '_>| {
+        let undo_attempt = |entry: &mut Journal<'_, '_, '_>| {
             entry.obligations.truncate(obligation_start);
             entry.drain_hooks.truncate(drain_hook_start);
             entry.cleanups.truncate(cleanup_start);
@@ -2634,7 +3251,10 @@ impl Reducer<'_> {
                 )),
             ) => {
                 if let Some(entry) = journal.as_mut()
-                    && entry.store.checkpoint(entry.run_id, key)?.is_some()
+                    && entry
+                        .store
+                        .with(|store| store.checkpoint(entry.run_id, key))?
+                        .is_some()
                 {
                     undo_attempt(entry);
                     return self.checkpointed_frame(ops, step, state, journal, key, approval);
@@ -2674,25 +3294,25 @@ impl Reducer<'_> {
                 cleanups,
             };
             let bytes = serde_json::to_vec(&checkpoint)?;
+            let run_id = entry.run_id;
             if let Some((decision, now_ms)) = expiry {
-                if !entry
-                    .store
-                    .expire_decision_with_checkpoint(&decision, now_ms, key, &bytes)?
-                {
+                if !entry.store.with(|store| {
+                    store.expire_decision_with_checkpoint(&decision, now_ms, key, &bytes)
+                })? {
                     // Replay the checkpoint or the vote that won the transaction.
                     undo_attempt(entry);
                     return self.checkpointed_frame(ops, step, state, journal, key, approval);
                 }
             } else if let Some(outbox) = entry.pending_barrier_commit.take() {
-                entry.store.commit_memory_barrier_with_checkpoint(
-                    &outbox,
-                    entry.run_id,
-                    key,
-                    &bytes,
-                )?;
-            } else if let Err(error) = entry.store.record_checkpoint(entry.run_id, key, &bytes) {
+                entry.store.with(|store| {
+                    store.commit_memory_barrier_with_checkpoint(&outbox, run_id, key, &bytes)
+                })?;
+            } else if let Err(error) = entry
+                .store
+                .with(|store| store.record_checkpoint(run_id, key, &bytes))
+            {
                 if matches!(error, storage::Error::Conflict("checkpoint"))
-                    && let Some(saved) = entry.store.checkpoint(entry.run_id, key)?
+                    && let Some(saved) = entry.store.with(|store| store.checkpoint(run_id, key))?
                     && let Ok(Some(reason)) = checkpoint_cancellation(&saved)
                     && reason == "decide_expired"
                 {
@@ -2713,7 +3333,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let Step {
             path,
@@ -2772,108 +3392,7 @@ impl Reducer<'_> {
                 bind_emit(self.block(ops, path, state, journal)?)
             }
             "branch" | "match" => bind_emit(self.dispatch(ops, args, state, journal)?),
-            "parallel" => {
-                let mut results = serde_json::Map::new();
-                let pushed_barrier = if let Some(journal) = journal.as_mut() {
-                    let mut scope = if let Some(parent) = journal.barriers.last() {
-                        BarrierScope::new_nested(parent)
-                    } else {
-                        let barrier_frame = state.frame(path)?;
-                        let epoch = journal
-                            .store
-                            .allocate_barrier_epoch(journal.run_id, &barrier_frame)?;
-                        BarrierScope::new(epoch)
-                    };
-                    scope.hook_failed = Some(false);
-                    journal.barriers.push(scope);
-                    true
-                } else {
-                    false
-                };
-                let mut arm_exit_roots = BTreeMap::new();
-                let mut hook_failure = None;
-                let arms_result: Result<std::result::Result<(), Control>> = (|| {
-                    for arm in array(&args["arms"])? {
-                        let arm_path = string(&arm["path"])?;
-                        let arm_step = ops
-                            .iter()
-                            .find(|op| op.path == arm_path)
-                            .ok_or(Error::Invalid("parallel arm"))?;
-                        let mut arm_state = state.clone();
-                        let outcome = self.frame(ops, *arm_step, &mut arm_state, journal);
-                        let from_hook = journal
-                            .as_mut()
-                            .and_then(Journal::parallel_arm_hook_failed)
-                            .is_some_and(std::mem::take);
-                        if matches!(&outcome, Err(error) if error.stops_teardown()) {
-                            return outcome.map(Err);
-                        }
-                        match outcome {
-                            Ok(Control::Bind(value)) => {
-                                let name = arm_path
-                                    .rsplit('/')
-                                    .next()
-                                    .ok_or(Error::Invalid("arm name"))?;
-                                if !arm_state.exit_bench_roots.is_empty() {
-                                    rekey_bench_roots(
-                                        &arm_state.exit_bench_roots,
-                                        "$exit",
-                                        &format!("$exit.{name}"),
-                                        &mut arm_exit_roots,
-                                    );
-                                }
-                                let value = if arm["grace_ms"].is_null() {
-                                    value
-                                } else {
-                                    json!({"some": value})
-                                };
-                                results.insert(name.into(), value);
-                            }
-                            outcome if from_hook => {
-                                hook_failure.get_or_insert(outcome);
-                                if args["fail_fast"] != false {
-                                    break;
-                                }
-                            }
-                            outcome => return outcome.map(Err),
-                        }
-                    }
-                    Ok(Ok(()))
-                })();
-                state.exit_bench_roots = arm_exit_roots;
-                let barrier = if pushed_barrier {
-                    journal.as_mut().and_then(|j| j.barriers.pop())
-                } else {
-                    None
-                };
-                let arms_result = match hook_failure {
-                    Some(outcome) if !matches!(&arms_result, Err(error) if error.stops_teardown()) =>
-                    {
-                        if let Some(failed) =
-                            journal.as_mut().and_then(Journal::parallel_arm_hook_failed)
-                        {
-                            *failed = true;
-                        }
-                        outcome.map(Err)
-                    }
-                    _ => arms_result,
-                };
-                match arms_result? {
-                    Ok(()) => {
-                        if let (Some(barrier), Some(journal)) = (barrier, journal.as_mut()) {
-                            if let Some(parent) = journal.barriers.last_mut() {
-                                parent.restore_outbox(barrier.outbox);
-                            } else if !barrier.outbox.kv_puts.is_empty()
-                                || !barrier.outbox.event_appends.is_empty()
-                            {
-                                journal.pending_barrier_commit = Some(barrier.outbox);
-                            }
-                        }
-                        Control::Bind(Value::Object(results))
-                    }
-                    Err(exit) => return Ok(exit),
-                }
-            }
+            "parallel" => self.parallel_step(ops, path, args, state, journal)?,
             "for" => self.for_fold(ops, path, args, state, journal)?,
             "for_each" => self.for_each(ops, path, args, state, journal)?,
             "revise" => self.revise(ops, path, args, state, journal)?,
@@ -2905,12 +3424,403 @@ impl Reducer<'_> {
         })
     }
 
+    fn parallel_step(
+        &self,
+        ops: &[Step<'_>],
+        path: &str,
+        args: &Value,
+        state: &mut State,
+        journal: &mut Option<Journal<'_, '_, '_>>,
+    ) -> Result<Control> {
+        let raw_arms = array(&args["arms"])?;
+        let mut arms = Vec::with_capacity(raw_arms.len());
+        for arm in raw_arms {
+            let arm_path = string(&arm["path"])?;
+            let arm_step = ops
+                .iter()
+                .copied()
+                .find(|op| op.path == arm_path)
+                .ok_or(Error::Invalid("parallel arm"))?;
+            let name = arm_path
+                .rsplit('/')
+                .next()
+                .ok_or(Error::Invalid("arm name"))?;
+            arms.push(ParallelArmSpec {
+                name,
+                step: arm_step,
+                optional: !arm["grace_ms"].is_null(),
+            });
+        }
+        let max_concurrency = args["max_concurrency"].as_u64().unwrap_or(1);
+        let fail_fast = args["fail_fast"].as_bool().unwrap_or(false);
+        let barrier_epoch = if let Some(entry) = journal.as_mut() {
+            if let Some(parent) = entry.barriers.last() {
+                Some(parent.epoch)
+            } else {
+                let barrier_frame = state.frame(path)?;
+                let run_id = entry.run_id;
+                let epoch = entry
+                    .store
+                    .with(|store| store.allocate_barrier_epoch(run_id, &barrier_frame))?;
+                Some(epoch)
+            }
+        } else {
+            None
+        };
+
+        let contains_local_subrun = journal.as_ref().is_some_and(|entry| {
+            if !entry.has_local_subruns() {
+                return false;
+            }
+            let mut roots: Vec<&str> = arms.iter().map(|arm| arm.step.path).collect();
+            roots.extend(entry.active_hook_paths());
+            subtree_contains_subrun(ops, &roots)
+        });
+        let run_concurrent = max_concurrency > 1
+            && arms.len() > 1
+            && journal
+                .as_ref()
+                .is_some_and(|entry| entry.execution.is_some())
+            && self.replay.is_none()
+            && !contains_local_subrun;
+
+        if !run_concurrent {
+            let pushed_barrier =
+                if let (Some(epoch), Some(entry)) = (barrier_epoch, journal.as_mut()) {
+                    let mut scope = if let Some(parent) = entry.barriers.last() {
+                        BarrierScope::new_nested(parent)
+                    } else {
+                        BarrierScope::new(epoch)
+                    };
+                    scope.hook_failed = Some(false);
+                    entry.barriers.push(scope);
+                    true
+                } else {
+                    false
+                };
+            let mut results = serde_json::Map::new();
+            let mut arm_exit_roots = BTreeMap::new();
+            let mut arm_memory_records: Vec<(BarrierReads, BarrierOutbox)> = Vec::new();
+            let mut best_stop: Option<LaneStop> = None;
+            let mut best_stop_from_hook = false;
+            for arm in &arms {
+                if journal.as_ref().is_some_and(Journal::host_cancelled) {
+                    if pick_higher_priority_stop(&mut best_stop, LaneStop::Err(Error::Deadline)) {
+                        best_stop_from_hook = false;
+                    }
+                    break;
+                }
+                let (kv_before, ev_before) = if pushed_barrier {
+                    journal
+                        .as_ref()
+                        .and_then(|j| j.barriers.last())
+                        .map_or((0, 0), |b| {
+                            (b.outbox.kv_puts.len(), b.outbox.event_appends.len())
+                        })
+                } else {
+                    (0, 0)
+                };
+                let mut arm_state = state.clone();
+                let arm_result = self.frame(ops, arm.step, &mut arm_state, journal);
+                let from_hook = journal
+                    .as_mut()
+                    .and_then(Journal::parallel_arm_hook_failed)
+                    .is_some_and(std::mem::take);
+                if pushed_barrier
+                    && let Some(barrier) = journal.as_mut().and_then(|j| j.barriers.last_mut())
+                {
+                    let arm_reads = std::mem::take(&mut barrier.reads);
+                    let arm_outbox = BarrierOutbox {
+                        kv_puts: barrier.outbox.kv_puts[kv_before..].to_vec(),
+                        event_appends: barrier.outbox.event_appends[ev_before..].to_vec(),
+                    };
+                    arm_memory_records.push((arm_reads, arm_outbox));
+                }
+                match arm_result {
+                    Ok(Control::Bind(value)) => {
+                        if !arm_state.exit_bench_roots.is_empty() {
+                            rekey_bench_roots(
+                                &arm_state.exit_bench_roots,
+                                "$exit",
+                                &format!("$exit.{}", arm.name),
+                                &mut arm_exit_roots,
+                            );
+                        }
+                        let value = if arm.optional {
+                            json!({"some": value})
+                        } else {
+                            value
+                        };
+                        results.insert(arm.name.into(), value);
+                    }
+                    Ok(exit) => {
+                        let stop = LaneStop::Exit(exit);
+                        let stop_now =
+                            self.replay.is_some() || should_abort_parallel_queue(&stop, fail_fast);
+                        if pick_higher_priority_stop(&mut best_stop, stop) {
+                            best_stop_from_hook = from_hook;
+                        }
+                        if stop_now {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let stop = LaneStop::Err(err);
+                        let stop_now =
+                            self.replay.is_some() || should_abort_parallel_queue(&stop, fail_fast);
+                        if pick_higher_priority_stop(&mut best_stop, stop) {
+                            best_stop_from_hook = from_hook;
+                        }
+                        if stop_now {
+                            break;
+                        }
+                    }
+                }
+            }
+            let barrier = if pushed_barrier {
+                journal.as_mut().and_then(|j| j.barriers.pop())
+            } else {
+                None
+            };
+            if pushed_barrier && !arm_memory_records.is_empty() {
+                let lane_refs: Vec<(&BarrierReads, &BarrierOutbox)> = arm_memory_records
+                    .iter()
+                    .map(|(reads, outbox)| (reads, outbox))
+                    .collect();
+                if let Err(err) = check_cross_lane_barrier_conflicts(&lane_refs)
+                    && pick_higher_priority_stop(&mut best_stop, LaneStop::Err(err))
+                {
+                    best_stop_from_hook = false;
+                }
+            }
+            if let Some(stop) = best_stop {
+                if best_stop_from_hook
+                    && !matches!(&stop, LaneStop::Err(error) if error.stops_teardown())
+                    && let Some(failed) =
+                        journal.as_mut().and_then(Journal::parallel_arm_hook_failed)
+                {
+                    *failed = true;
+                }
+                return match stop {
+                    LaneStop::Err(err) => Err(err),
+                    LaneStop::Exit(exit) => Ok(exit),
+                };
+            }
+            state.exit_bench_roots = arm_exit_roots;
+            if let (Some(mut barrier), Some(entry)) = (barrier, journal.as_mut()) {
+                for (arm_reads, _) in arm_memory_records {
+                    barrier.reads.extend(arm_reads);
+                }
+                if let Some(parent) = entry.barriers.last_mut() {
+                    parent.restore_outbox(barrier.outbox);
+                    parent.reads.extend(barrier.reads);
+                } else if !barrier.outbox.kv_puts.is_empty()
+                    || !barrier.outbox.event_appends.is_empty()
+                {
+                    entry.pending_barrier_commit = Some(barrier.outbox);
+                }
+            }
+            return Ok(Control::Bind(Value::Object(results)));
+        }
+
+        // Bounded concurrent execution using scoped worker threads.
+        let epoch = barrier_epoch.expect("concurrent parallel requires barrier epoch");
+        let worker_count = usize::try_from(max_concurrency)
+            .unwrap_or(arms.len())
+            .min(arms.len());
+        let parent_journal = journal.as_mut().expect("verified journal");
+        let shared = LaneShared::from_journal(parent_journal, epoch);
+        let next_index = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let slots: Mutex<Vec<Option<ParallelLaneOutcome>>> =
+            Mutex::new((0..arms.len()).map(|_| None).collect());
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        if abort.load(Ordering::Acquire) || shared.host_cancelled() {
+                            break;
+                        }
+                        let idx = next_index.fetch_add(1, Ordering::AcqRel);
+                        if idx >= arms.len() {
+                            break;
+                        }
+                        if abort.load(Ordering::Acquire) || shared.host_cancelled() {
+                            break;
+                        }
+                        let mut arm_state = state.clone();
+                        let mut lane_journal = Some(shared.make_lane_journal(true));
+                        let outcome = Reducer::default().frame(
+                            ops,
+                            arms[idx].step,
+                            &mut arm_state,
+                            &mut lane_journal,
+                        );
+                        let mut lj = lane_journal.take().expect("lane journal");
+                        debug_assert!(lj.pending_barrier_commit.is_none());
+                        let (outbox, reads, from_hook) = lj
+                            .barriers
+                            .pop()
+                            .map(|b| (b.outbox, b.reads, b.hook_failed.unwrap_or(false)))
+                            .unwrap_or_default();
+                        let lane = match outcome {
+                            Ok(Control::Bind(value)) => ParallelLaneOutcome {
+                                outcome: Ok(value),
+                                exit_bench_roots: arm_state.exit_bench_roots,
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                from_hook,
+                                outbox,
+                                reads,
+                            },
+                            Ok(exit) => ParallelLaneOutcome {
+                                outcome: Err(LaneStop::Exit(exit)),
+                                exit_bench_roots: BTreeMap::new(),
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                from_hook,
+                                outbox,
+                                reads,
+                            },
+                            Err(err) => ParallelLaneOutcome {
+                                outcome: Err(LaneStop::Err(err)),
+                                exit_bench_roots: BTreeMap::new(),
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                from_hook,
+                                outbox,
+                                reads,
+                            },
+                        };
+                        let should_abort = match &lane.outcome {
+                            Ok(_) => false,
+                            Err(stop) => should_abort_parallel_queue(stop, fail_fast),
+                        };
+                        slots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] = Some(lane);
+                        if should_abort {
+                            abort.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let slots = slots
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut results = serde_json::Map::new();
+        let mut arm_exit_roots = BTreeMap::new();
+        let mut merged_barrier = BarrierScope::new(epoch);
+        let mut lane_memory_records: Vec<(BarrierReads, BarrierOutbox)> = Vec::new();
+        let mut best_stop: Option<LaneStop> = None;
+        let mut best_stop_from_hook = false;
+        let mut any_unstarted = false;
+
+        for (arm, slot) in arms.iter().zip(slots) {
+            let Some(lane) = slot else {
+                any_unstarted = true;
+                continue;
+            };
+            parent_journal.cleanups.extend(lane.cleanups);
+            parent_journal.obligations.extend(lane.obligations);
+            parent_journal.drain_hooks.extend(lane.drain_hooks);
+            if parent_journal.body_failure.is_none() {
+                parent_journal.body_failure = lane.body_failure;
+            }
+            match lane.outcome {
+                Ok(value) => {
+                    if best_stop.is_none() {
+                        if !lane.exit_bench_roots.is_empty() {
+                            rekey_bench_roots(
+                                &lane.exit_bench_roots,
+                                "$exit",
+                                &format!("$exit.{}", arm.name),
+                                &mut arm_exit_roots,
+                            );
+                        }
+                        let value = if arm.optional {
+                            json!({"some": value})
+                        } else {
+                            value
+                        };
+                        results.insert(arm.name.into(), value);
+                    }
+                    lane_memory_records.push((lane.reads, lane.outbox));
+                }
+                Err(stop) => {
+                    lane_memory_records.push((lane.reads, lane.outbox));
+                    if pick_higher_priority_stop(&mut best_stop, stop) {
+                        best_stop_from_hook = lane.from_hook;
+                    }
+                }
+            }
+        }
+
+        if !lane_memory_records.is_empty() {
+            let lane_refs: Vec<(&BarrierReads, &BarrierOutbox)> = lane_memory_records
+                .iter()
+                .map(|(reads, outbox)| (reads, outbox))
+                .collect();
+            if let Err(err) = check_cross_lane_barrier_conflicts(&lane_refs)
+                && pick_higher_priority_stop(&mut best_stop, LaneStop::Err(err))
+            {
+                best_stop_from_hook = false;
+            }
+        }
+
+        if any_unstarted
+            && (parent_journal.host_cancelled() || best_stop.is_none())
+            && pick_higher_priority_stop(&mut best_stop, LaneStop::Err(Error::Deadline))
+        {
+            best_stop_from_hook = false;
+        }
+
+        if let Some(stop) = best_stop {
+            if best_stop_from_hook
+                && !matches!(&stop, LaneStop::Err(error) if error.stops_teardown())
+                && let Some(failed) = parent_journal.parallel_arm_hook_failed()
+            {
+                *failed = true;
+            }
+            return match stop {
+                LaneStop::Err(err) => Err(err),
+                LaneStop::Exit(exit) => Ok(exit),
+            };
+        }
+
+        for (reads, outbox) in lane_memory_records {
+            merged_barrier.restore_outbox(outbox);
+            merged_barrier.reads.extend(reads);
+        }
+
+        state.exit_bench_roots = arm_exit_roots;
+        if let Some(parent) = parent_journal.barriers.last_mut() {
+            parent.restore_outbox(merged_barrier.outbox);
+            parent.reads.extend(merged_barrier.reads);
+        } else if !merged_barrier.outbox.kv_puts.is_empty()
+            || !merged_barrier.outbox.event_appends.is_empty()
+        {
+            parent_journal.pending_barrier_commit = Some(merged_barrier.outbox);
+        }
+        Ok(Control::Bind(Value::Object(results)))
+    }
+
     fn dispatch(
         &self,
         ops: &[Step<'_>],
         args: &Value,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let subject_expr = &args["subject"]["expression"];
         let subject_type = &args["subject"]["ty"];
@@ -2965,7 +3875,7 @@ impl Reducer<'_> {
         path: &str,
         args: &Value,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let mut value = self.eval(&args["initial"]["expression"], state)?;
         let mut state_roots = BTreeMap::new();
@@ -3060,7 +3970,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         path: &str,
         state: &State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<()> {
         let target = path.rsplit('/').next().expect("revise path");
         let trigger = state.frame(path)?;
@@ -3133,7 +4043,7 @@ impl Reducer<'_> {
         path: &str,
         args: &Value,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let items_val = self.eval(&args["source"]["expression"], state)?;
         let items = items_val.as_array().ok_or(Error::Invalid("for source"))?;
@@ -3203,7 +4113,7 @@ impl Reducer<'_> {
         path: &str,
         args: &Value,
         state: &State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let items_val = self.eval(&args["source"]["expression"], state)?;
         let items = items_val
@@ -3221,65 +4131,313 @@ impl Reducer<'_> {
         if (items.len() as u64) > max_items {
             return Err(Error::Invalid("for_each source exceeds max_items"));
         }
-        let concurrent = args["parallel"].as_u64().unwrap_or(1) > 1;
-        let pushed_barrier = if concurrent && let Some(journal) = journal.as_mut() {
-            let scope = if let Some(parent) = journal.barriers.last() {
-                BarrierScope::new_nested(parent)
+        let max_concurrency = args["parallel"].as_u64().unwrap_or(1);
+        let concurrent_barrier = max_concurrency > 1;
+        let barrier_epoch = if concurrent_barrier && let Some(entry) = journal.as_mut() {
+            if let Some(parent) = entry.barriers.last() {
+                Some(parent.epoch)
             } else {
                 let barrier_frame = state.frame(path)?;
-                let epoch = journal
+                let run_id = entry.run_id;
+                let epoch = entry
                     .store
-                    .allocate_barrier_epoch(journal.run_id, &barrier_frame)?;
-                BarrierScope::new(epoch)
-            };
-            journal.barriers.push(scope);
-            true
-        } else {
-            false
-        };
-        let mut results = Vec::with_capacity(items.len());
-        let loop_result: Result<std::result::Result<(), Control>> = (|| {
-            for (idx, item) in items.iter().enumerate() {
-                let mut nested = state.clone();
-                nested.epochs.push((path.into(), idx as u64));
-                nested.values.insert(format!("{path}/$item"), item.clone());
-                record_expr_bench_roots(
-                    &format!("{path}/$item"),
-                    &args["source"]["expression"],
-                    &state.bench_roots,
-                    &mut nested.bench_roots,
-                );
-                match self.block(ops, path, &mut nested, journal)? {
-                    Control::Emit(val) => results.push(val),
-                    Control::Next => {}
-                    exit @ (Control::Cancelled(_) | Control::Escalated(_)) => {
-                        return Ok(Err(exit));
-                    }
-                    _ => return Err(Error::Invalid("for_each exit")),
-                }
+                    .with(|store| store.allocate_barrier_epoch(run_id, &barrier_frame))?;
+                Some(epoch)
             }
-            Ok(Ok(()))
-        })();
-        let barrier = if pushed_barrier {
-            journal.as_mut().and_then(|j| j.barriers.pop())
         } else {
             None
         };
-        match loop_result? {
-            Ok(()) => {
-                if let (Some(barrier), Some(journal)) = (barrier, journal.as_mut()) {
-                    if let Some(parent) = journal.barriers.last_mut() {
-                        parent.restore_outbox(barrier.outbox);
-                    } else if !barrier.outbox.kv_puts.is_empty()
-                        || !barrier.outbox.event_appends.is_empty()
+
+        let contains_local_subrun = journal.as_ref().is_some_and(|entry| {
+            if !entry.has_local_subruns() {
+                return false;
+            }
+            let mut roots = vec![path];
+            roots.extend(entry.active_hook_paths());
+            subtree_contains_subrun(ops, &roots)
+        });
+        let run_concurrent = max_concurrency > 1
+            && items.len() > 1
+            && journal
+                .as_ref()
+                .is_some_and(|entry| entry.execution.is_some())
+            && self.replay.is_none()
+            && !contains_local_subrun;
+
+        if !run_concurrent {
+            let pushed_barrier =
+                if let (Some(epoch), Some(entry)) = (barrier_epoch, journal.as_mut()) {
+                    let scope = if let Some(parent) = entry.barriers.last() {
+                        BarrierScope::new_nested(parent)
+                    } else {
+                        BarrierScope::new(epoch)
+                    };
+                    entry.barriers.push(scope);
+                    true
+                } else {
+                    false
+                };
+            let mut results = Vec::with_capacity(items.len());
+            let mut iter_memory_records: Vec<(BarrierReads, BarrierOutbox)> = Vec::new();
+            let loop_result: Result<std::result::Result<(), Control>> = (|| {
+                for (idx, item) in items.iter().enumerate() {
+                    if journal.as_ref().is_some_and(Journal::host_cancelled) {
+                        return Err(Error::Deadline);
+                    }
+                    let (kv_before, ev_before) = if pushed_barrier {
+                        journal
+                            .as_ref()
+                            .and_then(|j| j.barriers.last())
+                            .map_or((0, 0), |b| {
+                                (b.outbox.kv_puts.len(), b.outbox.event_appends.len())
+                            })
+                    } else {
+                        (0, 0)
+                    };
+                    let mut nested = state.clone();
+                    nested.epochs.push((path.into(), idx as u64));
+                    nested.values.insert(format!("{path}/$item"), item.clone());
+                    record_expr_bench_roots(
+                        &format!("{path}/$item"),
+                        &args["source"]["expression"],
+                        &state.bench_roots,
+                        &mut nested.bench_roots,
+                    );
+                    let iter_result = self.block(ops, path, &mut nested, journal);
+                    if pushed_barrier
+                        && let Some(barrier) = journal.as_mut().and_then(|j| j.barriers.last_mut())
                     {
-                        journal.pending_barrier_commit = Some(barrier.outbox);
+                        let iter_reads = std::mem::take(&mut barrier.reads);
+                        let iter_outbox = BarrierOutbox {
+                            kv_puts: barrier.outbox.kv_puts[kv_before..].to_vec(),
+                            event_appends: barrier.outbox.event_appends[ev_before..].to_vec(),
+                        };
+                        iter_memory_records.push((iter_reads, iter_outbox));
+                    }
+                    match iter_result? {
+                        Control::Emit(val) => results.push(val),
+                        Control::Next => {}
+                        exit @ (Control::Cancelled(_) | Control::Escalated(_)) => {
+                            return Ok(Err(exit));
+                        }
+                        _ => return Err(Error::Invalid("for_each exit")),
                     }
                 }
-                Ok(Control::Bind(Value::Array(results)))
+                Ok(Ok(()))
+            })();
+            let barrier = if pushed_barrier {
+                journal.as_mut().and_then(|j| j.barriers.pop())
+            } else {
+                None
+            };
+            if pushed_barrier && !iter_memory_records.is_empty() && loop_result.is_ok() {
+                let lane_refs: Vec<(&BarrierReads, &BarrierOutbox)> = iter_memory_records
+                    .iter()
+                    .map(|(reads, outbox)| (reads, outbox))
+                    .collect();
+                check_cross_lane_barrier_conflicts(&lane_refs)?;
             }
-            Err(exit) => Ok(exit),
+            return match loop_result? {
+                Ok(()) => {
+                    if let (Some(mut barrier), Some(entry)) = (barrier, journal.as_mut()) {
+                        for (iter_reads, _) in iter_memory_records {
+                            barrier.reads.extend(iter_reads);
+                        }
+                        if let Some(parent) = entry.barriers.last_mut() {
+                            parent.restore_outbox(barrier.outbox);
+                            parent.reads.extend(barrier.reads);
+                        } else if !barrier.outbox.kv_puts.is_empty()
+                            || !barrier.outbox.event_appends.is_empty()
+                        {
+                            entry.pending_barrier_commit = Some(barrier.outbox);
+                        }
+                    }
+                    Ok(Control::Bind(Value::Array(results)))
+                }
+                Err(exit) => Ok(exit),
+            };
         }
+
+        // Bounded concurrent execution using scoped worker threads.
+        let epoch = barrier_epoch.expect("concurrent for_each requires barrier epoch");
+        let worker_count = usize::try_from(max_concurrency)
+            .unwrap_or(items.len())
+            .min(items.len());
+        let parent_journal = journal.as_mut().expect("verified journal");
+        let shared = LaneShared::from_journal(parent_journal, epoch);
+        let next_index = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let slots: Mutex<Vec<Option<ForEachLaneOutcome>>> =
+            Mutex::new((0..items.len()).map(|_| None).collect());
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        if abort.load(Ordering::Acquire) || shared.host_cancelled() {
+                            break;
+                        }
+                        let idx = next_index.fetch_add(1, Ordering::AcqRel);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        if abort.load(Ordering::Acquire) || shared.host_cancelled() {
+                            break;
+                        }
+                        let mut nested = state.clone();
+                        nested.epochs.push((path.into(), idx as u64));
+                        nested
+                            .values
+                            .insert(format!("{path}/$item"), items[idx].clone());
+                        record_expr_bench_roots(
+                            &format!("{path}/$item"),
+                            &args["source"]["expression"],
+                            &state.bench_roots,
+                            &mut nested.bench_roots,
+                        );
+                        let mut lane_journal = Some(shared.make_lane_journal(false));
+                        let outcome =
+                            Reducer::default().block(ops, path, &mut nested, &mut lane_journal);
+                        let mut lj = lane_journal.take().expect("lane journal");
+                        debug_assert!(lj.pending_barrier_commit.is_none());
+                        let (outbox, reads) = lj
+                            .barriers
+                            .pop()
+                            .map(|b| (b.outbox, b.reads))
+                            .unwrap_or_default();
+                        let lane = match outcome {
+                            Ok(Control::Emit(val)) => ForEachLaneOutcome {
+                                outcome: Ok(Some(val)),
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                outbox,
+                                reads,
+                            },
+                            Ok(Control::Next) => ForEachLaneOutcome {
+                                outcome: Ok(None),
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                outbox,
+                                reads,
+                            },
+                            Ok(exit @ (Control::Cancelled(_) | Control::Escalated(_))) => {
+                                ForEachLaneOutcome {
+                                    outcome: Err(LaneStop::Exit(exit)),
+                                    cleanups: lj.cleanups,
+                                    obligations: lj.obligations,
+                                    drain_hooks: lj.drain_hooks,
+                                    body_failure: lj.body_failure,
+                                    outbox,
+                                    reads,
+                                }
+                            }
+                            Ok(_) => ForEachLaneOutcome {
+                                outcome: Err(LaneStop::Err(Error::Invalid("for_each exit"))),
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                outbox,
+                                reads,
+                            },
+                            Err(err) => ForEachLaneOutcome {
+                                outcome: Err(LaneStop::Err(err)),
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                outbox,
+                                reads,
+                            },
+                        };
+                        let should_abort = lane.outcome.is_err();
+                        slots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] = Some(lane);
+                        if should_abort {
+                            abort.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let slots = slots
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut results = Vec::with_capacity(items.len());
+        let mut merged_barrier = BarrierScope::new(epoch);
+        let mut lane_memory_records: Vec<(BarrierReads, BarrierOutbox)> = Vec::new();
+        let mut best_stop: Option<LaneStop> = None;
+        let mut any_unstarted = false;
+
+        for slot in slots {
+            let Some(lane) = slot else {
+                any_unstarted = true;
+                continue;
+            };
+            parent_journal.cleanups.extend(lane.cleanups);
+            parent_journal.obligations.extend(lane.obligations);
+            parent_journal.drain_hooks.extend(lane.drain_hooks);
+            if parent_journal.body_failure.is_none() {
+                parent_journal.body_failure = lane.body_failure;
+            }
+            match lane.outcome {
+                Ok(maybe_val) => {
+                    if best_stop.is_none()
+                        && let Some(val) = maybe_val
+                    {
+                        results.push(val);
+                    }
+                    lane_memory_records.push((lane.reads, lane.outbox));
+                }
+                Err(stop) => {
+                    lane_memory_records.push((lane.reads, lane.outbox));
+                    pick_higher_priority_stop(&mut best_stop, stop);
+                }
+            }
+        }
+
+        if !lane_memory_records.is_empty() {
+            let lane_refs: Vec<(&BarrierReads, &BarrierOutbox)> = lane_memory_records
+                .iter()
+                .map(|(reads, outbox)| (reads, outbox))
+                .collect();
+            if let Err(err) = check_cross_lane_barrier_conflicts(&lane_refs) {
+                pick_higher_priority_stop(&mut best_stop, LaneStop::Err(err));
+            }
+        }
+
+        if any_unstarted && (parent_journal.host_cancelled() || best_stop.is_none()) {
+            pick_higher_priority_stop(&mut best_stop, LaneStop::Err(Error::Deadline));
+        }
+
+        if let Some(stop) = best_stop {
+            return match stop {
+                LaneStop::Err(err) => Err(err),
+                LaneStop::Exit(exit) => Ok(exit),
+            };
+        }
+
+        for (reads, outbox) in lane_memory_records {
+            merged_barrier.restore_outbox(outbox);
+            merged_barrier.reads.extend(reads);
+        }
+
+        if let Some(parent) = parent_journal.barriers.last_mut() {
+            parent.restore_outbox(merged_barrier.outbox);
+            parent.reads.extend(merged_barrier.reads);
+        } else if !merged_barrier.outbox.kv_puts.is_empty()
+            || !merged_barrier.outbox.event_appends.is_empty()
+        {
+            parent_journal.pending_barrier_commit = Some(merged_barrier.outbox);
+        }
+        Ok(Control::Bind(Value::Array(results)))
     }
 }
 
@@ -4895,26 +6053,19 @@ workflow fold_roots {
         first_state
             .bench_roots
             .insert("in.initial".into(), "fk1:suite_a".into());
-        let mut first_journal = Some(Journal {
-            store: &mut store,
-            run_id: "run-fold-replace",
-            execution: None,
-            admission: None,
-            cleanups: Vec::new(),
-            obligations: Vec::new(),
-            decision_hooks: Vec::new(),
-            event_hooks: Vec::new(),
-            drain_hooks: Vec::new(),
-            barriers: Vec::new(),
-            pending_barrier_commit: None,
-            in_teardown: false,
-            body_failure: None,
-            saved_body_failure: None,
-        });
+        let first_store = SharedStore::new(&mut store);
+        let mut first_journal = Some(Journal::new_root(
+            &first_store,
+            "run-fold-replace",
+            None,
+            None,
+            None,
+        ));
         Reducer::default()
             .block(&replaced_ops, "", &mut first_state, &mut first_journal)
             .expect("initial journaled fold runs");
         drop(first_journal);
+        drop(first_store);
         assert!(!first_state.bench_roots.contains_key("replaced"));
 
         let mut replay_state = program
@@ -4923,22 +6074,14 @@ workflow fold_roots {
         replay_state
             .bench_roots
             .insert("in.initial".into(), "fk1:suite_a".into());
-        let mut replay_journal = Some(Journal {
-            store: &mut store,
-            run_id: "run-fold-replace",
-            execution: None,
-            admission: None,
-            cleanups: Vec::new(),
-            obligations: Vec::new(),
-            decision_hooks: Vec::new(),
-            event_hooks: Vec::new(),
-            drain_hooks: Vec::new(),
-            barriers: Vec::new(),
-            pending_barrier_commit: None,
-            in_teardown: false,
-            body_failure: None,
-            saved_body_failure: None,
-        });
+        let replay_store = SharedStore::new(&mut store);
+        let mut replay_journal = Some(Journal::new_root(
+            &replay_store,
+            "run-fold-replace",
+            None,
+            None,
+            None,
+        ));
         Reducer::default()
             .block(&replaced_ops, "", &mut replay_state, &mut replay_journal)
             .expect("checkpoint-replayed fold runs");

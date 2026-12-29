@@ -2,7 +2,6 @@
 //! quiet-poll durability, external `until:` termination, and NTP slew + `err_remote` bounds.
 
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::fs::PermissionsExt as _,
@@ -339,9 +338,9 @@ struct MonitorHost<'a> {
     decision_response: Mutex<Option<DecisionResponse>>,
     decision_advance_ms: u64,
     revoked_principals: BTreeSet<String>,
-    decision_hook: Option<&'a dyn Fn()>,
-    publication_requested: Option<Cell<bool>>,
-    fail_authorize_at: Cell<Option<&'static str>>,
+    decision_hook: Option<&'a (dyn Fn() + Sync)>,
+    publication_requested: Option<AtomicBool>,
+    fail_authorize_at: Mutex<Option<&'static str>>,
 }
 
 impl<'a> MonitorHost<'a> {
@@ -369,7 +368,7 @@ impl<'a> MonitorHost<'a> {
             revoked_principals: BTreeSet::new(),
             decision_hook: None,
             publication_requested: None,
-            fail_authorize_at: Cell::new(None),
+            fail_authorize_at: Mutex::new(None),
         }
     }
 
@@ -420,7 +419,11 @@ impl Host for MonitorHost<'_> {
     }
 
     fn revoked(&self) -> Result<BTreeSet<String>> {
-        if self.publication_requested.as_ref().is_some_and(Cell::get) {
+        if self
+            .publication_requested
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
             return Err(ReduceError::HostUnavailable("revocations".into()));
         }
         Ok(self.revoked_principals.clone())
@@ -445,8 +448,9 @@ impl Host for MonitorHost<'_> {
     }
 
     fn authorize(&self, _run: &RunContext, call: &Call<'_>) -> Result<()> {
-        if self.fail_authorize_at.get() == Some(call.frame.as_str()) {
-            self.fail_authorize_at.set(None);
+        let mut fail_at = self.fail_authorize_at.lock().unwrap();
+        if *fail_at == Some(call.frame.as_str()) {
+            *fail_at = None;
             return Err(ReduceError::Invalid("one-time authorization failure"));
         }
         Ok(())
@@ -454,7 +458,7 @@ impl Host for MonitorHost<'_> {
 
     fn publication(&self, _: &Call<'_>) -> Option<&dyn PublicationAdapter> {
         let requested = self.publication_requested.as_ref()?;
-        requested.set(true);
+        requested.store(true, Ordering::SeqCst);
         Some(self)
     }
 
@@ -677,7 +681,7 @@ fn publication_sample_preserves_unavailable_revocations() {
         vec![Ok(issue_payload("v0")), Ok(issue_payload("ready"))],
         vec![],
     );
-    host.publication_requested = Some(Cell::new(false));
+    host.publication_requested = Some(AtomicBool::new(false));
     assert!(matches!(
         program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host),
         Ok(Outcome::WaitingMonitor(_))
@@ -2834,8 +2838,8 @@ fn check_failed_body_stays_failed(
     responses.push(Err(ReduceError::Invalid("obligation interrupted")));
     let host = MonitorHost::new(&trust, &pin, watch, responses);
     if refused_by_host {
-        host.fail_authorize_at
-            .set(Some(Box::leak(frame.to_owned().into_boxed_str())));
+        *host.fail_authorize_at.lock().unwrap() =
+            Some(Box::leak(frame.to_owned().into_boxed_str()));
     }
     let interrupted = program.execute(&mut store, &run.run_id, &inputs, &policy, &pin, &host);
     assert!(
@@ -3241,7 +3245,7 @@ workflow teardown {
     }
     let host = MonitorHost::new(&trust, &pin, vec![], responses);
     if two_traps {
-        host.fail_authorize_at.set(Some("fk1:b/witness"));
+        *host.fail_authorize_at.lock().unwrap() = Some("fk1:b/witness");
     }
     let execute =
         |store: &mut Store| program.execute(store, &run.run_id, &inputs, &policy, &pin, &host);
@@ -3250,7 +3254,7 @@ workflow teardown {
         Err(ReduceError::UncertainDispatch { frame, .. })
             if !nested || frame == "fk1:b/inner/notice"
     ));
-    assert!(host.fail_authorize_at.get().is_none());
+    assert!(host.fail_authorize_at.lock().unwrap().is_none());
     let a = FrameKey::new("fk1:a").unwrap();
     let b = FrameKey::new("fk1:b").unwrap();
     assert_eq!(

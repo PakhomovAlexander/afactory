@@ -25,14 +25,16 @@ use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tempfile::tempdir;
@@ -171,8 +173,8 @@ struct TestHost<'a> {
     pin: &'a ExecutionPolicy,
     trust: VerifiedTrust,
     cancellation: AtomicBool,
-    checks: Cell<u32>,
-    clock_offset_ms: Cell<i64>,
+    checks: AtomicU32,
+    clock_offset_ms: AtomicI64,
     mode: &'a str,
     connector: Option<Connector>,
 }
@@ -185,8 +187,8 @@ impl<'a> TestHost<'a> {
             pin,
             trust: VerifiedTrust::verify(&document, &Fixture::new().anchor(), NOW).unwrap(),
             cancellation: AtomicBool::new(false),
-            checks: Cell::new(0),
-            clock_offset_ms: Cell::new(0),
+            checks: AtomicU32::new(0),
+            clock_offset_ms: AtomicI64::new(0),
             mode,
             connector: None,
         }
@@ -206,7 +208,7 @@ impl Host for TestHost<'_> {
     }
     fn clock(&self) -> Result<ClockSample> {
         let mut clock = self.pin.origin.clone();
-        clock.utc_upper_ms += self.clock_offset_ms.get();
+        clock.utc_upper_ms += self.clock_offset_ms.load(Ordering::Relaxed);
         match self.mode {
             "elapsed" => clock.boot_ms += 360_001,
             "late" => clock.boot_ms += 130_000,
@@ -243,7 +245,7 @@ impl Host for TestHost<'_> {
                 } else if self.mode == "subrun-clock-regressed" {
                     // The leaf's last admission succeeds before the closing check regresses.
                     if leaf_state.is_some_and(|(state, outputs)| state == "reserved" && outputs)
-                        && self.checks.replace(1) != 0
+                        && self.checks.swap(1, Ordering::Relaxed) != 0
                     {
                         clock.boot_ms -= 1;
                         clock.utc_upper_ms += 12_000;
@@ -251,7 +253,7 @@ impl Host for TestHost<'_> {
                 } else if matches!(self.mode, "subrun-clock-lost" | "subrun-clock-deadline") {
                     // One lost reading while the grandchild ends, after its outputs are stored.
                     if leaf_state.is_some_and(|(state, outputs)| state == "reserved" && outputs)
-                        && self.checks.replace(1) == 0
+                        && self.checks.swap(1, Ordering::Relaxed) == 0
                     {
                         return Err(if self.mode == "subrun-clock-deadline" {
                             ReduceError::Deadline
@@ -264,7 +266,7 @@ impl Host for TestHost<'_> {
                         return Err(ReduceError::PinMismatch);
                     }
                     // Busy once: later clock reads must not hide a wrongly settled child.
-                    if self.checks.replace(1) == 0 {
+                    if self.checks.swap(1, Ordering::Relaxed) == 0 {
                         return Err(afl_engine::pool::PoolError::LaunchLockBusy {
                             pool: "bench_pool".into(),
                             path: "launch.lock".into(),
@@ -295,8 +297,10 @@ impl Host for TestHost<'_> {
 
     fn subrun(&self, pin: &str) -> Result<PinnedSubrun> {
         if self.mode == "subrun-dispatch-cancel-timed" {
-            self.clock_offset_ms
-                .set(if pin == digest('a') { 1_000 } else { 3_000 });
+            self.clock_offset_ms.store(
+                if pin == digest('a') { 1_000 } else { 3_000 },
+                Ordering::Relaxed,
+            );
         }
         let directory = if pin == digest('a') && self.mode.starts_with("subrun-") {
             "child"
@@ -327,10 +331,10 @@ impl Host for TestHost<'_> {
         Ok((self, pin))
     }
     fn authorize(&self, _: &RunContext, call: &Call<'_>) -> Result<()> {
-        self.checks.set(self.checks.get() + 1);
+        let checks = self.checks.fetch_add(1, Ordering::Relaxed) + 1;
         // Admission checks the decision target and then the call. This third
         // check is the launch veto after the reservation transaction commits.
-        if call.operation == REMOTE && self.mode == "before" && self.checks.get() == 3 {
+        if call.operation == REMOTE && self.mode == "before" && checks == 3 {
             self.pause("reserved");
         }
         Ok(())
@@ -673,7 +677,7 @@ workflow subrun_parent {{
     if let Some(owner) = &owner {
         assert_remaining(&store, NOW + 3_000);
         assert_eq!(
-            owner.borrow().local_suspension(&child.effect_id),
+            owner.lock().unwrap().local_suspension(&child.effect_id),
             Some((8_000, leaf.effect_id.as_str()))
         );
     }
@@ -730,7 +734,7 @@ workflow subrun_parent {{
             )
         };
         let capacity_usage = || {
-            let owner = owner.borrow();
+            let owner = owner.lock().unwrap();
             (
                 std::array::from_fn::<_, DEPTH_TIER_COUNT, _>(|depth| {
                     *owner.tier_usage(depth as u8).unwrap()
@@ -756,12 +760,14 @@ workflow subrun_parent {{
                 "{mode}: {result:?}"
             );
             assert_eq!(capacity_usage(), occupied);
-            assert_eq!(owner.borrow().run_state(probe_id), None);
+            assert_eq!(owner.lock().unwrap().run_state(probe_id), None);
             assert_eq!(store.effect(&probe_child).unwrap(), None);
         };
         let cleanup = |store: &mut Store, clock_offset_ms| {
             let successor = TestHost::new(path, &execution, mode);
-            successor.clock_offset_ms.set(clock_offset_ms);
+            successor
+                .clock_offset_ms
+                .store(clock_offset_ms, Ordering::Relaxed);
             if mode == "subrun-revoked" {
                 reconcile_revoked_subruns_with_owner(
                     store,
@@ -957,7 +963,7 @@ workflow subrun_parent {{
                 } else {
                     child_expiry_usage = Some(usage);
                 }
-                let owner = owner.borrow();
+                let owner = owner.lock().unwrap();
                 assert_eq!(owner.run_state(&context.run_id), Some(RunLifecycle::Active));
                 assert_eq!(
                     owner.run_state(&capacity.effect_id),
@@ -970,7 +976,7 @@ workflow subrun_parent {{
                 // a second release even if capacity counters saturate at zero.
                 probe_usage = Some(admit_probe(&mut reopened));
             }
-            let owner = owner.borrow();
+            let owner = owner.lock().unwrap();
             for run_id in [&child.effect_id, &leaf.effect_id] {
                 assert_eq!(owner.run_state(run_id), Some(RunLifecycle::Cancelled));
                 let record = owner.subrun(run_id).unwrap();
@@ -988,12 +994,13 @@ workflow subrun_parent {{
         }
         if mode == "subrun-child-expired" {
             owner
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .complete_run(&context.run_id, true)
                 .unwrap();
             admit_probe(&mut Store::open(&db).unwrap());
         }
-        owner.borrow_mut().complete_run(probe_id, true).unwrap();
+        owner.lock().unwrap().complete_run(probe_id, true).unwrap();
         assert_free();
         eprintln!(
             "{mode}, attemptless={without_attempt}: same owner refused the probe during occupancy and admitted it after cleanup; replay stable, original dispatches=1, original attempts={expected_attempts}, child active allowance=8000 ms"
@@ -1128,10 +1135,10 @@ workflow subrun_parent {{
         interruption,
         "subrun-clock-deadline" | "subrun-clock-regressed"
     ) {
-        assert_eq!(host.checks.get(), 1);
+        assert_eq!(host.checks.load(Ordering::Relaxed), 1);
         assert!(matches!(interrupted, Err(ReduceError::Deadline)));
     } else if interruption == "subrun-clock-lost" {
-        assert_eq!(host.checks.get(), 1);
+        assert_eq!(host.checks.load(Ordering::Relaxed), 1);
         assert!(
             matches!(
                 interrupted,
@@ -1709,7 +1716,10 @@ fn cutover_restores_and_reconciles_the_original_pinned_remote_adapter() {
             }
             assert_remote(path, 1, !already_completed && epoch >= 3);
         }
-        assert_eq!(host.checks.get(), if already_completed { 0 } else { 3 });
+        assert_eq!(
+            host.checks.load(Ordering::Relaxed),
+            if already_completed { 0 } else { 3 }
+        );
     }
 }
 
@@ -2706,7 +2716,6 @@ fn signed_review_gate_evidence_and_replay() {
 #[test]
 fn agent_invocation_receives_resolved_durable_memory_bindings() {
     use afl_engine::{reducer::execution::AgentMemoryBinding, storage::MemoryScopeKey};
-    use std::cell::RefCell;
 
     const SOURCE: &str = r#"afl 1
 workflow provider_call {
@@ -2755,8 +2764,8 @@ workflow provider_call {
         pin: &'a ExecutionPolicy,
         trust: VerifiedTrust,
         cancellation: AtomicBool,
-        authorized: RefCell<Vec<Vec<AgentMemoryBinding>>>,
-        dispatched: RefCell<Vec<Vec<AgentMemoryBinding>>>,
+        authorized: Mutex<Vec<Vec<AgentMemoryBinding>>>,
+        dispatched: Mutex<Vec<Vec<AgentMemoryBinding>>>,
     }
 
     impl Host for MemoryCapturingHost<'_> {
@@ -2781,7 +2790,8 @@ workflow provider_call {
         }
         fn authorize(&self, _: &RunContext, call: &Call<'_>) -> Result<()> {
             self.authorized
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push(call.memory_bindings.clone());
             Ok(())
         }
@@ -2790,7 +2800,8 @@ workflow provider_call {
     impl Adapter for MemoryCapturingHost<'_> {
         fn dispatch(&self, call: &Call<'_>, _: &EffectRequest) -> Result<Value> {
             self.dispatched
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push(call.memory_bindings.clone());
             Ok(json!({
                 "blockers": call.memory_bindings.len() as i64,
@@ -2837,8 +2848,8 @@ workflow provider_call {
         pin: &execution,
         trust,
         cancellation: AtomicBool::new(false),
-        authorized: RefCell::new(Vec::new()),
-        dispatched: RefCell::new(Vec::new()),
+        authorized: Mutex::new(Vec::new()),
+        dispatched: Mutex::new(Vec::new()),
     };
 
     let outcome = program
@@ -2872,13 +2883,13 @@ workflow provider_call {
         read_only: true,
     }];
 
-    let dispatched = host.dispatched.borrow();
+    let dispatched = host.dispatched.lock().unwrap();
     assert_eq!(dispatched.len(), 2);
     assert_eq!(dispatched[0], expected_reader);
     assert_eq!(dispatched[1], expected_reader_kv);
 
     // Every authorize call (admission + launch veto) also saw the resolved bindings.
-    let authorized = host.authorized.borrow();
+    let authorized = host.authorized.lock().unwrap();
     assert!(authorized.len() >= 2);
     assert!(authorized.contains(&expected_reader));
     assert!(authorized.contains(&expected_reader_kv));
@@ -2887,7 +2898,6 @@ workflow provider_call {
 #[test]
 fn agent_memory_snapshot_is_captured_before_reservation_and_replayed_on_resume() {
     use afl_engine::{reducer::execution::AgentMemorySnapshot, storage::MemoryScopeKey};
-    use std::cell::{Cell, RefCell};
 
     const SOURCE: &str = r#"afl 1
 workflow provider_call {
@@ -2924,9 +2934,9 @@ workflow provider_call {
         pin: &'a ExecutionPolicy,
         trust: VerifiedTrust,
         cancellation: AtomicBool,
-        authorize_calls: Cell<usize>,
-        crash_on_second_authorize: Cell<bool>,
-        dispatched_snapshots: RefCell<Vec<Vec<AgentMemorySnapshot>>>,
+        authorize_calls: AtomicUsize,
+        crash_on_second_authorize: AtomicBool,
+        dispatched_snapshots: Mutex<Vec<Vec<AgentMemorySnapshot>>>,
     }
 
     impl Host for CrashAfterReserveHost<'_> {
@@ -2950,11 +2960,10 @@ workflow provider_call {
             Ok((self, &self.pin.providers[provider]))
         }
         fn authorize(&self, _run: &RunContext, _call: &Call<'_>) -> Result<()> {
-            let count = self.authorize_calls.get() + 1;
-            self.authorize_calls.set(count);
+            let count = self.authorize_calls.fetch_add(1, Ordering::Relaxed) + 1;
             // The 1st authorize runs BEFORE reserve_operation; the 2nd runs RIGHT AFTER
             // reserve_operation and BEFORE claim_launch — inject a crash here.
-            if self.crash_on_second_authorize.get() && count == 2 {
+            if self.crash_on_second_authorize.load(Ordering::Relaxed) && count == 2 {
                 return Err(ReduceError::Invalid("simulated crash after reservation"));
             }
             Ok(())
@@ -2964,7 +2973,8 @@ workflow provider_call {
     impl Adapter for CrashAfterReserveHost<'_> {
         fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
             self.dispatched_snapshots
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push(call.memory_snapshots.clone());
             let observed = call
                 .memory_snapshots
@@ -3027,9 +3037,9 @@ workflow provider_call {
         pin: &execution,
         trust: trust1,
         cancellation: AtomicBool::new(false),
-        authorize_calls: Cell::new(0),
-        crash_on_second_authorize: Cell::new(true),
-        dispatched_snapshots: RefCell::new(Vec::new()),
+        authorize_calls: AtomicUsize::new(0),
+        crash_on_second_authorize: AtomicBool::new(true),
+        dispatched_snapshots: Mutex::new(Vec::new()),
     };
     let crash = program
         .execute(
@@ -3045,7 +3055,7 @@ workflow provider_call {
         crash,
         ReduceError::Invalid("simulated crash after reservation")
     ));
-    assert!(host1.dispatched_snapshots.borrow().is_empty());
+    assert!(host1.dispatched_snapshots.lock().unwrap().is_empty());
 
     // Another run updates entity memory from "v1" to "v2" BEFORE Run 1 resumes.
     store
@@ -3053,7 +3063,9 @@ workflow provider_call {
         .unwrap();
 
     // Resume Run 1: it MUST replay the reserved "v1" snapshot, NOT live "v2".
-    host1.crash_on_second_authorize.set(false);
+    host1
+        .crash_on_second_authorize
+        .store(false, Ordering::Relaxed);
     let resumed = program
         .execute(
             &mut store,
@@ -3066,7 +3078,7 @@ workflow provider_call {
         .unwrap();
     assert_eq!(resumed, RunOutcome::Succeeded(json!({"summary": "v1"})));
     {
-        let dispatched = host1.dispatched_snapshots.borrow();
+        let dispatched = host1.dispatched_snapshots.lock().unwrap();
         assert_eq!(dispatched.len(), 1);
         assert_eq!(dispatched[0].len(), 1);
         assert_eq!(dispatched[0][0].entries[0]["value"], json!("v1"));
@@ -3092,9 +3104,9 @@ workflow provider_call {
         pin: &execution,
         trust: trust2,
         cancellation: AtomicBool::new(false),
-        authorize_calls: Cell::new(0),
-        crash_on_second_authorize: Cell::new(false),
-        dispatched_snapshots: RefCell::new(Vec::new()),
+        authorize_calls: AtomicUsize::new(0),
+        crash_on_second_authorize: AtomicBool::new(false),
+        dispatched_snapshots: Mutex::new(Vec::new()),
     };
     let outcome2 = program
         .execute(
@@ -3108,6 +3120,9 @@ workflow provider_call {
         .unwrap();
     assert_eq!(outcome2, RunOutcome::Succeeded(json!({"summary": "v2"})));
 }
+
+#[path = "concurrency.rs"]
+mod concurrency;
 
 #[path = "rejected_output.rs"]
 mod rejected_output;
@@ -3186,11 +3201,11 @@ workflow provider_call {
         trust: VerifiedTrust,
         pin: &'a ExecutionPolicy,
         cancellation: AtomicBool,
-        dispatched: Cell<u32>,
+        dispatched: AtomicU32,
     }
     impl Adapter for BudgetHost<'_> {
         fn dispatch(&self, _call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
-            self.dispatched.set(self.dispatched.get() + 1);
+            self.dispatched.fetch_add(1, Ordering::Relaxed);
             Ok(json!({"blockers": 0, "summary": "ok"}))
         }
     }
@@ -3227,7 +3242,7 @@ workflow provider_call {
         trust,
         pin: &exec_pin,
         cancellation: AtomicBool::new(false),
-        dispatched: Cell::new(0),
+        dispatched: AtomicU32::new(0),
     };
     // First attempt (25 USD) completes; second attempt (25 USD -> 50 USD total) exceeds 40 USD!
     let err = program
@@ -3244,7 +3259,7 @@ workflow provider_call {
         err,
         ReduceError::Store(afl_engine::storage::Error::Budget)
     ));
-    assert_eq!(host.dispatched.get(), 1);
+    assert_eq!(host.dispatched.load(Ordering::Relaxed), 1);
 
     // Replay/resume on reopened store must STILL enforce the 40 USD ceiling and not re-dispatch step 1.
     drop(store);
@@ -3263,7 +3278,7 @@ workflow provider_call {
         replay_err,
         ReduceError::Store(afl_engine::storage::Error::Budget)
     ));
-    assert_eq!(host.dispatched.get(), 1);
+    assert_eq!(host.dispatched.load(Ordering::Relaxed), 1);
 }
 
 #[test]
@@ -3307,11 +3322,11 @@ workflow provider_call {
         trust: VerifiedTrust,
         pin: &'a ExecutionPolicy,
         cancellation: AtomicBool,
-        captured: std::cell::RefCell<Option<Value>>,
+        captured: Mutex<Option<Value>>,
     }
     impl Adapter for ContextCaptureHost<'_> {
         fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
-            *self.captured.borrow_mut() = Some(call.arguments["context"].clone());
+            *self.captured.lock().unwrap() = Some(call.arguments["context"].clone());
             Ok(json!({"blockers": 0, "summary": "ok"}))
         }
     }
@@ -3394,7 +3409,7 @@ workflow provider_call {
             trust,
             pin: &exec_pin,
             cancellation: AtomicBool::new(false),
-            captured: std::cell::RefCell::new(None),
+            captured: Mutex::new(None),
         };
         let outcome = program
             .execute(
@@ -3407,7 +3422,10 @@ workflow provider_call {
             )
             .unwrap();
         assert!(matches!(outcome, RunOutcome::Succeeded(_)));
-        host.captured.into_inner().expect("captured context")
+        host.captured
+            .into_inner()
+            .unwrap()
+            .expect("captured context")
     };
 
     // Under budget: preserved untouched.
@@ -3503,26 +3521,27 @@ readiness_timeout_ms = 15000
         lock_dir: std::path::PathBuf,
         status: WorkerStatus,
         cancellation: AtomicBool,
-        dispatched: Cell<u32>,
-        observed_target: std::cell::RefCell<Option<PoolTarget>>,
-        lock_busy_during_dispatch: Cell<bool>,
+        dispatched: AtomicU32,
+        observed_target: Mutex<Option<PoolTarget>>,
+        lock_busy_during_dispatch: AtomicBool,
     }
 
     impl Adapter for PoolHost<'_> {
         fn dispatch(&self, call: &Call<'_>, _effect: &EffectRequest) -> Result<Value> {
-            self.dispatched.set(self.dispatched.get() + 1);
+            self.dispatched.fetch_add(1, Ordering::Relaxed);
             assert_eq!(call.placement, Some("env.bench_pool"));
             let target = call
                 .pool_target
                 .clone()
                 .expect("admitted pool target must reach adapter dispatch");
-            *self.observed_target.borrow_mut() = Some(target);
+            *self.observed_target.lock().unwrap() = Some(target);
             // launch.lock must be held for the entire dispatch lifecycle.
             let busy = matches!(
                 LaunchLock::try_acquire(&self.lock_dir, "bench_pool"),
                 Err(PoolError::LaunchLockBusy { .. })
             );
-            self.lock_busy_during_dispatch.set(busy);
+            self.lock_busy_during_dispatch
+                .store(busy, Ordering::Relaxed);
             Ok(json!({"blockers": 0, "summary": "dispatched-remote"}))
         }
     }
@@ -3629,9 +3648,9 @@ readiness_timeout_ms = 15000
         lock_dir: dir.path().to_path_buf(),
         status,
         cancellation: AtomicBool::new(false),
-        dispatched: Cell::new(0),
-        observed_target: std::cell::RefCell::new(None),
-        lock_busy_during_dispatch: Cell::new(false),
+        dispatched: AtomicU32::new(0),
+        observed_target: Mutex::new(None),
+        lock_busy_during_dispatch: AtomicBool::new(false),
     };
     let outcome = program
         .execute(
@@ -3644,9 +3663,9 @@ readiness_timeout_ms = 15000
         )
         .unwrap();
     assert!(matches!(outcome, RunOutcome::Succeeded(_)));
-    assert_eq!(host.dispatched.get(), 1);
-    assert!(host.lock_busy_during_dispatch.get());
-    let target = host.observed_target.into_inner().unwrap();
+    assert_eq!(host.dispatched.load(Ordering::Relaxed), 1);
+    assert!(host.lock_busy_during_dispatch.load(Ordering::Relaxed));
+    let target = host.observed_target.into_inner().unwrap().unwrap();
     assert_eq!(target.pool_id, "bench_pool");
     assert_eq!(target.dispatch_mode, PoolDispatchMode::Remote);
     assert_eq!(
@@ -3689,9 +3708,9 @@ readiness_timeout_ms = 15000
             lock_dir: dir.path().to_path_buf(),
             status,
             cancellation: AtomicBool::new(false),
-            dispatched: Cell::new(0),
-            observed_target: std::cell::RefCell::new(None),
-            lock_busy_during_dispatch: Cell::new(false),
+            dispatched: AtomicU32::new(0),
+            observed_target: Mutex::new(None),
+            lock_busy_during_dispatch: AtomicBool::new(false),
         };
         let err = program
             .execute(
@@ -3704,7 +3723,7 @@ readiness_timeout_ms = 15000
             )
             .unwrap_err();
         assert_eq!(
-            host.dispatched.get(),
+            host.dispatched.load(Ordering::Relaxed),
             0,
             "{label}: adapter must not be dispatched on pool refusal"
         );

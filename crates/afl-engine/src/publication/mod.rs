@@ -815,6 +815,21 @@ impl<'a> PublicationTiming<'a> {
         self.last.get().map(|(_, now_ms)| now_ms)
     }
 
+    pub(crate) fn child<'b>(
+        &self,
+        read: &'b dyn Fn() -> Result<LiveAdmission<'b>>,
+    ) -> PublicationTiming<'b> {
+        PublicationTiming {
+            read,
+            deadline: self.deadline,
+            last: Cell::new(self.last.get()),
+        }
+    }
+
+    pub(crate) fn sync_from(&self, other: &PublicationTiming<'_>) {
+        self.last.set(other.last.get());
+    }
+
     pub fn sample(&self) -> Result<LiveAdmission<'a>> {
         let sample = (self.read)()?;
         if self

@@ -71,7 +71,7 @@ struct OutputHost<'a> {
     host: TestHost<'a>,
     rejected: Option<&'static str>,
     usage: Option<Allowance>,
-    dispatched: std::cell::RefCell<BTreeMap<String, EffectKey>>,
+    dispatched: Mutex<BTreeMap<String, EffectKey>>,
 }
 
 impl Host for OutputHost<'_> {
@@ -119,7 +119,8 @@ impl Adapter for OutputHost<'_> {
     fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> Result<Value> {
         let previous = self
             .dispatched
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .insert(call.operation.into(), effect.key.clone());
         assert!(previous.is_none(), "redispatched {}", call.operation);
         let tree_ref = format!("artifact:{}@application/x-git-tree:10", digest('c'));
@@ -309,7 +310,7 @@ protected_paths = []
         assert_eq!([totals.0, totals.1, totals.2], expected);
     };
     let check_effects = |store: &Store| {
-        for (operation, key) in host.dispatched.borrow().iter() {
+        for (operation, key) in host.dispatched.lock().unwrap().iter() {
             let (_, state) = store.effect(key).unwrap().unwrap();
             if Some(operation.as_str()) == rejected {
                 assert_eq!(state, EffectState::Ambiguous, "{operation}");

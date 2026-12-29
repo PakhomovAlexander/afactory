@@ -2,9 +2,8 @@
 //! clock calibration and signing are supplied by the trusted embedding host.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::AtomicBool,
+    sync::{Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -417,7 +416,7 @@ pub struct PinnedSubrun {
     pub env: Value,
 }
 
-pub trait Host {
+pub trait Host: Sync {
     fn trust(&self) -> &VerifiedTrust;
     fn clock(&self) -> Result<ClockSample>;
     fn revoked(&self) -> Result<BTreeSet<String>>;
@@ -577,7 +576,7 @@ pub trait PublicationAdapter {
     ) -> Result<Value>;
 }
 
-pub trait Adapter {
+pub trait Adapter: Sync {
     /// An independently admitted subscription adapter can reserve tokens without
     /// allocating metered provider dollars. Ordinary provider adapters need both ceilings.
     fn uses_token_only_budget(&self) -> bool {
@@ -893,7 +892,7 @@ impl Program {
         policy: &Value,
         pin: &ExecutionPolicy,
         host: &dyn Host,
-        owner: Option<&RefCell<SubrunCoordinator>>,
+        owner: Option<&Mutex<SubrunCoordinator>>,
     ) -> Result<super::Outcome> {
         let run = read_root_run(store, run_id, host.trust())?;
         if run != self.execution_context(run.clone(), inputs, policy, pin)? {
@@ -947,7 +946,7 @@ impl Program {
         mut state: super::State,
         pin: &ExecutionPolicy,
         host: &dyn Host,
-        owner: Option<&RefCell<SubrunCoordinator>>,
+        owner: Option<&Mutex<SubrunCoordinator>>,
     ) -> Result<super::Outcome> {
         let limits = self
             .execution_limits()
@@ -1067,7 +1066,7 @@ pub(crate) fn reconcile_revoked_subruns_with_owner(
     revoked: &BTreeSet<String>,
     pin: &ExecutionPolicy,
     clock: ClockEvidence,
-    owner: Option<&RefCell<SubrunCoordinator>>,
+    owner: Option<&Mutex<SubrunCoordinator>>,
 ) -> Result<()> {
     let operation = crate::subrun::SUBRUN_OP_ID;
     if !(revoked.contains(&run.started_by) || revoked.contains(&run.on_behalf_of))
@@ -1080,12 +1079,13 @@ pub(crate) fn reconcile_revoked_subruns_with_owner(
     let _lease = store
         .subrun_execution_lease()?
         .ok_or(Error::SubrunCapacity)?;
+    let mut guard = owner.map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     crate::subrun::local::cancel_root(
         store,
         &run.run_id,
         "parent requester revoked",
         settled_at_ms,
-        owner.map(RefCell::borrow_mut).as_deref_mut(),
+        guard.as_deref_mut(),
     )?;
     Ok(())
 }
@@ -1191,7 +1191,7 @@ impl Execution<'_> {
     pub(super) fn settle_root_error(
         &self,
         store: &mut Store,
-        coordinator: &RefCell<SubrunCoordinator>,
+        coordinator: &Mutex<SubrunCoordinator>,
         error: &Error,
     ) -> Result<()> {
         let ended = match error {
@@ -1207,12 +1207,15 @@ impl Execution<'_> {
             _ => false,
         };
         if ended {
+            let mut guard = coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             crate::subrun::local::cancel_root(
                 store,
                 &self.run.run_id,
                 "parent deadline or cancellation",
                 self.settlement_time()?,
-                Some(&mut coordinator.borrow_mut()),
+                Some(&mut *guard),
             )?;
         }
         Ok(())
@@ -1385,7 +1388,8 @@ impl Execution<'_> {
             let deadline = scope.wall_deadline_ms.min(
                 scope
                     .coordinator
-                    .borrow()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .local_active_deadline(&self.run.run_id)
                     .unwrap_or(i64::MAX),
             );

@@ -300,7 +300,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Option<Control>> {
         if let Some(approval) = inline_approval(ops, step) {
             let value = match self.frame(ops, approval, state, journal)? {
@@ -1174,7 +1174,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let Some(Journal {
             store,
@@ -1185,6 +1185,7 @@ impl Reducer<'_> {
             let operation = string(&step.operands["consumer_binding"]["op_id"])?;
             return Err(Error::AdapterUnavailable(operation.into()));
         };
+        let store = *store;
         let exec = *exec;
         let binding = &step.operands["consumer_binding"];
         let issue_grant = binding["op_id"] == afl_ir::ISSUE_GRANT_OP;
@@ -1276,15 +1277,17 @@ impl Reducer<'_> {
                 memory_snapshots: Vec::new(),
             },
         };
-        match exec.with_admission(store, |store, admission, _| {
-            // Recovery validates the recorded binding and expiry before checking quorum.
-            if store
-                .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
-                .is_none()
-            {
-                approval::check_spec_quorum(&spec, &exec.run, admission)?;
-            }
-            Ok(())
+        match store.with(|store| {
+            exec.with_admission(store, |store, admission, _| {
+                // Recovery validates the recorded binding and expiry before checking quorum.
+                if store
+                    .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+                    .is_none()
+                {
+                    approval::check_spec_quorum(&spec, &exec.run, admission)?;
+                }
+                Ok(())
+            })
         }) {
             Ok(()) => {}
             Err(Error::Approval(approval::Error::Unsatisfiable)) => {
@@ -1319,12 +1322,12 @@ impl Reducer<'_> {
             )?;
             let publication = exec.host.publication(&call);
             if publication.is_none() {
-                let (_, remaining) = exec.time(store)?;
+                let (_, remaining) = store.with(|store| exec.time(store))?;
                 call.timeout = call.timeout.min(remaining);
             }
             exec.authorize(&call)?;
             let saved = publication
-                .map(|_| exec.publication_clock(store))
+                .map(|_| store.with(|store| exec.publication_clock(store)))
                 .transpose()?;
             let sample = || exec.publication_sample(&call, saved.as_ref());
             let mut timing = PublicationTiming::new(&sample, None);
@@ -1382,55 +1385,59 @@ impl Reducer<'_> {
         else {
             return Err(Error::Invalid("decision execution journal"));
         };
+        let store = *store;
+        let exec = *exec;
         let key = prepared.key()?;
-        let response = match recorded_response(store, &key)? {
+        let mut response = match store.with(|store| recorded_response(store, &key))? {
             Some(response) => Some(response),
             None => exec.host.decision(&prepared)?,
         };
-        exec.with_admission(store, |store, admission, _| {
-            let (_, status) = approval::inspect(store, &key)?;
-            if status == DecisionStatus::Revoked {
-                return Err(Error::Waiting(key));
-            }
-            prepared
-                .check_pending_expiry(&status, admission.now_ms)
-                .map_err(|error| error.at_decision(&key, admission.now_ms))?;
-            let settled = matches!(
-                status,
-                DecisionStatus::Consumed { .. } | DecisionStatus::Denied
-            );
-            // Preparation skips the quorum check for a recorded denial.
-            if status == DecisionStatus::Denied {
-                match prepared.check_live_quorum(&exec.run, admission) {
-                    Err(approval::Error::Unsatisfiable) => {
-                        return Ok(super::decision::unsatisfiable());
-                    }
-                    result => result?,
+        store.with(|store| {
+            exec.with_admission(store, |store, admission, _| {
+                let (_, status) = approval::inspect(store, &key)?;
+                if status == DecisionStatus::Revoked {
+                    return Err(Error::Waiting(key.clone()));
                 }
-            }
-            let response = if settled {
-                recorded_response(store, &key)?
-            } else {
-                response
-            };
-            let Some(response) = response else {
-                return Err(Error::Waiting(key));
-            };
-            let approved = prepared.verify_inner(
-                &response.choice,
-                &response.receipt,
-                &exec.run,
-                admission,
-                !matches!(status, DecisionStatus::Consumed { .. }),
-            )?;
-            if !approved && !settled {
-                let signed = canonical(&response.receipt)?;
-                store.deny_decision(&key, admission.now_ms, &signed)?;
-            }
-            Ok(Control::Bind(json!({
-                "choice": response.choice,
-                "$nonce": key.nonce,
-            })))
+                prepared
+                    .check_pending_expiry(&status, admission.now_ms)
+                    .map_err(|error| error.at_decision(&key, admission.now_ms))?;
+                let settled = matches!(
+                    status,
+                    DecisionStatus::Consumed { .. } | DecisionStatus::Denied
+                );
+                // Preparation skips the quorum check for a recorded denial.
+                if status == DecisionStatus::Denied {
+                    match prepared.check_live_quorum(&exec.run, admission) {
+                        Err(approval::Error::Unsatisfiable) => {
+                            return Ok(super::decision::unsatisfiable());
+                        }
+                        result => result?,
+                    }
+                }
+                let response = if settled {
+                    recorded_response(store, &key)?
+                } else {
+                    response.take()
+                };
+                let Some(response) = response else {
+                    return Err(Error::Waiting(key.clone()));
+                };
+                let approved = prepared.verify_inner(
+                    &response.choice,
+                    &response.receipt,
+                    &exec.run,
+                    admission,
+                    !matches!(status, DecisionStatus::Consumed { .. }),
+                )?;
+                if !approved && !settled {
+                    let signed = canonical(&response.receipt)?;
+                    store.deny_decision(&key, admission.now_ms, &signed)?;
+                }
+                Ok(Control::Bind(json!({
+                    "choice": response.choice,
+                    "$nonce": key.nonce,
+                })))
+            })
         })
     }
 
@@ -1439,7 +1446,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
         approved: Option<State>,
     ) -> Result<Control> {
         let operation = string(&step.operands["operation"])?;
@@ -1483,17 +1490,17 @@ impl Reducer<'_> {
         state: &State,
         nested: State,
         frame: FrameKey,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let operation = string(&step.operands["operation"])?;
-        let Some(Journal {
-            store,
-            execution: Some(exec),
-            barriers,
-            ..
-        }) = journal
-        else {
-            return Err(Error::AdapterUnavailable(operation.into()));
+        let (store, exec, in_barrier) = {
+            let Some(entry) = journal.as_ref() else {
+                return Err(Error::AdapterUnavailable(operation.into()));
+            };
+            let Some(exec) = entry.execution else {
+                return Err(Error::AdapterUnavailable(operation.into()));
+            };
+            (entry.store, exec, !entry.barriers.is_empty())
         };
         let mut arguments = self.values(&step.operands["args"], &nested)?;
         bind_invocation_filesystem_trust(step, &nested, &mut arguments)?;
@@ -1512,7 +1519,7 @@ impl Reducer<'_> {
             &frame,
             &arguments,
         )?;
-        if !barriers.is_empty()
+        if in_barrier
             && call
                 .memory_bindings
                 .iter()
@@ -1522,25 +1529,24 @@ impl Reducer<'_> {
                 "writable agent memory is forbidden inside concurrent barriers",
             ));
         }
-        if !barriers.is_empty()
-            && call.memory_bindings.iter().any(|binding| {
-                barriers.iter().any(|barrier| {
-                    barrier.outbox.kv_puts.iter().any(|put| {
-                        put.scope.as_str() == binding.scope_key && put.memory_name == binding.name
-                    }) || barrier.outbox.event_appends.iter().any(|ev| {
-                        ev.scope.as_str() == binding.scope_key && ev.memory_name == binding.name
-                    })
-                })
-            })
+        if in_barrier
+            && let Some(entry) = journal.as_mut()
+            && !call.memory_bindings.is_empty()
         {
-            return Err(Error::Invalid(
-                "cannot snapshot memory inside a concurrent barrier with uncommitted deferred writes",
-            ));
+            for binding in &call.memory_bindings {
+                if entry.has_deferred_memory_write(&binding.scope_key, &binding.name) {
+                    return Err(Error::Invalid(
+                        "cannot snapshot memory inside a concurrent barrier with uncommitted deferred writes",
+                    ));
+                }
+                let scope = crate::storage::MemoryScopeKey::parse(&binding.scope_key)?;
+                entry.record_barrier_snapshot_read(&scope, &binding.name);
+            }
         }
         exec.authorize(&call)?;
         let publication = exec.host.publication(&call);
         let saved = publication
-            .map(|_| exec.publication_clock(store))
+            .map(|_| store.with(|store| exec.publication_clock(store)))
             .transpose()?;
         let sample = || exec.publication_sample(&call, saved.as_ref());
         let mut timing = PublicationTiming::new(&sample, None);
@@ -1559,12 +1565,19 @@ impl Reducer<'_> {
             let path = string(&endorsed["ref"])?;
             let value = self.eval(endorsed, &nested)?;
             let key = super::decision::bound_key(&exec.run.run_id, path, state, &value)?;
-            let (prepared, _) = approval::inspect(store, &key)?;
-            let response = match recorded_response(store, &key)? {
+            let (prepared, recorded) = store.with(|store| {
+                let (prepared, _) = approval::inspect(store, &key)?;
+                let recorded = recorded_response(store, &key)?;
+                Ok::<_, Error>((prepared, recorded))
+            })?;
+            let response = match recorded {
                 Some(response) => Some(response),
                 None => {
                     let response = exec.host.decision(&prepared);
-                    if store.checkpoint(&exec.run.run_id, &frame)?.is_some() {
+                    if store
+                        .with(|store| store.checkpoint(&exec.run.run_id, &frame))?
+                        .is_some()
+                    {
                         // The frame will replay the committed transition and registrations.
                         return Err(Error::DecisionRequired(path.into()));
                     }
@@ -1577,7 +1590,9 @@ impl Reducer<'_> {
                 }
                 Some((key, response))
             } else if let (Some(sink), Some(deadline)) = (publication, publication_deadline) {
-                let (pending, status) = store.decision(&key)?.ok_or(approval::Error::Binding)?;
+                let (pending, status) = store
+                    .with(|store| store.decision(&key))?
+                    .ok_or(approval::Error::Binding)?;
                 if status == DecisionStatus::Pending {
                     let choice = match operation {
                         publication::OPEN => "open_pr",
@@ -1594,20 +1609,26 @@ impl Reducer<'_> {
                         .map_err(|_| approval::Error::Binding)?;
                     let gate = publication_gate(ops, state, &call)?;
                     let live = timing.sample().map_err(publication_error)?;
-                    sink.check_pending_consumer(&publication::PendingConsumer {
-                        store,
-                        call: PublicationCall {
-                            call: &call,
-                            gate: gate.as_ref(),
-                            timing: &timing,
-                            deadline,
-                        },
-                        prepared: &prepared,
-                        admission: live,
+                    store.with(|store| {
+                        let local_sample = || exec.publication_sample(&call, saved.as_ref());
+                        let local_timing = timing.child(&local_sample);
+                        let res = sink.check_pending_consumer(&publication::PendingConsumer {
+                            store,
+                            call: PublicationCall {
+                                call: &call,
+                                gate: gate.as_ref(),
+                                timing: &local_timing,
+                                deadline,
+                            },
+                            prepared: &prepared,
+                            admission: live,
+                        });
+                        timing.sync_from(&local_timing);
+                        res
                     })?;
                     // The host may have answered slowly, and another process may have voted.
                     let live = timing.sample().map_err(publication_error)?;
-                    let (_, status) = approval::inspect(store, &key)?;
+                    let (_, status) = store.with(|store| approval::inspect(store, &key))?;
                     prepared
                         .check_live_expiry(&status, &live)
                         .map_err(|error| error.at_decision(&key, live.now_ms))?;
@@ -1634,22 +1655,24 @@ impl Reducer<'_> {
                 .ok_or(Error::Invalid("publication requires signed approval"))?;
             let gate = publication_gate(ops, state, &call)?;
             let live = timing.sample().map_err(publication_error)?;
-            let value = sink
-                .publish(
-                    store,
-                    &PublicationCall {
-                        call: &call,
-                        gate: gate.as_ref(),
-                        timing: &timing,
-                        deadline,
-                    },
-                    publication::Approval {
-                        key,
-                        choice: &response.choice,
-                        signed: &response.receipt,
-                    },
-                    &live.admission(),
-                )
+            let value = store
+                .with(|store| {
+                    sink.publish(
+                        store,
+                        &PublicationCall {
+                            call: &call,
+                            gate: gate.as_ref(),
+                            timing: &timing,
+                            deadline,
+                        },
+                        publication::Approval {
+                            key,
+                            choice: &response.choice,
+                            signed: &response.receipt,
+                        },
+                        &live.admission(),
+                    )
+                })
                 .map_err(|error| match error {
                     Error::Approval(error) => error
                         .at_decision(key, timing.last_now_ms().unwrap_or(live.now_ms))
@@ -1671,37 +1694,58 @@ impl Reducer<'_> {
         }
         let key = operation_key(exec, &frame, operation, call.pin)?;
         let effect_id = key.effect_id.clone();
-        let existing_effect = store.effect(&key)?;
-        // A successful merge may itself have moved the live base. Once launch
-        // was claimed, reconcile against the original signed subject.
-        let subject = if approval::GIT_OPS.contains(&operation)
-            && let Some((effect, _)) = &existing_effect
-            && store.launch_recorded(&key)?
+        if in_barrier
+            && let Some(entry) = journal.as_ref()
+            && call
+                .memory_bindings
+                .iter()
+                .any(|binding| entry.has_deferred_memory_write(&binding.scope_key, &binding.name))
         {
-            Some(recorded_git_subject(effect)?)
-        } else {
-            None
-        };
-        // Capture read-only memory snapshots BEFORE reserving the effect so
-        // crash-and-resume always replays the exact reserved snapshot rather
-        // than re-reading live SQLite memory after reservation.
-        if !call.memory_bindings.is_empty() {
-            call.memory_snapshots = if let Some((recorded, _)) = &existing_effect {
-                recorded_memory_snapshots(recorded, &call.memory_bindings)?
-            } else {
-                capture_memory_snapshots(
-                    store,
-                    &call.memory_bindings,
-                    exec.host.memory_snapshot_limit(&call),
-                )?
-            };
+            return Err(Error::Invalid(
+                "cannot snapshot memory inside a concurrent barrier with uncommitted deferred writes",
+            ));
         }
+        let (existing_effect, subject, snapshots) = store.with(|store| {
+            let existing_effect = store.effect(&key)?;
+            // A successful merge may itself have moved the live base. Once launch
+            // was claimed, reconcile against the original signed subject.
+            let subject = if approval::GIT_OPS.contains(&operation)
+                && let Some((effect, _)) = &existing_effect
+                && store.launch_recorded(&key)?
+            {
+                Some(recorded_git_subject(effect)?)
+            } else {
+                None
+            };
+            // Capture read-only memory snapshots BEFORE reserving the effect so
+            // crash-and-resume always replays the exact reserved snapshot rather
+            // than re-reading live SQLite memory after reservation.
+            let snapshots = if !call.memory_bindings.is_empty() {
+                if let Some((recorded, _)) = &existing_effect {
+                    recorded_memory_snapshots(recorded, &call.memory_bindings)?
+                } else {
+                    capture_memory_snapshots(
+                        store,
+                        &call.memory_bindings,
+                        exec.host.memory_snapshot_limit(&call),
+                    )?
+                }
+            } else {
+                Vec::new()
+            };
+            Ok::<_, Error>((existing_effect, subject, snapshots))
+        })?;
+        let _ = existing_effect;
+        call.memory_snapshots = snapshots;
         let consumer = consumer(&call, &step.operands["args"], || {
             subject.map_or_else(|| exec.host.git_subject(&call), Ok)
         });
         if let Some((key, path, value)) = missing_endorsement {
-            let now_ms = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
-            let (prepared, status) = approval::inspect(store, &key)?;
+            let (now_ms, prepared, status) = store.with(|store| {
+                let now_ms = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
+                let (prepared, status) = approval::inspect(store, &key)?;
+                Ok::<_, Error>((now_ms, prepared, status))
+            })?;
             if status == DecisionStatus::Pending {
                 let consumer = consumer.map_err(|error| match error {
                     Error::Invalid("live Git subject differs from compiled arguments") => {
@@ -1746,33 +1790,37 @@ impl Reducer<'_> {
         else {
             return Err(Error::AdapterUnavailable(operation.into()));
         };
-        let reserve = exec.with_admission(store, |store, admission, _| {
-            let Some((key, response)) = &endorsement else {
-                if has_grant {
-                    return Ok(store.reserve_granted_operation(&effect, budget)?);
+        let store = *store;
+        let exec = *exec;
+        let reserve = store.with(|store| {
+            exec.with_admission(store, |store, admission, _| {
+                let Some((key, response)) = &endorsement else {
+                    if has_grant {
+                        return Ok(store.reserve_granted_operation(&effect, budget)?);
+                    }
+                    return Ok(store.reserve_operation(&effect, budget)?);
+                };
+                match approval::consume_with_budget(
+                    store,
+                    Consumption {
+                        key,
+                        choice: &response.choice,
+                        receipt: &response.receipt,
+                        current: &consumer,
+                        effect: effect.key.clone(),
+                        idempotency_key: effect.idempotency_key.clone(),
+                    },
+                    admission,
+                    Some(budget),
+                )
+                .map_err(|err| match err {
+                    approval::Error::Store(err) => Error::Store(err),
+                    err => err.at_decision(key, admission.now_ms).into(),
+                })? {
+                    approval::Outcome::Approved(reservation) => Ok(reservation),
+                    approval::Outcome::Denied => Err(Error::Invalid("decision denied effect")),
                 }
-                return Ok(store.reserve_operation(&effect, budget)?);
-            };
-            match approval::consume_with_budget(
-                store,
-                Consumption {
-                    key,
-                    choice: &response.choice,
-                    receipt: &response.receipt,
-                    current: &consumer,
-                    effect: effect.key.clone(),
-                    idempotency_key: effect.idempotency_key.clone(),
-                },
-                admission,
-                Some(budget),
-            )
-            .map_err(|err| match err {
-                approval::Error::Store(err) => Error::Store(err),
-                err => err.at_decision(key, admission.now_ms).into(),
-            })? {
-                approval::Outcome::Approved(reservation) => Ok(reservation),
-                approval::Outcome::Denied => Err(Error::Invalid("decision denied effect")),
-            }
+            })
         })?;
         if let Reservation::Replay(EffectState::Completed(bytes)) = reserve {
             return result(step, &call, serde_json::from_slice(&bytes)?);
@@ -1802,6 +1850,8 @@ impl Reducer<'_> {
         else {
             return Err(Error::AdapterUnavailable(operation.into()));
         };
+        let store = *store;
+        let exec = *exec;
         let adapter = if builtin_review(operation).is_some() || builtin_bench(operation).is_some() {
             None
         } else {
@@ -1814,7 +1864,7 @@ impl Reducer<'_> {
             Some(adapter)
         };
         exec.authorize(&call)?;
-        let already_launched = store.launch_recorded(&effect.key)?;
+        let already_launched = store.with(|store| store.launch_recorded(&effect.key))?;
         let pool_lease = if let Some(placement) = call.placement
             && !already_launched
         {
@@ -1836,20 +1886,22 @@ impl Reducer<'_> {
         } else {
             None
         };
-        let launch = exec.with_admission(store, |store, admission, remaining| {
-            call.timeout = call.timeout.min(remaining);
-            if store.launch_recorded(&effect.key)? {
-                return Ok(false);
-            }
-            if let Some((key, _)) = &endorsement {
-                let (prepared, _) = approval::inspect(store, key)?;
-                prepared.remaining_ms(admission.now_ms)?;
-            }
-            Ok(store.claim_with_placement(
-                &effect.key,
-                has_grant.then_some(admission.now_ms),
-                persisted_remote_bytes.as_deref(),
-            )?)
+        let launch = store.with(|store| {
+            exec.with_admission(store, |store, admission, remaining| {
+                call.timeout = call.timeout.min(remaining);
+                if store.launch_recorded(&effect.key)? {
+                    return Ok(false);
+                }
+                if let Some((key, _)) = &endorsement {
+                    let (prepared, _) = approval::inspect(store, key)?;
+                    prepared.remaining_ms(admission.now_ms)?;
+                }
+                Ok(store.claim_with_placement(
+                    &effect.key,
+                    has_grant.then_some(admission.now_ms),
+                    persisted_remote_bytes.as_deref(),
+                )?)
+            })
         });
         let launch = match launch {
             Err(Error::Store(crate::storage::Error::GrantExpired)) => {
@@ -1859,7 +1911,7 @@ impl Reducer<'_> {
         };
         if !launch
             && call.pool_target.is_none()
-            && let Some(bytes) = store.remote_target(&effect.key)?
+            && let Some(bytes) = store.with(|store| store.remote_target(&effect.key))?
         {
             let persisted: crate::pool::PersistedRemoteTarget = serde_json::from_slice(&bytes)?;
             if persisted.adapter_digest != call.pin.adapter_digest
@@ -1874,31 +1926,33 @@ impl Reducer<'_> {
         let (mut value, usage) = match (adapter, launch) {
             (Some(adapter), true) => {
                 if !has_grant {
-                    exec.with_admission(store, |store, admission, remaining| {
-                        exec.authorize(&call)?;
-                        call.timeout = call.timeout.min(remaining);
-                        if let Some((key, response)) = &endorsement {
-                            if let Some(subject) = &consumer.git
-                                && exec.host.git_subject(&call)? != *subject
-                            {
-                                return Err(Error::Invalid(
-                                    "Git consumer subject changed before dispatch",
+                    store.with(|store| {
+                        exec.with_admission(store, |store, admission, remaining| {
+                            exec.authorize(&call)?;
+                            call.timeout = call.timeout.min(remaining);
+                            if let Some((key, response)) = &endorsement {
+                                if let Some(subject) = &consumer.git
+                                    && exec.host.git_subject(&call)? != *subject
+                                {
+                                    return Err(Error::Invalid(
+                                        "Git consumer subject changed before dispatch",
+                                    ));
+                                }
+                                let (prepared, _) = approval::inspect(store, key)?;
+                                if !prepared.verify(
+                                    &response.choice,
+                                    &response.receipt,
+                                    &exec.run,
+                                    admission,
+                                )? {
+                                    return Err(Error::Invalid("decision denied launch"));
+                                }
+                                call.timeout = call.timeout.min(Duration::from_millis(
+                                    prepared.remaining_ms(admission.now_ms)?,
                                 ));
                             }
-                            let (prepared, _) = approval::inspect(store, key)?;
-                            if !prepared.verify(
-                                &response.choice,
-                                &response.receipt,
-                                &exec.run,
-                                admission,
-                            )? {
-                                return Err(Error::Invalid("decision denied launch"));
-                            }
-                            call.timeout = call.timeout.min(Duration::from_millis(
-                                prepared.remaining_ms(admission.now_ms)?,
-                            ));
-                        }
-                        Ok(())
+                            Ok(())
+                        })
                     })?;
                 }
                 call.local_launch_lock = pool_lease
@@ -1907,17 +1961,21 @@ impl Reducer<'_> {
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {
-                        if let Some(usage) = observed_failure_usage(&source) {
-                            store.record_provider_failure(&effect.key, usage)?;
-                        } else {
-                            store.note_unknown(&effect.key)?;
-                        }
+                        store.with(|store| {
+                            if let Some(usage) = observed_failure_usage(&source) {
+                                store.record_provider_failure(&effect.key, usage)
+                            } else {
+                                store.note_unknown(&effect.key)
+                            }
+                        })?;
                         return Err(source.into_dispatch_error(&frame, true));
                     }
                 }
             }
             (Some(adapter), false) => {
-                if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                if let Some((_, EffectState::Completed(bytes))) =
+                    store.with(|store| store.effect(&effect.key))?
+                {
                     return result(step, &call, serde_json::from_slice(&bytes)?);
                 }
                 if let Some(timeout) = step.operands["timing"]["reconcile_timeout_ms"]
@@ -1929,20 +1987,28 @@ impl Reducer<'_> {
                 match adapter.reconcile_with_usage(&call, &effect) {
                     Ok((Observation::Completed(value), usage)) => (value, usage),
                     Ok((Observation::Unknown | Observation::ReadFailed, _)) => {
-                        store.note_unknown(&effect.key)?;
-                        if let Some((_, EffectState::Completed(bytes))) =
-                            store.effect(&effect.key)?
-                        {
+                        let completed = store.with(|store| {
+                            store.note_unknown(&effect.key)?;
+                            if let Some((_, EffectState::Completed(bytes))) =
+                                store.effect(&effect.key)?
+                            {
+                                return Ok::<_, Error>(Some(bytes));
+                            }
+                            Ok(None)
+                        })?;
+                        if let Some(bytes) = completed {
                             return result(step, &call, serde_json::from_slice(&bytes)?);
                         }
                         return Err(Error::UnknownOutcome(frame.as_str().into()));
                     }
                     Err(source) => {
-                        if let Some(usage) = observed_failure_usage(&source) {
-                            store.record_provider_failure(&effect.key, usage)?;
-                        } else {
-                            store.note_unknown(&effect.key)?;
-                        }
+                        store.with(|store| {
+                            if let Some(usage) = observed_failure_usage(&source) {
+                                store.record_provider_failure(&effect.key, usage)
+                            } else {
+                                store.note_unknown(&effect.key)
+                            }
+                        })?;
                         // An adapter error cannot settle a pending decision.
                         if source.stops_teardown()
                             && !matches!(
@@ -1967,26 +2033,31 @@ impl Reducer<'_> {
                 // These deterministic reads can be recomputed after a crash
                 // between claiming the launch and recording completion.
                 if builtin_bench(operation).is_some() {
-                    let value = exec.with_admission(store, |store, _, _| {
-                        exec.authorize(&call)?;
-                        super::bench::dispatch(ops, state, store, exec, &call)
+                    let value = store.with(|store| {
+                        exec.with_admission(store, |store, _, _| {
+                            exec.authorize(&call)?;
+                            super::bench::dispatch(ops, state, store, exec, &call)
+                        })
                     })?;
                     (value, None)
                 } else {
-                    let (value, evidence) = exec.with_admission(store, |store, _, _| {
-                        exec.authorize(&call)?;
-                        super::review::dispatch(ops, state, store, exec, &call)
+                    let value = store.with(|store| {
+                        let (value, evidence) = exec.with_admission(store, |store, _, _| {
+                            exec.authorize(&call)?;
+                            super::review::dispatch(ops, state, store, exec, &call)
+                        })?;
+                        if let Some(gate) = evidence {
+                            // This checkpoint is the kernel's journal of the read, for later
+                            // publication admission. The operation only reads admitted evidence.
+                            crate::publication::GateEvidence::review_frame(call.frame)
+                                .and_then(|frame| gate.record(store, &exec.run.run_id, &frame))
+                                .map_err(|error| match error {
+                                    crate::publication::Error::Store(error) => Error::Store(error),
+                                    _ => Error::Invalid("publication evidence checkpoint"),
+                                })?;
+                        }
+                        Ok::<_, Error>(value)
                     })?;
-                    if let Some(gate) = evidence {
-                        // This checkpoint is the kernel's journal of the read, for later
-                        // publication admission. The operation only reads admitted evidence.
-                        crate::publication::GateEvidence::review_frame(call.frame)
-                            .and_then(|frame| gate.record(store, &exec.run.run_id, &frame))
-                            .map_err(|error| match error {
-                                crate::publication::Error::Store(error) => Error::Store(error),
-                                _ => Error::Invalid("publication evidence checkpoint"),
-                            })?;
-                    }
                     (value, None)
                 }
             }
@@ -2015,17 +2086,19 @@ impl Reducer<'_> {
         match outcome {
             Ok((bytes, transition)) => {
                 drop(pool_lease);
-                store.complete_operation(&effect, bytes, usage)?;
+                store.with(|store| store.complete_operation(&effect, bytes, usage))?;
                 Ok(transition)
             }
             Err(err) => {
-                if let Some(usage) = usage {
-                    store.record_provider_failure(&effect.key, usage)?;
-                } else {
-                    store.note_unknown(&effect.key)?;
-                }
+                store.with(|store| {
+                    if let Some(usage) = usage {
+                        store.record_provider_failure(&effect.key, usage)
+                    } else {
+                        store.note_unknown(&effect.key)
+                    }
+                })?;
                 if adapter.is_some() {
-                    let recorded = store.effect(&effect.key)?;
+                    let recorded = store.with(|store| store.effect(&effect.key))?;
                     if let Some((_, EffectState::Completed(bytes))) = recorded {
                         return result(step, &call, serde_json::from_slice(&bytes)?);
                     }
@@ -2576,7 +2649,7 @@ pub(super) fn dispatch_watch_call(
     state: &State,
     poll_frame: FrameKey,
     (monitor_frame, epoch): (&FrameKey, &MonitorEpochState),
-    journal: &mut Journal<'_, '_>,
+    journal: &mut Journal<'_, '_, '_>,
     check_retention: impl Fn(i64, u64) -> Result<()>,
 ) -> Result<(Value, i64)> {
     let result = dispatch_watch_attempts(
@@ -2598,7 +2671,7 @@ fn dispatch_watch_attempts(
     state: &State,
     poll_frame: FrameKey,
     (monitor_frame, epoch): (&FrameKey, &MonitorEpochState),
-    journal: &mut Journal<'_, '_>,
+    journal: &mut Journal<'_, '_, '_>,
     check_retention: impl Fn(i64, u64) -> Result<()>,
 ) -> Result<(Value, i64)> {
     let operation = string(&watch["operation"])?;
@@ -2610,6 +2683,8 @@ fn dispatch_watch_attempts(
     else {
         return Err(Error::AdapterUnavailable(operation.into()));
     };
+    let store = *store;
+    let exec = *exec;
 
     let pin = exec
         .pin
@@ -2684,10 +2759,13 @@ fn dispatch_watch_attempts(
             consumer: (&binding).into(),
         };
 
-        let reserve = exec.with_admission(store, |store, _, _| {
-            Ok(store.reserve_operation(&effect, budget)?)
+        let (reserve, saved) = store.with(|store| {
+            let reserve = exec.with_admission(store, |store, _, _| {
+                Ok(store.reserve_operation(&effect, budget)?)
+            })?;
+            let saved = store.watch_attempt(&effect.key)?;
+            Ok::<_, Error>((reserve, saved))
         })?;
-        let saved = store.watch_attempt(&effect.key)?;
         if let Reservation::Replay(EffectState::Completed(bytes)) = reserve {
             adapter.discard_watch_evidence(&effect);
             return replay(
@@ -2703,16 +2781,18 @@ fn dispatch_watch_attempts(
             Ok(Duration::from_millis(timeout_ms).min(remaining))
         };
         if saved.started.is_none() {
-            let now = exec.host.clock()?.evidence;
-            let prepared = exec.with_admission(store, |store, admission, remaining| {
-                admit(admission, remaining)?;
-                Ok(store.claim_watch_launch(&effect.key, now.utc_lower_ms)?)
+            let prepared = store.with(|store| {
+                let now = exec.host.clock()?.evidence;
+                exec.with_admission(store, |store, admission, remaining| {
+                    admit(admission, remaining)?;
+                    Ok(store.claim_watch_launch(&effect.key, now.utc_lower_ms)?)
+                })
             })?;
             if prepared {
                 adapter.watch_prepared();
             }
         }
-        let saved = store.watch_attempt(&effect.key)?;
+        let saved = store.with(|store| store.watch_attempt(&effect.key))?;
         let retry_at = if let Some(at) = saved.retry_at {
             adapter.discard_watch_evidence(&effect);
             at
@@ -2722,20 +2802,24 @@ fn dispatch_watch_attempts(
                 .ok_or(Error::Invalid("watch observation time"))?;
             if let Some(result) = saved.result {
                 let observation = replay(&result.bytes, started)?;
-                store.complete_operation(&effect, result.bytes, result.usage)?;
+                store
+                    .with(|store| store.complete_operation(&effect, result.bytes, result.usage))?;
                 adapter.discard_watch_evidence(&effect);
                 return Ok(observation);
             }
-            if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+            if let Some((_, EffectState::Completed(bytes))) =
+                store.with(|store| store.effect(&effect.key))?
+            {
                 adapter.discard_watch_evidence(&effect);
                 return replay(&bytes, started);
             }
 
-            let (timeout, dispatch) =
+            let (timeout, dispatch) = store.with(|store| {
                 exec.with_admission(store, |store, admission, remaining| {
                     let timeout = admit(admission, remaining)?;
                     Ok((timeout, store.claim_watch_dispatch(&effect.key)?))
-                })?;
+                })
+            })?;
             call.timeout = timeout;
             let observed = if dispatch {
                 adapter.dispatch_watch(&call, &effect, started)
@@ -2756,7 +2840,7 @@ fn dispatch_watch_attempts(
                     completed_at: None,
                 },
                 Err(source) => {
-                    store.note_unknown(&effect.key)?;
+                    store.with(|store| store.note_unknown(&effect.key))?;
                     return Err(source.into_dispatch_error(&poll_frame, dispatch));
                 }
             };
@@ -2770,18 +2854,26 @@ fn dispatch_watch_attempts(
             match outcome {
                 Observation::Completed(value) => {
                     if let Err(err) = bindable(call.result_type, &value) {
-                        store.note_unknown(&effect.key)?;
+                        store.with(|store| store.note_unknown(&effect.key))?;
                         return Err(err);
                     }
                     let bytes = canonical(&value)?;
-                    store.record_watch_result(&effect.key, &bytes, usage)?;
+                    store.with(|store| store.record_watch_result(&effect.key, &bytes, usage))?;
                     adapter.watch_receipt_recorded(&effect);
-                    store.complete_operation(&effect, bytes, usage)?;
+                    store.with(|store| store.complete_operation(&effect, bytes, usage))?;
                     return Ok((value, started));
                 }
                 Observation::Unknown => {
-                    store.note_unknown(&effect.key)?;
-                    if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                    let completed = store.with(|store| {
+                        store.note_unknown(&effect.key)?;
+                        if let Some((_, EffectState::Completed(bytes))) =
+                            store.effect(&effect.key)?
+                        {
+                            return Ok::<_, Error>(Some(bytes));
+                        }
+                        Ok(None)
+                    })?;
+                    if let Some(bytes) = completed {
                         return replay(&bytes, started);
                     }
                     return Err(Error::UnknownOutcome(poll_frame.as_str().into()));
@@ -2792,7 +2884,7 @@ fn dispatch_watch_attempts(
                         None => exec.host.clock()?.evidence,
                     };
                     let at = retry_poll_at(&completed_at, backoff_ms, exec.pin.max_slew_ppm)?;
-                    store.record_watch_failure(&effect.key, &at, usage)?;
+                    store.with(|store| store.record_watch_failure(&effect.key, &at, usage))?;
                     adapter.watch_receipt_recorded(&effect);
                     at
                 }
@@ -2801,8 +2893,11 @@ fn dispatch_watch_attempts(
         if attempt == retries {
             return Err(Error::WatchReadFailed(poll_frame.as_str().into()));
         }
-        exec.time(store)?;
-        if !poll_is_due(&retry_at, &exec.host.clock()?.evidence)? {
+        let due = store.with(|store| {
+            exec.time(store)?;
+            poll_is_due(&retry_at, &exec.host.clock()?.evidence)
+        })?;
+        if !due {
             return Err(Error::WaitingMonitor(MonitorWait {
                 frame_key: monitor_frame.clone(),
                 poll_count: epoch.poll_count,

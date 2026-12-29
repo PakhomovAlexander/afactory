@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Control, Error, Journal, Reducer, Result, State, Step, array, execution, string};
+use super::{
+    Control, Error, Journal, Reducer, Result, SharedStore, State, Step, array, execution, string,
+};
 use crate::approval::{self, Bindable, Consumer, DecisionSpec, Quorum, STRUCTURAL_DECISION_OP};
 use crate::storage::{DecisionKey, DecisionStatus, FrameKey, Store};
 
@@ -13,7 +15,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let path = step.path;
         let args = step.operands;
@@ -100,18 +102,10 @@ impl Reducer<'_> {
             ..
         } = journal.as_mut().expect("decision journal");
         if let Some(exec) = execution {
-            return exec.with_admission(store, |store, admission, _| {
-                if approval::inspect(store, &prepared.key()?)?.1 == DecisionStatus::Pending {
-                    let response = exec.host.decision(&prepared)?;
-                    return exec.with_admission(store, |store, admission, _| {
-                        settle(store, prepared, admission, response)
-                    });
-                }
-                settle(store, prepared, admission, None)
-            });
+            return settle_with_execution(store, prepared, exec);
         }
         let admission = admission.ok_or_else(|| Error::DecisionRequired(path.into()))?;
-        settle(store, prepared, admission, None)
+        store.with(|store| settle(store, prepared, admission, None))
     }
 
     pub(super) fn request_decision(
@@ -119,31 +113,33 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         spec: &DecisionSpec,
         duration: i64,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
         prepare_publication: impl Fn(&mut Store, bool) -> Option<Result<approval::PreparedDecision>>,
     ) -> Result<Option<approval::PreparedDecision>> {
-        let prepare = |entry: &mut Journal<'_, '_>, record| {
-            if let Some(result) = prepare_publication(entry.store, record) {
-                return result;
-            }
-            let prepare = |store: &mut Store, admission: &approval::Admission<'_>| {
-                Ok(approval::prepare_relative(
-                    store,
-                    spec.clone(),
-                    admission,
-                    admission.now_ms,
-                    duration,
-                    record,
-                )?)
-            };
-            if let Some(exec) = &entry.execution {
-                return exec
-                    .with_admission(entry.store, |store, admission, _| prepare(store, admission));
-            }
-            let admission = entry
-                .admission
-                .ok_or_else(|| Error::DecisionRequired(spec.step_id.clone()))?;
-            prepare(entry.store, admission)
+        let prepare = |entry: &mut Journal<'_, '_, '_>, record| {
+            entry.store.with(|store| {
+                if let Some(result) = prepare_publication(store, record) {
+                    return result;
+                }
+                let prepare = |store: &mut Store, admission: &approval::Admission<'_>| {
+                    Ok(approval::prepare_relative(
+                        store,
+                        spec.clone(),
+                        admission,
+                        admission.now_ms,
+                        duration,
+                        record,
+                    )?)
+                };
+                if let Some(exec) = &entry.execution {
+                    return exec
+                        .with_admission(store, |store, admission, _| prepare(store, admission));
+                }
+                let admission = entry
+                    .admission
+                    .ok_or_else(|| Error::DecisionRequired(spec.step_id.clone()))?;
+                prepare(store, admission)
+            })
         };
 
         let entry = journal.as_mut().expect("decision journal");
@@ -169,7 +165,8 @@ impl Reducer<'_> {
                     .expect("validated frame key");
                 let key = FrameKey::new(format!("{}/$hook/{hook_path}", spec.frame.as_str()))?;
                 let entry = journal.as_mut().expect("decision journal");
-                let saved = entry.store.checkpoint(entry.run_id, &key)?;
+                let run_id = entry.run_id;
+                let saved = entry.store.with(|store| store.checkpoint(run_id, &key))?;
                 if stopped.is_some() {
                     if let Some(bytes) = saved {
                         entry.restore_registrations(&bytes)?;
@@ -182,7 +179,10 @@ impl Reducer<'_> {
                 if saved.is_none()
                     && let Some(bytes) = entry.checkpoint_registrations(start)?
                 {
-                    entry.store.record_checkpoint(entry.run_id, &key, &bytes)?;
+                    let run_id = entry.run_id;
+                    entry
+                        .store
+                        .with(|store| store.record_checkpoint(run_id, &key, &bytes))?;
                 }
             }
             if let Some(error) = stopped {
@@ -205,7 +205,7 @@ impl Reducer<'_> {
         mut captured: State,
         frame: &crate::storage::FrameKey,
         step_id: &str,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<()> {
         if !self.hook_matches(ops, path, &captured, step_id)? {
             return Ok(());
@@ -258,6 +258,29 @@ pub(super) fn bound_key(
             .ok_or(Error::Invalid("decision step"))?
             .into(),
         nonce: string(&value["$nonce"])?.into(),
+    })
+}
+
+fn settle_with_execution(
+    store: &SharedStore<'_>,
+    prepared: approval::PreparedDecision,
+    exec: &execution::Execution<'_>,
+) -> Result<Control> {
+    let key = prepared.key()?;
+    let pending = store.with(|store| {
+        exec.with_admission(store, |store, _, _| {
+            Ok(approval::inspect(store, &key)?.1 == DecisionStatus::Pending)
+        })
+    })?;
+    let response = if pending {
+        exec.host.decision(&prepared)?
+    } else {
+        None
+    };
+    store.with(|store| {
+        exec.with_admission(store, |store, admission, _| {
+            settle(store, prepared, admission, response)
+        })
     })
 }
 

@@ -11,7 +11,10 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
-    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -51,11 +54,11 @@ struct Service {
     move_head: bool,
     blocking_rule: Option<&'static str>,
     kill: bool,
-    advance_on_base: Option<(Rc<Cell<i64>>, i64)>,
-    on_ref_read: Option<Box<dyn FnMut()>>,
+    advance_on_base: Option<(Arc<AtomicI64>, i64)>,
+    on_ref_read: Option<Box<dyn FnMut() + Send>>,
     expected_head_filter: Option<String>,
-    on_merge_compare: Option<Box<dyn FnMut()>>,
-    advance_after_push: Option<(Rc<Cell<i64>>, i64)>,
+    on_merge_compare: Option<Box<dyn FnMut() + Send>>,
+    advance_after_push: Option<(Arc<AtomicI64>, i64)>,
 }
 
 impl Service {
@@ -82,7 +85,7 @@ impl GitHubIo for Service {
     fn get(&mut self, endpoint: &str) -> Result<Value, PublicationError> {
         if let Some((_, branch)) = endpoint.split_once("/git/ref/heads/") {
             if let Some((elapsed, increment)) = self.advance_on_base.take() {
-                elapsed.set(elapsed.get() + increment);
+                elapsed.fetch_add(increment, Ordering::Relaxed);
             }
             if let Some(hook) = &mut self.on_ref_read {
                 hook();
@@ -200,7 +203,7 @@ impl GitHubIo for Service {
             &["update-ref", full_ref, &subject.head_sha, &"0".repeat(40)],
         );
         if let Some((elapsed, increment)) = self.advance_after_push.take() {
-            elapsed.set(elapsed.get() + increment);
+            elapsed.fetch_add(increment, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -953,13 +956,13 @@ fn publish_with_controlled_clock(interrupt_before_reservation: bool) {
     let frame = FrameKey::new("fk1:open").unwrap();
     let gate = FrameKey::new("fk1:gate").unwrap();
     let publication = setup.open(&frame, &gate);
-    let elapsed = Rc::new(Cell::new(30_000_i64));
+    let elapsed = Arc::new(AtomicI64::new(30_000_i64));
     let unavailable = Cell::new(false);
     let sample = || {
         if unavailable.get() {
             return Err(PublicationError::Deadline);
         }
-        let elapsed = elapsed.get();
+        let elapsed = elapsed.load(Ordering::Relaxed);
         Ok(LiveAdmission {
             trust: &setup.trust,
             revoked: BTreeSet::new(),
@@ -1015,7 +1018,7 @@ fn publish_with_controlled_clock(interrupt_before_reservation: bool) {
             &timing,
         )
     };
-    elapsed.set(31_000);
+    elapsed.store(31_000, Ordering::Relaxed);
     if interrupt_before_reservation {
         assert!(matches!(
             publish(&mut store, &mut service),
@@ -1030,10 +1033,10 @@ fn publish_with_controlled_clock(interrupt_before_reservation: bool) {
         drop(store);
         store = Store::open(&path).unwrap();
         unavailable.set(false);
-        elapsed.set(31_001);
+        elapsed.store(31_001, Ordering::Relaxed);
     }
     service.advance_on_base = Some((elapsed.clone(), 2));
-    let dispatch_time = NOW + elapsed.get() + 2;
+    let dispatch_time = NOW + elapsed.load(Ordering::Relaxed) + 2;
     assert_eq!(
         publish(&mut store, &mut service).unwrap(),
         Receipt::Open { number: 42 }
@@ -1092,14 +1095,14 @@ fn refuse_projected_expiry(after_push: bool) {
     let (prepared, signed) =
         approve_publication(&setup, &mut store, &publication, &mut service, false, 1000);
     let key = prepared.key().unwrap();
-    let elapsed = Rc::new(Cell::new(0_i64));
+    let elapsed = Arc::new(AtomicI64::new(0_i64));
     if after_push {
-        service.advance_after_push = Some((Rc::clone(&elapsed), 950));
+        service.advance_after_push = Some((Arc::clone(&elapsed), 950));
     } else {
-        service.advance_on_base = Some((Rc::clone(&elapsed), 950));
+        service.advance_on_base = Some((Arc::clone(&elapsed), 950));
     }
     let sample = || {
-        let elapsed = elapsed.get();
+        let elapsed = elapsed.load(Ordering::Relaxed);
         Ok(LiveAdmission {
             trust: &setup.trust,
             revoked: BTreeSet::new(),
@@ -1134,7 +1137,7 @@ fn refuse_projected_expiry(after_push: bool) {
         Err(PublicationError::Approval(Error::PendingExpired)) => assert!(!after_push),
         result => panic!("unexpected publication result: {result:?}"),
     }
-    assert_eq!(elapsed.get(), 950);
+    assert_eq!(elapsed.load(Ordering::Relaxed), 950);
     assert!(!service.pr_path().exists());
     let branches = git(
         directory.path(),
@@ -1174,10 +1177,10 @@ fn publication_refuses_clock_rollback_during_approval_preparation() {
     let gate = FrameKey::new("fk1:gate").unwrap();
     let publication = setup.open(&frame, &gate);
     let spec = publication_spec(&setup, &mut store, false, 60_000);
-    let elapsed = Rc::new(Cell::new(0));
+    let elapsed = Arc::new(AtomicI64::new(0));
     service.advance_on_base = Some((elapsed.clone(), 1));
     let sample = || {
-        let elapsed = elapsed.get();
+        let elapsed = elapsed.load(Ordering::Relaxed);
         Ok(LiveAdmission {
             trust: &setup.trust,
             revoked: BTreeSet::new(),
@@ -1196,7 +1199,7 @@ fn publication_refuses_clock_rollback_during_approval_preparation() {
         ),
         Err(PublicationError::Deadline)
     ));
-    assert_eq!(elapsed.get(), 1);
+    assert_eq!(elapsed.load(Ordering::Relaxed), 1);
     assert!(
         store
             .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)
@@ -1244,29 +1247,29 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             120_000,
         );
         let key = prepared.key().unwrap();
-        let observed = Rc::new(Cell::new(NOW + 10));
-        let bound = Rc::new(Cell::new(NOW + 20));
-        let refs = Rc::new(Cell::new(0));
+        let observed = Arc::new(AtomicI64::new(NOW + 10));
+        let bound = Arc::new(AtomicI64::new(NOW + 20));
+        let refs = Arc::new(AtomicI64::new(0));
         service.on_ref_read = Some(Box::new({
             let (observed, bound, refs) = (observed.clone(), bound.clone(), refs.clone());
             move || {
-                let count = refs.get() + 1;
-                refs.set(count);
+                let count = refs.fetch_add(1, Ordering::Relaxed) + 1;
                 match (interruption, count) {
                     (PreflightRollback, 1) => {
-                        observed.set(NOW + 5);
-                        bound.set(NOW + 21);
+                        observed.store(NOW + 5, Ordering::Relaxed);
+                        bound.store(NOW + 21, Ordering::Relaxed);
                     }
                     (BeforePushDelay, 2) | (BeforePrDelay, 4) => {
-                        observed.set(NOW + 91_010);
-                        bound.set(NOW + 91_020);
+                        observed.store(NOW + 91_010, Ordering::Relaxed);
+                        bound.store(NOW + 91_020, Ordering::Relaxed);
                     }
                     _ => {}
                 }
             }
         }));
         let sample = || {
-            if matches!(interruption, BeforePrHostUnavailable) && refs.get() >= 4 {
+            if matches!(interruption, BeforePrHostUnavailable) && refs.load(Ordering::Relaxed) >= 4
+            {
                 return Err(PublicationError::Host(Box::new(
                     afl_engine::reducer::Error::HostUnavailable("revocations".into()),
                 )));
@@ -1274,8 +1277,8 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             Ok(LiveAdmission {
                 trust: &setup.trust,
                 revoked: BTreeSet::new(),
-                now_ms: bound.get(),
-                observed_utc_ms: observed.get(),
+                now_ms: bound.load(Ordering::Relaxed),
+                observed_utc_ms: observed.load(Ordering::Relaxed),
             })
         };
         let sign_attempts = Cell::new(0);
@@ -1291,8 +1294,8 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
                     )));
                 }
                 if matches!(interruption, SigningDelay) {
-                    observed.set(NOW + 91_010);
-                    bound.set(NOW + 91_020);
+                    observed.store(NOW + 91_010, Ordering::Relaxed);
+                    bound.store(NOW + 91_020, Ordering::Relaxed);
                 }
                 Ok(proof(ADMIN, &setup.fixture.admin, bytes).signature)
             },
@@ -1415,10 +1418,12 @@ fn publication_merge_rechecks_opening_revocation_and_dispatch_age() {
         let (prepared, signed) =
             approve_publication(&setup, &mut store, &merge, &mut service, true, 60_000);
         let key = prepared.key().unwrap();
-        let comparisons = Rc::new(Cell::new(0));
+        let comparisons = Arc::new(AtomicI64::new(0));
         service.on_merge_compare = Some(Box::new({
             let comparisons = comparisons.clone();
-            move || comparisons.set(comparisons.get() + 1)
+            move || {
+                comparisons.fetch_add(1, Ordering::Relaxed);
+            }
         }));
         let merge_run = approval::read_run(&store, &key.run_id, &setup.trust).unwrap();
         assert!(
@@ -1435,7 +1440,7 @@ fn publication_merge_rechecks_opening_revocation_and_dispatch_age() {
                 )
                 .unwrap()
         );
-        let interrupted = || comparisons.get() >= compare_to_interrupt;
+        let interrupted = || comparisons.load(Ordering::Relaxed) >= compare_to_interrupt;
         let sample = || {
             let now_ms = if interrupted() && !revoke {
                 NOW + 6_000
@@ -2178,8 +2183,8 @@ fn assert_racing_ref_is_rejected(move_base: bool) {
 
 struct RecoveryHost<'a> {
     trust: &'a VerifiedTrust,
-    service: std::cell::RefCell<Service>,
-    lookups: Cell<usize>,
+    service: Mutex<Service>,
+    lookups: AtomicUsize,
     head_filter: String,
     cancellation: std::sync::atomic::AtomicBool,
 }
@@ -2272,8 +2277,8 @@ impl afl_engine::reducer::execution::PublicationAdapter for RecoveryHost<'_> {
         _: &afl_engine::reducer::execution::Call<'_>,
         lookup: &afl_engine::publication::PublicationLookup<'_>,
     ) -> afl_engine::reducer::Result<Option<Receipt>> {
-        self.lookups.set(self.lookups.get() + 1);
-        let mut service = self.service.borrow_mut();
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        let mut service = self.service.lock().unwrap();
         service.expected_head_filter = Some(self.head_filter.clone());
         lookup
             .observe(&mut GitHub::new(REPO, &mut *service))
@@ -2663,8 +2668,8 @@ fn completed_publication_cutover_replays_the_original_receipt() {
             let branch = service.pr()["head"]["ref"].as_str().unwrap().to_owned();
             let host = RecoveryHost {
                 trust: &setup.trust,
-                service: std::cell::RefCell::new(setup.service()),
-                lookups: Cell::new(0),
+                service: Mutex::new(setup.service()),
+                lookups: AtomicUsize::new(0),
                 head_filter: format!("head=PakhomovAlexander%3A{}", branch.replace('/', "%2F")),
                 cancellation: Default::default(),
             };
@@ -2716,7 +2721,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
                     );
                 }
             }
-            assert_eq!(host.lookups.get(), 3);
+            assert_eq!(host.lookups.load(Ordering::Relaxed), 3);
         }
         if !matches!(
             case,

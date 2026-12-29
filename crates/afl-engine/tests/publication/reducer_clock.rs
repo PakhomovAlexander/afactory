@@ -11,7 +11,10 @@ use afl_engine::{
     storage::EffectRequest,
 };
 use afl_ir::package::{self, LockMode};
-use std::{cell::RefCell, sync::atomic::AtomicBool};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicI64, Ordering},
+};
 
 const FETCH_PR: &str = "@af/git@1.fetch_pr@1";
 const WORKFLOW: &str = r#"afl 1
@@ -35,13 +38,13 @@ struct ClockHost<'a> {
     setup: &'a Setup,
     report: &'a VerifiedReport,
     pin: &'a ExecutionPolicy,
-    service: RefCell<Service>,
+    service: Mutex<Service>,
     cancellation: AtomicBool,
-    reads: Cell<i64>,
+    reads: AtomicI64,
     rollback_at: Option<i64>,
     pending: Option<Pending>,
-    answered: Cell<bool>,
-    late_ms: Cell<i64>,
+    answered: AtomicBool,
+    late_ms: AtomicI64,
 }
 
 /// What a merge finds when its approval was announced but never delivered, and has expired.
@@ -62,9 +65,8 @@ impl Host for ClockHost<'_> {
     }
 
     fn clock(&self) -> ReduceResult<ClockSample> {
-        let read = self.reads.get() + 1;
-        self.reads.set(read);
-        let elapsed = read * 5 + self.late_ms.get();
+        let read = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+        let elapsed = read * 5 + self.late_ms.load(Ordering::Relaxed);
         Ok(ClockSample {
             evidence: ClockEvidence {
                 boot_id: self.pin.origin.boot_id.clone(),
@@ -80,7 +82,9 @@ impl Host for ClockHost<'_> {
     fn revoked(&self) -> ReduceResult<BTreeSet<String>> {
         // A denying maintainer is revoked before the run resumes.
         Ok(
-            if self.pending == Some(Pending::DeniedBeforeCheckpoint) && self.late_ms.get() > 0 {
+            if self.pending == Some(Pending::DeniedBeforeCheckpoint)
+                && self.late_ms.load(Ordering::Relaxed) > 0
+            {
                 BTreeSet::from([MAINTAINER.into()])
             } else {
                 BTreeSet::new()
@@ -111,8 +115,8 @@ impl Host for ClockHost<'_> {
             ) => {
                 return Ok(None);
             }
-            Some(Pending::ChecksPendingWithVote) if self.late_ms.get() > 0 => {}
-            Some(_) if self.answered.replace(true) => return Ok(None),
+            Some(Pending::ChecksPendingWithVote) if self.late_ms.load(Ordering::Relaxed) > 0 => {}
+            Some(_) if self.answered.swap(true, Ordering::Relaxed) => return Ok(None),
             _ => {}
         }
         Ok(Some(DecisionResponse {
@@ -181,7 +185,7 @@ impl PublicationAdapter for ClockHost<'_> {
             .prepare_relative(
                 store,
                 spec,
-                &mut GitHub::new(REPO, &mut *self.service.borrow_mut()),
+                &mut GitHub::new(REPO, &mut *self.service.lock().unwrap()),
                 ttl_ms,
                 record,
                 call.timing,
@@ -190,13 +194,13 @@ impl PublicationAdapter for ClockHost<'_> {
     }
 
     fn check_pending_consumer(&self, pending: &PendingConsumer<'_>) -> ReduceResult<()> {
-        if self.late_ms.get() > 0 && self.pending == Some(Pending::Unavailable) {
+        if self.late_ms.load(Ordering::Relaxed) > 0 && self.pending == Some(Pending::Unavailable) {
             return Err(ReduceError::HostUnavailable("fixture".into()));
         }
         pending
             .check(
                 &self.target(&pending.call),
-                &mut GitHub::new(REPO, &mut *self.service.borrow_mut()),
+                &mut GitHub::new(REPO, &mut *self.service.lock().unwrap()),
             )
             .map_err(|error| match error {
                 afl_engine::publication::Error::Approval(error) => error.into(),
@@ -218,7 +222,7 @@ impl PublicationAdapter for ClockHost<'_> {
                 approval,
                 admission,
                 None,
-                &mut GitHub::new(REPO, &mut *self.service.borrow_mut()),
+                &mut GitHub::new(REPO, &mut *self.service.lock().unwrap()),
                 call.timing,
             )
             .map_err(publication_error)?;
@@ -534,13 +538,13 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
         setup: &setup,
         report: &report,
         pin: &pin,
-        service: RefCell::new(service),
+        service: Mutex::new(service),
         cancellation: AtomicBool::new(false),
-        reads: Cell::new(0),
+        reads: AtomicI64::new(0),
         rollback_at,
         pending,
-        answered: Cell::new(false),
-        late_ms: Cell::new(0),
+        answered: AtomicBool::new(false),
+        late_ms: AtomicI64::new(0),
     };
     let inputs = json!({
         "repo": REPO,
@@ -564,7 +568,7 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
         decision.is_some(),
         expect_decision,
         "{outcome:?}, reads={}",
-        host.reads.get()
+        host.reads.load(Ordering::Relaxed)
     );
     let writes = directory.path().join("merge-dispatches.jsonl");
     if let Some(pending) = pending {
@@ -583,7 +587,7 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
                 "{pending:?}: {outcome:?}"
             );
         }
-        host.late_ms.set(
+        host.late_ms.store(
             if matches!(
                 pending,
                 Pending::DeniedBeforeCheckpoint | Pending::DeniedWithQuorum
@@ -592,6 +596,7 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
             } else {
                 120_000
             },
+            Ordering::Relaxed,
         );
         if matches!(
             pending,
@@ -628,7 +633,7 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
                 | Pending::DeniedBeforeCheckpoint
                 | Pending::DeniedWithQuorum
         ) {
-            host.service.borrow_mut().checks = false;
+            host.service.lock().unwrap().checks = false;
         }
         if pending == Pending::MovedBase {
             let middle = git(directory.path(), &["rev-parse", "candidate^"]);
@@ -688,9 +693,9 @@ fn run_merge(rollback_at: Option<i64>, expect_decision: bool, pending: Option<Pe
         assert!(
             matches!(outcome, Err(ReduceError::Deadline)),
             "{outcome:?}, reads={}",
-            host.reads.get()
+            host.reads.load(Ordering::Relaxed)
         );
-        assert_eq!(host.reads.get(), read);
+        assert_eq!(host.reads.load(Ordering::Relaxed), read);
         assert!(!writes.exists());
         assert_eq!(
             git(directory.path(), &["rev-parse", "main"]),

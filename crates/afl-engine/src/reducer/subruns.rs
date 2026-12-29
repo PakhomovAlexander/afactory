@@ -1,10 +1,10 @@
-use std::{cell::RefCell, collections::BTreeSet};
+use std::{collections::BTreeSet, sync::Mutex};
 
 use afl_ir::{Trust, trust::EffectClass};
 use serde_json::Value;
 
 use super::{
-    Control, Error, Journal, Reducer, Result, RunBinding, State, Step, effects,
+    Control, Error, Journal, Reducer, Result, RunBinding, SharedStore, State, Step, effects,
     execution::{Execution, builtin_subrun},
     string,
 };
@@ -26,8 +26,8 @@ use crate::{
 // worker per lease, reused at each level after releasing the parent's slot.
 const LOCAL_FENCE: OwnerFence = OwnerFence::new(1, 1);
 
-pub(crate) fn coordinator() -> Result<RefCell<SubrunCoordinator>> {
-    Ok(RefCell::new(SubrunCoordinator::new(
+pub(crate) fn coordinator() -> Result<Mutex<SubrunCoordinator>> {
+    Ok(Mutex::new(SubrunCoordinator::new(
         [DepthTierQuota {
             max_active_slots: 1,
             max_suspended_slots: 1,
@@ -38,7 +38,7 @@ pub(crate) fn coordinator() -> Result<RefCell<SubrunCoordinator>> {
 }
 
 pub(super) struct RunScope<'a> {
-    pub(super) coordinator: &'a RefCell<SubrunCoordinator>,
+    pub(super) coordinator: &'a Mutex<SubrunCoordinator>,
     pub(super) requester: Option<&'a RunContext>,
     ancestors: Vec<String>,
     authority: BTreeSet<String>,
@@ -48,7 +48,7 @@ pub(super) struct RunScope<'a> {
 
 impl<'a> RunScope<'a> {
     pub(super) fn root(
-        coordinator: &'a RefCell<SubrunCoordinator>,
+        coordinator: &'a Mutex<SubrunCoordinator>,
         store: &mut Store,
         exec: &Execution<'_>,
         limits: &Value,
@@ -72,36 +72,43 @@ impl<'a> RunScope<'a> {
         }
         let deadline = ends_at(exec.pin.origin.utc_upper_ms, exec.wall_ms);
         let active = limit(limits, "max_active_wall_ms")?;
-        let result = coordinator.borrow_mut().admit_local_root(
-            store,
-            RunSlotSpec {
-                run_id: exec.run.run_id.clone(),
-                workflow_id: exec.run.workflow.clone(),
-                pin_digest: exec.run.pin_digest.clone(),
-                depth: 0,
-                fence: LOCAL_FENCE,
-                state_bytes: store
-                    .run(&exec.run.run_id)?
-                    .ok_or(Error::PinMismatch)?
-                    .bytes
-                    .len() as u64,
-                deadline_ms: deadline,
-                active_deadline_ms: ends_at(exec.pin.origin.utc_upper_ms, active).min(deadline),
-                authority_ops: authority.clone(),
-                preferred_worker: None,
-            },
-            exec.pin.origin.utc_upper_ms,
-            active,
-            now,
-        );
+        let state_bytes = store
+            .run(&exec.run.run_id)?
+            .ok_or(Error::PinMismatch)?
+            .bytes
+            .len() as u64;
+        let result = coordinator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit_local_root(
+                store,
+                RunSlotSpec {
+                    run_id: exec.run.run_id.clone(),
+                    workflow_id: exec.run.workflow.clone(),
+                    pin_digest: exec.run.pin_digest.clone(),
+                    depth: 0,
+                    fence: LOCAL_FENCE,
+                    state_bytes,
+                    deadline_ms: deadline,
+                    active_deadline_ms: ends_at(exec.pin.origin.utc_upper_ms, active).min(deadline),
+                    authority_ops: authority.clone(),
+                    preferred_worker: None,
+                },
+                exec.pin.origin.utc_upper_ms,
+                active,
+                now,
+            );
         match result {
             Err(crate::subrun::Error::DeadlineExpired { .. }) => {
+                let mut guard = coordinator
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 local::cancel_root(
                     store,
                     &exec.run.run_id,
                     "parent active deadline",
                     now,
-                    Some(&mut coordinator.borrow_mut()),
+                    Some(&mut *guard),
                 )?;
                 return Err(Error::Deadline);
             }
@@ -182,7 +189,7 @@ impl Reducer<'_> {
         &self,
         step: Step<'_>,
         state: &State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let Some(Journal {
             store,
@@ -192,6 +199,8 @@ impl Reducer<'_> {
         else {
             return Err(Error::AdapterUnavailable(SUBRUN_OP_ID.into()));
         };
+        let store = *store;
+        let exec = *exec;
         let scope = exec
             .subruns
             .as_ref()
@@ -305,7 +314,8 @@ impl Reducer<'_> {
         child
             .program
             .validate_bindings(inputs, &child.policy, &child.env)?;
-        let now = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
+        let now = store
+            .with(|store| exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)))?;
         let requester = scope.requester.unwrap_or(&exec.run);
         let mut run = requester.clone();
         run.workflow = request.workflow_id.clone();
@@ -314,42 +324,60 @@ impl Reducer<'_> {
         // Check the original requester ID against the projected child workflow
         // and repository before assigning the durable child ID.
         crate::approval::check_run(&run, exec.host.trust(), &exec.host.revoked()?, now)?;
-        let durable = scope
-            .coordinator
-            .borrow_mut()
-            .handoff(store, &request, now)?;
+        let durable = store.with(|store| {
+            let mut coord = scope
+                .coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Ok::<_, Error>(coord.handoff(store, &request, now)?)
+        })?;
         let reacquire_wait = limit(spec, "parent_slot_reacquire_wait_ms")?;
         let completion = match durable {
             HandoffState::Completed(completion) => completion,
             HandoffState::Pending(record, recorded_at_ms) => {
                 let id = &record.child_run_id;
-                let now = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
-                let admission = scope.coordinator.borrow_mut().admit_local_child(
-                    store,
-                    &record,
-                    &request,
-                    recorded_at_ms,
-                    limit(spec, "child_admission_wait_ms")?,
-                    now,
-                );
+                let now = store.with(|store| {
+                    exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))
+                })?;
+                let child_admission_wait = limit(spec, "child_admission_wait_ms")?;
+                let admission = store.with(|store| {
+                    let mut coord = scope
+                        .coordinator
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    coord.admit_local_child(
+                        store,
+                        &record,
+                        &request,
+                        recorded_at_ms,
+                        child_admission_wait,
+                        now,
+                    )
+                });
                 match admission {
                     Ok(()) => {}
                     Err(crate::subrun::Error::DeadlineExpired { .. }) => {
-                        local::cancel_pending_with_owner(
-                            store,
-                            id,
-                            record.child_depth,
-                            "child deadline",
-                            now,
-                            Some(&mut scope.coordinator.borrow_mut()),
-                        )?;
-                        let outcome = local::cancelled(id.clone(), "child deadline");
-                        let completion = scope.coordinator.borrow_mut().settle_local(
-                            store,
-                            SubrunState::Cancelled,
-                            outcome,
-                            now,
-                        )?;
+                        let completion = store.with(|store| {
+                            let mut coord = scope
+                                .coordinator
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            local::cancel_pending_with_owner(
+                                store,
+                                id,
+                                record.child_depth,
+                                "child deadline",
+                                now,
+                                Some(&mut *coord),
+                            )?;
+                            let outcome = local::cancelled(id.clone(), "child deadline");
+                            Ok::<_, Error>(coord.settle_local(
+                                store,
+                                SubrunState::Cancelled,
+                                outcome,
+                                now,
+                            )?)
+                        })?;
                         return finish(store, exec, step, scope, completion, reacquire_wait);
                     }
                     Err(
@@ -404,7 +432,7 @@ impl Reducer<'_> {
                         );
                         child
                             .program
-                            .reduce(store, id, state, None, Some(&child_exec))
+                            .reduce_shared(store, id, state, None, Some(&child_exec))
                     });
                 // Pending effects must remain reachable through the child handoff.
                 let reduced = match reduced {
@@ -423,16 +451,23 @@ impl Reducer<'_> {
                         .cancellation()
                         .load(std::sync::atomic::Ordering::SeqCst)
                 };
-                let (settled_at_ms, live) =
-                    match exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)) {
-                        Ok(at) => (at, true),
-                        Err(Error::Deadline) if cancelled() => (exec.settlement_time()?, false),
-                        Err(Error::Deadline) => (exec.record_clock(store)?.0.utc_upper_ms, false),
-                        Err(error) => return Err(error),
-                    };
+                let (settled_at_ms, live) = match store.with(|store| {
+                    exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))
+                }) {
+                    Ok(at) => (at, true),
+                    Err(Error::Deadline) if cancelled() => (exec.settlement_time()?, false),
+                    Err(Error::Deadline) => (
+                        store.with(|store| {
+                            Ok::<_, Error>(exec.record_clock(store)?.0.utc_upper_ms)
+                        })?,
+                        false,
+                    ),
+                    Err(error) => return Err(error),
+                };
                 let deadline = scope
                     .coordinator
-                    .borrow()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .local_active_deadline(id)
                     .unwrap_or(i64::MAX)
                     .min(record.propagated_deadline_ms);
@@ -451,7 +486,7 @@ impl Reducer<'_> {
                     }
                     Ok(Outcome::Suspended(key)) => {
                         if &key.run_id == id {
-                            local::park_gateway(store, &key, settled_at_ms)?;
+                            store.with(|store| local::park_gateway(store, &key, settled_at_ms))?;
                         }
                         return Err(Error::Suspended(Box::new(key)));
                     }
@@ -462,14 +497,20 @@ impl Reducer<'_> {
                         return Err(Error::Invalid("unexpected subrun decision"));
                     }
                     Err(Error::Deadline) => {
-                        local::cancel_pending_with_owner(
-                            store,
-                            id,
-                            record.child_depth,
-                            "child deadline or cancellation",
-                            settled_at_ms,
-                            Some(&mut scope.coordinator.borrow_mut()),
-                        )?;
+                        store.with(|store| {
+                            let mut coord = scope
+                                .coordinator
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            local::cancel_pending_with_owner(
+                                store,
+                                id,
+                                record.child_depth,
+                                "child deadline or cancellation",
+                                settled_at_ms,
+                                Some(&mut *coord),
+                            )
+                        })?;
                         (
                             SubrunState::Cancelled,
                             "cancelled",
@@ -490,12 +531,13 @@ impl Reducer<'_> {
                     outputs_digest: hash(&canonical(&outputs)?),
                     output_summary: summary,
                 };
-                scope.coordinator.borrow_mut().settle_local(
-                    store,
-                    terminal,
-                    outcome,
-                    settled_at_ms,
-                )?
+                store.with(|store| {
+                    let mut coord = scope
+                        .coordinator
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Ok::<_, Error>(coord.settle_local(store, terminal, outcome, settled_at_ms)?)
+                })?
             }
         };
         finish(store, exec, step, scope, completion, reacquire_wait)
@@ -517,25 +559,30 @@ fn child_completion(
 }
 
 fn finish(
-    store: &mut Store,
+    store: &SharedStore<'_>,
     exec: &Execution<'_>,
     step: Step<'_>,
     scope: &RunScope<'_>,
     completion: LocalCompletion,
     reacquire_wait: u64,
 ) -> Result<Control> {
-    let now = exec.with_admission(store, |_, admission, _| Ok(admission.now_ms))?;
-    scope
-        .coordinator
-        .borrow_mut()
-        .wake_local(
-            store,
-            &exec.run.run_id,
-            &completion,
-            LOCAL_FENCE,
-            now,
-            ends_at(completion.settled_at_ms, reacquire_wait),
-        )
+    let now =
+        store.with(|store| exec.with_admission(store, |_, admission, _| Ok(admission.now_ms)))?;
+    store
+        .with(|store| {
+            let mut coord = scope
+                .coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            coord.wake_local(
+                store,
+                &exec.run.run_id,
+                &completion,
+                LOCAL_FENCE,
+                now,
+                ends_at(completion.settled_at_ms, reacquire_wait),
+            )
+        })
         .map_err(|error| match error {
             crate::subrun::Error::DeadlineExpired { .. } => Error::Deadline,
             other => other.into(),

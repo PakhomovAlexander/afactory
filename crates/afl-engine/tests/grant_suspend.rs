@@ -1,12 +1,45 @@
 use std::{
-    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
+
+struct SyncCell<T>(Mutex<T>);
+
+impl<T> SyncCell<T> {
+    fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    fn borrow(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn borrow_mut(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn replace(&self, value: T) -> T {
+        std::mem::replace(&mut *self.borrow_mut(), value)
+    }
+
+    fn take(&self) -> T
+    where
+        T: Default,
+    {
+        self.replace(T::default())
+    }
+}
 
 use afl_engine::{
     approval::{self, KeyQuorum, RunContext, TrustAnchor, VerifiedTrust},
@@ -241,34 +274,34 @@ enum ProbeFault {
 
 struct MockAdapter {
     dispatches: AtomicUsize,
-    notify_messages: RefCell<Vec<String>>,
+    notify_messages: SyncCell<Vec<String>>,
     fail_notify: AtomicBool,
-    refused_message: RefCell<Option<String>>,
+    refused_message: SyncCell<Option<String>>,
     initiate_fail_once: AtomicBool,
     prepare_calls: AtomicUsize,
     poll_calls: AtomicUsize,
     reconcile_calls: AtomicUsize,
-    reconcile_timeouts: RefCell<Vec<Duration>>,
-    probe_faults: RefCell<VecDeque<ProbeFault>>,
-    reconcile_result: RefCell<Option<Value>>,
-    poll_result: RefCell<Option<Value>>,
+    reconcile_timeouts: SyncCell<Vec<Duration>>,
+    probe_faults: SyncCell<VecDeque<ProbeFault>>,
+    reconcile_result: SyncCell<Option<Value>>,
+    poll_result: SyncCell<Option<Value>>,
 }
 
 impl Default for MockAdapter {
     fn default() -> Self {
         Self {
             dispatches: AtomicUsize::new(0),
-            notify_messages: RefCell::new(Vec::new()),
+            notify_messages: SyncCell::new(Vec::new()),
             fail_notify: AtomicBool::new(false),
-            refused_message: RefCell::new(None),
+            refused_message: SyncCell::new(None),
             initiate_fail_once: AtomicBool::new(false),
             prepare_calls: AtomicUsize::new(0),
             poll_calls: AtomicUsize::new(0),
             reconcile_calls: AtomicUsize::new(0),
-            reconcile_timeouts: RefCell::new(Vec::new()),
-            probe_faults: RefCell::new(VecDeque::new()),
-            reconcile_result: RefCell::new(None),
-            poll_result: RefCell::new(None),
+            reconcile_timeouts: SyncCell::new(Vec::new()),
+            probe_faults: SyncCell::new(VecDeque::new()),
+            reconcile_result: SyncCell::new(None),
+            poll_result: SyncCell::new(None),
         }
     }
 }
@@ -313,7 +346,8 @@ impl Adapter for MockAdapter {
     fn reconcile(&self, call: &Call<'_>, _effect: &EffectRequest) -> ReduceResult<Observation> {
         self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
         self.reconcile_timeouts.borrow_mut().push(call.timeout);
-        match self.probe_faults.borrow_mut().pop_front() {
+        let fault = self.probe_faults.borrow_mut().pop_front();
+        match fault {
             Some(ProbeFault::Error) => return Err(ReduceError::Invalid("injected probe failure")),
             Some(ProbeFault::Interrupt) => panic!("injected interruption inside reserved probe"),
             None => {}
@@ -377,16 +411,16 @@ scope_keys = ["repo"]
 struct MockHost {
     trust: VerifiedTrust,
     policy: ExecutionPolicy,
-    clock: RefCell<ClockEvidence>,
+    clock: SyncCell<ClockEvidence>,
     adapter: MockAdapter,
     cancel: AtomicBool,
     authorizations: AtomicUsize,
     tag_lookups: AtomicUsize,
     changed_tag_declaration: Option<OperationPin>,
-    response: RefCell<Option<DecisionResponse>>,
-    answer_delay_ms: Cell<i64>,
+    response: SyncCell<Option<DecisionResponse>>,
+    answer_delay_ms: AtomicI64,
     /// Runs once while the host is being asked for a decision.
-    during_answer: RefCell<Option<Box<dyn FnOnce()>>>,
+    during_answer: SyncCell<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MockHost {
@@ -404,15 +438,15 @@ impl MockHost {
         Self {
             trust,
             policy,
-            clock: RefCell::new(clock),
+            clock: SyncCell::new(clock),
             adapter: MockAdapter::default(),
             cancel: AtomicBool::new(false),
             authorizations: AtomicUsize::new(0),
             tag_lookups: AtomicUsize::new(0),
             changed_tag_declaration: None,
-            response: RefCell::new(None),
-            answer_delay_ms: Cell::new(0),
-            during_answer: RefCell::new(None),
+            response: SyncCell::new(None),
+            answer_delay_ms: AtomicI64::new(0),
+            during_answer: SyncCell::new(None),
         }
     }
 }
@@ -459,7 +493,7 @@ impl Host for MockHost {
         &self,
         _prepared: &approval::PreparedDecision,
     ) -> ReduceResult<Option<DecisionResponse>> {
-        self.clock.borrow_mut().utc_upper_ms += self.answer_delay_ms.get();
+        self.clock.borrow_mut().utc_upper_ms += self.answer_delay_ms.load(Ordering::Relaxed);
         if let Some(run) = self.during_answer.take() {
             run();
         }
@@ -3068,7 +3102,7 @@ fn expired_unanimous_grant_decision(expires_while_answering: bool) {
             "approve",
             &[(MAINTAINER, 4), (SECOND, 5)],
         ));
-        host.answer_delay_ms.set(60_000);
+        host.answer_delay_ms.store(60_000, Ordering::Relaxed);
     } else {
         host.clock.borrow_mut().utc_upper_ms += 60_000;
     }
@@ -3094,7 +3128,7 @@ fn grant_settled_during_the_answer(expired: bool) {
         "grant(policy.owners)",
         "grant(authority: all of policy.approvers)",
     );
-    let program = std::rc::Rc::new(compile(dir.path(), &source));
+    let program = Arc::new(compile(dir.path(), &source));
     let db_path = dir.path().join("store.sqlite");
     let mut store = Store::create(&db_path).unwrap();
     let new_host = || {
@@ -3123,12 +3157,12 @@ fn grant_settled_during_the_answer(expired: bool) {
     let winner = new_host();
     if expired {
         winner.clock.borrow_mut().utc_upper_ms += 60_000;
-        host.answer_delay_ms.set(60_000);
+        host.answer_delay_ms.store(60_000, Ordering::Relaxed);
     }
     winner
         .response
         .replace(Some(grant_response(&prepared, "approve", &votes)));
-    let won = std::rc::Rc::new(RefCell::new(None));
+    let won = Arc::new(SyncCell::new(None));
     let (other, other_run, result) = (program.clone(), run.clone(), won.clone());
     host.during_answer.replace(Some(Box::new(move || {
         let mut store = Store::open(&db_path).unwrap();
