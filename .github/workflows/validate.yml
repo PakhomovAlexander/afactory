@@ -37,6 +37,7 @@ jobs:
       RUSTC_WRAPPER: ""
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
+      plan_artifact: ${{ steps.retain.outputs.artifact-id }}
       selected: ${{ steps.plan.outputs.selected }}
       e2e: ${{ steps.plan.outputs.e2e }}
       perf: ${{ steps.plan.outputs.perf }}
@@ -69,6 +70,7 @@ jobs:
             python3 scripts/test-classes.py plan --context local --output target/test-classes/plan.json --github-output "$GITHUB_OUTPUT"
           fi
       - name: Retain the plan
+        id: retain
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: validation-plan-${{ github.run_id }}-${{ github.run_attempt }}
@@ -589,6 +591,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ needs.resolve.outputs.plan }}
           JOB_RESULTS: ${{ toJSON(needs) }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           RELEASE: ${{ inputs.release }}
           CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -612,6 +615,7 @@ jobs:
             --needs target/test-classes/needs.json --evidence target/class-receipts \
             --metrics-dir target/class-metrics --ledger-repo "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" --current-attempt "$GITHUB_RUN_ATTEMPT" \
+            --run-attempt "$RUN_ATTEMPT" \
             --candidate-sha "$CANDIDATE_SHA" \
             --workflow-ref-sha "${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}" \
             --harness-digest "$AF_HARNESS_DIGEST" \
@@ -686,6 +690,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ needs.resolve.outputs.plan }}
           JOB_RESULTS: ${{ toJSON(needs) }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           RELEASE: ${{ inputs.release }}
           CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -709,6 +714,7 @@ jobs:
             --needs target/test-classes/needs.json --evidence target/class-receipts \
             --metrics-dir target/class-metrics --ledger-repo "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" --current-attempt "$GITHUB_RUN_ATTEMPT" \
+            --run-attempt "$RUN_ATTEMPT" \
             --candidate-sha "$CANDIDATE_SHA" \
             --workflow-ref-sha "${GITHUB_WORKFLOW_SHA:-$GITHUB_SHA}" \
             --harness-digest "$AF_HARNESS_DIGEST" \

@@ -8,7 +8,7 @@ use afl_engine::{
 
 use super::{
     Decide, Result, State, Status, advance, emit, execution, host, invalid, io, load_run_pin, now,
-    refused, run_inputs, terminal, text,
+    observed_outcome, oneshot, refused, run_inputs, terminal, text,
 };
 
 pub(super) fn status<'a>(
@@ -80,15 +80,34 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         .transpose()?;
     let state = State::locate(false)?;
     let mut store = state.store(false)?;
-    let host = host::Host::load()?;
+    let mut host = host::Host::load()?;
     let root = approval::recorded_root_id(&store, &args.run.run_id).map_err(refused)?;
+    let bound_grant = match oneshot::load_run_grant_binding(&state, &root)? {
+        Some((grant, readonly_ws)) => {
+            if !args.inspect {
+                crate::auth::verify_bound_grant_active(
+                    &grant.grant_id,
+                    &root,
+                    &["*".to_owned()],
+                    None,
+                    crate::auth::GrantMode::ReadOnly,
+                )
+                .map_err(refused)?;
+            }
+            host.attach_user_grant(grant.clone())?;
+            host.readonly_workspace_override = readonly_ws;
+            Some(grant)
+        }
+        None => None,
+    };
+    let allow_unsafe_decide = bound_grant.is_some();
     let clustered = super::cluster_slot::bound(&state, &root)?;
     let (context, mut pin) = load_run_pin(
         &state,
         &mut store,
         &args.run.run_id,
         &host,
-        false,
+        allow_unsafe_decide,
         !args.inspect && !clustered,
     )?;
     let at = if args.inspect {
@@ -138,11 +157,19 @@ pub(super) fn run(args: &Decide) -> Result<()> {
     let slot = if root == context.run_id {
         super::cluster_slot::Slot::open(&state, &mut store, &context, &host)?
     } else {
-        let (root_context, _) = load_run_pin(&state, &mut store, &root, &host, false, false)?;
+        let (root_context, _) =
+            load_run_pin(&state, &mut store, &root, &host, allow_unsafe_decide, false)?;
         super::cluster_slot::Slot::open(&state, &mut store, &root_context, &host)?
     };
     if slot.is_some() {
-        (_, pin) = load_run_pin(&state, &mut store, &context.run_id, &host, false, true)?;
+        (_, pin) = load_run_pin(
+            &state,
+            &mut store,
+            &context.run_id,
+            &host,
+            allow_unsafe_decide,
+            true,
+        )?;
         inputs = run_inputs(&state, &context)?;
     }
     if approval::inspect(&store, &key).map_err(refused)?.1 != DecisionStatus::Pending {
@@ -188,7 +215,7 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         }
         None
     };
-    advance(
+    let adv = advance(
         &state,
         &mut store,
         &context,
@@ -197,6 +224,42 @@ pub(super) fn run(args: &Decide) -> Result<()> {
         &host,
         slot.as_ref(),
         response,
-    )?
-    .execution_result(args.run.json, &state, &store, export)
+    );
+    let status_doc = match adv {
+        Ok(doc) => {
+            if let Some(grant) = &bound_grant {
+                let is_terminal = matches!(
+                    doc.status,
+                    "succeeded" | "failed" | "cancelled" | "escalated"
+                );
+                oneshot::reconcile_bound_grant_for_run(
+                    &state.store_path(),
+                    grant,
+                    &root,
+                    is_terminal,
+                )?;
+            }
+            doc
+        }
+        Err(err) => {
+            if let Some(grant) = &bound_grant {
+                let is_terminal = store
+                    .inspect_run(&root)
+                    .ok()
+                    .flatten()
+                    .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
+                    .is_some();
+                if is_terminal {
+                    oneshot::reconcile_bound_grant_for_run(
+                        &state.store_path(),
+                        grant,
+                        &root,
+                        true,
+                    )?;
+                }
+            }
+            return Err(err);
+        }
+    };
+    status_doc.execution_result(args.run.json, &state, &store, export)
 }

@@ -1959,13 +1959,13 @@ class Metrics(unittest.TestCase):
                            '--source-run', 'synthetic-cli-regression', '--source-sha', 'none',
                            '--output', str(output))
 
-            def aggregate():
+            def aggregate(*extra):
                 return cli('aggregate', '--plan', 'plan.json', '--needs', 'needs.json',
-                           '--evidence', str(root / 'artifacts'), '--platforms', 'Linux')
+                           '--evidence', str(root / 'artifacts'), '--platforms', 'Linux', *extra)
 
             combined = []
             for kind, seconds in zip(tc.CLASSES, (5, 0, 7, 11)):
-                artifact = root / 'artifacts' / ('validation-class-Linux-' + kind)
+                artifact = root / 'artifacts' / ('validation-class-Linux-' + kind + '-9')
                 evidence = artifact / 'class-evidence'
                 tc.write(evidence / 'receipt.json', tc.make_receipt(
                     plan, platform='Linux', kind=kind))
@@ -2000,7 +2000,19 @@ class Metrics(unittest.TestCase):
             self.assertEqual(value['class_runner_seconds'], 23)
             self.assertEqual(value['parallel_class_critical_path_seconds'], 11)
 
-            result = aggregate()
+            artifacts = root / 'artifacts'
+            earlier = artifacts / 'validation-class-Linux-functional-9'
+            retried = shutil.copytree(earlier, artifacts / 'validation-class-Linux-functional-10')
+            future = artifacts / 'validation-class-Linux-uix-11'
+            future.mkdir()
+            tc.write(future / 'receipt.json', {'unexpected': True})
+            # A rerun keeps the passing classes and base from attempt 9, and uses
+            # the newer functional artifact even if the previous attempt also uploaded one.
+            base = artifacts / 'validation-base-Linux-9'
+            base.mkdir()
+            steps(base / 'base-metrics.jsonl', [metric('fmt', 2, 'build')])
+            steps(earlier / 'class-metrics.jsonl', [metric('class-functional', 99)])
+            result = aggregate('--run-attempt', '10')
             self.assertEqual(result.returncode, 0, result.stderr)
             value = tc.read(root / 'target/test-classes/validation-metrics.json')['platforms']['Linux']
             self.assertEqual(value['observed_runner_command_seconds'], 23)
@@ -2009,8 +2021,9 @@ class Metrics(unittest.TestCase):
             self.assertEqual(value['classes']['e2e']['command_seconds'], 0)
             self.assertEqual(value['classes']['e2e']['runner_cost_share'], 0)
             self.assertAlmostEqual(value['classes']['functional']['runner_cost_share'], 5 / 23)
+            self.assertEqual(value['base_command_seconds'], 2)
 
-            artifact = root / 'artifacts/validation-class-Linux-functional'
+            artifact = retried
             path = artifact / 'class-metrics.jsonl'
             output = artifact / 'class-evidence/report.json'
             inner = [metric('class-build', 2, 'build')]
@@ -2020,18 +2033,18 @@ class Metrics(unittest.TestCase):
                     result = report(path, output)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('invalid duration', result.stderr)
-                    result = aggregate()
+                    result = aggregate('--run-attempt', '10')
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('invalid duration', result.stderr)
             for records in (inner, inner + [metric('class-functional', 5)] * 2,
                             inner + [dict(metric('class-functional', 5), exit_code=1)]):
                 steps(path, records)
-                result = aggregate()
+                result = aggregate('--run-attempt', '10')
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('missing/failed outer class metric', result.stderr)
             steps(path, inner + [metric('class-functional', 5)])
             (artifact / 'class-evidence/receipt.json').unlink()
-            result = aggregate()
+            result = aggregate('--run-attempt', '10')
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('missing class receipts', result.stderr)
 
@@ -4105,11 +4118,10 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         rel_plan = tc.resolve(['release:fast'], 'release_pr', self.SOURCE_SHA, '0.15.1-rc.4')
         hosted = tc.catalog()['hosted_checks']
         all_required = {'validation / resolve', 'validation / lint'}
-        for os_name in ('ubuntu-latest', 'macos-latest'):
-            all_required.update(
-                f'validation / {j} ({os_name})'
-                for j in ('base', 'check', *(f'class {c}' for c in rel_plan['selected']))
-            )
+        all_required.update(
+            f'validation / {j} (ubuntu-latest)'
+            for j in ('base', 'check', *(f'class {c}' for c in rel_plan['selected']))
+        )
         all_required.update(f'validation / {h}' for h in hosted)
 
         def expected_concl(name):
@@ -4145,21 +4157,17 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         att1_partial = [
             job(1, 1, 'validation / resolve', 'success'),
             job(2, 1, 'validation / base (ubuntu-latest)', 'failure'),
-            job(3, 1, 'validation / base (macos-latest)', 'success'),
             job(4, 1, 'validation / classes', 'skipped'),
             job(5, 1, 'validation / lint', 'skipped'),
             job(6, 1, 'validation / check (ubuntu-latest)', 'skipped'),
-            job(7, 1, 'validation / check (macos-latest)', 'skipped'),
             *[job(10 + idx, 1, f'validation / {h}', expected_concl(f'validation / {h}'))
               for idx, h in enumerate(sorted(hosted))],
         ]
         att2_partial = [
             job(1, 1, 'validation / resolve', 'success'),
             job(22, 2, 'validation / base (ubuntu-latest)', 'success'),
-            job(3, 1, 'validation / base (macos-latest)', 'success'),
             job(25, 2, 'validation / lint', 'success'),
             job(26, 2, 'validation / check (ubuntu-latest)', 'success'),
-            job(27, 2, 'validation / check (macos-latest)', 'success'),
             *[job(100 + idx, 2, name, 'success')
               for idx, name in enumerate(sorted(n for n in all_required if n.startswith('validation / class ')))],
         ]
@@ -4182,7 +4190,6 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
             job(300, 2, 'validation / class functional (ubuntu-latest)', 'skipped'),
             job(301, 2, 'validation / lint', 'success'),
             job(302, 2, 'validation / check (ubuntu-latest)', 'success'),
-            job(303, 2, 'validation / check (macos-latest)', 'success'),
         ]
         with self.assertRaisesRegex(dr.Refusal, 'rejected or skipped release validation'):
             run_pr_checks({1: att1_full, 2: att2_skipped_class}, resolve_att=1)

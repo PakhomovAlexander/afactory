@@ -881,9 +881,14 @@ class Controller:
                 expected_candidate_sha=selected['head_sha'],
             )
         except ledger.LedgerError as error:
-            if 'missing producer artifact' in str(error):
+            msg = str(error)
+            if 'missing producer artifact' in msg:
                 return None, None
-            raise Refusal('checks_rejected: ' + str(error)) from error
+            if (selected.get('status') != 'completed'
+                    and ("status='queued'" in msg or "status='in_progress'" in msg
+                         or 'missing producer job' in msg)):
+                return None, None
+            raise Refusal('checks_rejected: ' + msg) from error
         artifact_id = prov.get('artifact_id')
         producer_attempt = prov.get('producer_attempt')
         artifact_name = prov.get('artifact_name')
@@ -903,18 +908,36 @@ class Controller:
             raise Refusal('checks_rejected: foreign validation plan origin')
         return artifact, producer_attempt
 
+    def _has_retained_plan_artifact(self, selected):
+        """Return True if any attempt 1..=run_attempt retained a validation plan artifact."""
+        artifacts = self.pages('actions/runs/%s/artifacts' % selected['id'], 'artifacts')
+        prefix = 'validation-plan-%s-' % selected['id']
+        for artifact in artifacts:
+            name = artifact.get('name', '')
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix):]
+            if re.fullmatch(r'[1-9][0-9]*', suffix) and int(suffix) <= selected['run_attempt']:
+                return True
+        return False
+
     def validation_plan_artifact(self, selected):
         artifact, _ = self._resolve_validation_plan_artifact(selected)
         return artifact
 
     def validation_plan(self, selected):
-        """Read the digest-verified resolver output of this exact run attempt."""
+        """Read the newest verified resolver output of this exact run."""
         artifact, resolve_attempt = self._resolve_validation_plan_artifact(selected)
         if artifact is None:
             return None
-        archive = subprocess.run(['gh', 'api', 'repos/' + self.args.repo +
-                                  '/actions/artifacts/%s/zip' % artifact['id']],
-                                 capture_output=True, timeout=remaining())
+        try:
+            archive = subprocess.run(['gh', 'api', 'repos/' + self.args.repo +
+                                      '/actions/artifacts/%s/zip' % artifact['id']],
+                                     capture_output=True, timeout=remaining())
+        except subprocess.TimeoutExpired:
+            if DRIVER_DEADLINE is not None and time.monotonic() >= DRIVER_DEADLINE:
+                raise DriverTimeout() from None
+            raise
         if (archive.returncode or len(archive.stdout) > 1024 * 1024
                 or artifact.get('digest') != 'sha256:' + hashlib.sha256(archive.stdout).hexdigest()):
             raise Refusal('checks_rejected: validation plan download/digest differs')
@@ -957,11 +980,10 @@ class Controller:
                          and x.get('base', {}).get('ref') == 'main'
                          for x in r.get('pull_requests', []))]
         for run in sorted(exact, key=lambda r: (r['id'], r['run_attempt']), reverse=True):
-            # A cancellation before the resolver saved a plan proves no validation outcome.
+            # A cancelled or skipped run is planless only across all its attempts.
             # Recheck it on the final observation in case a plan or rerun becomes visible.
-            if (run['run_attempt'] == 1 and run['status'] == 'completed'
-                    and run.get('conclusion') == 'cancelled'
-                    and self.validation_plan_artifact(run) is None):
+            if (run['status'] == 'completed' and run.get('conclusion') in ('cancelled', 'skipped')
+                    and not self._has_retained_plan_artifact(run)):
                 continue
             return run
         return None
@@ -974,7 +996,8 @@ class Controller:
         if selected is None:
             return None
         attempt = selected['run_attempt']
-        if selected['status'] != 'completed':
+        completed = selected['status'] == 'completed'
+        if not completed and selected['status'] != 'in_progress':
             return None
         evidence = self.validation_plan(selected)
         if evidence is not None:
@@ -982,34 +1005,73 @@ class Controller:
             expected = resolver.resolve(['release:' + p['profile']], 'release_pr', plan['sha'], p['version'])
             if plan['profile'] != expected['profile'] or plan['selected'] != expected['selected']:
                 return None # An older opened event may be fast, even cancelled by labeling.
-        if evidence is None and selected.get('conclusion') == 'cancelled':
-            return None # No retained plan establishes which profile was cancelled.
-        if selected.get('conclusion') != 'success':
-            raise Refusal('checks_rejected: release CI ' + str(selected.get('conclusion')))
+        conclusion = selected.get('conclusion')
+        if completed and conclusion != 'success' and (conclusion != 'failure' or evidence is None):
+            raise Refusal('checks_rejected: release CI ' + str(conclusion))
         if evidence is None:
             return None
-        base_jobs = {'validation / base (%s)' % os_name for os_name in ('ubuntu-latest', 'macos-latest')}
+        base_jobs = {'validation / base (ubuntu-latest)'}
         class_jobs = {
-            'validation / class %s (%s)' % (c, os_name)
-            for os_name in ('ubuntu-latest', 'macos-latest')
+            'validation / class %s (ubuntu-latest)' % c
             for c in plan['selected']
         }
-        check_jobs = {'validation / check (%s)' % os_name for os_name in ('ubuntu-latest', 'macos-latest')}
+        check_jobs = {'validation / check (ubuntu-latest)'}
         hosted = resolver.catalog()['hosted_checks']
         hosted_jobs = {'validation / ' + job for job in hosted}
         required = {'validation / resolve', 'validation / lint'} | base_jobs | class_jobs | check_jobs | hosted_jobs
         if attempt == 1:
-            jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
+            raw_jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
+            for job in raw_jobs:
+                # The attempt-specific endpoint is authoritative. GitHub's documented
+                # job shape omits run_attempt; check it as well when supplied.
+                if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                        or job.get('run_attempt', attempt) != attempt):
+                    raise Refusal('checks_rejected: foreign CI job identity/attempt')
+            advisory = [j for j in raw_jobs if j['name'].startswith('afl-native-reference / ')]
+            jobs = [j for j in raw_jobs if not j['name'].startswith('afl-native-reference / ')]
+            if not completed and (not any(j['status'] != 'completed' for j in advisory)
+                                  or any(j['status'] != 'completed' for j in jobs)):
+                return None
+            if conclusion == 'failure' and not any(
+                    j.get('status') == 'completed' and j.get('conclusion') in
+                    ('failure', 'timed_out', 'action_required', 'startup_failure') for j in advisory):
+                raise Refusal('checks_rejected: release CI failure')
             names = [j['name'] for j in jobs]
             if len(names) != len(set(names)) or required != set(names):
+                if not completed:
+                    return None  # Some matrix jobs may not have started yet.
                 raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
             latest_jobs = [(attempt, job) for job in jobs]
         else:
             ledger = self._attempt_ledger()
-            jobs_by_attempt = {
+            raw_jobs_by_attempt = {
                 a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
                 for a in range(1, attempt + 1)
             }
+            jobs_by_attempt = {}
+            advisory_by_name = {}
+            for job_att in range(1, attempt + 1):
+                val_batch = []
+                for job in raw_jobs_by_attempt[job_att]:
+                    name = job.get('name', '')
+                    if isinstance(name, str) and name.startswith('afl-native-reference / '):
+                        raw_att = job.get('run_attempt', job_att)
+                        if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                                or type(raw_att) is not int or not (1 <= raw_att <= job_att)):
+                            raise Refusal('checks_rejected: foreign CI job identity/attempt')
+                        prev = advisory_by_name.get(name)
+                        if prev is None or raw_att >= prev[0]:
+                            advisory_by_name[name] = (raw_att, job)
+                    else:
+                        val_batch.append(job)
+                jobs_by_attempt[job_att] = val_batch
+            advisory = [job for _, job in advisory_by_name.values()]
+            if not completed and not any(j.get('status') != 'completed' for j in advisory):
+                return None
+            if conclusion == 'failure' and not any(
+                    j.get('status') == 'completed' and j.get('conclusion') in
+                    ('failure', 'timed_out', 'action_required', 'startup_failure') for j in advisory):
+                raise Refusal('checks_rejected: release CI failure')
             upstream_of_gates = tuple(sorted({'validation / resolve'} | base_jobs | class_jobs | hosted_jobs))
             causal_dependencies = {
                 name: ('validation / resolve',)
@@ -1034,9 +1096,13 @@ class Controller:
                     placeholder_expansions=placeholder_expansions,
                 )
             except ledger.LedgerError as error:
+                if not completed and 'missing' in str(error):
+                    return None  # Some matrix jobs may not have started yet.
                 raise Refusal('checks_rejected: ' + str(error)) from error
             latest_jobs = [effective[name] for name in sorted(effective)]
             jobs = [job for _, job in latest_jobs]
+            if not completed and any(j.get('status') != 'completed' for j in jobs):
+                return None
         needs = {job: {'result': 'success'} for job in ('resolve', 'base', 'classes')}
         needs['resolve']['outputs'] = {'plan': json.dumps(plan)}
         for job_att, job in latest_jobs:
@@ -1058,9 +1124,14 @@ class Controller:
         resolver.aggregate(plan, needs)
         # gh exits 1 with no JSON when no checks are formally required. The
         # diagnostic is distinct from an API/permission error; never swallow either.
-        result = subprocess.run(['gh', 'pr', 'checks', str(pr['number']), '--required',
-                                 '--json', 'name,bucket,link', '--repo', self.args.repo],
-                                capture_output=True, text=True, timeout=remaining())
+        try:
+            result = subprocess.run(['gh', 'pr', 'checks', str(pr['number']), '--required',
+                                     '--json', 'name,bucket,link', '--repo', self.args.repo],
+                                    capture_output=True, text=True, timeout=remaining())
+        except subprocess.TimeoutExpired:
+            if DRIVER_DEADLINE is not None and time.monotonic() >= DRIVER_DEADLINE:
+                raise DriverTimeout() from None
+            raise
         if not result.stdout.strip():
             if result.returncode == 1 and result.stderr.strip().startswith('no required checks reported on the'):
                 checks = []
@@ -1266,7 +1337,10 @@ class Controller:
         branch = 'release/v' + version
         if self.git('ls-remote', 'origin', 'refs/heads/' + branch):
             raise Refusal('branch_collision: no durable matching reservation')
-        if json.loads(self.gh('pr', 'list', '--head', branch, '--state', 'all', '--json', 'number')):
+        existing_prs = json.loads(
+            self.gh('pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,state')
+        )
+        if any(row.get('state') != 'CLOSED' for row in existing_prs):
             raise Refusal('pr_collision: no durable matching reservation')
         profile = self.args.profile or 'fast'
         self.state = {'schema': SCHEMA, 'plan': {
@@ -1365,6 +1439,8 @@ class Controller:
         p = self.state['plan']
         rows = json.loads(self.gh('pr', 'list', '--head', p['branch'], '--state', 'all',
                                   '--json', 'number,url,state,isDraft,headRefOid,baseRefName,mergeCommit,isCrossRepository,labels'))
+        rows = [row for row in rows
+                if row.get('state') != 'CLOSED' or row.get('headRefOid') == self.state['candidate']]
         if len(rows) > 1:
             raise Refusal('pr_collision: multiple PRs')
         if rows:

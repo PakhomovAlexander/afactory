@@ -1,0 +1,411 @@
+afl 1
+
+// Shared schemas and subflow copied from ../../lib/targeted-repair.afl.
+
+import "@af/git@1" as git
+import "@std/exec@1" as exec
+
+defaults @af/git@1 {
+  timeout: 2m
+  retries: 0
+}
+
+defaults @std/exec@1 {
+  timeout: 6m
+  retries: 0
+}
+
+schema RepairSnapshot {
+  commit_sha: git.Sha
+  tree_ref: git.RepoTree
+  diff_ref: ArtifactRef
+  diff_digest: Digest
+  changed_paths: List<Text>
+}
+
+schema RepairFinding {
+  file: Text
+  line: Int
+  title: Text
+  body: Text
+  fix: Text
+}
+
+schema RepairReview {
+  blockers: List<RepairFinding>
+  majors: List<RepairFinding>
+  minors: List<RepairFinding>
+}
+
+schema RepairLane {
+  blockers: List<RepairFinding>
+  majors: List<RepairFinding>
+}
+
+schema RepairClaims {
+  bugs: RepairLane
+  correctness: RepairLane
+}
+
+schema RepairVerification {
+  fixed: RepairClaims
+  feedback: Text
+}
+
+schema RepairAssessment {
+  outcome: Text
+  open_findings: RepairClaims
+  finding_snapshot: RepairSnapshot
+  feedback: Text
+}
+
+schema RepairResult {
+  rounds_used: Int
+  snapshot: RepairSnapshot
+  checks_digest: Optional<Digest>
+  assessment: RepairAssessment
+}
+
+subflow targeted_repair(
+  base_sha: git.Sha
+  candidate: RepairSnapshot
+  requirements: ArtifactRef
+  check_profile: Text
+  blockers_only: Bool
+) -> RepairResult {
+  limits {
+    max_active_wall: 90m
+    max_wall: 90m
+    max_cost_usd: 8
+  }
+
+  let empty_lane: RepairLane = { blockers: [], majors: [] }
+  let no_claims: RepairClaims = { bugs: empty_lane, correctness: empty_lane }
+
+  let initial_snapshot = {
+    commit_sha: candidate.commit_sha
+    tree_ref: candidate.tree_ref
+    diff_ref: candidate.diff_ref
+    diff_digest: candidate.diff_digest
+    changed_paths: candidate.changed_paths
+  }
+  let initial = {
+    rounds_used: 0
+    snapshot: initial_snapshot
+    checks_digest: none
+    assessment: {
+      outcome: "checks_failed"
+      open_findings: no_claims
+      finding_snapshot: initial_snapshot
+      feedback: ""
+    }
+  }
+
+  step repair = revise(
+    initial: initial
+    max_iterations: policy.max_repair_rounds
+    on_exhaust: emit_state
+  ) state {
+    let claims = state.assessment.open_findings
+    let original = state.assessment.finding_snapshot
+
+    step current = branch state.rounds_used == 0 {
+      true => { emit state.snapshot }
+      else => {
+        context repair_context {
+          include: [state.assessment.feedback]
+          mounts: {
+            requirements: requirements
+            candidate_tree: state.snapshot.tree_ref
+            candidate_diff: state.snapshot.diff_ref
+          }
+          max_tokens: 48000
+          on_overflow: fail
+        }
+        step patch = agent.run(
+          agent: repair_writer
+          context: repair_context
+          input: { prior_sha: state.snapshot.commit_sha, open_findings: claims }
+        )
+        step sealed = call git.seal_snapshot@1(
+          base_sha: base_sha
+          base_tree_ref: state.snapshot.tree_ref
+          patch_ref: patch.patch_ref
+        )
+        emit sealed
+      }
+    }
+
+    step checks = call exec.run@1(tree_ref: current.tree_ref, profile: check_profile)
+    step assessed = branch checks.passed {
+      false => {
+        emit {
+          outcome: "checks_failed"
+          open_findings: claims
+          finding_snapshot: original
+          feedback: checks.summary
+        }
+      }
+      else => {
+        step review = branch claims == no_claims {
+          true => {
+            context discovery {
+              include: [checks.summary]
+              mounts: {
+                requirements: requirements
+                candidate_tree: current.tree_ref
+                candidate_diff: current.diff_ref
+              }
+              max_tokens: 36000
+              on_overflow: fail
+            }
+            step lanes = parallel(max_concurrency: 2, fail_fast: false) {
+              bugs: agent.run(agent: repair_bugs, context: discovery, input: { focus: "bugs" })
+              correctness: agent.run(agent: repair_correctness, context: discovery, input: { focus: "correctness" })
+            }
+            let bugs_majors = branch blockers_only {
+              true => { emit empty_lane.majors }
+              else => { emit lanes.bugs.majors }
+            }
+            let correctness_majors = branch blockers_only {
+              true => { emit empty_lane.majors }
+              else => { emit lanes.correctness.majors }
+            }
+            let findings: RepairClaims = {
+              bugs: { blockers: lanes.bugs.blockers, majors: bugs_majors }
+              correctness: { blockers: lanes.correctness.blockers, majors: correctness_majors }
+            }
+            let outcome = branch findings == no_claims {
+              true => { emit "review_passed" }
+              else => { emit "changes_requested" }
+            }
+            emit {
+              outcome: outcome
+              open_findings: findings
+              finding_snapshot: current
+              feedback: checks.summary
+            }
+          }
+          else => {
+            context verification {
+              include: [checks.summary]
+              mounts: {
+                requirements: requirements
+                candidate_tree: current.tree_ref
+                candidate_diff: current.diff_ref
+              }
+              max_tokens: 36000
+              on_overflow: fail
+            }
+            step verdict = agent.run(
+              agent: repair_verifier
+              context: verification
+              input: {
+                finding_sha: original.commit_sha
+                finding_diff_digest: original.diff_digest
+                candidate_sha: current.commit_sha
+                diff_digest: current.diff_digest
+                checks_digest: checks.checks_digest
+                open_findings: claims
+              }
+            )
+            let verified = branch verdict.fixed == claims && current.tree_ref != original.tree_ref {
+              true => {
+                emit {
+                  outcome: "targeted_fixes_passed"
+                  open_findings: no_claims
+                  finding_snapshot: original
+                  feedback: verdict.feedback
+                }
+              }
+              else => {
+                emit {
+                  outcome: "changes_requested"
+                  open_findings: claims
+                  finding_snapshot: original
+                  feedback: verdict.feedback
+                }
+              }
+            }
+            emit verified
+          }
+        }
+        emit review
+      }
+    }
+
+    let rounds_used = state.rounds_used + 1
+    let checks_digest = some(checks.checks_digest)
+    branch assessed.outcome == "review_passed" || assessed.outcome == "targeted_fixes_passed" {
+      true => {
+        break {
+          rounds_used: rounds_used
+          snapshot: current
+          checks_digest: checks_digest
+          assessment: assessed
+        }
+      }
+      else => {
+        continue {
+          rounds_used: rounds_used
+          snapshot: current
+          checks_digest: checks_digest
+          assessment: assessed
+        }
+      }
+    }
+  }
+  emit repair
+}
+
+schema GoalVerdict {
+  accepted: Bool
+  feedback: Text
+}
+
+workflow bugfix_default_codex {
+  inputs {
+    base_sha: git.Sha
+    source_tree: git.RepoTree
+    requirements: ArtifactRef
+  }
+
+  policy {
+    max_repair_rounds: Int<1..2>
+  }
+
+  limits {
+    max_active_wall: 2h
+    max_wall: 2h
+    max_cost_usd: 8
+  }
+
+  agent implementer {
+    provider: env.codex_sol
+    model: "gpt-6.2-sol"
+    timeout: 25m
+    retries: 0
+    result_schema: "@af/git@1/PatchCandidate"
+    role: "Fix the reported defect in the mounted source tree and add focused regression coverage. Return a PatchCandidate against the mounted source tree."
+  }
+
+  agent repair_writer {
+    provider: env.codex_sol
+    model: "gpt-6.2-sol"
+    timeout: 8m
+    retries: 0
+    result_schema: "@af/git@1/PatchCandidate"
+    role: "Return a patch against the supplied candidate tree. Fix the failed checks and the structured open findings in your input. Keep the change scoped."
+  }
+
+  agent repair_bugs {
+    provider: env.codex_terra_bugs
+    model: "gpt-6.1-terra"
+    timeout: 4m
+    retries: 0
+    read_only: true
+    result_schema: RepairReview
+    role: "Review for concrete defects. Report each finding with its location, evidence and fix in the appropriate blocker, major or minor list."
+  }
+
+  agent repair_correctness {
+    provider: env.codex_terra_correctness
+    model: "gpt-6.1-terra"
+    timeout: 4m
+    retries: 0
+    read_only: true
+    result_schema: RepairReview
+    role: "Review for requirement, contract and invariant violations. Report each finding with its location, evidence and fix in the appropriate blocker, major or minor list."
+  }
+
+  agent repair_verifier {
+    provider: env.codex_terra_fix_verifier
+    model: "gpt-6.1-terra"
+    timeout: 4m
+    retries: 0
+    read_only: true
+    result_schema: RepairVerification
+    role: "Independently verify each supplied original finding against the checked candidate tree and diff. Copy only findings you confirmed fixed into the corresponding lane and severity list, preserving their exact fields and order. Explain any unresolved findings in feedback."
+  }
+
+  agent goal_evaluator {
+    provider: env.codex_astra
+    model: "gpt-6.2-astra"
+    timeout: 10m
+    retries: 0
+    read_only: true
+    result_schema: GoalVerdict
+    role: "Evaluate the exact checked candidate against every supplied requirement. Accept only when the candidate meets them all. Give concrete evidence or identify unmet criteria in feedback."
+  }
+
+  context implementation {
+    mounts: {
+      requirements: in.requirements
+      source_tree: in.source_tree
+    }
+    max_tokens: 48000
+    on_overflow: fail
+  }
+  step patch = agent.run(
+    agent: implementer
+    context: implementation
+    input: { base_sha: in.base_sha }
+  )
+  step candidate = call git.seal_snapshot@1(
+    base_sha: in.base_sha
+    base_tree_ref: in.source_tree
+    patch_ref: patch.patch_ref
+  )
+
+  require candidate.changed_paths != [] else cancel("The implementation did not change the source tree.")
+
+  step result = call targeted_repair(
+    base_sha: in.base_sha
+    candidate: candidate
+    requirements: in.requirements
+    check_profile: "task"
+    blockers_only: false
+  )
+  step goal = branch result.assessment.outcome == "review_passed" || result.assessment.outcome == "targeted_fixes_passed" {
+    true => {
+      require result.snapshot.changed_paths != [] else cancel("The final candidate has an empty diff.")
+
+      context goal {
+        mounts: {
+          requirements: in.requirements
+          candidate_tree: result.snapshot.tree_ref
+          candidate_diff: result.snapshot.diff_ref
+        }
+        max_tokens: 36000
+        on_overflow: fail
+      }
+      step verdict = agent.run(
+        agent: goal_evaluator
+        context: goal
+        input: {
+          commit_sha: result.snapshot.commit_sha
+          diff_digest: result.snapshot.diff_digest
+          checks_digest: result.checks_digest
+        }
+      )
+      let outcome = branch verdict.accepted {
+        true => { emit "verified" }
+        else => { emit "changes_requested" }
+      }
+      emit { outcome: outcome, evaluation: some(verdict) }
+    }
+    else => {
+      let outcome = branch result.assessment.outcome == "checks_failed" {
+        true => { emit "gate_failed" }
+        else => { emit "changes_requested" }
+      }
+      emit { outcome: outcome, evaluation: none }
+    }
+  }
+
+  outputs {
+    outcome: goal.outcome
+    result: result
+    evaluation: goal.evaluation
+  }
+}

@@ -17,7 +17,14 @@ pub(super) fn profile(spec: &ProviderSpec) -> Result<Profile, String> {
         .as_deref()
         .ok_or("Kimi auth directory missing")?;
     validate_private_auth_directory(auth)?;
-    Profile::stage(auth).map_err(|error| format!("Cannot stage Kimi profile: {error}"))
+    Profile::stage(auth).map_err(|error| {
+        let detail = error.to_string();
+        if detail.contains(&auth.display().to_string()) {
+            format!("Cannot stage Kimi profile: {detail}")
+        } else {
+            format!("Cannot stage Kimi profile {}: {detail}", auth.display())
+        }
+    })
 }
 
 pub(super) fn probe_login(probe: &LoginProbe<'_>) -> Result<LoginAnswer, AuthenticationProbe> {

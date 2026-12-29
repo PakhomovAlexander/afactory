@@ -1077,6 +1077,8 @@ as one Markdown block for a pull request description
 `--repo` and `--state` selectors as `task show`, reports the Tasks in the order given, and refuses
 an unknown Task ID by name without printing anything else. It only reads the Store: no Worker
 runs, no Provider is contacted, nothing is written.
+The report reads Task state, event times, Attempt timings, and published evidence from one
+committed Store snapshot, including while Tasks are running.
 
 ```sh
 af task report pagination-cli
@@ -1156,7 +1158,11 @@ an unknown figure is absent there.
 (or `--template FILE`) with this block between its markers. The report block opens with a
 receipt before its pipeline and rounds: outcome, passed,
 failed and skipped checks, unresolved findings by severity, tokens with unknown usage marked,
-and active time. The lines added block is what the checkout's `scripts/pr-lines.py` prints
+and active time. A positive repair assessment for the reported candidate can settle a finding
+carried forward in the cumulative Finding Set of the closed Round that the repair continued.
+A later occurrence needs its own verification evidence.
+
+The lines added block is what the checkout's `scripts/pr-lines.py` prints
 between `<!-- af-pr-lines:v1 -->` and
 `<!-- /af-pr-lines -->` when the checkout has the script, counted from `--base REF` (origin/main
 by default). A checkout without the script keeps the template's block as it is; one whose script

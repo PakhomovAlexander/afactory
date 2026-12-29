@@ -3707,13 +3707,7 @@ fn load_specs() -> (Vec<ProviderSpec>, Option<PathBuf>, Option<String>) {
         Some(path) => match read_registry(path) {
             Ok(Some(text)) => match parse_registry(&text, path) {
                 Ok(specs) => (specs, None),
-                Err(_) => (
-                    Vec::new(),
-                    Some(format!(
-                        "provider registry {} is invalid; expected version {REGISTRY_VERSION} and [[providers]] entries with id, kind, and auth_dir",
-                        path.display()
-                    )),
-                ),
+                Err(_) => (Vec::new(), Some(classify_registry_warning(&text, path))),
             },
             Ok(None) => (Vec::new(), None),
             Err(error) => (Vec::new(), Some(error)),
@@ -3731,6 +3725,73 @@ fn load_specs() -> (Vec<ProviderSpec>, Option<PathBuf>, Option<String>) {
     specs.sort_by(|left, right| (left.kind, &left.id).cmp(&(right.kind, &right.id)));
 
     (specs, registry, warning)
+}
+
+fn classify_registry_warning(text: &str, path: &Path) -> String {
+    const REMEDIATION: &str =
+        "run `af provider detect --apply` or `af provider setup` to register providers";
+    let root: toml::Table = match text.parse() {
+        Ok(root) => root,
+        Err(error) => {
+            let start = error.span().map_or(0, |span| span.start.min(text.len()));
+            let line = text.as_bytes()[..start]
+                .iter()
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1;
+            return format!(
+                "provider registry {} has invalid TOML at line {line}; {REMEDIATION}",
+                path.display()
+            );
+        }
+    };
+    if root
+        .keys()
+        .any(|key| !matches!(key.as_str(), "version" | "providers"))
+    {
+        return format!(
+            "provider registry {} contains an unknown top-level field; expected version = {REGISTRY_VERSION} and [[providers]] entries; {REMEDIATION}",
+            path.display()
+        );
+    }
+    match root.get("version") {
+        Some(toml::Value::Integer(version)) if *version == REGISTRY_VERSION => {}
+        Some(toml::Value::Integer(version)) if (1..REGISTRY_VERSION).contains(version) => {
+            return format!(
+                "provider registry {} declares an unsupported legacy schema version (expected version = {REGISTRY_VERSION}); {REMEDIATION}",
+                path.display()
+            );
+        }
+        Some(toml::Value::Integer(_)) => {
+            return format!(
+                "provider registry {} declares an unsupported schema version (expected version = {REGISTRY_VERSION}); {REMEDIATION}",
+                path.display()
+            );
+        }
+        Some(other) => {
+            return format!(
+                "provider registry {} declares a non-integer schema version ({}), expected version = {REGISTRY_VERSION}; {REMEDIATION}",
+                path.display(),
+                other.type_str()
+            );
+        }
+        None => {
+            return format!(
+                "provider registry {} is missing version = {REGISTRY_VERSION}; {REMEDIATION}",
+                path.display()
+            );
+        }
+    }
+    if root.get("providers").is_some_and(|value| !value.is_array()) {
+        return format!(
+            "provider registry {} `providers` must be an array of tables; {REMEDIATION}",
+            path.display()
+        );
+    }
+    format!(
+        "provider registry {} has invalid [[providers]] entries; expected id, kind, and valid auth_dir; {REMEDIATION}",
+        path.display()
+    )
 }
 
 fn registry_path() -> Result<Option<PathBuf>, String> {
@@ -3990,19 +4051,50 @@ fn context_path(path: &Path) -> PathBuf {
 fn parse_registry(text: &str, path: &Path) -> Result<Vec<ProviderSpec>, String> {
     provider_catalog()?;
     // A document parses as a Table; toml parses a bare `Value` as one inline value.
-    let root: toml::Table = text
-        .parse()
-        .map_err(|error| format!("provider registry {}: {error}", path.display()))?;
+    let root: toml::Table = text.parse().map_err(|error: toml::de::Error| {
+        let start = error.span().map_or(0, |span| span.start.min(text.len()));
+        let line = text.as_bytes()[..start]
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count()
+            + 1;
+        format!(
+            "provider registry {} has invalid TOML at line {line}",
+            path.display()
+        )
+    })?;
     reject_unknown(
         root.keys().map(String::as_str),
         &["version", "providers"],
         "registry",
     )?;
-    if root.get("version").and_then(toml::Value::as_integer) != Some(REGISTRY_VERSION) {
-        return Err(format!(
-            "provider registry {} must declare version = {REGISTRY_VERSION}",
-            path.display()
-        ));
+    match root.get("version") {
+        Some(toml::Value::Integer(version)) if *version == REGISTRY_VERSION => {}
+        Some(toml::Value::Integer(version)) if (1..REGISTRY_VERSION).contains(version) => {
+            return Err(format!(
+                "provider registry {} declares an unsupported legacy schema version (expected version = {REGISTRY_VERSION})",
+                path.display()
+            ));
+        }
+        Some(toml::Value::Integer(_)) => {
+            return Err(format!(
+                "provider registry {} declares an unsupported schema version (expected version = {REGISTRY_VERSION})",
+                path.display()
+            ));
+        }
+        Some(other) => {
+            return Err(format!(
+                "provider registry {} declares a non-integer schema version ({}), expected version = {REGISTRY_VERSION}",
+                path.display(),
+                other.type_str()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "provider registry {} must declare version = {REGISTRY_VERSION}",
+                path.display()
+            ));
+        }
     }
     let entries = match root.get("providers") {
         Some(value) => value
@@ -4117,8 +4209,8 @@ fn reject_unknown<'a>(
     allowed: &[&str],
     label: &str,
 ) -> Result<(), String> {
-    if let Some(field) = actual.into_iter().find(|field| !allowed.contains(field)) {
-        return Err(format!("{label} contains unknown field `{field}`"));
+    if actual.into_iter().any(|field| !allowed.contains(&field)) {
+        return Err(format!("{label} contains an unknown field"));
     }
     Ok(())
 }
@@ -8180,5 +8272,103 @@ auth_dir = "{}"
         while drain_available(&mut input, &mut captured, &mut exceeded).unwrap() && !exceeded {}
         assert_eq!(captured.len(), MAX_PROBE_OUTPUT);
         assert!(exceeded);
+    }
+
+    #[test]
+    fn parse_registry_and_load_specs_report_version_mismatch_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.toml");
+        let text = "version = 5\nproviders = []\n";
+        let Err(err) = parse_registry(text, &path) else {
+            panic!("expected v5 registry to fail closed");
+        };
+        assert!(
+            err.contains("unsupported legacy schema version")
+                && err.contains(&format!("expected version = {REGISTRY_VERSION}")),
+            "unexpected parse_registry error: {err}"
+        );
+        let v5_warning = classify_registry_warning(text, &path);
+        assert!(
+            v5_warning.contains("unsupported legacy schema version")
+                && v5_warning.contains("af provider detect --apply"),
+            "unexpected v5 warning: {v5_warning}"
+        );
+
+        // Unmarked numeric secret in `version` must never be echoed in error or warning.
+        let numeric_secret = "version = 1234567890123456\nproviders = []\n";
+        let Err(num_err) = parse_registry(numeric_secret, &path) else {
+            panic!("expected unsupported numeric version to fail closed");
+        };
+        assert!(
+            num_err.contains("unsupported schema version") && !num_err.contains("1234567890123456"),
+            "numeric version error leaked value: {num_err}"
+        );
+        let num_warning = classify_registry_warning(numeric_secret, &path);
+        assert!(
+            num_warning.contains("unsupported schema version")
+                && !num_warning.contains("1234567890123456"),
+            "numeric version warning leaked value: {num_warning}"
+        );
+
+        let non_int = "version = \"secret_version_hunter2\"\nproviders = []\n";
+        let Err(non_int_err) = parse_registry(non_int, &path) else {
+            panic!("expected non-integer version to fail closed");
+        };
+        assert!(
+            non_int_err.contains("non-integer schema version (string)")
+                && !non_int_err.contains("secret_version_hunter2"),
+            "non-integer version error leaked value: {non_int_err}"
+        );
+        let non_int_warning = classify_registry_warning(non_int, &path);
+        assert!(
+            non_int_warning.contains("non-integer schema version (string)")
+                && !non_int_warning.contains("secret_version_hunter2"),
+            "non-integer version warning leaked value: {non_int_warning}"
+        );
+
+        let malformed = "version = 6\napi_key = \"hunter2\" trailing\n";
+        let Err(malformed_err) = parse_registry(malformed, &path) else {
+            panic!("expected malformed TOML to fail closed");
+        };
+        assert!(
+            malformed_err.contains("line 2")
+                && !malformed_err.contains("hunter2")
+                && !malformed_err.contains("api_key"),
+            "malformed TOML parse error leaked source line: {malformed_err}"
+        );
+        let warning = classify_registry_warning(malformed, &path);
+        assert!(
+            warning.contains("line 2")
+                && warning.contains("af provider detect --apply")
+                && !warning.contains("hunter2")
+                && !warning.contains("api_key"),
+            "malformed TOML warning leaked source line: {warning}"
+        );
+
+        // Duplicate unmarked key must never be echoed from TOML parser messages.
+        let dup_key = "hunter2 = 1\nhunter2 = 2\n";
+        let Err(dup_err) = parse_registry(dup_key, &path) else {
+            panic!("expected duplicate key TOML to fail closed");
+        };
+        assert!(
+            dup_err.contains("invalid TOML at line") && !dup_err.contains("hunter2"),
+            "duplicate key parse error leaked key: {dup_err}"
+        );
+
+        // Unmarked secret used as an unknown field name must never be echoed.
+        let unknown_key = "version = 6\nhunter2 = 1\n";
+        let Err(unknown_err) = parse_registry(unknown_key, &path) else {
+            panic!("expected unknown top-level field to fail closed");
+        };
+        assert!(
+            unknown_err.contains("unknown field") && !unknown_err.contains("hunter2"),
+            "unknown field parse error leaked field name: {unknown_err}"
+        );
+        let unknown_warning = classify_registry_warning(unknown_key, &path);
+        assert!(
+            unknown_warning.contains("unknown top-level field")
+                && !unknown_warning.contains("hunter2"),
+            "unknown field warning leaked field name: {unknown_warning}"
+        );
     }
 }

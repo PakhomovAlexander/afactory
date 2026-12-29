@@ -1,6 +1,6 @@
 //! The issue implementer owns one patch, one check and one typed reply.
 
-use std::{fs, io::Read, path::PathBuf, time::Instant};
+use std::{io::Read, path::PathBuf, time::Instant};
 
 use af_connector::Error;
 use afl_engine::{
@@ -26,16 +26,15 @@ use crate::lang::{
 
 const ALIAS: &str = "codex_sol";
 const MODEL: &str = "gpt-6.2-sol";
-const ROLE: &str = "AF Rust implementer scoped to isolated issue worktree";
 const RESULT: &str = "@af/git@1/PatchCandidate";
 // Proposal, at most one corrective proposal after a rejected diff, check, and reply.
 pub(super) const TURNS: u64 = 4;
 const APPLY_REJECTED: &str = "git.apply_patch rejected the previous patch: git apply could not place it on source_tree, even with recounted hunks and reduced context. Return a single complete incremental unified diff against the same source_tree. Every hunk must have exact, unmodified context lines copied from source_tree, correct @@ line counts, and --- a/<path> and +++ b/<path> headers for listed paths only.";
 const PROFILE: &str = "task";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Configuration {
+pub(in crate::lang::lifecycle) struct Configuration {
     artifact_directory: PathBuf,
 }
 
@@ -77,28 +76,29 @@ impl Configuration {
     }
 
     pub(super) fn admit_subscription(&self, id: &str, settings: &Provider) -> super::Result<()> {
-        if id != ALIAS || settings.model != MODEL {
+        if id.is_empty() || settings.model != MODEL {
             return Err(refused("invalid AFL Codex implementer declaration"));
         }
         self.admit_directory()
     }
 
-    pub(super) fn admit_antigravity(&self, settings: &Provider) -> super::Result<()> {
+    pub(super) fn admit_model(&self, settings: &Provider) -> super::Result<()> {
         if settings.model.is_empty() {
-            return Err(refused("invalid AFL Antigravity implementer declaration"));
+            return Err(refused("invalid AFL implementer declaration"));
         }
         self.admit_directory()
     }
 
     fn admit_directory(&self) -> super::Result<()> {
-        if !self.artifact_directory.is_absolute()
-            || fs::canonicalize(&self.artifact_directory).map_err(refused)?
-                != self.artifact_directory
-            || !self.artifact_directory.is_dir()
-        {
-            return Err(refused(
-                "AFL implementer requires a canonical artifact directory",
-            ));
+        crate::lang::lifecycle::host::require_canonical(
+            &self.artifact_directory,
+            "AFL implementer artifact directory",
+        )?;
+        if !self.artifact_directory.is_dir() {
+            return Err(refused(format!(
+                "AFL implementer artifact directory '{}' must be a directory",
+                self.artifact_directory.display()
+            )));
         }
         #[cfg(not(test))]
         crate::lang::lifecycle::host::check_root_directories(
@@ -144,7 +144,9 @@ impl Configuration {
             || ![APPLY, CHECK]
                 .iter()
                 .all(|name| call.tools.iter().any(|tool| tool == *name))
-            || call.arguments["role"] != ROLE
+            || call.arguments["role"]
+                .as_str()
+                .is_none_or(|role| role.trim().is_empty())
             || call.arguments["model"] != expected_model
             || call.result_type["kind"] != "schema"
             || call.result_type["value"][0] != RESULT
@@ -240,11 +242,15 @@ impl Configuration {
             deadline,
             call,
         )?;
+        let role = call.arguments["role"]
+            .as_str()
+            .filter(|role| !role.trim().is_empty())
+            .ok_or(Error::InvalidDeclaration)?;
         let include = arguments["context"]["include"]
             .as_array_mut()
             .ok_or(Error::InvalidDeclaration)?;
         include.extend([
-            json!(format!("Implementer role: {ROLE}")),
+            json!(format!("Implementer role: {role}")),
             json!(format!("Implementation input for round {}: {}", input.round, call.arguments["input"])),
             json!(format!("Context artifact requirements:\n{requirements}")),
             json!(format!("Context artifacts source_tree and prior_diff:\n{source}")),
@@ -355,6 +361,9 @@ fn check_action_schema(tree_ref: &str) -> Value {
     })
 }
 
+/// Add one turn to what the attempt is known to have used. A later turn without counters leaves
+/// the earlier sum in place. That releases nothing: a failed attempt is charged the larger of its
+/// reservation and this sum, and an attempt completes only if every turn reported its usage.
 fn collect_turn_usage(
     total: &mut Option<Allowance>,
     outcome: reducer::Result<(Value, Option<Allowance>)>,

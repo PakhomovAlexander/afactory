@@ -94,3 +94,89 @@ af task deliver repair-cli --confirm repair-cli \
 
 The fixture verifies one original negative-offset case and the existing pagination check. Its
 eight command Attempts demonstrate mechanics and authority; they run without a live model.
+
+## AFL V1 template for implementation and bugfix workflows
+
+The [targeted-repair template](../../.af/afl/lib/targeted-repair.afl) starts with a sealed
+candidate. Copy the schemas, subflow and required imports into the caller's AFL source.
+Use the example workflow to bind four separate agents for repair writing, bugs discovery,
+correctness discovery and read-only fix verification. The caller provides the original base
+SHA, the sealed candidate and the requirements ArtifactRef, and selects the check profile.
+Set the bounded `policy.max_repair_rounds` to 1–3. The initial check and assessment count
+as round one. A value of 2 allows one repair. For the migration, bind `blockers_only`
+from the pipeline's reviewed severity policy. The default gates on blockers and majors
+and the blocker-only setting treats majors as advisory. Minors are advisory in both modes.
+Before a live migration, bind a writer harness that accepts `input.open_findings` and
+returns a PatchCandidate against the mounted candidate tree. The native Codex writer's
+closed issue-implementation input requires an explicit binding for this structured handoff.
+
+Each round runs the check profile against its current sealed tree. A failed check sends
+its summary and any already-open findings to the next repair round. The first green tree
+gets a parallel bugs and correctness review. Once discovery opens findings, later green
+trees go to the independent fix verifier. The verifier receives the checked candidate tree and diff,
+the original finding snapshot's commit and diff digest, the current check digest and the structured
+findings grouped by reviewer and severity. The subflow requires an exact match of the
+verified findings for acceptance. A partial verdict leaves the original set open for the
+next round. This keeps one stable verification obligation across retries.
+
+The caller handles the returned `result.assessment.outcome`.
+
+| Outcome | Meaning |
+| --- | --- |
+| `review_passed` | Checks passed and discovery found no required fixes on the returned snapshot. |
+| `targeted_fixes_passed` | Checks passed and the independent verifier confirmed all required findings on the repaired snapshot. |
+| `changes_requested` | Rounds ran out with required findings still open after the latest green check. |
+| `checks_failed` | Rounds ran out with the latest check failing. Any outstanding review findings are retained. |
+
+Use the latest snapshot and check digest for any outer goal evaluation. Keep publication
+and acceptance decisions in the caller. This AFL result carries workflow evidence. Native
+Task acceptance still requires the exact typed receipts and authority described above,
+and `targeted_fixes_passed` carries the narrow guarantee from ADR-0054.
+
+Run the strict neighboring simulation suite offline with the CLI built from this checkout.
+The template uses local AFL `schema` declarations. The released `af 0.16.0` binary pinned
+by this checkout predates those declarations.
+
+```sh
+af lang check .af/afl/lib/targeted-repair.afl
+af lang compile .af/afl/lib/targeted-repair.afl
+af lang test .af/afl/lib/targeted-repair.afl
+```
+
+### Phase 1 implementation and bugfix workflows
+
+The AFL V1 programs use versioned Git and check operations and the repository's major
+severity gate. Both discovery lanes keep blockers and majors as repair obligations.
+Minors remain advisory. The first round checks the initial sealed patch. A second round
+can repair the gate failure or the open findings. A separate read-only agent verifies
+the exact finding set on the repaired tree, and an independent evaluator checks the Task
+requirements on the final candidate. The program reports `verified`, `changes_requested`,
+or `gate_failed`. The evaluation output is absent when checks or review stopped the workflow
+before goal evaluation. The repair assessment records whether verification covered a clean
+discovery round or the original findings only.
+
+| Workflow | AFL source |
+| --- | --- |
+| `impl/default-codex` | [default-codex.afl](../../.af/afl/impl/default-codex/default-codex.afl) |
+| `impl/default-codex-targeted` | [default-codex-targeted.afl](../../.af/afl/impl/default-codex-targeted/default-codex-targeted.afl) |
+| `impl/light-kimi-codex` | [light-kimi-codex.afl](../../.af/afl/impl/light-kimi-codex/light-kimi-codex.afl) |
+| `bugfix/default-codex` | [default-codex.afl](../../.af/afl/bugfix/default-codex/default-codex.afl) |
+| `bugfix/light-codex` | [light-codex.afl](../../.af/afl/bugfix/light-codex/light-codex.afl) |
+| `bugfix/light-kimi-terra-sol` | [light-kimi-terra-sol.afl](../../.af/afl/bugfix/light-kimi-terra-sol/light-kimi-terra-sol.afl) |
+| `bugfix/research-fix-codex` | [research-fix-codex.afl](../../.af/afl/bugfix/research-fix-codex/research-fix-codex.afl) |
+
+The targeted implementation workflow sets a two-round limit. The other workflows accept a
+policy bound of one or two rounds. The research fix workflow requires a research report
+ArtifactRef and mounts it for the initial writer alongside the requirements and source tree.
+Each workflow has its own directory because `afl.lock` binds the exact program bytes
+and package closure. Regenerate it with `af lang pkg lock PATH` after editing a program.
+Run the neighboring strict simulation suite with a checkout-built CLI:
+
+```sh
+af lang check .af/afl/impl/default-codex/default-codex.afl
+af lang compile .af/afl/impl/default-codex/default-codex.afl
+af lang test .af/afl/impl/default-codex/default-codex.afl
+```
+
+Live pins require the operator's admitted provider bindings, trust and round policy.
+The native Task catalog remains the execution authority for the existing TOML packages.

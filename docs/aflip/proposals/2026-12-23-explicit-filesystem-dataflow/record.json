@@ -1,0 +1,19 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-2026-12-23-explicit-filesystem-dataflow",
+  "title": "Explicit filesystem and Git repository dataflow in AFL",
+  "kind": "language",
+  "status": "review",
+  "steward": "Antigravity (draft author)",
+  "next_action": "Phase 0 formal design review re-verified on Option B native-CLI proposal with zero_blockers: true (Antigravity 0, Terra 0, Astra 0; zero pi-personal per owner-directive-20261224-explicit-filesystem-antigravity-no-pi and owner-directive-20261226-explicit-filesystem-option-b-native-clis). Complete AF branch verification, full CI, and autonomous protected merge of Phases 0-4 while pausing before HOST-01..HOST-03 / GOV-01 host mutations.",
+  "requires": [],
+  "supersedes": [],
+  "review": {
+    "subject_sha256": "sha256:a9bc9dd2e6b8aa3f633942864886f96cd607aa78f2ad6596ecba2197d736e572",
+    "terra": "afl-run:task-609:run-exec-be0ab7110136dfcccc5d0136a39e5de7dbd43351edbc108f81569c46bb0a57e2#terra_challenge(gpt-6.1-terra,blockers=0)",
+    "kimi": "afl-run:task-609:run-exec-be0ab7110136dfcccc5d0136a39e5de7dbd43351edbc108f81569c46bb0a57e2#antigravity_challenge(gemini-4-neon-medium,blockers=0,substitutes-kimi-per-owner-directive-20261224-explicit-filesystem-antigravity-no-pi)",
+    "evaluation": "afl-run:task-609:run-exec-be0ab7110136dfcccc5d0136a39e5de7dbd43351edbc108f81569c46bb0a57e2#astra_evaluation(gpt-6.3-astra,blockers=0,verdict=READY_OPTION_B_NATIVE_CLIS)"
+  },
+  "decision": null,
+  "availability": []
+}

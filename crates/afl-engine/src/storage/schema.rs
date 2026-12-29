@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"AFL\0");
-const VERSION: i32 = 37;
+const VERSION: i32 = 38;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 const DECISIONS: &str = "CREATE TABLE decisions (
@@ -64,6 +64,7 @@ const OPERATION_ATTEMPTS: &str = "CREATE TABLE operation_attempts (
         reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens >= 0 AND
             (reserved_tokens >= tokens OR provider_failure_usage IS NOT NULL)),
         launched INTEGER NOT NULL CHECK (launched IN (0, 1)),
+        usage_reported INTEGER NOT NULL CHECK (usage_reported IN (0, 1) AND (usage_reported = 0 OR launched = 1)),
         provider_failure_usage TEXT CHECK (provider_failure_usage IS NULL OR
             (launched = 1 AND watch_dispatched IS NULL AND json_valid(provider_failure_usage))),
         watch_started_utc_ms INTEGER CHECK (
@@ -247,7 +248,7 @@ const EFFECT_RECEIPT_INDEX: &str =
 
 pub(super) const SCHEMA: &[&str] = &[
     "CREATE TABLE store_identity (
-        format TEXT PRIMARY KEY CHECK (format = 'afl/store@37'),
+        format TEXT PRIMARY KEY CHECK (format = 'afl/store@38'),
         revision INTEGER NOT NULL CHECK (revision >= 0)
     ) STRICT, WITHOUT ROWID",
     "CREATE TABLE runs (

@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}${{ startsWith(github.head_ref, 'release/') && github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -17,12 +17,8 @@ jobs:
     # Skip transient draft release PR creation/labeling so --profile full starts
     # exactly one CI run on ready_for_review instead of racing opened + labeled.
     if: ${{ !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) }}
+    # PR checks use Linux. The tagged release validates both operating systems.
     uses: ./.github/workflows/validate.yml
-    # A release pull request runs the Linux and macOS legs the release itself runs, so a
-    # macOS-only failure stops it before its merge cuts the tag (v0.14.0-rc.2 was tagged and
-    # never published over one).
-    with:
-      release: ${{ startsWith(github.head_ref, 'release/') }}
 
   afl-native-reference:
     if: ${{ !(startsWith(github.head_ref, 'release/') && github.event.pull_request.draft) }}

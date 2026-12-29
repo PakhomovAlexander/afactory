@@ -170,6 +170,7 @@ pub(super) fn simulation_costs(
             let token = &text[provider.max_attempt_cost_usd.span()];
             if provider.backend == pool::CODEX_SUBSCRIPTION_BACKEND
                 || provider.backend == pool::ANTIGRAVITY_BACKEND
+                || provider.backend == pool::CLAUDE_SUBSCRIPTION_BACKEND
             {
                 return Ok((id, afl_sim::AttemptCost::ZERO));
             }

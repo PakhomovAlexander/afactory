@@ -35,7 +35,8 @@ fn fail(code: &'static str, message: impl Into<String>) -> Failure {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Suite {
-    schema: SuiteSchema,
+    #[serde(rename = "schema")]
+    _schema: SuiteSchema,
     pub scenario: String,
     mocks_mode: Mode,
     policy: Object,
@@ -45,8 +46,6 @@ pub struct Suite {
 
 #[derive(Deserialize)]
 enum SuiteSchema {
-    #[serde(rename = "afl/sim-suite@1")]
-    V1,
     #[serde(rename = "afl/sim-suite@2")]
     V2,
 }
@@ -145,6 +144,7 @@ enum AttestationStatus {
 struct Mock {
     expect_input: Option<Object>,
     expect_mounts: Option<Object>,
+    expect_filesystem: Option<Object>,
     latency_ms: Option<u64>,
     present: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_present_value")]
@@ -300,17 +300,6 @@ pub struct CaseReport {
 impl Suite {
     pub fn parse(source: &str) -> Result<Self> {
         let suite: Self = serde_json::from_str(source).map_err(|e| fail("E0801", e.to_string()))?;
-        if matches!(suite.schema, SuiteSchema::V1)
-            && suite
-                .cases
-                .iter()
-                .any(|case| case.cumulative_diff_proofs.is_some())
-        {
-            return Err(fail(
-                "E0801",
-                "cumulative_diff_proofs requires afl/sim-suite@2",
-            ));
-        }
         for case in &suite.cases {
             if let Some(fixtures) = &case.cumulative_diff_proofs {
                 engine::cumulative_diff::validate_fixtures(fixtures)?;
@@ -602,7 +591,7 @@ workflow watch_event {
     fn simulate_monitor(source: &str, mocks: Value, expect: Value) -> CaseReport {
         let suite = Suite::parse(
             &serde_json::json!({
-                "schema": "afl/sim-suite@1", "scenario": "watch_event", "mocks_mode": "strict",
+                "schema": "afl/sim-suite@2", "scenario": "watch_event", "mocks_mode": "strict",
                 "policy": {}, "trust": {"owners": {}},
                 "cases": [{
                     "name": "monitor", "inputs": {}, "mocks": mocks, "expect": expect,
@@ -807,6 +796,36 @@ workflow watch_event {
         assert_eq!((report.boot_ms, report.active_ms), (10, 10));
         assert_eq!(report.counts.effect_calls, 0);
         assert!(report.events.is_empty());
+    }
+
+    #[test]
+    fn golden_e2e_suites_compile_and_simulate() {
+        let directory = workspace_root().join("examples/golden-e2e");
+        for (scenario, case_count) in [
+            ("01-parallel-research.afl", 3),
+            ("02-stateful-investigation.afl", 1),
+            ("03-step-value-audit.afl", 2),
+            ("04-pr-review-gate.afl", 2),
+            ("05-dev-issue-to-pr.afl", 3),
+        ] {
+            let suite_source =
+                std::fs::read_to_string(directory.join(format!("{scenario}.sim.json")))
+                    .unwrap_or_else(|error| panic!("{scenario} suite: {error}"));
+            let suite = Suite::parse(&suite_source)
+                .unwrap_or_else(|error| panic!("{scenario} suite: {error}"));
+            assert_eq!(suite.scenario, scenario);
+
+            let source = std::fs::read_to_string(directory.join(scenario))
+                .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            let compilation = afl_ir::compile(scenario, &source)
+                .unwrap_or_else(|error| panic!("{scenario}: {error:?}"));
+
+            let reports = suite.run(&compilation.ir, 1, false);
+            assert_eq!(reports.len(), case_count, "{scenario}");
+            for report in reports {
+                assert!(report.passed, "{scenario}: {}", report.failure_summary());
+            }
+        }
     }
 
     #[test]

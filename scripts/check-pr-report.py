@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require the `af task report` block in a pull request description (ADR-0142).
+"""Check Task reporting evidence in a pull request description (ADR-0142).
 
 Every change to this repository is made through af Tasks, and its pull request description
 carries the `af task report` of those Tasks. This check reads only the pull request event
@@ -8,8 +8,9 @@ compare the report with the Store it came from, which lives on the author's mach
 checks that a well-formed block is there.
 
 A pull request opened by Dependabot, or from a `release/` branch of this repository itself (a
-fork's branch of that name is not), is exempt. Anything else
-passes only with exactly one block: the begin marker, then the end marker, and between them at
+fork's branch of that name is not), is exempt. A trusted, verified AFL run report makes the
+legacy block optional. Otherwise exactly one legacy block is required. Any legacy block must
+have the begin marker, then the end marker, and between them at
 least one pipeline line (`**name@version**: ` and its steps, or `**unknown pipeline**: not
 retained` for a Task whose plan is not retained), then the round table: a header with exactly
 the six v1 columns in order, a separator row of that width, at least one round row, and a last
@@ -52,7 +53,7 @@ stale and no block passes. Without the commits only a block present is checked, 
 and the check says so.
 
 With `--refresh-into FILE` (ADR-0270) a lines block that differs from the rendered one, or is
-absent, is not refused: when the Task report block is well formed, the description is written to
+absent, is not refused: when the Task reporting evidence passes, the description is written to
 FILE with the text between the lines markers replaced by the rendered block (the markers and every
 other byte kept), or, without the markers, with the block inserted after a blank line right after
 the report's end marker (at the end of a description without one), and the check passes. A block
@@ -148,8 +149,6 @@ QUARANTINE_BEGIN = '<!-- af-pr-quarantine:v1 -->'
 QUARANTINE_END = '<!-- /af-pr-quarantine -->'
 EXEMPT_AUTHORS = {'dependabot[bot]'}
 EXEMPT_BRANCH_PREFIX = 'release/'
-AFL_PUBLICATION_BRANCH_PREFIX = 'af-publication/'
-AFL_REPORT_MARKER = '<!-- afl-run-report@1 '
 HOW = ('Run `af task report TASK_ID...` for the af Tasks that made this change (from the '
        'repository, with the same --state if you used one) and paste its whole output, both '
        'markers included, into the "af task report" section of the description.')
@@ -614,11 +613,13 @@ def section_problems(body):
             if not present]
 
 
-def problems(body):
+def problems(body, *, afl_verified=False):
     """What is missing from `body`, as messages; an empty list passes."""
     lines = (body or '').splitlines()
-    code, raw, spanned, shown = unrendered(lines)
     marker = {n: line.strip() for n, line in enumerate(lines) if line.strip() in (BEGIN, END)}
+    if afl_verified and not marker:
+        return []
+    code, raw, spanned, shown = unrendered(lines)
     # A marker line that closes a comment still counts: it is the marker, not the comment.
     begins = [n for n, text in marker.items() if text == BEGIN and n not in code | raw]
     ends = [n for n, text in marker.items() if text == END and n not in code | raw]
@@ -988,24 +989,14 @@ def exemption(event):
     return None
 
 
-def afl_publication_section_exempt(event, body):
-    """Signed AFL publication PRs carry a publisher-signed body prefix and cannot add What/Why
-    sections without invalidating the signed envelope (checked by check-afl-pr-report.py)."""
-    pull = (event or {}).get('pull_request') or {}
-    head = pull.get('head') or {}
-    branch = head.get('ref') or ''
-    head_repo = (head.get('repo') or {}).get('full_name') or ''
-    base_repo = ((pull.get('base') or {}).get('repo') or {}).get('full_name') or ''
-    return (branch.startswith(AFL_PUBLICATION_BRANCH_PREFIX)
-            and bool(head_repo) and head_repo == base_repo
-            and AFL_REPORT_MARKER in (body or ''))
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--event', type=Path, help='pull request event payload (JSON)')
     source.add_argument('--body', type=Path, help='a pull request description (Markdown)')
+    parser.add_argument('--afl-verified', action='store_true',
+                        help='the trusted read-only job verified this description’s signed '
+                             'AFL run report')
     parser.add_argument('--repo', type=Path, default=Path('.'),
                         help='the repository the lines added are counted in (default: .)')
     parser.add_argument('--diff', nargs=2, metavar=('BASE', 'HEAD'),
@@ -1022,7 +1013,7 @@ def main(argv=None):
         parser.error('--refresh-into renders the block from the commits: drop --no-diff')
     if args.refresh_into and args.body is not None and not args.diff:
         parser.error('--refresh-into with --body needs the commits: give --diff BASE HEAD')
-    base = head = event = None
+    base = head = None
     if args.body is not None:
         # Read as written, `\r\n` included: a refreshed description keeps its line endings.
         with open(args.body, encoding='utf-8', newline='') as file:
@@ -1041,15 +1032,17 @@ def main(argv=None):
         body = pull.get('body') or ''
         base = (pull.get('base') or {}).get('sha')
         head = (pull.get('head') or {}).get('sha')
-    found = problems(body)
+    found = problems(body, afl_verified=args.afl_verified)
     if not found:
-        print('af task report: the description carries one well-formed block')
+        if args.afl_verified:
+            print('af task report: satisfied by the verified signed AFL run report')
+        else:
+            print('af task report: the description carries one well-formed block')
     for problem in found:
         print(f'af task report: {problem}', file=sys.stderr)
     if found:
         print(f'af task report: {HOW}', file=sys.stderr)
-    skip_sections = afl_publication_section_exempt(event, body)
-    sections_found = [] if skip_sections else section_problems(body)
+    sections_found = section_problems(body)
     for problem in sections_found:
         print(f'PR description: {problem}', file=sys.stderr)
     expected, lines_found = None, []
@@ -1078,8 +1071,8 @@ def main(argv=None):
             and not quarantine_found and not sections_found:
         refreshed = refresh(body, expected)
         # The replacement must keep the prose and report visible and render the new block.
-        if refreshed is not None and not problems(refreshed) \
-                and (skip_sections or not section_problems(refreshed)) \
+        if refreshed is not None and not problems(refreshed, afl_verified=args.afl_verified) \
+                and not section_problems(refreshed) \
                 and not lines_problems(refreshed, expected):
             absent = markers(body.splitlines(), LINES_BEGIN, LINES_END) == ([], [])
             with open(args.refresh_into, 'w', encoding='utf-8', newline='') as file:

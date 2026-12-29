@@ -42,12 +42,20 @@ def signed_body(body):
     if end == -1:
         raise Refused('expected a complete signed AFL envelope')
 
-    # Only native report blocks and empty lines may follow the AFL comment.
-    # The existing native checker validates their contents and handles refresh.
+    # What and Why prose can follow the signed envelope before the native report blocks.
+    # The native checker validates visible prose and block contents and handles refresh.
     end += len(' -->\n')
+    lines = body[end:].splitlines()
+    start = next((i for i, line in enumerate(lines) if line.strip()), len(lines))
+    if start < len(lines) and lines[start] == '## What':
+        first_block = next((i for i, line in enumerate(lines) if line in AF_BLOCKS), len(lines))
+        headings = [line for line in lines[start:first_block] if re.match(r'^#{1,2}[ \t]', line)]
+        if headings != ['## What', '## Why']:
+            raise Refused('expected What and Why sections after the signed AFL report')
+        lines = lines[first_block:]
     closing = None
     seen = set()
-    for line in body[end:].splitlines():
+    for line in lines:
         if closing:
             if line == closing:
                 closing = None

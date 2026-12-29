@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 mod af_paths;
 mod agent_setup;
+pub(crate) mod auth;
 mod backlog;
 mod caches;
 mod cli;
@@ -13,6 +14,7 @@ mod config;
 mod doctor;
 mod error_document;
 mod fleet;
+mod fleet_run;
 mod human;
 mod interrupt;
 mod lang;
@@ -282,13 +284,48 @@ fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
     let parsed = cli::Af::try_parse_from(&argv).map_err(cli::usage_error);
     if let Ok(cli::Af {
         version: false,
+        command: Some(cli::Command::Auth(args)),
+        ..
+    }) = &parsed
+    {
+        std::process::exit(auth::run(args));
+    }
+    if let Ok(cli::Af {
+        version: false,
+        command: Some(cli::Command::Worker(args)),
+        ..
+    }) = &parsed
+    {
+        std::process::exit(lang::provider_profiles::run_worker_namespace(args));
+    }
+    if let Ok(cli::Af {
+        version: false,
+        command: Some(cli::Command::Fleet(args)),
+        ..
+    }) = &parsed
+    {
+        if let Err(error) = interrupt::install() {
+            eprintln!("af: {}", terminal_lines(&error));
+            std::process::exit(1);
+        }
+        let code = fleet_run::run(args);
+        if let Some(signal) = interrupt::received() {
+            interrupt::exit(signal);
+        }
+        std::process::exit(code);
+    }
+    if let Ok(cli::Af {
+        version: false,
         command: Some(cli::Command::Lang { command }),
         ..
     }) = &parsed
     {
         if matches!(
             command,
-            lang::Command::Start(_) | lang::Command::Decide(_) | lang::Command::Resume(_)
+            lang::Command::Start(_)
+                | lang::Command::Run(_)
+                | lang::Command::Decide(_)
+                | lang::Command::Resume(_)
         ) && let Err(error) = interrupt::install()
         {
             eprintln!("af: {}", terminal_lines(&error));
@@ -478,6 +515,12 @@ fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
     drop(startup);
     let dispatched = perf_trace::span(Phase::CliCommand);
     let (prefix, outcome): (&str, Result<i32, String>) = match command {
+        cli::Command::Auth(args) => ("af auth", Ok(auth::run(&args))),
+        cli::Command::Worker(args) => (
+            "af worker",
+            Ok(lang::provider_profiles::run_worker_namespace(&args)),
+        ),
+        cli::Command::Fleet(args) => ("af fleet", Ok(fleet_run::run(&args))),
         cli::Command::Lang { command } => ("af lang", Ok(lang::run(&command))),
         cli::Command::Infra(args) => ("af infra", fleet::infra(args)),
         cli::Command::Cluster(args) => ("af cluster", fleet::cluster(args)),
