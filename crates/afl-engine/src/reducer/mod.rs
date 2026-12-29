@@ -39,7 +39,7 @@ pub(crate) fn decision_request_trigger(opcode: &str, operands: &Value) -> bool {
     opcode == "decide" || opcode == "grant" && operands["authority"]["kind"] == "all_of"
 }
 
-const RECORDED_SHAPE: &str = "recorded effect shape";
+pub(crate) const RECORDED_SHAPE: &str = "recorded effect shape";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

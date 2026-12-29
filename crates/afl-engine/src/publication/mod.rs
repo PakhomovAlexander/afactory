@@ -69,6 +69,12 @@ pub enum Error {
     Report,
 }
 
+fn recorded_shape() -> Error {
+    Error::Host(Box::new(crate::reducer::Error::Invalid(
+        crate::reducer::RECORDED_SHAPE,
+    )))
+}
+
 /// Fresh host evidence after preflight. The bound governs authorization and
 /// the observed time is used for portable timestamps.
 pub struct LiveAdmission<'a> {
@@ -126,28 +132,34 @@ impl GateEvidence {
     }
 
     pub(crate) fn validate_checkpoint(bytes: &[u8]) -> Result<Self> {
-        let gate: Self =
-            serde_json::from_slice(bytes).map_err(|_| Error::Invalid("gate checkpoint"))?;
-        if canonical(&gate)? != bytes
-            || !oid(&gate.commit_sha)
-            || !af_contracts::is_digest(&gate.diff_digest)
-        {
-            return Err(Error::Invalid("gate checkpoint"));
-        }
-        gate.verify_contents()?;
+        let gate: Self = serde_json::from_slice(bytes).map_err(|_| recorded_shape())?;
+        gate.verify_contents(|| {
+            if canonical(&gate)? != bytes
+                || !oid(&gate.commit_sha)
+                || !af_contracts::is_digest(&gate.diff_digest)
+            {
+                return Err(Error::Invalid("gate checkpoint"));
+            }
+            Ok(())
+        })?;
         Ok(gate)
     }
 
     fn verify(&self, subject: &Subject, git: &GitEvidence) -> Result<()> {
-        if self.commit_sha != subject.head_sha || self.diff_digest != git.diff_digest {
-            return Err(Error::Invalid("gate evidence"));
-        }
-        self.verify_contents()
+        self.verify_contents(|| {
+            if self.commit_sha != subject.head_sha || self.diff_digest != git.diff_digest {
+                return Err(Error::Invalid("gate evidence"));
+            }
+            Ok(())
+        })
     }
 
-    fn verify_contents(&self) -> Result<()> {
-        if self.schema != "afl/publication-gate@1"
-            || !af_contracts::is_digest(&self.review_digest)
+    fn verify_contents(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.schema != "afl/publication-gate@1" {
+            return Err(recorded_shape());
+        }
+        check()?;
+        if !af_contracts::is_digest(&self.review_digest)
             || !af_contracts::is_digest(&self.evaluation_digest)
         {
             return Err(Error::Invalid("gate evidence"));
@@ -404,8 +416,8 @@ impl Publication<'_> {
                 let bytes = store
                     .checkpoint(&run.run_id, gate_frame)?
                     .ok_or(Error::Invalid("missing gate checkpoint"))?;
-                let gate: GateEvidence = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Invalid("gate checkpoint"))?;
+                let gate: GateEvidence =
+                    serde_json::from_slice(&bytes).map_err(|_| recorded_shape())?;
                 gate.verify(subject, &git)?;
                 if bytes != canonical(&gate)? {
                     return Err(Error::Invalid("gate checkpoint encoding"));
@@ -505,7 +517,9 @@ impl Publication<'_> {
             false
         };
         if let Some(pr) = pr.filter(|_| !denied) {
-            remote.check_merge(&pr)?;
+            recheck_binding(remote.check_merge(&pr), recorded, || {
+                decision_recorded(store, &spec)
+            })?;
         }
         let prepared = approval::prepare(store, &spec, admission)?;
         check_expiry(store, &prepared)?;
@@ -553,7 +567,9 @@ impl Publication<'_> {
                 false
             };
             if !denied {
-                remote.check_merge(pr)?;
+                recheck_binding(remote.check_merge(pr), recorded, || {
+                    decision_recorded(store, &spec)
+                })?;
             }
             timing.sample()?;
         }
@@ -668,6 +684,9 @@ fn binding_error(error: Error) -> Error {
         | Error::HeadMoved
         | Error::WrongPullRequest
         | Error::Invalid("gate evidence") => approval::Error::Binding.into(),
+        Error::RequiredChecksUnmet => Error::Host(Box::new(
+            crate::reducer::Error::HostUnavailable(error.to_string()),
+        )),
         error => error,
     }
 }
@@ -840,10 +859,12 @@ impl Publication<'_> {
             let Some(bytes) = store.checkpoint(&run.run_id, &checkpoint)? else {
                 return Ok(None);
             };
-            let dispatch: Dispatch = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::Invalid("dispatch checkpoint"))?;
-            if dispatch.schema != "afl/git-dispatch@1"
-                || dispatch.decision_digest != decision_digest
+            let dispatch: Dispatch =
+                serde_json::from_slice(&bytes).map_err(|_| recorded_shape())?;
+            if dispatch.schema != "afl/git-dispatch@1" {
+                return Err(recorded_shape());
+            }
+            if dispatch.decision_digest != decision_digest
                 || canonical(&dispatch)? != bytes
                 || !self.matches_dispatch(&dispatch.mutation, &idem)?
             {
@@ -857,15 +878,13 @@ impl Publication<'_> {
             {
                 return Err(Error::Invalid("publication receipt"));
             }
-            let dispatch =
-                load_dispatch(store)?.ok_or(Error::Invalid("missing dispatch checkpoint"))?;
+            let dispatch = load_dispatch(store)?.ok_or_else(recorded_shape)?;
             if let Mutation::Open { target } = &dispatch.mutation {
                 RunReport::from_body(&target.body)?
                     .check_publisher(publisher.ok_or(Error::Report)?, admission.trust)?;
             }
             if let EffectState::Completed(bytes) = state {
-                return serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Invalid("effect receipt"));
+                return serde_json::from_slice(&bytes).map_err(|_| recorded_shape());
             }
             if let Target::Merge { report, .. } = self.target {
                 report.check_merge_claim(store, &idem, remote.merge_identity()?.as_deref())?;
@@ -894,7 +913,7 @@ impl Publication<'_> {
                 report.check_opening_authority(&preflight)?;
             }
             check_pending_expiry(store, &preflight)?;
-            remote.check_merge(pr)?;
+            remote.check_merge(pr).map_err(binding_error)?;
             timing.sample()?;
             remote.merge_identity()?
         } else {
@@ -998,10 +1017,7 @@ impl Publication<'_> {
         let approval::Outcome::Approved(reservation) = outcome else {
             return Err(Error::Invalid("publication approval"));
         };
-        let request = store
-            .effect(&key)?
-            .ok_or(Error::Invalid("missing reservation"))?
-            .0;
+        let request = store.effect(&key)?.ok_or_else(recorded_shape)?.0;
         if let Target::Merge { report, .. } = self.target {
             if reservation == Reservation::Send {
                 report.claim_merge(store, &request.idempotency_key, merge_actor.as_deref())?;
@@ -1079,8 +1095,7 @@ impl Mutation {
 }
 
 fn matches_recorded_vote(store: &Store, approval: &Approval<'_>) -> Result<bool> {
-    let saved = approval::inspect_receipt(store, approval.key)?
-        .ok_or(Error::Invalid("decision receipt"))?;
+    let saved = approval::inspect_receipt(store, approval.key)?.ok_or_else(recorded_shape)?;
     Ok(canonical(&saved)? == canonical(approval.signed)?)
 }
 
