@@ -259,11 +259,9 @@ impl LocalGit<'_> {
         Ok(())
     }
 
-    /// Resolve the Store-attested originating run ID for `tree_ref`, accepting either the
-    /// current run's own capture or an authorized parent/sibling run's Store-recorded origin
-    /// attestation for the exact `tree_ref` and admitted `self.repository`.
-    fn resolve_attested_origin(&self, tree_ref: &str) -> reducer::Result<(String, String, String)> {
-        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+    /// Resolve the Store-attested originating run ID for `tree_ref`, distinguishing valid
+    /// attestation, genuine absence, and present-but-invalid attestation/delegation evidence.
+    fn lookup_attested_origin(&self, tree_ref: &str, digest_id: &str) -> OriginLookup {
         let expected_issuer = format!("local-git:{}", self.repository);
         let validate =
             |bytes: &[u8], expected_run_hash: &str| -> Option<(String, String, String)> {
@@ -293,51 +291,110 @@ impl LocalGit<'_> {
         // 1. Check current run's own origin attestation first.
         let own_hash = digest(self.run.as_bytes());
         let own_hash_hex = own_hash.trim_start_matches("sha256:");
-        let own_path = self
+        let Ok(own_path) = self
             .state
-            .object(&self.artifacts().kind("origin"), parsed.digest)
-            .map_err(binding_error)?;
-        if let Ok(bytes) = read(&own_path, MAX_TREE)
-            && let Some(found) = validate(&bytes, own_hash_hex)
-        {
-            return Ok(found);
+            .object(&self.artifacts().kind("origin"), digest_id)
+        else {
+            return OriginLookup::Invalid;
+        };
+        match fs::symlink_metadata(&own_path) {
+            Ok(_) => {
+                if parse(tree_ref, TREE, MAX_TREE).is_err() {
+                    return OriginLookup::Invalid;
+                }
+                return match read(&own_path, MAX_TREE)
+                    .ok()
+                    .and_then(|bytes| validate(&bytes, own_hash_hex))
+                {
+                    Some((run_id, repo_slug, origin_issuer)) => OriginLookup::Attested {
+                        run_id,
+                        repo_slug,
+                        origin_issuer,
+                    },
+                    None => OriginLookup::Invalid,
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return OriginLookup::Invalid,
         }
         // 2. Check explicit run-scoped parent delegation record (NEVER scan unrelated runs).
-        let delegation_path = self
+        let Ok(delegation_path) = self
             .state
-            .object(&self.artifacts().kind("delegation"), parsed.digest)
-            .map_err(binding_error)?;
-        if let Ok(del_bytes) = read(&delegation_path, MAX_TREE)
-            && let Ok(del) = serde_json::from_slice::<Value>(&del_bytes)
-            && del.get("schema").and_then(Value::as_str) == Some("afl/repo-origin-delegation@1")
-            && del.get("child_run_id").and_then(Value::as_str) == Some(self.run)
-            && del.get("tree_ref").and_then(Value::as_str) == Some(tree_ref)
-            && del.get("repo_slug").and_then(Value::as_str) == Some(self.repository)
-            && del.get("origin_issuer").and_then(Value::as_str) == Some(expected_issuer.as_str())
-            && let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str)
-        {
-            let origin_run_id = del
-                .get("origin_run_id")
-                .and_then(Value::as_str)
-                .unwrap_or(parent_run_id);
-            let origin_artifacts = LocalArtifacts {
-                state: self.state,
-                run: origin_run_id,
-            };
-            let origin_hash = digest(origin_run_id.as_bytes());
-            let origin_hash_hex = origin_hash.trim_start_matches("sha256:");
-            if let Ok(origin_path) = self
-                .state
-                .object(&origin_artifacts.kind("origin"), parsed.digest)
-                && let Ok(origin_bytes) = read(&origin_path, MAX_TREE)
-                && let Some(found) = validate(&origin_bytes, origin_hash_hex)
-            {
-                return Ok(found);
+            .object(&self.artifacts().kind("delegation"), digest_id)
+        else {
+            return OriginLookup::Invalid;
+        };
+        match fs::symlink_metadata(&delegation_path) {
+            Ok(_) => {
+                if parse(tree_ref, TREE, MAX_TREE).is_err() {
+                    return OriginLookup::Invalid;
+                }
+                let Ok(del_bytes) = read(&delegation_path, MAX_TREE) else {
+                    return OriginLookup::Invalid;
+                };
+                let Ok(del) = serde_json::from_slice::<Value>(&del_bytes) else {
+                    return OriginLookup::Invalid;
+                };
+                if del.get("schema").and_then(Value::as_str) != Some("afl/repo-origin-delegation@1")
+                    || del.get("child_run_id").and_then(Value::as_str) != Some(self.run)
+                    || del.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
+                    || del.get("repo_slug").and_then(Value::as_str) != Some(self.repository)
+                    || del.get("origin_issuer").and_then(Value::as_str)
+                        != Some(expected_issuer.as_str())
+                {
+                    return OriginLookup::Invalid;
+                }
+                let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str) else {
+                    return OriginLookup::Invalid;
+                };
+                let origin_run_id = del
+                    .get("origin_run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(parent_run_id);
+                let origin_artifacts = LocalArtifacts {
+                    state: self.state,
+                    run: origin_run_id,
+                };
+                let origin_hash = digest(origin_run_id.as_bytes());
+                let origin_hash_hex = origin_hash.trim_start_matches("sha256:");
+                let Ok(origin_path) = self
+                    .state
+                    .object(&origin_artifacts.kind("origin"), digest_id)
+                else {
+                    return OriginLookup::Invalid;
+                };
+                match read(&origin_path, MAX_TREE)
+                    .ok()
+                    .and_then(|bytes| validate(&bytes, origin_hash_hex))
+                {
+                    Some((run_id, repo_slug, origin_issuer)) => OriginLookup::Attested {
+                        run_id,
+                        repo_slug,
+                        origin_issuer,
+                    },
+                    None => OriginLookup::Invalid,
+                }
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => OriginLookup::Absent,
+            Err(_) => OriginLookup::Invalid,
         }
-        Err(reducer::Error::Invalid(
-            "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid run-owned or explicitly delegated origin attestation",
-        ))
+    }
+
+    /// Resolve the Store-attested originating run ID for `tree_ref`, accepting either the
+    /// current run's own capture or an authorized parent/sibling run's Store-recorded origin
+    /// attestation for the exact `tree_ref` and admitted `self.repository`.
+    fn resolve_attested_origin(&self, tree_ref: &str) -> reducer::Result<(String, String, String)> {
+        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+        match self.lookup_attested_origin(tree_ref, parsed.digest) {
+            OriginLookup::Attested {
+                run_id,
+                repo_slug,
+                origin_issuer,
+            } => Ok((run_id, repo_slug, origin_issuer)),
+            OriginLookup::Absent | OriginLookup::Invalid => Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid run-owned or explicitly delegated origin attestation",
+            )),
+        }
     }
 
     /// Persist a child-run-scoped `afl/repo-origin-delegation@1` record binding `tree_ref`
@@ -480,35 +537,74 @@ impl LocalGit<'_> {
 
     pub(super) fn mount(
         &self,
-        name: &str,
+        _name: &str,
         reference: &ArtifactRef<'_>,
     ) -> std::result::Result<Option<Vec<u8>>, af_connector::Error> {
-        let kind = match (name, reference.media_type) {
-            ("candidate_tree", TREE) => "tree",
-            ("diff_patch" | "candidate_diff", PATCH) => "diff",
-            _ => return Ok(None),
-        };
         let unavailable = |_| af_connector::Error::MountUnavailable;
-        let path = self
-            .state
-            .object(&self.artifacts().kind(kind), reference.digest)
-            .map_err(unavailable)?;
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound && kind == "diff" => {
-                return Ok(None);
+        let try_read = |artifacts: LocalArtifacts<'_>,
+                        kind: &str,
+                        max_bytes: usize|
+         -> std::result::Result<Option<Vec<u8>>, af_connector::Error> {
+            let path = self
+                .state
+                .object(&artifacts.kind(kind), reference.digest)
+                .map_err(unavailable)?;
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(af_connector::Error::MountUnavailable),
+                Ok(_) => {
+                    let limit = usize::try_from(reference.size)
+                        .ok()
+                        .filter(|&limit| limit <= max_bytes)
+                        .ok_or(af_connector::Error::MountUnavailable)?;
+                    let bytes = read(&path, limit).map_err(unavailable)?;
+                    if bytes.len() != limit || digest(&bytes) != reference.digest {
+                        return Err(af_connector::Error::MountUnavailable);
+                    }
+                    Ok(Some(bytes))
+                }
             }
-            Err(_) => return Err(af_connector::Error::MountUnavailable),
-            Ok(_) => {}
+        };
+        match reference.media_type {
+            TREE => {
+                let tree_ref = reference.to_string();
+                match self.lookup_attested_origin(&tree_ref, reference.digest) {
+                    OriginLookup::Attested { run_id, .. } => {
+                        let owner = LocalArtifacts {
+                            state: self.state,
+                            run: &run_id,
+                        };
+                        match try_read(owner, "tree", MAX_TREE)? {
+                            Some(bytes) => Ok(Some(bytes)),
+                            None => Err(af_connector::Error::MountUnavailable),
+                        }
+                    }
+                    OriginLookup::Invalid => Err(af_connector::Error::MountUnavailable),
+                    OriginLookup::Absent => {
+                        // A same-run tree blob without a valid origin attestation (such as a
+                        // benchmark snapshot or a tree whose origin record was removed) must
+                        // fail closed rather than silently falling through.
+                        let own_tree = self
+                            .state
+                            .object(&self.artifacts().kind("tree"), reference.digest)
+                            .map_err(unavailable)?;
+                        match fs::symlink_metadata(&own_tree) {
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                            Ok(_) | Err(_) => Err(af_connector::Error::MountUnavailable),
+                        }
+                    }
+                }
+            }
+            PATCH => {
+                for kind in ["diff", "patch"] {
+                    if let Some(bytes) = try_read(self.artifacts(), kind, MAX_DIFF)? {
+                        return Ok(Some(bytes));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
         }
-        let limit = usize::try_from(reference.size)
-            .ok()
-            .filter(|&limit| limit <= MAX_TREE)
-            .ok_or(af_connector::Error::MountUnavailable)?;
-        let bytes = read(&path, limit).map_err(unavailable)?;
-        if bytes.len() != limit || digest(&bytes) != reference.digest {
-            return Err(af_connector::Error::MountUnavailable);
-        }
-        Ok(Some(bytes))
     }
 
     fn load_tree(
@@ -1380,6 +1476,22 @@ impl LocalGit<'_> {
     }
 }
 
+pub(super) enum RunArtifactLookup {
+    Present(Vec<u8>),
+    Absent,
+    UnsupportedMedia,
+}
+
+enum OriginLookup {
+    Attested {
+        run_id: String,
+        repo_slug: String,
+        origin_issuer: String,
+    },
+    Absent,
+    Invalid,
+}
+
 pub(super) struct LocalArtifacts<'a> {
     pub(super) state: &'a State,
     pub(super) run: &'a str,
@@ -1452,6 +1564,74 @@ impl LocalArtifacts<'_> {
             self.reference("tree", TREE, &bytes)?,
             self.reference("diff", PATCH, diff)?,
         ))
+    }
+
+    pub(super) fn lookup_run_artifact(
+        &self,
+        reference: &ArtifactRef<'_>,
+    ) -> Result<RunArtifactLookup> {
+        let (kinds, max_bytes): (&[&str], usize) = match reference.media_type {
+            TREE => (&["tree"], MAX_TREE),
+            PATCH => (&["diff", "patch"], MAX_DIFF),
+            _ => return Ok(RunArtifactLookup::UnsupportedMedia),
+        };
+        let mut found_bytes: Option<Vec<u8>> = None;
+        for kind in kinds {
+            let path = self.state.object(&self.kind(kind), reference.digest)?;
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    return Err(refused(format!(
+                        "cannot inspect sealed artifact '{}' in the local Store",
+                        reference.digest
+                    )));
+                }
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(refused(format!(
+                            "sealed artifact '{}' in the local Store is not a regular file",
+                            reference.digest
+                        )));
+                    }
+                    let limit = usize::try_from(reference.size)
+                        .ok()
+                        .filter(|&size| size <= max_bytes)
+                        .ok_or_else(|| refused("AFL local artifact exceeds its size limit"))?;
+                    let bytes = read(&path, limit).map_err(|_| {
+                        refused(format!(
+                            "AFL local artifact '{}' failed verification in the local Store",
+                            reference.digest
+                        ))
+                    })?;
+                    if bytes.len() != limit || digest(&bytes) != reference.digest {
+                        return Err(refused(
+                            "AFL local artifact bytes do not match the requested ArtifactRef",
+                        ));
+                    }
+                    if found_bytes.is_none() {
+                        found_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+        match found_bytes {
+            Some(bytes) => Ok(RunArtifactLookup::Present(bytes)),
+            None => Ok(RunArtifactLookup::Absent),
+        }
+    }
+
+    pub(super) fn resolve_run_artifact(&self, reference: &ArtifactRef<'_>) -> Result<Vec<u8>> {
+        match self.lookup_run_artifact(reference)? {
+            RunArtifactLookup::Present(bytes) => Ok(bytes),
+            RunArtifactLookup::UnsupportedMedia => Err(refused(format!(
+                "sealed artifact media type '{}' is not exportable from the local Store",
+                reference.media_type
+            ))),
+            RunArtifactLookup::Absent => Err(refused(format!(
+                "sealed artifact '{reference}' is not stored for run '{}'",
+                self.run
+            ))),
+        }
     }
 }
 
@@ -2449,5 +2629,290 @@ mod symlink_graph_tests {
             "+x\n",
         );
         assert_eq!(compact_prior_diff(bad_quote, &files), bad_quote);
+    }
+
+    #[test]
+    fn mount_resolves_local_git_artifacts_by_media_type_with_origin_attestation() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State(root.path().to_path_buf());
+        let repo_slug = "org/repo";
+        let lg = LocalGit {
+            state: &state,
+            run: "run-custom-mount",
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        let diff_bytes = b"diff --git a/design.md b/design.md\n+hello\n";
+        let patch_bytes = b"diff --git a/notes.md b/notes.md\n+world\n";
+        let diff_ref = lg.artifacts().reference("diff", PATCH, diff_bytes).unwrap();
+        let patch_ref = lg
+            .artifacts()
+            .reference("patch", PATCH, patch_bytes)
+            .unwrap();
+
+        // 1. Custom mount names resolve PATCH from diff and patch namespaces.
+        assert_eq!(
+            lg.mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(diff_bytes.as_slice())
+        );
+        assert_eq!(
+            lg.mount(
+                "incremental_patch",
+                &ArtifactRef::parse(&patch_ref).unwrap()
+            )
+            .unwrap()
+            .as_deref(),
+            Some(patch_bytes.as_slice())
+        );
+
+        // 2. Unattested same-run RepoTree (e.g. benchmark snapshot or missing origin record)
+        // MUST fail closed even when its local blob matches digest and size.
+        let unattested_tree_bytes = br#"{"schema":"afl/repo-tree@2","kind":"benchmark"}"#;
+        let unattested_tree_ref = lg
+            .artifacts()
+            .reference("tree", TREE, unattested_tree_bytes)
+            .unwrap();
+        assert!(matches!(
+            lg.mount(
+                "review_snapshot",
+                &ArtifactRef::parse(&unattested_tree_ref).unwrap()
+            ),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+
+        // 3. Attested same-run RepoTree mounts cleanly under any custom mount name.
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: digest(b"pack"),
+            base_sha: "1111111111111111111111111111111111111111".into(),
+            commit_sha: "2222222222222222222222222222222222222222".into(),
+            git_tree_sha: "3333333333333333333333333333333333333333".into(),
+            diff_ref: digest(diff_bytes),
+            changed_paths: vec!["design.md".into()],
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: Some(repo_slug.into()),
+            origin_issuer: Some(format!("local-git:{repo_slug}")),
+        };
+        let (tree_ref, _) = lg.artifacts().save_tree(&tree, diff_bytes).unwrap();
+        let tree_bytes = encode_tree(&tree).unwrap();
+        lg.record_origin_attestation(&tree_ref, &tree).unwrap();
+        assert_eq!(
+            lg.mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(tree_bytes.as_slice())
+        );
+
+        // 4. Explicitly delegated RepoTree mounts cleanly in the child run under custom name.
+        let child = LocalGit {
+            state: &state,
+            run: "run-child-mount",
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        lg.delegate_origin_to_child(&tree_ref, child.run).unwrap();
+        assert_eq!(
+            child
+                .mount(
+                    "delegated_snapshot",
+                    &ArtifactRef::parse(&tree_ref).unwrap()
+                )
+                .unwrap()
+                .as_deref(),
+            Some(tree_bytes.as_slice())
+        );
+
+        // 5. Mismatched repository attestation fails closed on both same-run and delegated mounts.
+        let wrong_repo = LocalGit {
+            state: &state,
+            run: lg.run,
+            repository: "other/repo",
+            config: Configuration::read_only_git(),
+        };
+        assert!(matches!(
+            wrong_repo.mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap()),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+        let wrong_child_repo = LocalGit {
+            state: &state,
+            run: child.run,
+            repository: "other/repo",
+            config: Configuration::read_only_git(),
+        };
+        assert!(matches!(
+            wrong_child_repo.mount(
+                "delegated_snapshot",
+                &ArtifactRef::parse(&tree_ref).unwrap()
+            ),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+
+        // 6. Missing PATCH or absent/undelegated TREE returns clean Ok(None) lookup miss.
+        let missing_patch = format!("artifact:{}@{PATCH}:5", digest(b"other"));
+        assert_eq!(
+            lg.mount("static_patch", &ArtifactRef::parse(&missing_patch).unwrap())
+                .unwrap(),
+            None
+        );
+        let missing_tree = format!("artifact:{}@{TREE}:12", digest(b"never-stored"));
+        assert_eq!(
+            lg.mount("absent_tree", &ArtifactRef::parse(&missing_tree).unwrap())
+                .unwrap(),
+            None
+        );
+
+        let other = LocalGit {
+            state: &state,
+            run: "run-other",
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        assert_eq!(
+            other
+                .mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            other
+                .mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap())
+                .unwrap(),
+            None
+        );
+
+        // 7. Non-local-git media types exceeding MAX_TREE return Ok(None) for external fallback
+        // instead of failing the local_git size limit check.
+        let oversized_text_size = MAX_TREE as u64 + 4096;
+        let oversized_text = format!(
+            "artifact:{}@text/plain:{oversized_text_size}",
+            digest(b"large-doc")
+        );
+        assert_eq!(
+            lg.mount("large_notes", &ArtifactRef::parse(&oversized_text).unwrap())
+                .unwrap(),
+            None
+        );
+        let oversized_markdown = format!(
+            "artifact:{}@text/markdown:{oversized_text_size}",
+            digest(b"large-md")
+        );
+        assert_eq!(
+            lg.mount(
+                "large_spec",
+                &ArtifactRef::parse(&oversized_markdown).unwrap()
+            )
+            .unwrap(),
+            None
+        );
+
+        // 8. Tampered origin record or deleted owner origin fails closed.
+        let tree_parsed = ArtifactRef::parse(&tree_ref).unwrap();
+        let origin_path = state
+            .object(&lg.artifacts().kind("origin"), tree_parsed.digest)
+            .unwrap();
+        let mut origin_perms = fs::metadata(&origin_path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut origin_perms, 0o600);
+        fs::set_permissions(&origin_path, origin_perms).unwrap();
+        fs::write(&origin_path, b"not-json").unwrap();
+        assert!(matches!(
+            lg.mount("review_snapshot", &tree_parsed),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+        assert!(matches!(
+            child.mount("delegated_snapshot", &tree_parsed),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+
+        // 9. Tampered PATCH blob fails closed even under custom mount name.
+        let diff_parsed = ArtifactRef::parse(&diff_ref).unwrap();
+        let stored_path = state
+            .object(&lg.artifacts().kind("diff"), diff_parsed.digest)
+            .unwrap();
+        let mut perms = fs::metadata(&stored_path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
+        fs::set_permissions(&stored_path, perms).unwrap();
+        fs::write(&stored_path, vec![b'X'; diff_bytes.len()]).unwrap();
+        assert!(matches!(
+            lg.mount("design_patch", &diff_parsed),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+    }
+
+    #[test]
+    fn lookup_run_artifact_distinguishes_absence_unsupported_media_and_corruption() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State(root.path().to_path_buf());
+        let artifacts = LocalArtifacts {
+            state: &state,
+            run: "run-lookup-test",
+        };
+        let patch_bytes = b"diff --git a/a b/a\n+ok\n";
+        let patch_ref = artifacts.reference("diff", PATCH, patch_bytes).unwrap();
+        let parsed = ArtifactRef::parse(&patch_ref).unwrap();
+
+        // Present valid blob.
+        match artifacts.lookup_run_artifact(&parsed).unwrap() {
+            RunArtifactLookup::Present(bytes) => assert_eq!(bytes, patch_bytes),
+            _ => panic!("expected Present"),
+        }
+
+        // Genuinely absent local-git media type.
+        let missing_ref = format!("artifact:{}@{PATCH}:10", digest(b"absent-patch"));
+        assert!(matches!(
+            artifacts
+                .lookup_run_artifact(&ArtifactRef::parse(&missing_ref).unwrap())
+                .unwrap(),
+            RunArtifactLookup::Absent
+        ));
+
+        // Unsupported media type.
+        let text_ref = format!("artifact:{}@text/plain:10", digest(b"plain-text"));
+        assert!(matches!(
+            artifacts
+                .lookup_run_artifact(&ArtifactRef::parse(&text_ref).unwrap())
+                .unwrap(),
+            RunArtifactLookup::UnsupportedMedia
+        ));
+
+        let stored_path = state
+            .object(&artifacts.kind("diff"), parsed.digest)
+            .unwrap();
+        let root_str = root.path().to_str().unwrap();
+
+        // Digest mismatch fails closed without exposing internal Store path.
+        let mut perms = fs::metadata(&stored_path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
+        fs::set_permissions(&stored_path, perms).unwrap();
+        fs::write(&stored_path, vec![b'Z'; patch_bytes.len()]).unwrap();
+        let err = artifacts.lookup_run_artifact(&parsed).err().unwrap();
+        assert!(
+            !err.message.contains(root_str),
+            "leaked path: {}",
+            err.message
+        );
+
+        // Size mismatch fails closed without exposing internal Store path.
+        fs::write(&stored_path, b"short").unwrap();
+        let err = artifacts.lookup_run_artifact(&parsed).err().unwrap();
+        assert!(
+            !err.message.contains(root_str),
+            "leaked path: {}",
+            err.message
+        );
+
+        // Symlink replacement fails closed without exposing internal Store path.
+        let outside = root.path().join("outside.patch");
+        fs::write(&outside, patch_bytes).unwrap();
+        fs::remove_file(&stored_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &stored_path).unwrap();
+        let err = artifacts.lookup_run_artifact(&parsed).err().unwrap();
+        assert!(
+            !err.message.contains(root_str),
+            "leaked path: {}",
+            err.message
+        );
     }
 }

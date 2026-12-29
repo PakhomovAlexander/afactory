@@ -94,6 +94,11 @@ pub(crate) enum Command {
     Decide(lifecycle::Decide),
     /// Revalidate the pin and replay the run
     Resume(lifecycle::Resume),
+    /// Inspect or export digest-verified sealed artifacts produced by an AFL run
+    Artifact {
+        #[command(subcommand)]
+        command: lifecycle::ArtifactCommand,
+    },
     /// Migrate and restart a live run onto a new pin using 4-state cutover
     Restart(lifecycle::Restart),
     /// Open or reconcile a prepared and signed GitHub pull request
@@ -223,6 +228,7 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Watch(args) => watch::run(args),
         Command::Decide(args) => lifecycle::decide(args),
         Command::Resume(args) => lifecycle::resume(args),
+        Command::Artifact { command } => lifecycle::artifact(command),
         Command::Init(args) => init(args),
         Command::Test(args) => simulation::run(args),
         Command::Pkg {

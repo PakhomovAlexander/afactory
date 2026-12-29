@@ -9491,3 +9491,496 @@ workflow dropin_git_fixture {
         "expected adapter digest refusal after mutating repositories.d drop-in, got: {combined}"
     );
 }
+
+#[test]
+fn artifact_list_and_export_verify_run_ownership_digest_and_permissions() {
+    let f = Fixture::new();
+    let source = r#"afl 1
+workflow simple {
+  inputs { patch: ArtifactRef }
+  outputs { patch: in.patch }
+}
+"#;
+    let patch_bytes = b"diff --git a/design.md b/design.md\n--- a/design.md\n+++ b/design.md\n@@ -1 +1 @@\n-old\n+new\n";
+    let patch_digest = digest(patch_bytes);
+    let patch_ref = format!("artifact:{patch_digest}@text/x-patch:{}", patch_bytes.len());
+    let pin = f.pin(source, false);
+    let start_once = |f: &Fixture| -> Value {
+        f.write("inputs.json", &json!({"patch": patch_ref}).to_string());
+        let challenge = f.requester_challenge(&pin);
+        let proof = sign(
+            &f.starter,
+            challenge["canonical_preimage_jcs"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+        );
+        let args = Fixture::signed_args(&pin, &challenge, &proof);
+        f.json(&args, 0, None)
+    };
+    let started = start_once(&f);
+    assert_eq!(started["status"], "succeeded");
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+
+    // Seed the run-owned local-diff blob (mimicking a sealed local_git diff output).
+    let state = State(f.dir.path().join("state/afl"));
+    let run_hash = digest(run_id.as_bytes());
+    let run_hash_hex = run_hash.trim_start_matches("sha256:");
+    let stored_path = state
+        .object(&format!("local-diff-{run_hash_hex}"), &patch_digest)
+        .unwrap();
+    host::write_new(&stored_path, patch_bytes).unwrap();
+
+    // 1. `af lang artifact list <run_id> --json` reports the exportable sealed output.
+    let listed = f.json(&["artifact", "list", &run_id], 0, None);
+    assert_eq!(listed["schema"], "afl/artifact-list@1");
+    assert_eq!(listed["run_id"], run_id);
+    assert_eq!(listed["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["artifacts"][0]["artifact_ref"], patch_ref);
+    assert_eq!(listed["artifacts"][0]["exportable"], true);
+    assert_eq!(listed["artifacts"][0]["sources"], json!(["outputs.patch"]));
+
+    // 2. `af lang artifact export` writes exact verified bytes with 0600 permissions.
+    let dest = f.dir.path().join("exported.patch");
+    let dest_str = dest.to_str().unwrap().to_owned();
+    let exported = f.json(
+        &[
+            "artifact", "export", &run_id, &patch_ref, "--out", &dest_str,
+        ],
+        0,
+        None,
+    );
+    assert_eq!(exported["schema"], "afl/artifact-export@1");
+    assert_eq!(exported["digest"], patch_digest);
+    assert_eq!(exported["size"], patch_bytes.len());
+    assert_eq!(fs::read(&dest).unwrap(), patch_bytes);
+    assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o777, 0o600);
+
+    // 3. Refuses overwrite without --force, succeeds with --force.
+    let refuse_overwrite = f.run(
+        &[
+            "artifact", "export", &run_id, &patch_ref, "--out", &dest_str,
+        ],
+        None,
+    );
+    assert!(!refuse_overwrite.status.success());
+    let force_overwrite = f.json(
+        &[
+            "artifact", "export", &run_id, &patch_ref, "--out", &dest_str, "--force",
+        ],
+        0,
+        None,
+    );
+    assert_eq!(force_overwrite["size"], patch_bytes.len());
+
+    // 4. Refuses symlink destination and symlinked parent ancestors with and without --force.
+    let link_path = f.dir.path().join("link.patch");
+    std::os::unix::fs::symlink(&dest, &link_path).unwrap();
+    let refuse_symlink = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            link_path.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(!refuse_symlink.status.success());
+
+    let real_target_dir = f.dir.path().join("real-target-dir");
+    fs::create_dir_all(&real_target_dir).unwrap();
+    let redirect_dir = f.dir.path().join("redirect-dir");
+    std::os::unix::fs::symlink(&real_target_dir, &redirect_dir).unwrap();
+    let via_symlink_parent = redirect_dir.join("redirected.patch");
+    let refuse_parent_link = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            via_symlink_parent.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!refuse_parent_link.status.success());
+    assert!(
+        fs::read_dir(&real_target_dir).unwrap().next().is_none(),
+        "symlinked parent target directory must remain completely untouched"
+    );
+
+    let existing_in_target = real_target_dir.join("existing.patch");
+    fs::write(&existing_in_target, b"do not overwrite").unwrap();
+    let via_symlink_force = redirect_dir.join("existing.patch");
+    let refuse_parent_link_force = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            via_symlink_force.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(!refuse_parent_link_force.status.success());
+    assert_eq!(fs::read(&existing_in_target).unwrap(), b"do not overwrite");
+    assert_eq!(fs::read_dir(&real_target_dir).unwrap().count(), 1);
+
+    // 4b. Refuses replacing special files (FIFO, Unix socket, directory) even with --force.
+    use std::os::unix::fs::FileTypeExt;
+    let fifo_path = f.dir.path().join("export.fifo");
+    nix::unistd::mkfifo(
+        &fifo_path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    for extra in [&[][..], &["--force"][..]] {
+        let mut args = vec![
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            fifo_path.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let res = f.run(&args, None);
+        assert!(!res.status.success());
+        assert!(
+            fs::symlink_metadata(&fifo_path)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "FIFO must survive refused export"
+        );
+    }
+
+    let sock_path = f.dir.path().join("export.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let refuse_socket = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            sock_path.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(!refuse_socket.status.success());
+    assert!(
+        fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .file_type()
+            .is_socket(),
+        "Unix socket must survive refused export"
+    );
+
+    let dir_out = f.dir.path().join("dir-target");
+    fs::create_dir_all(&dir_out).unwrap();
+    for bad_dir_out in [
+        dir_out.to_str().unwrap().to_owned(),
+        format!("{}/", dir_out.display()),
+        format!("{}/.", dir_out.display()),
+        format!("{}/../via-symlink-dotdot.patch", redirect_dir.display()),
+    ] {
+        let refuse_dir = f.run(
+            &[
+                "artifact",
+                "export",
+                &run_id,
+                &patch_ref,
+                "--out",
+                &bad_dir_out,
+                "--force",
+            ],
+            None,
+        );
+        assert!(
+            !refuse_dir.status.success(),
+            "expected refusal for {bad_dir_out}"
+        );
+    }
+    assert!(fs::symlink_metadata(&dir_out).unwrap().is_dir());
+    assert!(!f.dir.path().join("via-symlink-dotdot.patch").exists());
+
+    // 5. Raw stdout export works when --out is omitted or `-`, and rejects --json without file --out.
+    for extra in [&[][..], &["--out", "-"][..]] {
+        let mut cmd_args = vec!["lang", "artifact", "export", &run_id, &patch_ref];
+        cmd_args.extend_from_slice(extra);
+        let stdout_out = stage_7d_command(&f, &cmd_args).output().unwrap();
+        assert!(
+            stdout_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stdout_out.stderr)
+        );
+        assert!(
+            stdout_out
+                .stdout
+                .windows(patch_bytes.len())
+                .any(|w| w == patch_bytes),
+            "stdout did not contain exact exported patch bytes"
+        );
+    }
+    assert!(!f.dir.path().join("-").exists());
+    let json_stdout_err = f.run(&["artifact", "export", &run_id, &patch_ref], None);
+    assert!(!json_stdout_err.status.success());
+
+    // 6. Unrecorded / orphaned run-local blob cannot be exported even with matching digest & size.
+    let orphan_bytes = b"diff --git a/orphan.md b/orphan.md\n+unrecorded\n";
+    let orphan_digest = digest(orphan_bytes);
+    let orphan_ref = format!(
+        "artifact:{orphan_digest}@text/x-patch:{}",
+        orphan_bytes.len()
+    );
+    let orphan_path = state
+        .object(&format!("local-patch-{run_hash_hex}"), &orphan_digest)
+        .unwrap();
+    host::write_new(&orphan_path, orphan_bytes).unwrap();
+    let orphan_list = f.json(&["artifact", "list", &run_id], 0, None);
+    assert_eq!(orphan_list["artifacts"].as_array().unwrap().len(), 1);
+    let orphan_export = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &orphan_ref,
+            "--out",
+            dest_str.as_str(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(!orphan_export.status.success());
+
+    // 7. Cross-run export is refused even when the second run exists in the same Store.
+    let second = start_once(&f);
+    let other_run = second["run_id"].as_str().unwrap();
+    let cross_run = f.run(
+        &[
+            "artifact", "export", other_run, &patch_ref, "--out", &dest_str, "--force",
+        ],
+        None,
+    );
+    assert!(!cross_run.status.success());
+    // Genuinely absent external artifact is listed as external (exportable: false) without failing.
+    let other_list = f.json(&["artifact", "list", other_run], 0, None);
+    assert_eq!(other_list["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(other_list["artifacts"][0]["exportable"], false);
+
+    // 8. Tampered Store blobs (digest mismatch, size mismatch, symlink) fail closed on BOTH
+    // `artifact list` and `artifact export` without leaking internal Store paths.
+    let state_root_str = f.dir.path().to_str().unwrap();
+    let mut perms = fs::metadata(&stored_path).unwrap().permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(&stored_path, perms).unwrap();
+    fs::write(&stored_path, vec![b'Z'; patch_bytes.len()]).unwrap();
+    for cmd in [
+        vec!["artifact", "list", &run_id],
+        vec![
+            "artifact", "export", &run_id, &patch_ref, "--out", &dest_str, "--force",
+        ],
+    ] {
+        let out = f.run(&cmd, None);
+        assert!(
+            !out.status.success(),
+            "{cmd:?} must fail on digest corruption"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains(state_root_str) && !combined.contains("local-diff-"),
+            "diagnostic leaked internal Store path: {combined}"
+        );
+    }
+
+    // Wrong size corruption fails closed on both commands.
+    fs::write(&stored_path, b"truncated").unwrap();
+    assert!(!f.run(&["artifact", "list", &run_id], None).status.success());
+    assert!(
+        !f.run(
+            &[
+                "artifact", "export", &run_id, &patch_ref, "--out", &dest_str, "--force",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    // Symlink corruption in Store fails closed on both commands.
+    let decoy = f.dir.path().join("decoy.patch");
+    fs::write(&decoy, patch_bytes).unwrap();
+    fs::remove_file(&stored_path).unwrap();
+    std::os::unix::fs::symlink(&decoy, &stored_path).unwrap();
+    assert!(!f.run(&["artifact", "list", &run_id], None).status.success());
+    assert!(
+        !f.run(
+            &[
+                "artifact", "export", &run_id, &patch_ref, "--out", &dest_str, "--force",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn artifact_list_sanitizes_effect_json_keys_in_human_output() {
+    use afl_engine::storage::{ConsumerBinding, EffectKey, EffectRequest, EffectState};
+
+    let f = Fixture::new();
+    let source = r#"afl 1
+workflow simple {
+  inputs { count: Int<1..4> }
+  outputs { value: in.count }
+}
+"#;
+    let pin = f.pin(source, false);
+    f.write("inputs.json", &json!({"count": 1}).to_string());
+    let challenge = f.requester_challenge(&pin);
+    let proof = sign(
+        &f.starter,
+        challenge["canonical_preimage_jcs"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+    );
+    let started = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+    assert_eq!(started["status"], "succeeded");
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+
+    let patch_bytes = b"diff --git a/x b/x\n+1\n";
+    let patch_ref = format!(
+        "artifact:{}@text/x-patch:{}",
+        digest(patch_bytes),
+        patch_bytes.len()
+    );
+    let injected_key = "k\n  artifact:sha256:0000000000000000000000000000000000000000000000000000000000000000@text/x-patch:1 [exportable] (outputs.forged)";
+    let mut result_map = serde_json::Map::new();
+    result_map.insert(injected_key.to_owned(), Value::String(patch_ref.clone()));
+    let result_bytes = serde_json::to_vec(&Value::Object(result_map)).unwrap();
+
+    let state = State(f.dir.path().join("state/afl"));
+    let mut store = state.store(false).unwrap();
+    let req = EffectRequest {
+        key: EffectKey {
+            authority_instance_id: "fixture-authority".into(),
+            effect_id: "eff-newline-key".into(),
+        },
+        run_id: run_id.clone(),
+        frame: FrameKey::new("fk1:step_inject").unwrap(),
+        idempotency_key: "idem-newline-key".into(),
+        consumer: ConsumerBinding {
+            op_id: "@std/notify@1.send@1".into(),
+            args_jcs: b"{}".to_vec(),
+        },
+    };
+    let _ = store.reserve_effect(&req).unwrap();
+    store
+        .record_reconciliation(&req, &EffectState::Completed(result_bytes))
+        .unwrap();
+    drop(store);
+
+    let human = stage_7d_command(&f, &["lang", "artifact", "list", &run_id])
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    let artifact_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("  artifact:"))
+        .collect();
+    assert_eq!(
+        artifact_lines.len(),
+        1,
+        "embedded newline in effect key must not inject extra artifact lines:\n{stdout}"
+    );
+    assert!(artifact_lines[0].contains(&patch_ref));
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.contains("outputs.forged") && !line.contains(&patch_ref))
+    );
+
+    let listed = f.json(&["artifact", "list", &run_id], 0, None);
+    assert_eq!(listed["artifacts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn artifact_commands_do_not_expose_internal_sqlite_path_on_cantopen() {
+    let f = Fixture::new();
+    let marker = "secret-store-segment";
+    let mut deep_state = f.dir.path().to_path_buf();
+    // Build a path exceeding SQLite's 512-byte UNIX_MAX_PATH while staying below OS PATH_MAX.
+    for idx in 0..8 {
+        deep_state.push(format!("{marker}-{idx:02}-{}", "x".repeat(60)));
+        fs::create_dir(&deep_state).unwrap();
+        fs::set_permissions(&deep_state, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let afl_dir = deep_state.join("afl");
+    fs::create_dir(&afl_dir).unwrap();
+    fs::set_permissions(&afl_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let seed_path = f.dir.path().join("seed.sqlite");
+    drop(Store::create(&seed_path).unwrap());
+    let db_path = afl_dir.join("runs.sqlite");
+    fs::copy(&seed_path, &db_path).unwrap();
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        db_path.as_os_str().len() > 512,
+        "expected path > 512 bytes, got {}",
+        db_path.as_os_str().len()
+    );
+
+    // Confirm raw Store::open actually triggers the SQLite URI path-bearing error on this host.
+    let raw_err = Store::open(&db_path).err().unwrap().to_string();
+    assert!(
+        raw_err.contains("file:") || raw_err.contains(marker) || raw_err.contains("runs.sqlite"),
+        "expected raw Store::open error to contain URI/path, got: {raw_err}"
+    );
+
+    let dummy_ref = format!("artifact:{}@text/x-patch:1", digest(b"x"));
+    let dest = f.dir.path().join("never-written.patch");
+    let dest_str = dest.to_str().unwrap();
+
+    for args in [
+        vec!["lang", "artifact", "list", "run-1"],
+        vec!["lang", "artifact", "list", "run-1", "--json"],
+        vec!["lang", "artifact", "export", "run-1", &dummy_ref],
+        vec![
+            "lang", "artifact", "export", "run-1", &dummy_ref, "--out", dest_str, "--json",
+        ],
+    ] {
+        let out = stage_7d_command(&f, &args)
+            .env("XDG_STATE_HOME", &deep_state)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            !combined.contains("file:")
+                && !combined.contains(marker)
+                && !combined.contains("%73%65%63%72%65%74")
+                && !combined.contains("runs.sqlite")
+                && !combined.contains("%72%75%6e%73"),
+            "artifact command {args:?} leaked internal Store path:\n{combined}"
+        );
+    }
+}

@@ -1,7 +1,8 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,8 +18,11 @@ use afl_engine::{
     },
     storage::{DecisionDisposition, DecisionKey, FrameKey, RunSnapshot, Store},
 };
-use afl_ir::package::{self, LockMode};
-use clap::{ArgGroup, Args};
+use afl_ir::{
+    package::{self, LockMode},
+    value::ArtifactRef,
+};
+use clap::{ArgGroup, Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -147,6 +151,31 @@ pub(crate) struct RunId {
     /// Identifier of the admitted run
     run_id: String,
     /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ArtifactCommand {
+    /// List sealed ArtifactRef pointers recorded for an AFL run
+    List(RunId),
+    /// Export a digest-verified sealed ArtifactRef blob from the private Store
+    Export(ArtifactExportArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ArtifactExportArgs {
+    /// Identifier of the admitted run
+    run_id: String,
+    /// Sealed ArtifactRef pointer (`artifact:sha256:<digest>@<media_type>:<size>`)
+    artifact_ref: String,
+    /// Destination file path (`-` or omit to write raw verified bytes to stdout)
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Overwrite an existing regular destination file
+    #[arg(long)]
+    force: bool,
+    /// Emit machine-readable JSON metadata (requires --out <path>)
     #[arg(long)]
     json: bool,
 }
@@ -1599,4 +1628,513 @@ pub(super) fn decide(args: &Decide) -> i32 {
 
 pub(super) fn restart(args: &Restart) -> i32 {
     restart::run(args)
+}
+
+pub(super) fn artifact(command: &ArtifactCommand) -> i32 {
+    match command {
+        ArtifactCommand::List(args) => finish(
+            "artifact list",
+            &args.run_id,
+            args.json,
+            artifact_list(args),
+        ),
+        ArtifactCommand::Export(args) => finish(
+            "artifact export",
+            &args.run_id,
+            args.json,
+            artifact_export(args),
+        ),
+    }
+}
+
+fn collect_artifact_refs(
+    value: &Value,
+    source_prefix: &str,
+    found: &mut BTreeMap<String, Vec<String>>,
+) {
+    match value {
+        Value::String(raw) if raw.starts_with("artifact:") => {
+            if ArtifactRef::parse(raw).is_some() {
+                let sources = found.entry(raw.clone()).or_default();
+                if !sources.iter().any(|existing| existing == source_prefix) {
+                    sources.push(source_prefix.to_owned());
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                collect_artifact_refs(item, &format!("{source_prefix}[{idx}]"), found);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                let path = if source_prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{source_prefix}.{key}")
+                };
+                collect_artifact_refs(item, &path, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Serialize)]
+struct ArtifactEntry {
+    artifact_ref: String,
+    digest: String,
+    media_type: String,
+    size: u64,
+    exportable: bool,
+    sources: Vec<String>,
+}
+
+fn sanitize_artifact_store_error(action: &str, error: afl_engine::storage::Error) -> Failure {
+    match error {
+        afl_engine::storage::Error::Sqlite(sqlite_err) => match sqlite_err.sqlite_error_code() {
+            Some(code) => refused(format!("{action} ({code:?})")),
+            None => refused(action),
+        },
+        afl_engine::storage::Error::Io(io_err) => refused(format!("{action} ({})", io_err.kind())),
+        other => refused(other),
+    }
+}
+
+fn sanitize_artifact_approval_error(action: &str, error: approval::Error) -> Failure {
+    match error {
+        approval::Error::Store(store_err) => sanitize_artifact_store_error(action, store_err),
+        other => refused(other),
+    }
+}
+
+fn open_artifact_store(state: &State) -> Result<Store> {
+    Store::open(state.store_path())
+        .map_err(|error| sanitize_artifact_store_error("cannot open AFL run Store", error))
+}
+
+fn recorded_run_artifact_refs(
+    store: &Store,
+    context: &RunContext,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Some(status) = terminal(store, context)?
+        && let Some(outputs) = &status.outputs
+    {
+        collect_artifact_refs(outputs, "outputs", &mut found);
+    }
+    for effect in store
+        .list_run_effects(&context.run_id)
+        .map_err(|error| sanitize_artifact_store_error("cannot read AFL run Store", error))?
+    {
+        if let afl_engine::storage::EffectState::Completed(result_bytes) = effect.state
+            && let Ok(result_value) = serde_json::from_slice::<Value>(&result_bytes)
+        {
+            collect_artifact_refs(
+                &result_value,
+                &format!("effect:{}", effect.request.frame.as_str()),
+                &mut found,
+            );
+        }
+    }
+    Ok(found)
+}
+
+fn artifact_list(args: &RunId) -> Result<()> {
+    let state = State::locate(false)?;
+    let store = open_artifact_store(&state)?;
+    let context = approval::recorded_run(&store, &args.run_id)
+        .map_err(|error| sanitize_artifact_approval_error("cannot read AFL run Store", error))?;
+    let found = recorded_run_artifact_refs(&store, &context)?;
+    let artifacts = local_git::LocalArtifacts {
+        state: &state,
+        run: &context.run_id,
+    };
+    let mut entries = Vec::with_capacity(found.len());
+    for (raw, sources) in found {
+        if let Some(parsed) = ArtifactRef::parse(&raw) {
+            let exportable = match artifacts.lookup_run_artifact(&parsed)? {
+                local_git::RunArtifactLookup::Present(_) => true,
+                local_git::RunArtifactLookup::Absent
+                | local_git::RunArtifactLookup::UnsupportedMedia => false,
+            };
+            entries.push(ArtifactEntry {
+                artifact_ref: raw.clone(),
+                digest: parsed.digest.to_owned(),
+                media_type: parsed.media_type.to_owned(),
+                size: parsed.size,
+                exportable,
+                sources,
+            });
+        }
+    }
+    let doc = json!({
+        "schema": "afl/artifact-list@1",
+        "run_id": context.run_id,
+        "artifacts": entries,
+    });
+    let mut text_lines = vec![format!(
+        "{} ({} artifacts)",
+        crate::terminal_text(&context.run_id),
+        entries.len()
+    )];
+    for entry in &entries {
+        let sources = entry
+            .sources
+            .iter()
+            .map(|source| crate::terminal_text(source))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text_lines.push(format!(
+            "  {} [{}] ({})",
+            crate::terminal_text(&entry.artifact_ref),
+            if entry.exportable {
+                "exportable"
+            } else {
+                "external"
+            },
+            sources
+        ));
+    }
+    emit(args.json, &doc, &text_lines.join("\n"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_root_system_alias(root: &impl std::os::fd::AsFd, name: &std::ffi::OsStr) -> Result<bool> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    use std::ffi::OsStr;
+
+    let target = match name.as_encoded_bytes() {
+        b"tmp" => "/private/tmp",
+        b"var" => "/private/var",
+        _ => return Ok(false),
+    };
+    let stat = statat(root, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|err| refused(io::Error::from(err)))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Symlink {
+        return Ok(false);
+    }
+    let spelling =
+        nix::fcntl::readlinkat(root, name).map_err(|err| refused(io::Error::from(err)))?;
+    if stat.st_uid != 0
+        || (spelling.as_os_str() != OsStr::new(target)
+            && spelling.as_os_str() != OsStr::new(&target[1..]))
+    {
+        return Err(refused(format!(
+            "refusing to write exported artifact through symlink '/{}'",
+            name.to_string_lossy()
+        )));
+    }
+    Ok(true)
+}
+
+fn open_export_parent_dir(destination: &Path) -> Result<(fs::File, std::ffi::OsString)> {
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+    use std::path::Component;
+
+    let raw_bytes = destination.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty() || raw_bytes.last() == Some(&b'/') {
+        return Err(refused(format!(
+            "export destination '{}' must name a regular file, not a directory",
+            destination.display()
+        )));
+    }
+    let mut components = destination.components();
+    let file_name = match components.next_back() {
+        Some(Component::Normal(name)) if !name.is_empty() => name.to_os_string(),
+        _ => {
+            return Err(refused(format!(
+                "export destination '{}' must name a regular file",
+                destination.display()
+            )));
+        }
+    };
+    // A trailing dot (e.g. `dir/.`) requests a directory even though `components()` strips `.`.
+    if raw_bytes.rsplit(|byte| *byte == b'/').next() != Some(file_name.as_encoded_bytes()) {
+        return Err(refused(format!(
+            "export destination '{}' must name a regular file, not a directory",
+            destination.display()
+        )));
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let is_absolute = destination.is_absolute();
+    let mut dir = if is_absolute {
+        open("/", dir_flags, Mode::empty()).map_err(|err| refused(io::Error::from(err)))?
+    } else {
+        open(".", dir_flags, Mode::empty()).map_err(|err| refused(io::Error::from(err)))?
+    };
+    #[cfg(target_os = "macos")]
+    let mut at_root = is_absolute;
+    for component in components {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                dir = openat(&dir, "..", dir_flags, Mode::empty())
+                    .map_err(|err| refused(io::Error::from(err)))?;
+                #[cfg(target_os = "macos")]
+                {
+                    at_root = false;
+                }
+            }
+            Component::Normal(part) => {
+                #[cfg(target_os = "macos")]
+                if at_root && macos_root_system_alias(&dir, part)? {
+                    dir = openat(&dir, "private", dir_flags, Mode::empty())
+                        .map_err(|err| refused(io::Error::from(err)))?;
+                    dir = openat(&dir, part, dir_flags, Mode::empty())
+                        .map_err(|err| refused(io::Error::from(err)))?;
+                    at_root = false;
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    at_root = false;
+                }
+                dir = match openat(&dir, part, dir_flags, Mode::empty()) {
+                    Ok(next) => next,
+                    Err(err) if err == rustix::io::Errno::LOOP => {
+                        return Err(refused(format!(
+                            "refusing to write exported artifact through symlink in destination '{}'",
+                            destination.display()
+                        )));
+                    }
+                    Err(err) if err == rustix::io::Errno::NOTDIR => {
+                        if statat(&dir, part, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                            FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+                        }) {
+                            return Err(refused(format!(
+                                "refusing to write exported artifact through symlink in destination '{}'",
+                                destination.display()
+                            )));
+                        }
+                        return Err(refused(io::Error::from(err)));
+                    }
+                    Err(err) => return Err(refused(io::Error::from(err))),
+                };
+            }
+            Component::Prefix(_) => {
+                return Err(refused(format!(
+                    "unsupported export destination '{}'",
+                    destination.display()
+                )));
+            }
+        }
+    }
+    Ok((fs::File::from(dir), file_name))
+}
+
+fn check_export_target_at(
+    parent_dir: &fs::File,
+    file_name: &std::ffi::OsStr,
+    destination: &Path,
+    force: bool,
+) -> Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat};
+
+    match statat(parent_dir, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(err) if err == rustix::io::Errno::NOENT => Ok(()),
+        Err(err) => Err(refused(io::Error::from(err))),
+        Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Symlink => Err(refused(format!(
+                "refusing to write exported artifact through symlink '{}'",
+                destination.display()
+            ))),
+            FileType::Directory => Err(refused(format!(
+                "export destination '{}' is a directory",
+                destination.display()
+            ))),
+            FileType::RegularFile => {
+                if force {
+                    Ok(())
+                } else {
+                    Err(refused(format!(
+                        "export destination '{}' already exists (pass --force to overwrite)",
+                        destination.display()
+                    )))
+                }
+            }
+            _ => Err(refused(format!(
+                "refusing to replace non-regular export destination '{}'",
+                destination.display()
+            ))),
+        },
+    }
+}
+
+struct StagedExport<'a> {
+    parent_dir: &'a fs::File,
+    name: std::ffi::OsString,
+    armed: bool,
+}
+
+impl Drop for StagedExport<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = rustix::fs::unlinkat(self.parent_dir, &self.name, rustix::fs::AtFlags::empty());
+        }
+    }
+}
+
+fn create_staged_export<'a>(parent_dir: &'a fs::File) -> Result<(fs::File, StagedExport<'a>)> {
+    use rustix::fs::{Mode, OFlags, openat};
+
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    for _ in 0..32 {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(refused)?;
+        let name = std::ffi::OsString::from(format!(
+            ".af-export-{}.tmp",
+            af_contracts::hex::encode(&random)
+        ));
+        match openat(parent_dir, &name, flags, mode) {
+            Ok(fd) => {
+                return Ok((
+                    fs::File::from(fd),
+                    StagedExport {
+                        parent_dir,
+                        name,
+                        armed: true,
+                    },
+                ));
+            }
+            Err(err) if err == rustix::io::Errno::EXIST => continue,
+            Err(err) => return Err(refused(io::Error::from(err))),
+        }
+    }
+    Err(refused(
+        "failed to allocate unique staging file for artifact export",
+    ))
+}
+
+fn write_exported_artifact(destination: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    use rustix::fs::{AtFlags, RenameFlags, linkat, renameat, renameat_with, unlinkat};
+
+    let (parent_dir, file_name) = open_export_parent_dir(destination)?;
+    check_export_target_at(&parent_dir, &file_name, destination, force)?;
+    let (mut staged_file, mut staged_guard) = create_staged_export(&parent_dir)?;
+    staged_file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(refused)?;
+    staged_file.write_all(bytes).map_err(refused)?;
+    staged_file.sync_all().map_err(refused)?;
+    drop(staged_file);
+
+    if force {
+        // Re-check the destination via the held directory descriptor immediately before rename
+        // so non-regular targets (symlink, directory, FIFO, Unix socket, device) are never replaced.
+        check_export_target_at(&parent_dir, &file_name, destination, true)?;
+        renameat(&parent_dir, &staged_guard.name, &parent_dir, &file_name)
+            .map_err(|err| refused(io::Error::from(err)))?;
+        staged_guard.armed = false;
+    } else {
+        match renameat_with(
+            &parent_dir,
+            &staged_guard.name,
+            &parent_dir,
+            &file_name,
+            RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => {
+                staged_guard.armed = false;
+            }
+            Err(err) if err == rustix::io::Errno::EXIST => {
+                return Err(refused(format!(
+                    "export destination '{}' already exists (pass --force to overwrite)",
+                    destination.display()
+                )));
+            }
+            Err(err)
+                if err == rustix::io::Errno::NOSYS
+                    || err == rustix::io::Errno::NOTSUP
+                    || err == rustix::io::Errno::OPNOTSUPP
+                    || err == rustix::io::Errno::INVAL =>
+            {
+                match linkat(
+                    &parent_dir,
+                    &staged_guard.name,
+                    &parent_dir,
+                    &file_name,
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => {
+                        unlinkat(&parent_dir, &staged_guard.name, AtFlags::empty())
+                            .map_err(|e| refused(io::Error::from(e)))?;
+                        staged_guard.armed = false;
+                    }
+                    Err(link_err) if link_err == rustix::io::Errno::EXIST => {
+                        return Err(refused(format!(
+                            "export destination '{}' already exists (pass --force to overwrite)",
+                            destination.display()
+                        )));
+                    }
+                    Err(link_err) => return Err(refused(io::Error::from(link_err))),
+                }
+            }
+            Err(err) => return Err(refused(io::Error::from(err))),
+        }
+    }
+    parent_dir.sync_all().map_err(refused)?;
+    Ok(())
+}
+
+fn artifact_export(args: &ArtifactExportArgs) -> Result<()> {
+    let parsed = ArtifactRef::parse(&args.artifact_ref).ok_or_else(|| {
+        invalid(format!(
+            "invalid ArtifactRef '{}' (expected artifact:sha256:<hex>@<media_type>:<size>)",
+            args.artifact_ref
+        ))
+    })?;
+    let to_stdout = args
+        .out
+        .as_deref()
+        .is_none_or(|path| path == Path::new("-"));
+    if to_stdout && args.json {
+        return Err(invalid(
+            "--json requires --out <path> so JSON metadata does not mix with raw artifact bytes",
+        ));
+    }
+    let state = State::locate(false)?;
+    let store = open_artifact_store(&state)?;
+    let context = approval::recorded_run(&store, &args.run_id)
+        .map_err(|error| sanitize_artifact_approval_error("cannot read AFL run Store", error))?;
+    let recorded = recorded_run_artifact_refs(&store, &context)?;
+    if !recorded.contains_key(&args.artifact_ref) {
+        return Err(refused(format!(
+            "sealed artifact '{}' is not recorded in run '{}'",
+            args.artifact_ref, context.run_id
+        )));
+    }
+    let artifacts = local_git::LocalArtifacts {
+        state: &state,
+        run: &context.run_id,
+    };
+    let bytes = artifacts.resolve_run_artifact(&parsed)?;
+    if to_stdout {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&bytes).map_err(refused)?;
+        stdout.flush().map_err(refused)?;
+        return Ok(());
+    }
+    let destination = args.out.as_deref().expect("checked non-stdout");
+    write_exported_artifact(destination, &bytes, args.force)?;
+    let doc = json!({
+        "schema": "afl/artifact-export@1",
+        "run_id": context.run_id,
+        "artifact_ref": args.artifact_ref,
+        "digest": parsed.digest,
+        "media_type": parsed.media_type,
+        "size": parsed.size,
+        "output": destination,
+    });
+    emit(
+        args.json,
+        &doc,
+        &format!(
+            "Exported {} ({} bytes) to {}",
+            parsed.digest,
+            parsed.size,
+            crate::terminal_text(&destination.to_string_lossy())
+        ),
+    )
 }
