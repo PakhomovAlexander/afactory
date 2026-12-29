@@ -310,16 +310,6 @@ pub(super) fn verify(
         });
     }
 
-    // A cutover cannot carry a run's pending teardown failure into the target.
-    if store
-        .list_checkpoints(input.source_run_id)?
-        .iter()
-        .any(|(frame, _)| is_teardown_failure_frame(frame))
-    {
-        return Err(MigrationError::InvalidCheckpointLineage(
-            "source has a recorded teardown failure".into(),
-        ));
-    }
     // 5. Zero un-reconciled in-flight effects on source_run_id.
     let effects = store.list_run_effects(input.source_run_id)?;
     let mut unreconciled = Vec::new();
@@ -491,6 +481,15 @@ pub(super) fn verify(
 
     // 6. Structural checkpoint lineage verification.
     let checkpoints = store.list_checkpoints(input.source_run_id)?;
+    // A cutover cannot carry a run's pending teardown failure into the target.
+    if checkpoints
+        .iter()
+        .any(|(frame, _)| is_teardown_failure_frame(frame))
+    {
+        return Err(MigrationError::InvalidCheckpointLineage(
+            "source has a recorded teardown failure".into(),
+        ));
+    }
     let completed_frames = store.completed_effect_frames(input.source_run_id)?;
     let lineage = store.paid_key_lineage(input.source_run_id)?;
     // A later migration can inherit a verification checkpoint without a local
