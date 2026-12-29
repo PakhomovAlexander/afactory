@@ -1,6 +1,6 @@
 use super::{Error, Result};
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, open, openat};
+use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl, open, openat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 use std::ffi::OsString;
 use std::fs::File;
@@ -23,6 +23,14 @@ pub(super) struct Location {
 
 impl Location {
     pub(super) fn admit(path: &Path) -> Result<Self> {
+        Self::admit_with_mode(path, true)
+    }
+
+    pub(super) fn admit_readonly(path: &Path) -> Result<Self> {
+        Self::admit_with_mode(path, false)
+    }
+
+    fn admit_with_mode(path: &Path, require_writable_fs: bool) -> Result<Self> {
         let absolute = std::path::absolute(path)?;
         check_length(&absolute)?;
         let name = absolute
@@ -58,8 +66,10 @@ impl Location {
         }
         let stat = fstat(&directory).map_err(io::Error::from)?;
         check_directory(&stat, true)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = require_writable_fs;
         #[cfg(target_os = "linux")]
-        {
+        if require_writable_fs {
             use nix::sys::statvfs::{FsFlags, fstatvfs};
 
             if fstatvfs(&directory)
@@ -169,8 +179,38 @@ impl Location {
         }
     }
 
+    pub(super) fn read_main(&self) -> io::Result<File> {
+        self.open_readonly_entry("")
+    }
+
     pub(super) fn read_wal(&self) -> io::Result<File> {
-        let name = self.entry_name("-wal");
+        self.open_readonly_entry("-wal")
+    }
+
+    pub(super) fn read_shm(&self) -> io::Result<File> {
+        self.open_readonly_entry("-shm")
+    }
+
+    /// Probe whether another process currently holds a POSIX record lock over `[start, start + len)`
+    /// on an already-retained descriptor (never opens or closes any file descriptor).
+    pub(super) fn has_external_record_lock(
+        file: &File,
+        start: nix::libc::off_t,
+        len: nix::libc::off_t,
+    ) -> Result<bool> {
+        let mut probe = nix::libc::flock {
+            l_start: start,
+            l_len: len,
+            l_pid: 0,
+            l_type: nix::libc::F_WRLCK as nix::libc::c_short,
+            l_whence: nix::libc::SEEK_SET as nix::libc::c_short,
+        };
+        fcntl(file, FcntlArg::F_GETLK(&mut probe)).map_err(io::Error::from)?;
+        Ok(probe.l_type != nix::libc::F_UNLCK as nix::libc::c_short)
+    }
+
+    fn open_readonly_entry(&self, suffix: &str) -> io::Result<File> {
+        let name = self.entry_name(suffix);
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
         openat(
             self.directory.as_ref(),

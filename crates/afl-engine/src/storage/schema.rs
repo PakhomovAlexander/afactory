@@ -9,7 +9,7 @@ use rusqlite::{Connection, MAIN_DB, OpenFlags, TransactionBehavior};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -424,7 +424,29 @@ pub(super) fn open_admitted(location: &Location) -> Result<Store> {
         conn: Some(conn),
         location: location.clone(),
         identity,
-        lease,
+        lease: Some(lease),
+        journal: None,
+        staging: None,
+        observer: None,
+    })
+}
+
+pub(super) fn open_readonly(path: &Path) -> Result<Store> {
+    open_readonly_admitted(&Location::admit_readonly(path)?)
+}
+
+pub(super) fn open_readonly_admitted(location: &Location) -> Result<Store> {
+    let identity = location
+        .stat("")?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    check_entries(location, &identity)?;
+
+    let conn = open_validated_readonly_admission(location, &identity)?;
+    Ok(Store {
+        conn: Some(conn),
+        location: location.clone(),
+        identity,
+        lease: None,
         journal: None,
         staging: None,
         observer: None,
@@ -516,16 +538,239 @@ fn check_path(location: &Location, path: &Path, identity: &FileStat) -> Result<(
 type DatabaseKey = (nix::libc::dev_t, nix::libc::ino_t);
 type LocalOpeners = Mutex<usize>;
 
+static LIVE_DATABASES: OnceLock<Mutex<HashMap<DatabaseKey, Weak<LocalOpeners>>>> = OnceLock::new();
+
+#[derive(Default)]
+struct RetainedFds {
+    /// Read-only descriptors for `store.sqlite` and `-shm` keyed by `(st_dev, st_ino)`.
+    /// Retaining every opened descriptor until its inode is unlinked (`st_nlink == 0`)
+    /// guarantees that POSIX `close()` never strips SQLite record locks held by ANY
+    /// connection in this process — whether created through `Store::open`,
+    /// `JournalTarget::prepare`, or an unregistered `rusqlite::Connection` — including
+    /// across `fstat`/`check_private` failure paths.
+    by_inode: HashMap<DatabaseKey, Vec<File>>,
+    unidentified: Vec<File>,
+}
+
+static RETAINED_FDS: OnceLock<Mutex<RetainedFds>> = OnceLock::new();
+
+fn prune_unlinked_fds_locked(retained: &mut RetainedFds, keep: &[DatabaseKey]) {
+    retained.by_inode.retain(|&key, files| {
+        if keep.contains(&key) {
+            return true;
+        }
+        // Only drop descriptors once the inode has been unlinked (`st_nlink == 0`).
+        !files
+            .iter()
+            .all(|file| fstat(file).is_ok_and(|stat| stat.st_nlink == 0))
+    });
+}
+
+fn prune_unlinked_shm_readers() {
+    let mut retained = RETAINED_FDS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    prune_unlinked_fds_locked(&mut retained, &[]);
+}
+
+fn ensure_retained_fd(
+    retained: &mut RetainedFds,
+    expected_key: DatabaseKey,
+    open_fn: impl FnOnce() -> io::Result<File>,
+    allow_unlinked_retry: bool,
+) -> Result<Option<(&File, FileStat)>> {
+    if !retained.by_inode.contains_key(&expected_key) {
+        let file = match open_fn() {
+            Ok(file) => file,
+            Err(err) if allow_unlinked_retry && err.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let stat = match fstat(&file) {
+            Ok(stat) => stat,
+            Err(err) => {
+                // Retain before returning so POSIX close cannot strip in-process locks.
+                retained.unidentified.push(file);
+                return Err(io::Error::from(err).into());
+            }
+        };
+        let actual_key = (stat.st_dev, stat.st_ino);
+        // Retain BEFORE check_private so rejected probes never close a live fd.
+        retained.by_inode.entry(actual_key).or_default().push(file);
+        if allow_unlinked_retry && stat.st_nlink == 0 {
+            return Ok(None);
+        }
+        check_private(&stat)?;
+        if actual_key != expected_key {
+            return if allow_unlinked_retry {
+                Ok(None)
+            } else {
+                Err(Error::Invalid("changed Store file"))
+            };
+        }
+        let file = &retained.by_inode[&expected_key][0];
+        return Ok(Some((file, stat)));
+    }
+
+    let file = &retained.by_inode[&expected_key][0];
+    let stat = fstat(file).map_err(io::Error::from)?;
+    if allow_unlinked_retry && stat.st_nlink == 0 {
+        return Ok(None);
+    }
+    check_private(&stat)?;
+    Ok(Some((file, stat)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShmHeaderRead {
+    Missing,
+    Incomplete,
+    Complete([u8; wal::SHM_HEADER_BYTES]),
+}
+
+/// Read up to the 96-byte WAL-index header from `-shm` strictly `O_RDONLY` without ever
+/// dropping a descriptor for a live `-shm` inode.
+#[cfg(test)]
+pub(super) fn read_shm_header_retained(
+    location: &Location,
+    expected_shm: &FileStat,
+) -> Result<Option<[u8; wal::SHM_HEADER_BYTES]>> {
+    let expected_key = (expected_shm.st_dev, expected_shm.st_ino);
+    let mut retained = RETAINED_FDS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    prune_unlinked_fds_locked(&mut retained, &[expected_key]);
+    let Some((file, _)) =
+        ensure_retained_fd(&mut retained, expected_key, || location.read_shm(), true)?
+    else {
+        return Ok(None);
+    };
+    read_shm_header_bytes(file).map_err(Into::into)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_locks_hold_sqlite_lock(identity: &FileStat, shm_stat: Option<&FileStat>) -> Result<bool> {
+    let text = match std::fs::read_to_string("/proc/locks") {
+        Ok(text) => text,
+        // Fail closed: if procfs lock inspection is unavailable, assume live rather
+        // than risking raw WAL overlay on an active writer.
+        Err(_) => return Ok(true),
+    };
+    let db_maj = rustix::fs::major(identity.st_dev);
+    let db_min = rustix::fs::minor(identity.st_dev);
+    let db_ino = identity.st_ino;
+    let shm_target = shm_stat.map(|s| {
+        (
+            rustix::fs::major(s.st_dev),
+            rustix::fs::minor(s.st_dev),
+            s.st_ino,
+        )
+    });
+
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next().is_none() {
+            continue;
+        }
+        let Some(kind) = fields.next() else { continue };
+        // Skip blocked waiter lines (`N: -> ...`) and non-record lock kinds.
+        if kind != "POSIX" && kind != "OFD" {
+            continue;
+        }
+        let (Some(_mode), Some(_access), Some(_pid), Some(dev_ino), Some(start_s), Some(end_s)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        let mut parts = dev_ino.split(':');
+        let (Some(maj_s), Some(min_s), Some(ino_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(maj), Ok(min), Ok(ino)) = (
+            u32::from_str_radix(maj_s, 16),
+            u32::from_str_radix(min_s, 16),
+            ino_s.parse::<nix::libc::ino_t>(),
+        ) else {
+            continue;
+        };
+        let Ok(start) = start_s.parse::<u64>() else {
+            continue;
+        };
+        let end = if end_s == "EOF" {
+            u64::MAX
+        } else if let Ok(v) = end_s.parse::<u64>() {
+            v
+        } else {
+            continue;
+        };
+
+        if (maj, min, ino) == (db_maj, db_min, db_ino) && start <= 0x4000_01ff && end >= 0x4000_0000
+        {
+            return Ok(true);
+        }
+        if let Some(target) = shm_target
+            && (maj, min, ino) == target
+            && start <= 128
+            && end >= 120
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_locks_hold_sqlite_lock(_identity: &FileStat, _shm_stat: Option<&FileStat>) -> Result<bool> {
+    Ok(false)
+}
+
+fn store_has_active_lock(
+    identity: &FileStat,
+    main_file: &File,
+    shm: Option<(&FileStat, &File)>,
+) -> Result<bool> {
+    if LiveLease::has_local_openers(identity) {
+        return Ok(true);
+    }
+    if Location::has_external_record_lock(main_file, 0x4000_0000, 512)? {
+        return Ok(true);
+    }
+    if let Some((_, shm_file)) = shm
+        && Location::has_external_record_lock(shm_file, 120, 9)?
+    {
+        return Ok(true);
+    }
+    if proc_locks_hold_sqlite_lock(identity, shm.map(|(s, _)| s))? {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadonlyProbe {
+    NoShm,
+    Shm([u8; wal::SHM_HEADER_BYTES]),
+    AbandonedShm,
+    Retry,
+}
+
 pub(super) struct LiveLease {
     openers: Arc<LocalOpeners>,
     released: bool,
 }
 
 impl LiveLease {
-    fn acquire(identity: &FileStat) -> Self {
-        static DATABASES: OnceLock<Mutex<HashMap<DatabaseKey, Weak<LocalOpeners>>>> =
-            OnceLock::new();
-        let mut databases = DATABASES
+    fn openers_for(identity: &FileStat) -> Arc<LocalOpeners> {
+        let mut databases = LIVE_DATABASES
             .get_or_init(Mutex::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -533,18 +778,100 @@ impl LiveLease {
         let entry = databases
             .entry((identity.st_dev, identity.st_ino))
             .or_default();
-        let openers = entry.upgrade().unwrap_or_else(|| {
+        entry.upgrade().unwrap_or_else(|| {
             let openers = Arc::new(Mutex::new(0));
             *entry = Arc::downgrade(&openers);
             openers
-        });
-        drop(databases);
+        })
+    }
+
+    fn acquire(identity: &FileStat) -> Self {
+        let openers = Self::openers_for(identity);
         *openers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
         Self {
             openers,
             released: false,
+        }
+    }
+
+    fn has_local_openers(identity: &FileStat) -> bool {
+        let databases = LIVE_DATABASES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(openers) = databases
+            .get(&(identity.st_dev, identity.st_ino))
+            .and_then(Weak::upgrade)
+        else {
+            return false;
+        };
+        drop(databases);
+        *openers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            > 0
+    }
+
+    fn probe_readonly_state(
+        location: &Location,
+        identity: &FileStat,
+        shm_stat: Option<&FileStat>,
+    ) -> Result<ReadonlyProbe> {
+        let db_key = (identity.st_dev, identity.st_ino);
+        let shm_key = shm_stat.map(|s| (s.st_dev, s.st_ino));
+        let mut retained = RETAINED_FDS
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match shm_key {
+            Some(sk) => prune_unlinked_fds_locked(&mut retained, &[db_key, sk]),
+            None => prune_unlinked_fds_locked(&mut retained, &[db_key]),
+        }
+
+        // Ensure `store.sqlite` is retained and bound to `identity` via `openat` on the
+        // admitted directory descriptor (zero pathname traversal).
+        ensure_retained_fd(&mut retained, db_key, || location.read_main(), false)?;
+
+        let Some(expected_shm) = shm_stat else {
+            let main_file = &retained.by_inode[&db_key][0];
+            if store_has_active_lock(identity, main_file, None)? {
+                return Ok(ReadonlyProbe::Retry);
+            }
+            return Ok(ReadonlyProbe::NoShm);
+        };
+        let sk = (expected_shm.st_dev, expected_shm.st_ino);
+        let shm_read = match ensure_retained_fd(&mut retained, sk, || location.read_shm(), true)? {
+            None => ShmHeaderRead::Missing,
+            Some((shm_file, _)) => match read_shm_header_bytes(shm_file)? {
+                Some(header) => ShmHeaderRead::Complete(header),
+                None => ShmHeaderRead::Incomplete,
+            },
+        };
+        match shm_read {
+            ShmHeaderRead::Missing => Ok(ReadonlyProbe::Retry),
+            ShmHeaderRead::Complete(header) => match wal::parse_wal_index_header(&header)? {
+                wal::WalIndexHeader::Published(_) => Ok(ReadonlyProbe::Shm(header)),
+                wal::WalIndexHeader::Incomplete => {
+                    let main_file = &retained.by_inode[&db_key][0];
+                    let shm_file = &retained.by_inode[&sk][0];
+                    if store_has_active_lock(identity, main_file, Some((expected_shm, shm_file)))? {
+                        Ok(ReadonlyProbe::Retry)
+                    } else {
+                        Ok(ReadonlyProbe::AbandonedShm)
+                    }
+                }
+            },
+            ShmHeaderRead::Incomplete => {
+                let main_file = &retained.by_inode[&db_key][0];
+                let shm_file = &retained.by_inode[&sk][0];
+                if store_has_active_lock(identity, main_file, Some((expected_shm, shm_file)))? {
+                    Ok(ReadonlyProbe::Retry)
+                } else {
+                    Ok(ReadonlyProbe::AbandonedShm)
+                }
+            }
         }
     }
 
@@ -559,15 +886,17 @@ impl LiveLease {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *count -= 1;
         self.released = true;
-        if *count == 0
-            && let Ok(path) = location.database_path()
-            && check_path(location, &path, identity).is_ok()
-            && let Ok(current) = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            && current.busy_timeout(Duration::ZERO).is_ok()
-            && current.pragma_update(None, "synchronous", "FULL").is_ok()
-            && check_path(location, &path, identity).is_ok()
-        {
-            let _ = current.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
+        if *count == 0 {
+            if let Ok(path) = location.database_path()
+                && check_path(location, &path, identity).is_ok()
+                && let Ok(current) = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                && current.busy_timeout(Duration::ZERO).is_ok()
+                && current.pragma_update(None, "synchronous", "FULL").is_ok()
+                && check_path(location, &path, identity).is_ok()
+            {
+                let _ = current.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
+            }
+            prune_unlinked_shm_readers();
         }
     }
 }
@@ -575,12 +904,29 @@ impl LiveLease {
 impl Drop for LiveLease {
     fn drop(&mut self) {
         if !self.released {
-            *self
+            let mut count = self
                 .openers
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *count -= 1;
+            if *count == 0 {
+                prune_unlinked_shm_readers();
+            }
         }
     }
+}
+
+fn read_shm_header_bytes(file: &File) -> io::Result<Option<[u8; wal::SHM_HEADER_BYTES]>> {
+    let mut buf = [0u8; wal::SHM_HEADER_BYTES];
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        let read = file.read_at(&mut buf[offset..], offset as u64)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        offset += read;
+    }
+    Ok(Some(buf))
 }
 
 fn validate_admission(location: &Location, path: &Path, identity: &FileStat) -> Result<Layout> {
@@ -630,6 +976,335 @@ fn validate_admission(location: &Location, path: &Path, identity: &FileStat) -> 
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+fn same_optional_contents(before: Option<&FileStat>, after: Option<&FileStat>) -> bool {
+    match (before, after) {
+        (Some(before), Some(now)) => same_contents(before, now),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_optional_inode(before: Option<&FileStat>, after: Option<&FileStat>) -> bool {
+    match (before, after) {
+        (Some(before), Some(now)) => before.st_dev == now.st_dev && before.st_ino == now.st_ino,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_READONLY_CHECKPOINTED_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(super) fn with_before_readonly_checkpointed_hook<T>(
+    hook: impl FnMut() + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_READONLY_CHECKPOINTED_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    BEFORE_READONLY_CHECKPOINTED_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+fn run_before_readonly_checkpointed_hook() {
+    BEFORE_READONLY_CHECKPOINTED_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+fn read_exact_at_file(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<bool> {
+    while !buf.is_empty() {
+        let n = file.read_at(buf, offset)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(true)
+}
+
+fn read_validated_main_bytes_retained(
+    location: &Location,
+    identity: &FileStat,
+    expected_db: &FileStat,
+) -> Result<Option<(u32, Vec<u8>)>> {
+    #[cfg(test)]
+    run_before_readonly_checkpointed_hook();
+
+    let db_key = (identity.st_dev, identity.st_ino);
+    let mut retained = RETAINED_FDS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((file, stat)) =
+        ensure_retained_fd(&mut retained, db_key, || location.read_main(), false)?
+    else {
+        return Ok(None);
+    };
+    if !same_contents(expected_db, &stat) {
+        return Ok(None);
+    }
+    if !(100..=MAX_DATABASE_BYTES).contains(&stat.st_size) {
+        return Err(Error::Unrecognized);
+    }
+
+    // Validate the 100-byte SQLite header on the exact verified fd BEFORE reading the
+    // full database image into memory.
+    let mut header = [0u8; 100];
+    if !read_exact_at_file(file, &mut header, 0)? {
+        return Ok(None);
+    }
+    if &header[0..16] != b"SQLite format 3\0" || &header[18..20] != b"\x02\x02" {
+        return Err(Error::Unrecognized);
+    }
+    let raw_page_size = u16::from_be_bytes([header[16], header[17]]);
+    let page_size = if raw_page_size == 1 {
+        65_536u32
+    } else {
+        u32::from(raw_page_size)
+    };
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(Error::Unrecognized);
+    }
+    let user_version = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    let app_id = i32::from_be_bytes([header[68], header[69], header[70], header[71]]);
+    if app_id != APPLICATION_ID || user_version != VERSION {
+        return Err(Error::Unrecognized);
+    }
+    let db_len = usize::try_from(stat.st_size).map_err(|_| Error::Unrecognized)?;
+    if db_len % (page_size as usize) != 0 {
+        return Err(Error::Unrecognized);
+    }
+
+    let mut db_bytes = vec![0u8; db_len];
+    if !read_exact_at_file(file, &mut db_bytes, 0)? {
+        return Ok(None);
+    }
+    let stat_after = fstat(file).map_err(io::Error::from)?;
+    if !same_contents(expected_db, &stat_after) {
+        return Ok(None);
+    }
+    Ok(Some((page_size, db_bytes)))
+}
+
+fn open_validated_readonly_admission(
+    location: &Location,
+    identity: &FileStat,
+) -> Result<Connection> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        check_entries(location, identity)?;
+        let database = location
+            .stat("")?
+            .ok_or(Error::Invalid("missing Store file"))?;
+        let wal = location.stat("-wal")?;
+        let shm = location.stat("-shm")?;
+        if !(100..=MAX_DATABASE_BYTES).contains(&database.st_size) {
+            return Err(Error::Unrecognized);
+        }
+
+        let probe_before = LiveLease::probe_readonly_state(location, identity, shm.as_ref())?;
+        let opened = match probe_before {
+            ReadonlyProbe::Retry => Ok(None),
+            probe => open_validated_readonly_files(
+                location,
+                identity,
+                &database,
+                wal.as_ref(),
+                probe,
+                deadline,
+            )
+            .map_err(unrecognized_sqlite),
+        };
+        check_entries(location, identity)?;
+        let database_after = location.stat("")?;
+        let wal_after = location.stat("-wal")?;
+        let shm_after = location.stat("-shm")?;
+        let db_stable = database_after
+            .as_ref()
+            .is_some_and(|now| same_contents(&database, now));
+        let wal_stable = same_optional_contents(wal.as_ref(), wal_after.as_ref());
+        let shm_stable = same_optional_contents(shm.as_ref(), shm_after.as_ref());
+        let probe_after = if db_stable && same_optional_inode(shm.as_ref(), shm_after.as_ref()) {
+            LiveLease::probe_readonly_state(location, identity, shm_after.as_ref())?
+        } else {
+            ReadonlyProbe::Retry
+        };
+
+        match (probe_before, opened) {
+            (ReadonlyProbe::Shm(hdr_before), Ok(Some(snapshot)))
+                if db_stable
+                    && probe_after == ReadonlyProbe::Shm(hdr_before)
+                    && match (wal.as_ref(), wal_after.as_ref()) {
+                        (Some(before), Some(now)) => {
+                            before.st_dev == now.st_dev
+                                && before.st_ino == now.st_ino
+                                && now.st_size >= before.st_size
+                        }
+                        (None, _) => true,
+                        (Some(_), None) => false,
+                    } =>
+            {
+                return Ok(snapshot);
+            }
+            (ReadonlyProbe::NoShm, Ok(Some(snapshot)))
+                if db_stable && wal_stable && shm_stable && probe_after == ReadonlyProbe::NoShm =>
+            {
+                return Ok(snapshot);
+            }
+            (ReadonlyProbe::AbandonedShm, Ok(Some(snapshot)))
+                if db_stable
+                    && wal_stable
+                    && shm_stable
+                    && probe_after == ReadonlyProbe::AbandonedShm =>
+            {
+                return Ok(snapshot);
+            }
+            (_, Ok(_)) => {}
+            (_, Err(Error::Sqlite(ref err)))
+                if matches!(
+                    err.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) => {}
+            (probe, Err(err)) if db_stable && wal_stable && shm_stable && probe_after == probe => {
+                return Err(err);
+            }
+            (_, Err(_)) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Store changed during read-only admission",
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn open_validated_readonly_files(
+    location: &Location,
+    identity: &FileStat,
+    database_stat: &FileStat,
+    wal_stat: Option<&FileStat>,
+    probe: ReadonlyProbe,
+    deadline: Instant,
+) -> Result<Option<Connection>> {
+    // Read `store.sqlite` directly through an `openat`-pinned, inode-verified, retained
+    // `O_RDONLY | O_NOFOLLOW` descriptor: zero pathname traversal (immune to directory
+    // swap-and-restore), zero SQLite Unix-VFS sidecar creation/mutation, and zero POSIX
+    // lock drops for any same-process SQLite connection.
+    let Some((page_size, mut db_bytes)) =
+        read_validated_main_bytes_retained(location, identity, database_stat)?
+    else {
+        return Ok(None);
+    };
+
+    match probe {
+        ReadonlyProbe::Retry => return Ok(None),
+        ReadonlyProbe::Shm(shm_header) => {
+            let wal::WalIndexHeader::Published(published) =
+                wal::parse_wal_index_header(&shm_header)?
+            else {
+                return Ok(None);
+            };
+            if published.mx_frame == 0 {
+                wal::validate_published_empty(page_size, &published, db_bytes.len())?;
+            } else {
+                let Some(wal_stat) = wal_stat.filter(|stat| stat.st_size > 0) else {
+                    return Err(Error::Unrecognized);
+                };
+                let source_wal = match location.read_wal() {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err.into()),
+                };
+                let stat = fstat(&source_wal).map_err(io::Error::from)?;
+                check_private(&stat)?;
+                if stat.st_dev != wal_stat.st_dev
+                    || stat.st_ino != wal_stat.st_ino
+                    || stat.st_size < wal_stat.st_size
+                {
+                    return Ok(None);
+                }
+                wal::validate_and_apply_published(
+                    &source_wal,
+                    stat.st_size,
+                    page_size,
+                    &published,
+                    deadline,
+                    &mut db_bytes,
+                )?;
+            }
+        }
+        ReadonlyProbe::NoShm | ReadonlyProbe::AbandonedShm => {
+            if let Some(wal_stat) = wal_stat.filter(|stat| stat.st_size > 0) {
+                let source_wal = match location.read_wal() {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err.into()),
+                };
+                let stat = fstat(&source_wal).map_err(io::Error::from)?;
+                check_private(&stat)?;
+                if !same_contents(wal_stat, &stat) {
+                    return Ok(None);
+                }
+                wal::validate_and_apply(
+                    &source_wal,
+                    stat.st_size,
+                    page_size,
+                    deadline,
+                    &mut db_bytes,
+                )?;
+            }
+        }
+    }
+
+    let snapshot = deserialize_validated_readonly_snapshot(db_bytes, deadline)?;
+    Ok(Some(snapshot))
+}
+
+fn deserialize_validated_readonly_snapshot(
+    mut db_bytes: Vec<u8>,
+    deadline: Instant,
+) -> Result<Connection> {
+    if db_bytes.len() < 100
+        || db_bytes.len() as i64 > MAX_DATABASE_BYTES
+        || &db_bytes[18..20] != b"\x02\x02"
+    {
+        return Err(Error::Unrecognized);
+    }
+    // Clear WAL format markers only on the detached in-memory snapshot buffer so SQLite's
+    // memdb VFS opens the fully recovered, self-contained image strictly read-only
+    // (`SQLITE_DESERIALIZE_READONLY`) with zero write transactions and zero disk scratch.
+    db_bytes[18] = 1;
+    db_bytes[19] = 1;
+
+    let mut snapshot = Connection::open_in_memory_with_flags(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    snapshot.pragma_update(None, "trusted_schema", false)?;
+    snapshot.deserialize_read_exact(MAIN_DB, &db_bytes[..], db_bytes.len(), true)?;
+    snapshot.pragma_update(None, "temp_store", "MEMORY")?;
+    snapshot.pragma_update(None, "foreign_keys", true)?;
+    snapshot.pragma_update(None, "query_only", true)?;
+    snapshot.progress_handler(1000, Some(move || Instant::now() >= deadline))?;
+    validate_snapshot(&mut snapshot, true)?;
+    snapshot.progress_handler(0, None::<fn() -> bool>)?;
+    snapshot.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(snapshot)
 }
 
 fn validate_files(

@@ -649,12 +649,20 @@ fn pinned_subrun_executes_and_replays_through_the_cli() {
     drop(store);
 
     let child_status = f.json(&["status", &child_id], 0, None);
+    validate("status-v1", &child_status);
     assert_eq!(child_status["run_id"], child_id);
     assert_eq!(child_status["status"], "succeeded");
     assert_eq!(
         child_status["outputs"],
         json!({"summary": r#"{"value":3}"#})
     );
+    // Child run contains a valid non-structural `fk1:~wake/{leaf_id}` checkpoint:
+    // `--revise-state` must succeed and validate against `schemas/afl-status-v1.json`.
+    let child_revise = f.json(&["status", &child_id, "--revise-state"], 0, None);
+    validate("status-v1", &child_revise);
+    assert_eq!(child_revise["run_id"], child_id);
+    assert_eq!(child_revise["status"], "succeeded");
+    assert_eq!(child_revise["revise_states"], json!([]));
     assert_eq!(f.json(&["resume", &child_id], 0, None), child_status);
     assert_eq!(
         f.json(&["resume", &leaf_id], 0, None)["outputs"],
@@ -8148,4 +8156,754 @@ workflow gated {{
     assert_eq!(final_status["grants"][0]["runs_used"], 1);
     assert_eq!(final_status["grants"][0]["tokens_used"], 421);
     assert_eq!(final_status["grants"][0]["cost_microusd_used"], 10);
+}
+
+#[test]
+fn status_revise_state_reports_committed_epochs_and_last_state_after_exhaustion() {
+    let f = Fixture::new();
+    let workflow = r#"afl 1
+workflow simple {
+  inputs { start: Int<0..10>, stop_at: Int<0..10> }
+  step refine = revise(
+    initial: { round: in.start, score: in.start * 10 },
+    max_iterations: 2,
+    on_exhaust: emit_state
+  ) state {
+    let next_round = state.round + 1
+    let next_score = state.score + 5
+    branch (next_round >= in.stop_at) {
+      true => { break { round: next_round, score: next_score } }
+      else => { continue { round: next_round, score: next_score } }
+    }
+  }
+  require refine.round >= in.stop_at else escalate("revise bound exhausted")
+  outputs { result: refine }
+}
+"#;
+    let pin = f.pin(workflow, false);
+
+    // 1. Exhausted revise loop (stop_at = 5 > max_iterations = 2): status is escalated,
+    //    default `status` omits `revise_states`, and `status --revise-state` surfaces
+    //    both committed epochs (0 and 1) plus the exact last_committed_state payload.
+    f.write("inputs.json", r#"{"start": 0, "stop_at": 5}"#);
+    let challenge = f.requester_challenge(&pin);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, canonical.as_bytes());
+    let started = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["status"], "escalated");
+
+    let plain = f.json(&["status", &run_id], 0, None);
+    validate("status-v1", &plain);
+    assert!(plain.get("revise_states").is_none());
+
+    let inspected = f.json(&["status", &run_id, "--revise-state"], 0, None);
+    validate("status-v1", &inspected);
+    let loops = inspected["revise_states"].as_array().unwrap();
+    assert_eq!(loops.len(), 1, "{inspected}");
+    assert_eq!(loops[0]["loop_frame"], "fk1:refine");
+    assert_eq!(loops[0]["committed_epochs"], 2);
+    assert_eq!(loops[0]["last_epoch"], 1);
+    assert_eq!(
+        loops[0]["last_committed_state"],
+        json!({"round": 2, "score": 10})
+    );
+    let epochs = loops[0]["epochs"].as_array().unwrap();
+    assert_eq!(epochs.len(), 2);
+    assert_eq!(epochs[0]["epoch"], 0);
+    assert_eq!(epochs[0]["outcome"], "continue");
+    assert_eq!(epochs[0]["transition_frame"], "fk1:refine@0/$exit");
+    assert_eq!(epochs[0]["state"], json!({"round": 1, "score": 5}));
+    assert_eq!(epochs[1]["epoch"], 1);
+    assert_eq!(epochs[1]["outcome"], "continue");
+    assert_eq!(epochs[1]["transition_frame"], "fk1:refine@1/$exit");
+    assert_eq!(epochs[1]["state"], json!({"round": 2, "score": 10}));
+
+    // Closed schema checks on `schemas/afl-status-v1.json` for `revise_states`.
+    let status_schema = validator("status-v1");
+    let mut bad_extra_loop = inspected.clone();
+    bad_extra_loop["revise_states"][0]["unexpected"] = json!(true);
+    assert!(!status_schema.is_valid(&bad_extra_loop));
+    let mut bad_extra_epoch = inspected.clone();
+    bad_extra_epoch["revise_states"][0]["epochs"][0]["unexpected"] = json!(true);
+    assert!(!status_schema.is_valid(&bad_extra_epoch));
+    let mut bad_outcome = inspected.clone();
+    bad_outcome["revise_states"][0]["epochs"][0]["outcome"] = json!("bogus");
+    assert!(!status_schema.is_valid(&bad_outcome));
+
+    // 2. Converged revise loop (stop_at = 2 breaks on epoch 1): completed=true & final_value set.
+    f.write("inputs.json", r#"{"start": 0, "stop_at": 2}"#);
+    let challenge2 = f.requester_challenge(&pin);
+    let canonical2 = challenge2["canonical_preimage_jcs"].as_str().unwrap();
+    let proof2 = sign(&f.starter, canonical2.as_bytes());
+    let started2 = f.json(&Fixture::signed_args(&pin, &challenge2, &proof2), 0, None);
+    let run_id2 = started2["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(started2["status"], "succeeded");
+    let inspected2 = f.json(&["status", &run_id2, "--revise-state"], 0, None);
+    validate("status-v1", &inspected2);
+    let loops2 = inspected2["revise_states"].as_array().unwrap();
+    assert_eq!(loops2.len(), 1, "{inspected2}");
+    assert_eq!(loops2[0]["completed"], true);
+    assert_eq!(loops2[0]["final_value"], json!({"round": 2, "score": 10}));
+    assert_eq!(
+        loops2[0]["last_committed_state"],
+        json!({"round": 2, "score": 10})
+    );
+    assert_eq!(loops2[0]["epochs"][1]["outcome"], "break");
+    assert_eq!(
+        loops2[0]["epochs"][1]["transition_frame"],
+        "fk1:refine@1/$exit"
+    );
+}
+
+#[test]
+fn status_revise_state_handles_decision_wait_concurrent_snapshot_readonly_wal_zero_iter_folds_and_aux_checkpoints()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let gated_revise = r#"afl 1
+workflow gated {
+  inputs { start: Int<0..5>, stop_at: Int<1..5> }
+  limits { max_wall: 4h, max_active_wall: 1h }
+  step refine = revise(
+    initial: { round: in.start },
+    max_iterations: 3,
+    on_exhaust: emit_state
+  ) state {
+    let next_round = state.round + 1
+    step approve = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1h)
+    branch (next_round >= in.stop_at) {
+      true => { break { round: next_round } }
+      else => { continue { round: next_round } }
+    }
+  }
+  outputs { result: refine }
+}
+"#;
+    let pin = f.pin(gated_revise, true);
+    f.write("inputs.json", r#"{"start": 0, "stop_at": 2}"#);
+    let challenge = f.requester_challenge(&pin);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, canonical.as_bytes());
+    let started = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["status"], "waiting_decision");
+
+    // 1. At decision wait inside epoch 0: `next_round` is checkpointed as in-progress evidence,
+    //    `committed_epochs` MUST be 0, and `last_epoch` MUST be absent (not 0).
+    let waiting0 = f.json(&["status", &run_id, "--revise-state"], 0, None);
+    validate("status-v1", &waiting0);
+    assert_eq!(waiting0["status"], "waiting_decision");
+    assert_eq!(waiting0["pending_decisions"].as_array().unwrap().len(), 1);
+    let loop0 = &waiting0["revise_states"][0];
+    assert_eq!(loop0["loop_frame"], "fk1:refine");
+    assert_eq!(loop0["committed_epochs"], 0);
+    assert!(loop0.get("last_epoch").is_none(), "{loop0}");
+    assert_eq!(loop0["completed"], false);
+    assert!(loop0.get("last_committed_state").is_none(), "{loop0}");
+    assert_eq!(loop0["epochs"].as_array().unwrap().len(), 1);
+    assert_eq!(loop0["epochs"][0]["epoch"], 0);
+    assert_eq!(loop0["epochs"][0]["outcome"], "in_progress");
+    assert_eq!(loop0["epochs"][0]["step_outputs"]["next_round"], 1);
+
+    // 2. Approve epoch 0 -> advances into epoch 1 decision wait:
+    //    epoch 0 is committed (`continue`, state {round: 1}), epoch 1 is `in_progress` with
+    //    `next_round: 2`, and `committed_epochs == 1`, `last_epoch == 0`.
+    let sign_yes = |decision: &Value| {
+        let preimage = fixture_jcs(&decision["choice_preimages"]["yes"]["canonical_jcs_object"]);
+        json!({
+            "schema": "afl/signed-decision@3",
+            "canonical_preimage_jcs": preimage,
+            "signatures": [{
+                "signer": APPROVER,
+                "signature": sign(&f.approver, preimage.as_bytes()),
+            }],
+        })
+    };
+    let d0 = &waiting0["pending_decisions"][0];
+    let receipt0 = sign_yes(d0);
+    let after0 = f.json(
+        &[
+            "decide",
+            &run_id,
+            "--step",
+            "refine/approve",
+            "--choice",
+            "yes",
+        ],
+        0,
+        Some(&receipt0),
+    );
+    assert_eq!(after0["status"], "waiting_decision");
+    let waiting1 = f.json(&["status", &run_id, "--revise-state"], 0, None);
+    validate("status-v1", &waiting1);
+    let loop1 = &waiting1["revise_states"][0];
+    assert_eq!(loop1["committed_epochs"], 1);
+    assert_eq!(loop1["last_epoch"], 0);
+    assert_eq!(loop1["completed"], false);
+    assert_eq!(loop1["last_committed_state"], json!({"round": 1}));
+    assert_eq!(loop1["epochs"].as_array().unwrap().len(), 2);
+    assert_eq!(loop1["epochs"][0]["outcome"], "continue");
+    assert_eq!(loop1["epochs"][0]["state"], json!({"round": 1}));
+    assert_eq!(loop1["epochs"][1]["outcome"], "in_progress");
+    assert_eq!(loop1["epochs"][1]["step_outputs"]["next_round"], 2);
+
+    // 3. Concurrent advancement single-snapshot regression:
+    //    Start `observe_in_store` on a live Store handle while the run is waiting at epoch 1's
+    //    decision; INSIDE the open read transaction callback, concurrently consume the decision
+    //    and complete the loop in a subprocess! The single-snapshot projection MUST NOT mix
+    //    `waiting_decision` with `completed: true`.
+    let d1 = waiting1["pending_decisions"][0].clone();
+    let receipt1 = sign_yes(&d1);
+    let state_dir = f.dir.path().join("state/afl");
+    let state = State(state_dir.clone());
+    let reader = state.store(false).ok().unwrap();
+    let observed = observe_in_store(&state, &reader, &run_id, true, || {
+        let completed = f.json(
+            &[
+                "decide",
+                &run_id,
+                "--step",
+                "refine/approve",
+                "--choice",
+                "yes",
+            ],
+            0,
+            Some(&receipt1),
+        );
+        assert_eq!(completed["status"], "succeeded");
+    })
+    .ok()
+    .unwrap();
+    let observed_json = serde_json::to_value(observed.as_status()).unwrap();
+    validate("status-v1", &observed_json);
+    assert_eq!(observed_json["status"], "waiting_decision");
+    assert_eq!(
+        observed_json["pending_decisions"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(observed_json["revise_states"][0]["completed"], false);
+    assert_eq!(observed_json["revise_states"][0]["committed_epochs"], 1);
+    drop(reader);
+
+    // Now the Store reflects the completed run cleanly.
+    let done = f.json(&["status", &run_id, "--revise-state"], 0, None);
+    validate("status-v1", &done);
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["revise_states"][0]["completed"], true);
+    assert_eq!(done["revise_states"][0]["committed_epochs"], 2);
+    assert_eq!(done["revise_states"][0]["last_epoch"], 1);
+
+    // 4. Read-only Store + uncheckpointed WAL preservation:
+    //    Simulate an interrupted writer with committed frames only in `runs.sqlite-wal`
+    //    (using an active `Store::open` writer that hasn't checkpointed yet, copied into a
+    //    fresh cold read-only Store dir with `0400` files & `0500` dir).
+    {
+        let f_wal = Fixture::new();
+        let wal_pin = f_wal.pin(gated_revise, true);
+        f_wal.write("inputs.json", r#"{"start": 0, "stop_at": 2}"#);
+        let ch = f_wal.requester_challenge(&wal_pin);
+        let can = ch["canonical_preimage_jcs"].as_str().unwrap();
+        let prf = sign(&f_wal.starter, can.as_bytes());
+        let mut interrupt = f_wal.command(&Fixture::signed_args(&wal_pin, &ch, &prf));
+        interrupt.env("AF_TEST_AFL_INTERRUPT_AT_COMMIT", "fk1:refine@0/next_round");
+        let out = interrupt.output().unwrap();
+        assert_eq!(out.status.code(), Some(86), "{out:?}");
+
+        let wal_state_dir = f_wal.dir.path().join("state/afl");
+        let db_path = wal_state_dir.join("runs.sqlite");
+        let wal_file = wal_state_dir.join("runs.sqlite-wal");
+        assert!(
+            wal_file.exists() && fs::metadata(&wal_file).unwrap().len() > 0,
+            "interrupted writer must leave uncheckpointed WAL frames"
+        );
+        let preimage: Value = serde_json::from_str(can).unwrap();
+        let wal_run_id = preimage["run"]["run_id"].as_str().unwrap().to_owned();
+
+        let db_before = fs::read(&db_path).unwrap();
+        let wal_before = fs::read(&wal_file).unwrap();
+        let shm_file = wal_state_dir.join("runs.sqlite-shm");
+        let had_shm = shm_file.exists();
+
+        if !nix::unistd::geteuid().is_root() {
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&wal_file, fs::Permissions::from_mode(0o400)).unwrap();
+            if had_shm {
+                fs::set_permissions(&shm_file, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            fs::set_permissions(&wal_state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        let ro_status = f_wal.json(&["status", &wal_run_id, "--revise-state"], 0, None);
+        validate("status-v1", &ro_status);
+        assert_eq!(ro_status["status"], "running");
+        assert_eq!(ro_status["revise_states"][0]["loop_frame"], "fk1:refine");
+        assert_eq!(ro_status["revise_states"][0]["committed_epochs"], 0);
+        assert!(ro_status["revise_states"][0].get("last_epoch").is_none());
+        assert_eq!(
+            ro_status["revise_states"][0]["epochs"][0]["outcome"],
+            "in_progress"
+        );
+        assert_eq!(
+            ro_status["revise_states"][0]["epochs"][0]["step_outputs"]["next_round"],
+            1
+        );
+
+        if !nix::unistd::geteuid().is_root() {
+            fs::set_permissions(&wal_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&wal_file, fs::Permissions::from_mode(0o600)).unwrap();
+            if had_shm {
+                fs::set_permissions(&shm_file, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            db_before,
+            "read-only status must not checkpoint WAL into main DB"
+        );
+        assert_eq!(
+            fs::read(&wal_file).unwrap(),
+            wal_before,
+            "read-only status must preserve WAL bytes"
+        );
+        assert_eq!(
+            shm_file.exists(),
+            had_shm,
+            "read-only status must not create or delete -shm"
+        );
+    }
+
+    // 5. Zero-iteration revise + empty/nonempty sequential `for` fold + publication gate checkpoint
+    //    + fail-closed corrupt structural checkpoint.
+    let zero_and_fold = r#"afl 1
+workflow simple {
+  inputs { items: List<Text> }
+  step zero = revise(
+    initial: { round: 0, tag: "init" },
+    max_iterations: 0,
+    on_exhaust: emit_state
+  ) state {
+    break { round: state.round + 1, tag: "never" }
+  }
+  step joined = for item in in.items acc acc_val: Text = "" with (max_items: 4) {
+    emit acc_val + item + ";"
+  }
+  outputs { zero: zero, joined: joined }
+}
+"#;
+    let zpin = f.pin(zero_and_fold, false);
+    f.write("inputs.json", r#"{"items": ["a", "b"]}"#);
+    let ch_z = f.requester_challenge(&zpin);
+    let can_z = ch_z["canonical_preimage_jcs"].as_str().unwrap();
+    let prf_z = sign(&f.starter, can_z.as_bytes());
+    let z_started = f.json(&Fixture::signed_args(&zpin, &ch_z, &prf_z), 0, None);
+    let z_run = z_started["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(z_started["status"], "succeeded");
+
+    // Inject a valid `fk1:review-publication/...` GateEvidence checkpoint into this run's Store
+    // and assert `--revise-state` tolerates it while projecting zero-iteration revise & for-fold.
+    let gate_frame =
+        afl_engine::publication::GateEvidence::review_frame(&FrameKey::new("fk1:goal").unwrap())
+            .unwrap();
+    let gate = afl_engine::publication::GateEvidence {
+        schema: "afl/publication-gate@1".into(),
+        commit_sha: "1111111111111111111111111111111111111111".into(),
+        diff_digest: format!("sha256:{}", "a".repeat(64)),
+        checks: std::collections::BTreeMap::from([(
+            "cargo-test".into(),
+            afl_engine::publication::Check {
+                passed: true,
+                receipt_digest: format!("sha256:{}", "b".repeat(64)),
+            },
+        )]),
+        review_digest: format!("sha256:{}", "c".repeat(64)),
+        evaluation_digest: format!("sha256:{}", "d".repeat(64)),
+    };
+    {
+        let mut s = State(f.dir.path().join("state/afl"))
+            .store(false)
+            .ok()
+            .unwrap();
+        gate.record(&mut s, &z_run, &gate_frame).unwrap();
+    }
+
+    let z_status = f.json(&["status", &z_run, "--revise-state"], 0, None);
+    validate("status-v1", &z_status);
+    let z_loops = z_status["revise_states"].as_array().unwrap();
+    assert_eq!(z_loops.len(), 2, "{z_status}");
+    let joined_loop = z_loops
+        .iter()
+        .find(|l| l["loop_frame"] == "fk1:joined")
+        .unwrap();
+    assert_eq!(joined_loop["completed"], true);
+    assert_eq!(joined_loop["committed_epochs"], 2);
+    assert_eq!(joined_loop["last_epoch"], 1);
+    assert_eq!(joined_loop["final_value"], "a;b;");
+    assert_eq!(joined_loop["last_committed_state"], "a;b;");
+    assert_eq!(joined_loop["epochs"][0]["outcome"], "emit");
+    assert_eq!(joined_loop["epochs"][0]["state"], "a;");
+    assert_eq!(joined_loop["epochs"][1]["outcome"], "emit");
+    assert_eq!(joined_loop["epochs"][1]["state"], "a;b;");
+
+    let zero_loop = z_loops
+        .iter()
+        .find(|l| l["loop_frame"] == "fk1:zero")
+        .unwrap();
+    assert_eq!(zero_loop["completed"], true);
+    assert_eq!(zero_loop["committed_epochs"], 0);
+    assert!(zero_loop.get("last_epoch").is_none());
+    assert_eq!(zero_loop["final_value"], json!({"round": 0, "tag": "init"}));
+    assert_eq!(
+        zero_loop["last_committed_state"],
+        json!({"round": 0, "tag": "init"})
+    );
+    assert_eq!(zero_loop["epochs"], json!([]));
+
+    // Corrupt a structural checkpoint (`fk1:$outputs`) -> `--revise-state` must refuse fail-closed.
+    {
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        db.execute(
+            "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = 'fk1:$outputs'",
+            (b"{corrupt".as_slice(), &z_run),
+        )
+        .unwrap();
+    }
+    let corrupt_out = f.run(&["status", &z_run, "--revise-state"], None);
+    assert_eq!(corrupt_out.status.code(), Some(3), "{corrupt_out:?}");
+}
+
+#[test]
+fn host_load_merges_repositories_d_drop_ins_and_refuses_host_admission_shadowing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let repos_dir = f.dir.path().join("repositories.d");
+    fs::create_dir(&repos_dir).unwrap();
+    fs::set_permissions(&repos_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dropin = repos_dir.join("dropin-example.toml");
+    fs::write(
+        &dropin,
+        format!(
+            r#"schema = "af/repository-profile@1"
+slug = "local/dropin"
+repository = "{}"
+git = "/usr/bin/git"
+branches = ["main"]
+changed_paths = ["src/"]
+"#,
+            f.dir.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&dropin, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Verify Host::load via subprocess test hook merges drop-in repos cleanly when slug is unique,
+    // and fails closed when a drop-in collides with [execution.local_repositories] in host.toml.
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host.as_table_mut().unwrap().insert(
+        "execution".into(),
+        toml::Value::try_from(json!({
+            "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 0, "tokens": 1000},
+            "local_repositories": {
+                "local/example": {
+                    "repository": f.dir.path(),
+                    "git": "/usr/bin/git",
+                    "branches": ["main"],
+                    "changed_paths": ["src/"]
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+
+    // Unique slug succeeds during `af lang pin`.
+    let mut pin_ok = Command::new(std::env::current_exe().unwrap());
+    pin_ok
+        .args([
+            "--exact",
+            "lang::lifecycle::tests::fixture_process",
+            "--nocapture",
+        ])
+        .current_dir(f.dir.path())
+        .env("XDG_STATE_HOME", f.dir.path().join("state"))
+        .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
+        .env("AF_TEST_AFL_REPOSITORIES_DIR", &repos_dir)
+        .env(
+            "AF_TEST_AFL_ARGS",
+            serde_json::to_string(&[
+                "lang",
+                "pin",
+                "simple.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--json",
+            ])
+            .unwrap(),
+        );
+    f.write("simple.afl", SIMPLE);
+    f.json(&["pkg", "lock", "simple.afl"], 0, None);
+    let ok_out = pin_ok.output().unwrap();
+    assert!(
+        ok_out.status.success(),
+        "expected unique drop-in slug to load cleanly: {}",
+        String::from_utf8_lossy(&ok_out.stdout)
+    );
+
+    // Conflicting slug ("local/example") in repositories.d is refused fail-closed.
+    let conflict = repos_dir.join("shadow-example.toml");
+    fs::write(
+        &conflict,
+        format!(
+            r#"schema = "af/repository-profile@1"
+slug = "local/example"
+repository = "{}"
+git = "/usr/bin/git"
+branches = ["main"]
+changed_paths = ["src/"]
+"#,
+            f.dir.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&conflict, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut pin_conflict = Command::new(std::env::current_exe().unwrap());
+    pin_conflict
+        .args([
+            "--exact",
+            "lang::lifecycle::tests::fixture_process",
+            "--nocapture",
+        ])
+        .current_dir(f.dir.path())
+        .env("XDG_STATE_HOME", f.dir.path().join("state"))
+        .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
+        .env("AF_TEST_AFL_REPOSITORIES_DIR", &repos_dir)
+        .env(
+            "AF_TEST_AFL_ARGS",
+            serde_json::to_string(&[
+                "lang",
+                "pin",
+                "simple.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--json",
+            ])
+            .unwrap(),
+        );
+    let bad_out = pin_conflict.output().unwrap();
+    assert_eq!(bad_out.status.code(), Some(3));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_out.stdout),
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert!(
+        combined.contains("conflicts with existing [execution.local_repositories]"),
+        "expected conflict diagnostic, got: {combined}"
+    );
+}
+
+#[test]
+fn repositories_d_drop_in_pins_local_git_adapter_digest_and_refuses_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let repo_path = f.dir.path().join("dropin-git-repo");
+    fs::create_dir(&repo_path).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(&repo_path)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "AFL test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_NAME", "AFL test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main", "--template="]);
+    fs::write(repo_path.join("answer"), b"before\n").unwrap();
+    git(&["add", "answer"]);
+    git(&["commit", "-qm", "initial"]);
+
+    // Configure host admission WITHOUT any `[execution.local_repositories]` entry so the
+    // local Git adapter comes exclusively from `repositories.d`.
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host.as_table_mut().unwrap().insert(
+        "execution".into(),
+        toml::Value::try_from(json!({
+            "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 0, "tokens": 0},
+        }))
+        .unwrap(),
+    );
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+
+    let trust_body = format!(
+        r#"
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2099-01-01T00:00:00Z"
+
+[principals."{STARTER}"]
+pubkey = "{}"
+[principals."{APPROVER}"]
+pubkey = "{}"
+[owners]
+reviewers = ["{APPROVER}"]
+
+[packages."@af/git@1"]
+allowed_ops = ["checkout_worktree", "release_worktree"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation", "cas_mutation"]
+allowed_attestations = ["observation"]
+
+[workflows.dropin_git_fixture]
+repositories = ["local/example"]
+allowed_ops = ["@af/git@1.checkout_worktree@1", "@af/git@1.release_worktree@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+        public(&f.starter),
+        public(&f.approver)
+    );
+    f.sign_trust(&trust_body);
+    f.write(
+        "policy.toml",
+        "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+    );
+
+    let repos_dir = f.dir.path().join("repositories.d");
+    fs::create_dir(&repos_dir).unwrap();
+    fs::set_permissions(&repos_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let dropin_path = repos_dir.join("01-local-example.toml");
+    let write_dropin = |changed_path: &str| {
+        let body = toml::to_string(&json!({
+            "schema": "af/repository-profile@1",
+            "slug": "local/example",
+            "repository": repo_path.canonicalize().unwrap(),
+            "git": fs::canonicalize("/usr/bin/git").unwrap(),
+            "branches": ["main"],
+            "changed_paths": [changed_path],
+        }))
+        .unwrap();
+        fs::write(&dropin_path, body).unwrap();
+        fs::set_permissions(&dropin_path, fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    write_dropin("answer");
+
+    let run_with_dropin = |args: &[&str], code: i32| -> Value {
+        let out = f
+            .command(args)
+            .env("AF_TEST_AFL_REPOSITORIES_DIR", &repos_dir)
+            .output()
+            .unwrap();
+        Fixture::json_output(args, code, out)
+    };
+
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow dropin_git_fixture {
+  inputs { repo: git.RepoSlug within policy.allowed_repos, base_branch: git.Branch }
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step base = call git.checkout_worktree@1(repo: in.repo, branch: in.base_branch, issue_number: 1, timeout: 30s)
+  cleanup(on: always) {
+    step release = call git.release_worktree@1(worktree_ref: base.worktree_ref, timeout: 30s)
+  }
+  outputs { branch: in.base_branch, checkout: base }
+}
+"#;
+    f.write("dropin_git_fixture.afl", source);
+    f.json(&["pkg", "lock", "dropin_git_fixture.afl"], 0, None);
+    let pin_doc = run_with_dropin(
+        &[
+            "pin",
+            "dropin_git_fixture.afl",
+            "--env",
+            "env.toml",
+            "--trust",
+            "trust.toml",
+            "--policy",
+            "policy.toml",
+        ],
+        0,
+    );
+    let pin = pin_doc["pin_digest"].as_str().unwrap().to_owned();
+    f.write(
+        "inputs.json",
+        r#"{"repo": "local/example", "base_branch": "main"}"#,
+    );
+
+    // 1. Signed execution backed exclusively by the `repositories.d` drop-in succeeds.
+    let ch1 = run_with_dropin(
+        &[
+            "auth-challenge",
+            &pin,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+        ],
+        0,
+    );
+    let proof1 = sign(
+        &f.starter,
+        ch1["canonical_preimage_jcs"].as_str().unwrap().as_bytes(),
+    );
+    let started1 = run_with_dropin(&Fixture::signed_args(&pin, &ch1, &proof1), 0);
+    assert_eq!(started1["status"], "succeeded", "{started1}");
+    assert_eq!(started1["outputs"]["branch"], "main");
+
+    // 2. Mutating the `repositories.d` drop-in AFTER capture/auth-challenge (changing
+    //    `changed_paths` -> changing the live `adapter_digest`) MUST fail closed at execution.
+    let ch2 = run_with_dropin(
+        &[
+            "auth-challenge",
+            &pin,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+        ],
+        0,
+    );
+    let proof2 = sign(
+        &f.starter,
+        ch2["canonical_preimage_jcs"].as_str().unwrap().as_bytes(),
+    );
+    write_dropin("mutated-path");
+    let refused_start = f
+        .command(&Fixture::signed_args(&pin, &ch2, &proof2))
+        .env("AF_TEST_AFL_REPOSITORIES_DIR", &repos_dir)
+        .output()
+        .unwrap();
+    assert_eq!(refused_start.status.code(), Some(3), "{refused_start:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused_start.stdout),
+        String::from_utf8_lossy(&refused_start.stderr)
+    );
+    assert!(
+        combined.contains("AFL local Git mapping differs from the signed run"),
+        "expected adapter digest refusal after mutating repositories.d drop-in, got: {combined}"
+    );
 }

@@ -770,6 +770,11 @@ with open(sys.argv[1], 'rb+') as db:
     assert_locked();
     drop(Store::open(&path).unwrap());
     assert_locked();
+    let ro = Store::open_readonly(&path).unwrap();
+    assert_eq!(ro.run("run-1").unwrap(), Some(header()));
+    assert_locked();
+    drop(ro);
+    assert_locked();
 }
 
 #[test]
@@ -1986,4 +1991,864 @@ fn refuses_previous_store_v32_layout() {
         .unwrap();
     drop(legacy);
     assert!(matches!(Store::open(&path), Err(Error::Unrecognized)));
+}
+
+#[test]
+fn open_readonly_reads_cold_wal_and_readonly_store_without_checkpointing_or_mutating() {
+    let source = tempdir().unwrap();
+    let source_path = source.path().join("store.sqlite");
+    let mut writer = Store::create(&source_path).unwrap();
+    writer.record_run("wal-run", &header()).unwrap();
+    let fk = FrameKey::new("fk1:refine@0/$exit").unwrap();
+    writer
+        .record_checkpoint("wal-run", &fk, b"wal-only-checkpoint")
+        .unwrap();
+
+    // Capture the live Store directory while committed frames sit only in `-wal`
+    // (simulating an interrupted writer that never ran final checkpoint cleanup).
+    let live_files = fingerprint(source.path());
+    assert!(
+        live_files
+            .get(std::ffi::OsStr::new("store.sqlite-wal"))
+            .is_some_and(|file| !file.bytes.is_empty()),
+        "expected non-empty uncheckpointed WAL"
+    );
+
+    // 1. Cold WAL without `-shm`: read-only open sees committed WAL data and
+    //    leaves main + WAL untouched without creating `-shm` or checkpointing.
+    let cold = tempdir().unwrap();
+    let cold_path = cold.path().join("store.sqlite");
+    for name in ["store.sqlite", "store.sqlite-wal"] {
+        write_private(
+            &cold.path().join(name),
+            &live_files[std::ffi::OsStr::new(name)].bytes,
+        );
+    }
+    let cold_before = fingerprint(cold.path());
+    {
+        let mut ro = Store::open_readonly(&cold_path).unwrap();
+        let ro_conn = ro.conn.as_ref().unwrap();
+        let query_only: i64 = ro_conn
+            .pragma_query_value(None, "query_only", |row| row.get(0))
+            .unwrap();
+        assert_eq!(query_only, 1);
+        assert!(
+            ro_conn
+                .execute("CREATE TABLE forbidden (x INT)", [])
+                .is_err(),
+            "read-only Store snapshot must refuse DDL write transactions"
+        );
+        assert!(
+            ro_conn.execute("DELETE FROM runs", []).is_err(),
+            "read-only Store snapshot must refuse DML write transactions"
+        );
+        assert_eq!(ro.run("wal-run").unwrap(), Some(header()));
+        assert_eq!(
+            ro.checkpoint("wal-run", &fk).unwrap().as_deref(),
+            Some(b"wal-only-checkpoint".as_slice())
+        );
+        let snap = ro.inspect_run("wal-run").unwrap().unwrap();
+        assert_eq!(snap.checkpoints.len(), 1);
+        assert_eq!(snap.checkpoints[0].frame, fk);
+        assert!(matches!(
+            ro.record_run("denied", &header()),
+            Err(Error::Invalid("read-only Store"))
+        ));
+    }
+    assert_eq!(
+        fingerprint(cold.path()),
+        cold_before,
+        "read-only open must not checkpoint WAL or create -shm"
+    );
+
+    // 1b. Fully checkpointed Store (no `-wal`) also opens strictly read-only with zero write tx.
+    drop(writer);
+    let checkpointed_ro = Store::open_readonly(&source_path).unwrap();
+    let cp_conn = checkpointed_ro.conn.as_ref().unwrap();
+    let cp_query_only: i64 = cp_conn
+        .pragma_query_value(None, "query_only", |row| row.get(0))
+        .unwrap();
+    assert_eq!(cp_query_only, 1);
+    assert!(
+        cp_conn.execute("DELETE FROM runs", []).is_err(),
+        "checkpointed read-only Store must refuse SQLite write transactions"
+    );
+    assert_eq!(
+        checkpointed_ro
+            .checkpoint("wal-run", &fk)
+            .unwrap()
+            .as_deref(),
+        Some(b"wal-only-checkpoint".as_slice())
+    );
+    drop(checkpointed_ro);
+    let mut writer = Store::open(&source_path).unwrap();
+
+    // 2. Read-only permissions (`0400` DB + `0400` WAL in `0500` dir) succeed.
+    if !nix::unistd::geteuid().is_root() {
+        fs::set_permissions(&cold_path, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(wal_path(&cold_path), fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(cold.path(), fs::Permissions::from_mode(0o500)).unwrap();
+
+        let ro = Store::open_readonly(&cold_path).unwrap();
+        assert_eq!(
+            ro.checkpoint("wal-run", &fk).unwrap().as_deref(),
+            Some(b"wal-only-checkpoint".as_slice())
+        );
+        drop(ro);
+
+        fs::set_permissions(cold.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&cold_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(wal_path(&cold_path), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fingerprint(cold.path()), cold_before);
+    }
+
+    // 3. Single read transaction (`with_read_transaction`) keeps snapshot and auxiliary
+    //    queries pinned to one committed revision even if a concurrent writer commits.
+    let reader = Store::open(&source_path).unwrap();
+    let fk2 = FrameKey::new("fk1:refine").unwrap();
+    let (before_cp, snap_cp_count) = reader
+        .with_read_transaction("wal-run", |snap| {
+            let snap = snap.expect("run exists");
+            // Concurrent writer commits a new checkpoint AFTER our read tx started.
+            writer
+                .record_checkpoint("wal-run", &fk2, b"later-commit")
+                .unwrap();
+            let observed_later = reader.checkpoint("wal-run", &fk2).unwrap();
+            (observed_later, snap.checkpoints.len())
+        })
+        .unwrap();
+    assert_eq!(snap_cp_count, 1);
+    assert_eq!(
+        before_cp, None,
+        "reads inside with_read_transaction must not see commits after snapshot start"
+    );
+    assert_eq!(
+        reader.checkpoint("wal-run", &fk2).unwrap().as_deref(),
+        Some(b"later-commit".as_slice())
+    );
+}
+
+#[test]
+fn open_readonly_does_not_expose_unpublished_wal_commit_before_shm_publication() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let wal_file = dir.path().join("store.sqlite-wal");
+    let shm_file = dir.path().join("store.sqlite-shm");
+    let mut writer = Store::create(&path).unwrap();
+    writer.record_run("live-run", &header()).unwrap();
+    let fk1 = FrameKey::new("fk1:refine@0/$exit").unwrap();
+    let fk2 = FrameKey::new("fk1:refine@1/$exit").unwrap();
+    writer
+        .record_checkpoint("live-run", &fk1, b"published-v1")
+        .unwrap();
+
+    // Perform raw file reads/writes on `store.sqlite` and `-shm` in a child process so
+    // the test harness itself never closes an in-process descriptor on those inodes
+    // (which on POSIX would drop `writer`'s SQLite locks).
+    let read_child = |target: &std::path::Path| -> Vec<u8> {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+            ])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let write_shm_prefix_child = |bytes: &[u8]| {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import os, sys
+with open(sys.argv[1], 'r+b') as f:
+    f.seek(0)
+    f.write(bytes.fromhex(sys.argv[2]))
+    f.flush()
+    os.fsync(f.fileno())",
+            ])
+            .arg(&shm_file)
+            .arg(&hex)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let assert_locks_intact = || {
+        let lock_check = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import fcntl, sys
+for p, start, length in [(sys.argv[1], 0x40000002, 510), (sys.argv[2], 128, 1)]:
+    with open(p, 'rb+') as f:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB, length, start)
+        except BlockingIOError:
+            continue
+        sys.exit(f'missing SQLite POSIX lock on {p}')",
+            ])
+            .arg(&path)
+            .arg(&shm_file)
+            .output()
+            .unwrap();
+        assert!(lock_check.status.success(), "{lock_check:?}");
+    };
+
+    // Snapshot the live WAL-index header (first 96 bytes = both copies of WalIndexHdr)
+    // right after `fk1` is published in `-shm`.
+    let shm_v1_hdr = read_child(&shm_file)[..96].to_vec();
+
+    // Commit `fk2` so a genuine, SQLite-checksummed commit frame (with nonzero db_pages)
+    // is appended to `-wal`, then roll back ONLY the `-shm` WAL-index header to `shm_v1_hdr`
+    // to simulate a live writer paused after `walFrames` wrote the commit frame and BEFORE
+    // WAL sync / `mxFrame` publication in `-shm`.
+    writer
+        .record_checkpoint("live-run", &fk2, b"unpublished-v2")
+        .unwrap();
+    let shm_v2_hdr = read_child(&shm_file)[..96].to_vec();
+    assert_ne!(shm_v1_hdr, shm_v2_hdr, "expected WAL-index mxFrame advance");
+    write_shm_prefix_child(&shm_v1_hdr);
+    assert_locks_intact();
+
+    // Both a normal SQLite reader AND `Store::open_readonly` must see ONLY `fk1` (never the
+    // unpublished `fk2` commit frame sitting past `-shm`'s published `mxFrame`).
+    let normal_reader = Store::open(&path).unwrap();
+    assert_eq!(
+        normal_reader
+            .checkpoint("live-run", &fk1)
+            .unwrap()
+            .as_deref(),
+        Some(b"published-v1".as_slice())
+    );
+    assert_eq!(normal_reader.checkpoint("live-run", &fk2).unwrap(), None);
+
+    let ro_reader = Store::open_readonly(&path).unwrap();
+    assert_eq!(
+        ro_reader.checkpoint("live-run", &fk1).unwrap().as_deref(),
+        Some(b"published-v1".as_slice())
+    );
+    assert_eq!(
+        ro_reader.checkpoint("live-run", &fk2).unwrap(),
+        None,
+        "Store::open_readonly must not expose a live WAL commit frame before -shm publication"
+    );
+    drop(ro_reader);
+    drop(normal_reader);
+    assert_locks_intact();
+
+    // Once `-shm` publishes `mxFrame` (`shm_v2_hdr`), `Store::open_readonly` observes `fk2`
+    // without modifying a single byte of `store.sqlite`, `-wal`, or `-shm` and without
+    // releasing the live writer's POSIX locks on either `store.sqlite` or `-shm`.
+    write_shm_prefix_child(&shm_v2_hdr);
+    let main_before = read_child(&path);
+    let wal_before = read_child(&wal_file);
+    let shm_before = read_child(&shm_file);
+    let ro_after = Store::open_readonly(&path).unwrap();
+    assert_eq!(
+        ro_after.checkpoint("live-run", &fk2).unwrap().as_deref(),
+        Some(b"unpublished-v2".as_slice())
+    );
+    drop(ro_after);
+    assert_eq!(read_child(&path), main_before);
+    assert_eq!(read_child(&wal_file), wal_before);
+    assert_eq!(
+        read_child(&shm_file),
+        shm_before,
+        "live Store::open_readonly must never write reader marks or mutate -shm bytes"
+    );
+    assert_locks_intact();
+    drop(writer);
+}
+
+#[test]
+fn open_readonly_external_writer_concurrent_readers_and_last_writer_close_never_mutate_or_drop_locks()
+ {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let wal_file = dir.path().join("store.sqlite-wal");
+    let shm_file = dir.path().join("store.sqlite-shm");
+    let ready_file = dir.path().join("writer-ready");
+    let close_file = dir.path().join("writer-close");
+
+    let fk1 = FrameKey::new("fk1:ext@0/$exit").unwrap();
+    let fk2 = FrameKey::new("fk1:ext@1/$exit").unwrap();
+    {
+        let mut store = Store::create(&path).unwrap();
+        store.record_run("ext-run", &header()).unwrap();
+        store
+            .record_checkpoint("ext-run", &fk1, b"initial-v1")
+            .unwrap();
+    }
+
+    // Spawn an external SQLite writer process holding a live WAL connection and an
+    // uncheckpointed commit (`fk2`), keeping the Store live until `close_file` appears.
+    let mut child = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import os, sqlite3, sys, time
+os.umask(0o077)
+db, ready, close_sig, fk2 = sys.argv[1:5]
+conn = sqlite3.connect(db)
+conn.execute('PRAGMA wal_autocheckpoint = 0')
+conn.execute('PRAGMA foreign_keys = ON')
+conn.execute('INSERT INTO checkpoints (run_id, frame_key, checkpoint) VALUES (?, ?, ?)', ('ext-run', fk2, b'external-v2'))
+conn.commit()
+open(ready, 'wb').close()
+while not os.path.exists(close_sig):
+    time.sleep(0.01)
+conn.close()",
+        ])
+        .arg(&path)
+        .arg(&ready_file)
+        .arg(&close_file)
+        .arg(fk2.as_str())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..500 {
+        if ready_file.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        ready_file.exists(),
+        "external writer failed to signal ready"
+    );
+    assert!(wal_file.exists() && shm_file.exists());
+
+    let main_before = fs::read(&path).unwrap();
+    let wal_before = fs::read(&wal_file).unwrap();
+    let shm_before = fs::read(&shm_file).unwrap();
+
+    // Two concurrent read-only opens against an externally-owned live Store (zero local
+    // LiveLease handles) must both see `fk2`, preserve exact sidecar bytes, and never
+    // create or release any SQLite POSIX locks.
+    let barrier = Barrier::new(2);
+    thread::scope(|scope| {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..5 {
+                        let ro = Store::open_readonly(&path).unwrap();
+                        assert_eq!(
+                            ro.checkpoint("ext-run", &fk1).unwrap().as_deref(),
+                            Some(b"initial-v1".as_slice())
+                        );
+                        assert_eq!(
+                            ro.checkpoint("ext-run", &fk2).unwrap().as_deref(),
+                            Some(b"external-v2".as_slice())
+                        );
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+
+    assert_eq!(fs::read(&path).unwrap(), main_before);
+    assert_eq!(fs::read(&wal_file).unwrap(), wal_before);
+    assert_eq!(
+        fs::read(&shm_file).unwrap(),
+        shm_before,
+        "concurrent external-writer read-only opens must not mutate -shm"
+    );
+
+    // Overlap continuous read-only opens with the last external writer closing and
+    // unlinking `-wal` and `-shm`: must never recreate `-shm` or `-wal`.
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                let ro = Store::open_readonly(&path).unwrap();
+                assert_eq!(
+                    ro.checkpoint("ext-run", &fk2).unwrap().as_deref(),
+                    Some(b"external-v2".as_slice())
+                );
+            }
+        });
+        thread::sleep(Duration::from_millis(20));
+        fs::write(&close_file, b"").unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "external writer failed: {status:?}");
+        thread::sleep(Duration::from_millis(30));
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+    });
+
+    assert!(
+        !shm_file.exists() && !wal_file.exists(),
+        "last-writer-close race must never leave a recreated -shm or -wal sidecar"
+    );
+    let final_ro = Store::open_readonly(&path).unwrap();
+    assert_eq!(
+        final_ro.checkpoint("ext-run", &fk2).unwrap().as_deref(),
+        Some(b"external-v2".as_slice())
+    );
+    assert!(!shm_file.exists() && !wal_file.exists());
+}
+
+#[test]
+fn open_readonly_refused_shm_probe_preserves_live_store_locks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let shm_file = dir.path().join("store.sqlite-shm");
+    let mut writer = Store::create(&path).unwrap();
+    writer.record_run("refused-shm-run", &header()).unwrap();
+
+    // Change `-shm` mode to group-readable (`0644`) from a child process so the test
+    // itself never closes an in-process fd on `-shm`.
+    let chmod_shm = |mode: &str| {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import os, sys; os.chmod(sys.argv[1], int(sys.argv[2], 8))",
+            ])
+            .arg(&shm_file)
+            .arg(mode)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let assert_locks_intact = || {
+        let lock_check = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import fcntl, sys
+for p, start, length in [(sys.argv[1], 0x40000002, 510), (sys.argv[2], 128, 1)]:
+    with open(p, 'rb+') as f:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB, length, start)
+        except BlockingIOError:
+            continue
+        sys.exit(f'missing SQLite POSIX lock on {p}')",
+            ])
+            .arg(&path)
+            .arg(&shm_file)
+            .output()
+            .unwrap();
+        assert!(lock_check.status.success(), "{lock_check:?}");
+    };
+
+    let location = super::path::Location::admit_readonly(&path).unwrap();
+    let shm_stat = location.stat("-shm").unwrap().unwrap();
+    chmod_shm("0644");
+
+    // Exercise the exact post-check_entries SHM probe failure path (`check_private`
+    // rejecting a newly opened `-shm` fd) and full `Store::open_readonly`.
+    assert!(matches!(
+        super::schema::read_shm_header_retained(&location, &shm_stat),
+        Err(Error::NotPrivate)
+    ));
+    assert!(matches!(
+        Store::open_readonly(&path),
+        Err(Error::NotPrivate)
+    ));
+    assert_locks_intact();
+
+    chmod_shm("0600");
+    let ro = Store::open_readonly(&path).unwrap();
+    assert_eq!(ro.run("refused-shm-run").unwrap(), Some(header()));
+    assert_locks_intact();
+    drop(ro);
+    drop(writer);
+}
+
+#[test]
+fn open_readonly_follows_admitted_directory_across_rename_and_replacement() {
+    let dir = tempdir().unwrap();
+    let original_dir = dir.path().join("store-dir");
+    let moved_dir = dir.path().join("store-dir-moved");
+    fs::create_dir(&original_dir).unwrap();
+
+    {
+        let mut orig = super::schema::create_admitted(
+            &super::path::Location::fixture_parent(&original_dir, "store.sqlite").unwrap(),
+        )
+        .unwrap();
+        orig.record_run("original-run", &header()).unwrap();
+    }
+
+    // 1. Rename + replacement BEFORE `open_readonly_admitted` starts: must follow the
+    //    admitted directory descriptor to the moved Store.
+    let admitted = super::path::Location::fixture_parent(&original_dir, "store.sqlite").unwrap();
+    fs::rename(&original_dir, &moved_dir).unwrap();
+    fs::create_dir(&original_dir).unwrap();
+    {
+        let mut replacement = super::schema::create_admitted(
+            &super::path::Location::fixture_parent(&original_dir, "store.sqlite").unwrap(),
+        )
+        .unwrap();
+        replacement
+            .record_run("replacement-run", &header())
+            .unwrap();
+    }
+
+    let ro = super::schema::open_readonly_admitted(&admitted).unwrap();
+    assert_eq!(
+        ro.run("original-run").unwrap(),
+        Some(header()),
+        "read-only admission must stay pinned to the admitted directory across rename+replacement"
+    );
+    assert_eq!(
+        ro.run("replacement-run").unwrap(),
+        None,
+        "read-only admission must never return bytes from a replacement Store at the old pathname"
+    );
+
+    // 2. Rename + replacement MID-ADMISSION (immediately after `location.database_path()`
+    //    resolves and immediately before `checkpointed(path)` opens): must discard the
+    //    replacement open and retry against the moved admitted directory.
+    let moved_again_dir = dir.path().join("store-dir-moved-again");
+    let swapped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapped_in_hook = swapped.clone();
+    let moved_dir_for_hook = moved_dir.clone();
+    let moved_again_for_hook = moved_again_dir.clone();
+    let ro_mid_race = super::schema::with_before_readonly_checkpointed_hook(
+        move || {
+            if !swapped_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                fs::rename(&moved_dir_for_hook, &moved_again_for_hook).unwrap();
+                fs::create_dir(&moved_dir_for_hook).unwrap();
+                let mut trap = super::schema::create_admitted(
+                    &super::path::Location::fixture_parent(&moved_dir_for_hook, "store.sqlite")
+                        .unwrap(),
+                )
+                .unwrap();
+                trap.record_run("mid-race-replacement", &header()).unwrap();
+            }
+        },
+        || super::schema::open_readonly_admitted(&admitted).unwrap(),
+    );
+    assert!(swapped.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        ro_mid_race.run("original-run").unwrap(),
+        Some(header()),
+        "mid-admission rename+replacement must retry against the moved admitted Store"
+    );
+    assert_eq!(
+        ro_mid_race.run("mid-race-replacement").unwrap(),
+        None,
+        "mid-admission rename+replacement must never return the substituted Store"
+    );
+
+    // 3. Adversarial A -> B -> A swap-and-restore around main-file read: move `moved_again_dir`
+    //    aside, put `replacement` at its path while `open_readonly_admitted` opens, AND restore
+    //    `moved_again_dir` back to its path before post-checks run. Because main reads are
+    //    pinned to `location.directory` via `openat` + `fstat`, `A` is read directly and `B`
+    //    can never be substituted even when the pathname is restored immediately.
+    let tmp_swap = dir.path().join("store-dir-aside");
+    let replacement_src = dir.path().join("store-dir-b");
+    fs::create_dir(&replacement_src).unwrap();
+    {
+        let mut store_b = super::schema::create_admitted(
+            &super::path::Location::fixture_parent(&replacement_src, "store.sqlite").unwrap(),
+        )
+        .unwrap();
+        store_b.record_run("aba-replacement", &header()).unwrap();
+    }
+    let aba_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let aba_in_hook = aba_ran.clone();
+    let a_path = moved_again_dir.clone();
+    let aside_path = tmp_swap.clone();
+    let b_path = replacement_src.clone();
+    let ro_aba = super::schema::with_before_readonly_checkpointed_hook(
+        move || {
+            if !aba_in_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                fs::rename(&a_path, &aside_path).unwrap();
+                fs::rename(&b_path, &a_path).unwrap();
+            }
+        },
+        || super::schema::open_readonly_admitted(&admitted).unwrap(),
+    );
+    // Restore original directory and verify A was opened rather than B.
+    fs::rename(&moved_again_dir, &replacement_src).unwrap();
+    fs::rename(&tmp_swap, &moved_again_dir).unwrap();
+    assert!(aba_ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(ro_aba.run("original-run").unwrap(), Some(header()));
+    assert_eq!(ro_aba.run("aba-replacement").unwrap(), None);
+}
+
+#[test]
+fn open_readonly_recovers_cold_wal_when_abandoned_shm_is_truncated_or_uninitialized() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let src_dir = tempdir().unwrap();
+    let src_path = src_dir.path().join("store.sqlite");
+    let fk1 = FrameKey::new("fk1:abandoned@0/$exit").unwrap();
+    let mut writer = Store::create(&src_path).unwrap();
+    writer.record_run("abandoned-run", &header()).unwrap();
+    writer
+        .record_checkpoint("abandoned-run", &fk1, b"durable-wal-payload")
+        .unwrap();
+
+    // Snapshot cold main + WAL (uncheckpointed) while writer holds WAL open.
+    let main_bytes = fs::read(&src_path).unwrap();
+    let wal_bytes = fs::read(src_dir.path().join("store.sqlite-wal")).unwrap();
+    drop(writer);
+
+    // Verify all three interrupted WAL-index initialization states on a cold Store
+    // (0-byte truncated `-shm`, zero-filled `isInit == 0` `-shm`, and torn `h1 != h2` `-shm`)
+    // recover the committed WAL frames without mutating `-shm` (including on 0400/0500 perms).
+    let mut torn = vec![0u8; 32 * 1024];
+    torn[12] = 1; // h1.isInit = 1, h2.isInit = 0 -> h1 != h2
+    for (label, shm_bytes) in [
+        ("truncated_zero_bytes", Vec::new()),
+        ("uninitialized_is_init_0", vec![0u8; 32 * 1024]),
+        ("torn_h1_ne_h2", torn),
+    ] {
+        let cold = tempdir().unwrap();
+        let cold_db = cold.path().join("store.sqlite");
+        let cold_wal = cold.path().join("store.sqlite-wal");
+        let cold_shm = cold.path().join("store.sqlite-shm");
+        fs::write(&cold_db, &main_bytes).unwrap();
+        fs::write(&cold_wal, &wal_bytes).unwrap();
+        fs::write(&cold_shm, &shm_bytes).unwrap();
+        fs::set_permissions(&cold_db, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&cold_wal, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&cold_shm, fs::Permissions::from_mode(0o600)).unwrap();
+
+        if !nix::unistd::geteuid().is_root() {
+            fs::set_permissions(&cold_db, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&cold_wal, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&cold_shm, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(cold.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        let ro = Store::open_readonly(&cold_db)
+            .unwrap_or_else(|err| panic!("{label}: failed to recover cold WAL: {err}"));
+        assert_eq!(
+            ro.checkpoint("abandoned-run", &fk1).unwrap().as_deref(),
+            Some(b"durable-wal-payload".as_slice()),
+            "{label}: must recover committed WAL frames despite abandoned incomplete -shm"
+        );
+        drop(ro);
+
+        if !nix::unistd::geteuid().is_root() {
+            fs::set_permissions(cold.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&cold_db, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&cold_wal, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&cold_shm, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            fs::read(&cold_shm).unwrap(),
+            shm_bytes,
+            "{label}: read-only recovery must leave abandoned -shm bytes untouched"
+        );
+    }
+
+    // 4. Conversely, when a LIVE writer holds the Store open and `-shm` is transiently torn
+    //    (`h1 != h2`), `Store::open_readonly` must NOT fall back to cold WAL recovery (which
+    //    would expose unpublished `fk2`); it retries until `-shm` stabilizes and observes
+    //    only the published `fk1` boundary.
+    let live_dir = tempdir().unwrap();
+    let live_path = live_dir.path().join("store.sqlite");
+    let live_shm = live_dir.path().join("store.sqlite-shm");
+    let fk2 = FrameKey::new("fk1:abandoned@1/$exit").unwrap();
+    let mut live_writer = Store::create(&live_path).unwrap();
+    live_writer.record_run("live-torn", &header()).unwrap();
+    live_writer
+        .record_checkpoint("live-torn", &fk1, b"published-v1")
+        .unwrap();
+    let read_child = |target: &std::path::Path| -> Vec<u8> {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+            ])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let write_shm_prefix_child = |target: &std::path::Path, bytes: &[u8]| {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import os, sys
+with open(sys.argv[1], 'r+b') as f:
+    f.seek(0)
+    f.write(bytes.fromhex(sys.argv[2]))
+    f.flush()
+    os.fsync(f.fileno())",
+            ])
+            .arg(target)
+            .arg(&hex)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let shm_v1_hdr = read_child(&live_shm)[..96].to_vec();
+    live_writer
+        .record_checkpoint("live-torn", &fk2, b"unpublished-v2")
+        .unwrap();
+    let mut torn_hdr = shm_v1_hdr.clone();
+    torn_hdr[12] ^= 1; // h1 != h2
+    write_shm_prefix_child(&live_shm, &torn_hdr);
+
+    let shm_restore_path = live_shm.clone();
+    let hdr_to_restore = shm_v1_hdr.clone();
+    let restorer = thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(40));
+        write_shm_prefix_child(&shm_restore_path, &hdr_to_restore);
+    });
+    let ro_live = Store::open_readonly(&live_path).unwrap();
+    restorer.join().unwrap();
+    assert_eq!(
+        ro_live.checkpoint("live-torn", &fk1).unwrap().as_deref(),
+        Some(b"published-v1".as_slice())
+    );
+    assert_eq!(
+        ro_live.checkpoint("live-torn", &fk2).unwrap(),
+        None,
+        "live Store with transiently torn -shm must retry rather than exposing unpublished WAL frames"
+    );
+    drop(ro_live);
+    drop(live_writer);
+}
+
+#[test]
+fn open_readonly_same_process_unregistered_connection_preserves_locks_and_published_boundary() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let shm_file = dir.path().join("store.sqlite-shm");
+    let fk1 = FrameKey::new("fk1:unreg@0/$exit").unwrap();
+    let fk2 = FrameKey::new("fk1:unreg@1/$exit").unwrap();
+
+    // Create Store and drop it so LiveLease has zero registered local handles.
+    {
+        let mut store = Store::create(&path).unwrap();
+        store.record_run("unreg-run", &header()).unwrap();
+    }
+
+    // Open a caller-owned SQLite connection directly (unregistered with LiveLease),
+    // mirroring JournalTarget::prepare or an embedding caller holding rusqlite directly.
+    let raw_conn = rusqlite::Connection::open(&path).unwrap();
+    raw_conn
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    raw_conn.pragma_update(None, "foreign_keys", true).unwrap();
+    raw_conn
+        .execute(
+            "INSERT INTO checkpoints (run_id, frame_key, checkpoint) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["unreg-run", fk1.as_str(), b"published-v1".as_slice()],
+        )
+        .unwrap();
+    // Ensure `-shm` is private (`0600`) just like Store admission requires.
+    let chmod_private = |target: &std::path::Path| {
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-c", "import os, sys; os.chmod(sys.argv[1], 0o600)"])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    chmod_private(&shm_file);
+    chmod_private(&dir.path().join("store.sqlite-wal"));
+
+    let read_child = |target: &std::path::Path| -> Vec<u8> {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+            ])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let write_shm_prefix_child = |bytes: &[u8]| {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import os, sys
+with open(sys.argv[1], 'r+b') as f:
+    f.seek(0)
+    f.write(bytes.fromhex(sys.argv[2]))
+    f.flush()
+    os.fsync(f.fileno())",
+            ])
+            .arg(&shm_file)
+            .arg(&hex)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let assert_locks_intact = || {
+        let lock_check = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import fcntl, sys
+for p, start, length in [(sys.argv[1], 0x40000002, 510), (sys.argv[2], 128, 1)]:
+    with open(p, 'rb+') as f:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB, length, start)
+        except BlockingIOError:
+            continue
+        sys.exit(f'missing SQLite POSIX lock on {p}')",
+            ])
+            .arg(&path)
+            .arg(&shm_file)
+            .output()
+            .unwrap();
+        assert!(lock_check.status.success(), "{lock_check:?}");
+    };
+
+    let shm_v1_hdr = read_child(&shm_file)[..96].to_vec();
+    raw_conn
+        .execute(
+            "INSERT INTO checkpoints (run_id, frame_key, checkpoint) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["unreg-run", fk2.as_str(), b"unpublished-v2".as_slice()],
+        )
+        .unwrap();
+    let shm_v2_hdr = read_child(&shm_file)[..96].to_vec();
+    write_shm_prefix_child(&shm_v1_hdr);
+    assert_locks_intact();
+
+    let ro = Store::open_readonly(&path).unwrap();
+    assert_eq!(
+        ro.checkpoint("unreg-run", &fk1).unwrap().as_deref(),
+        Some(b"published-v1".as_slice())
+    );
+    assert_eq!(
+        ro.checkpoint("unreg-run", &fk2).unwrap(),
+        None,
+        "Store::open_readonly must respect -shm publication boundary even for unregistered same-process connections"
+    );
+    drop(ro);
+    assert_locks_intact();
+
+    write_shm_prefix_child(&shm_v2_hdr);
+    let ro_after = Store::open_readonly(&path).unwrap();
+    assert_eq!(
+        ro_after.checkpoint("unreg-run", &fk2).unwrap().as_deref(),
+        Some(b"unpublished-v2".as_slice())
+    );
+    drop(ro_after);
+    assert_locks_intact();
+    drop(raw_conn);
 }

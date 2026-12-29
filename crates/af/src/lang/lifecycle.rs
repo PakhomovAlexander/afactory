@@ -34,6 +34,7 @@ mod provider;
 pub(crate) mod provider_profiles;
 mod publication;
 mod readonly_connectors;
+mod repository_profiles;
 mod restart;
 pub(crate) use provider::inference_harness;
 pub(crate) use restart::Restart;
@@ -148,6 +149,15 @@ pub(crate) struct RunId {
     /// Emit machine-readable JSON
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct StatusArgs {
+    #[command(flatten)]
+    run: RunId,
+    /// Include committed `revise` / epoch-loop states and latest state payload from the local Store
+    #[arg(long)]
+    revise_state: bool,
 }
 
 #[derive(Debug, Args)]
@@ -340,6 +350,10 @@ impl State {
             }
         }
         Store::open(path).map_err(refused)
+    }
+
+    fn store_readonly(&self) -> Result<Store> {
+        Store::open_readonly(self.store_path()).map_err(refused)
     }
 
     fn object(&self, kind: &str, id: &str) -> Result<PathBuf> {
@@ -840,6 +854,10 @@ struct Status<'a> {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     outputs: Option<Value>,
+    // Optional in-place extension to `afl/status@1` (`schemas/afl-status-v1.json`)
+    // under explicit owner exception to ADR-0145 clause 2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revise_states: Option<Vec<reducer::ReviseLoopState>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -874,6 +892,7 @@ impl<'a> Status<'a> {
             pending_decisions: Vec::new(),
             reason: None,
             outputs: None,
+            revise_states: None,
         }
     }
 
@@ -937,6 +956,24 @@ fn terminal_frame() -> FrameKey {
 
 const TERMINAL_SCHEMA: &str = "afl/cli-terminal@1";
 
+fn settled_subrun_outcome(child: afl_engine::subrun::SubrunOutcome) -> Result<TerminalOutcome> {
+    let reason = child.output_summary;
+    match child.status.as_str() {
+        "succeeded" => {
+            let outputs: Value = serde_json::from_str(&reason).map_err(refused)?;
+            if digest(&af_contracts::canonical_json::canonicalize(&outputs).map_err(refused)?)
+                != child.outputs_digest
+            {
+                return Err(refused("invalid subrun output binding"));
+            }
+            Ok(TerminalOutcome::Succeeded { outputs })
+        }
+        "cancelled" => Ok(TerminalOutcome::Cancelled { reason }),
+        "failed" => Ok(TerminalOutcome::Failed { reason }),
+        _ => Err(refused("invalid subrun status")),
+    }
+}
+
 fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<'a>>> {
     let child = match approval::recorded_subrun_status(store, &context.run_id).map_err(refused)? {
         Some(RecordedSubrunStatus::Unadmitted) => return Ok(None),
@@ -944,22 +981,10 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
         Some(RecordedSubrunStatus::Admitted) | None => None,
     };
     if let Some(child) = child {
-        let reason = child.output_summary;
-        let terminal = match child.status.as_str() {
-            "succeeded" => {
-                let outputs: Value = serde_json::from_str(&reason).map_err(refused)?;
-                if digest(&af_contracts::canonical_json::canonicalize(&outputs).map_err(refused)?)
-                    != child.outputs_digest
-                {
-                    return Err(refused("invalid subrun output binding"));
-                }
-                TerminalOutcome::Succeeded { outputs }
-            }
-            "cancelled" => TerminalOutcome::Cancelled { reason },
-            "failed" => TerminalOutcome::Failed { reason },
-            _ => return Err(refused("invalid subrun status")),
-        };
-        return Ok(Some(Status::terminal(context, terminal)));
+        return Ok(Some(Status::terminal(
+            context,
+            settled_subrun_outcome(child)?,
+        )));
     }
     store
         .checkpoint(&context.run_id, &terminal_frame())
@@ -1398,27 +1423,167 @@ pub(super) fn resume(args: &Resume) -> i32 {
     finish("resume", &args.run.run_id, args.run.json, run())
 }
 
+pub(super) fn status(args: &StatusArgs) -> i32 {
+    observe_with(&args.run, "status", args.revise_state)
+}
+
 pub(super) fn observe(args: &RunId, verb: &str) -> i32 {
-    let run = || {
-        let store = State::locate(false)?.store(false)?;
-        let context = approval::recorded_run(&store, &args.run_id).map_err(refused)?;
-        let status = if let Some(status) = terminal(&store, &context)? {
-            status
-        } else if let Some(status) = store
-            .inspect_run_with(&context.run_id, |snapshot| {
-                if let Some(outcome) = observed_outcome(&store, &snapshot)? {
-                    Ok(Status::terminal(&context, outcome))
-                } else {
-                    decisions::observe(&store, &snapshot, &context)
+    observe_with(args, verb, false)
+}
+
+fn extract_trust_owners(trust_bytes: &str) -> Result<afl_ir::OwnerGroups> {
+    let mut table: toml::Table = toml::from_str(trust_bytes).map_err(refused)?;
+    if table.get("schema").and_then(toml::Value::as_str) == Some("afl/unsafe-local-trust@1") {
+        let inner = table
+            .get("trust")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| refused("invalid unsafe local trust document"))?;
+        table = toml::from_str(inner).map_err(refused)?;
+    }
+    match table.remove("owners") {
+        Some(value) => value.try_into().map_err(refused),
+        None => Ok(afl_ir::OwnerGroups::new()),
+    }
+}
+
+fn load_pinned_ir(state: &State, pin_digest: &str) -> Result<Option<afl_ir::Ir>> {
+    let pin_path = state.object("pin", pin_digest)?;
+    match fs::symlink_metadata(&pin_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(refused(err)),
+    }
+    let (pin, public) = LoadedPin::locator(state, pin_digest)?;
+    if let Some(public) = public {
+        let ir_bytes = state.verified_object("publication-ir", &public.ir_digest)?;
+        let ir: afl_ir::Ir = serde_json::from_slice(&ir_bytes).map_err(refused)?;
+        if ir.ir_digest != pin.ir_digest {
+            return Err(refused("publication IR digest differs from the pin"));
+        }
+        return Ok(Some(ir));
+    }
+    let Ok(loaded) = package::load(&pin.source, LockMode::Pinned(&pin.closure_digest)) else {
+        return Ok(None);
+    };
+    let Ok(trust_bytes) = read_text(&pin.trust) else {
+        return Ok(None);
+    };
+    if digest(trust_bytes.as_bytes()) != pin.trust_document_digest {
+        return Ok(None);
+    }
+    let Ok(owners) = extract_trust_owners(&trust_bytes) else {
+        return Ok(None);
+    };
+    let Ok(program) = Program::compile_pinned(&loaded, &pin.source.to_string_lossy(), &owners)
+    else {
+        return Ok(None);
+    };
+    if program.ir().ir_digest != pin.ir_digest {
+        return Ok(None);
+    }
+    Ok(Some(program.into_ir()))
+}
+
+struct ObservedStatus {
+    context: RunContext,
+    status: &'static str,
+    active_frames: Vec<String>,
+    pending_decisions: Vec<Value>,
+    reason: Option<String>,
+    outputs: Option<Value>,
+    revise_states: Option<Vec<reducer::ReviseLoopState>>,
+}
+
+impl ObservedStatus {
+    fn as_status(&self) -> Status<'_> {
+        Status {
+            schema: "afl/status@1",
+            run_id: &self.context.run_id,
+            workflow_id: &self.context.workflow,
+            pin_digest: &self.context.pin_digest,
+            status: self.status,
+            active_frames: self.active_frames.clone(),
+            pending_decisions: self.pending_decisions.clone(),
+            reason: self.reason.clone(),
+            outputs: self.outputs.clone(),
+            revise_states: self.revise_states.clone(),
+        }
+    }
+}
+
+fn observe_in_store(
+    state: &State,
+    store: &Store,
+    run_id: &str,
+    revise_state: bool,
+    on_snapshot: impl FnOnce(),
+) -> Result<ObservedStatus> {
+    store
+        .with_read_transaction(run_id, |snapshot| {
+            let context = approval::recorded_run(store, run_id).map_err(refused)?;
+            let subrun_status =
+                approval::recorded_subrun_status(store, &context.run_id).map_err(refused)?;
+            let status_doc = match subrun_status {
+                Some(RecordedSubrunStatus::Settled(child)) => {
+                    Status::terminal(&context, settled_subrun_outcome(child)?)
                 }
+                Some(RecordedSubrunStatus::Unadmitted) => Status::new(&context, "running"),
+                Some(RecordedSubrunStatus::Admitted) | None => {
+                    if let Some(snapshot) = snapshot.as_ref() {
+                        if let Some(outcome) = observed_outcome(store, snapshot)? {
+                            Status::terminal(&context, outcome)
+                        } else {
+                            decisions::observe(store, snapshot, &context)?
+                        }
+                    } else {
+                        Status::new(&context, "running")
+                    }
+                }
+            };
+            on_snapshot();
+            let revise_states = if revise_state {
+                let states = match snapshot.as_ref() {
+                    Some(snapshot) => {
+                        let pinned_ir = load_pinned_ir(state, &context.pin_digest)?;
+                        reducer::inspect_revise_states_with_ir(
+                            &snapshot.checkpoints,
+                            pinned_ir.as_ref(),
+                        )
+                        .map_err(refused)?
+                    }
+                    None => Vec::new(),
+                };
+                Some(states)
+            } else {
+                None
+            };
+            let Status {
+                status,
+                active_frames,
+                pending_decisions,
+                reason,
+                outputs,
+                ..
+            } = status_doc;
+            Ok(ObservedStatus {
+                context,
+                status,
+                active_frames,
+                pending_decisions,
+                reason,
+                outputs,
+                revise_states,
             })
-            .map_err(refused)?
-        {
-            status?
-        } else {
-            Status::new(&context, "running")
-        };
-        status.emit(args.json)
+        })
+        .map_err(refused)?
+}
+
+fn observe_with(args: &RunId, verb: &str, revise_state: bool) -> i32 {
+    let run = || {
+        let state = State::locate(false)?;
+        let store = state.store_readonly()?;
+        let observed = observe_in_store(&state, &store, &args.run_id, revise_state, || {})?;
+        observed.as_status().emit(args.json)
     };
     finish(verb, &args.run_id, args.json, run())
 }

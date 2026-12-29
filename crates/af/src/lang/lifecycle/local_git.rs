@@ -60,6 +60,24 @@ pub(super) struct Configuration {
 }
 
 impl Configuration {
+    pub(super) fn from_parts(
+        repository: PathBuf,
+        git: PathBuf,
+        branches: BTreeSet<String>,
+        changed_paths: BTreeSet<String>,
+        patch_directory: Option<PathBuf>,
+        profiles: BTreeMap<String, CheckProfile>,
+    ) -> Self {
+        Self {
+            repository,
+            git,
+            branches,
+            changed_paths,
+            patch_directory,
+            profiles,
+        }
+    }
+
     /// Repository-independent read-only Git configuration used strictly for materializing
     /// already-captured, Store-attested `RepoTree` inputs when a workflow has no local Git
     /// operations or host repository mapping.
