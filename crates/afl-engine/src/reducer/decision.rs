@@ -37,8 +37,39 @@ impl Reducer<'_> {
                 &self.eval(&binding["expression"], state)?,
             )?);
         }
+        let allow_self_approval = if let Some(exec) = entry.execution {
+            exec.host
+                .trust()
+                .workflow(&exec.run.workflow, &exec.run.repository)
+                .is_ok_and(|policy| policy.allow_self_approval)
+        } else if let Some(admission) = entry.admission {
+            let run = entry.store.with(|store| {
+                approval::read_run(store, entry.run_id, admission.trust).map_err(Error::from)
+            });
+            run.ok()
+                .and_then(|run| {
+                    admission
+                        .trust
+                        .workflow(&run.workflow, &run.repository)
+                        .ok()
+                })
+                .is_some_and(|policy| policy.allow_self_approval)
+        } else {
+            false
+        };
         let mut exclusions = BTreeSet::new();
-        for excluded in array(&args["authority"]["exclude"])? {
+        for (idx, excluded) in array(&args["authority"]["exclude"])?.iter().enumerate() {
+            // The compiler always prepends implicit `run.started_by` at index 0.
+            // When signed workflow trust explicitly enables `allow_self_approval`,
+            // defer starter/requester exclusion to `approval::decision_authority`
+            // (which enforces `sole_operator`) while preserving any explicit author
+            // exclusions at index >= 1.
+            if idx == 0
+                && allow_self_approval
+                && excluded["expression"]["ref"].as_str() == Some("run.started_by")
+            {
+                continue;
+            }
             let values = self.eval(&excluded["expression"], state)?;
             if let Some(values) = values.as_array() {
                 exclusions.extend(
@@ -414,4 +445,166 @@ fn selected_git_sha_and_text_sign_as_text() {
         );
         assert_eq!(engine, expected);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sole_operator_allow_self_approval_structural_decision_respects_policy_and_explicit_excludes() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::collections::BTreeSet;
+
+    use crate::approval::{KeyQuorum, Proof, RunContext, TrustAnchor, VerifiedTrust};
+    use crate::reducer::{Outcome, Program};
+
+    let make_trust = |allow_self_approval: bool| -> VerifiedTrust {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let public = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(key.verifying_key().as_bytes())
+        );
+        let principal = "principal:afl-local-dev";
+        let sole = if allow_self_approval {
+            format!("sole_operator = \"{principal}\"\n")
+        } else {
+            String::new()
+        };
+        let body = format!(
+            r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+
+[principals."{principal}"]
+pubkey = "{public}"
+
+[owners]
+local_dev = ["{principal}"]
+
+[workflows.self_approval_demo]
+repositories = ["local/dev"]
+allowed_ops = ["@std/control@1.decide@1"]
+allow_self_approval = {allow_self_approval}
+{sole}quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+max_output_trust = "VerifiedOp"
+"#
+        );
+        let preimage = VerifiedTrust::signing_bytes(&body).unwrap();
+        let proof = Proof {
+            signer: "local-dev".into(),
+            signature: format!(
+                "ed25519:{}",
+                URL_SAFE_NO_PAD.encode(key.sign(&preimage).to_bytes())
+            ),
+        };
+        let mut table: toml::Table = toml::from_str(&body).unwrap();
+        for field in ["root_signatures", "policy_admin_signatures"] {
+            table.insert(field.into(), toml::Value::try_from([&proof]).unwrap());
+        }
+        let signed = toml::to_string(&table).unwrap();
+        let quorum = || KeyQuorum {
+            threshold: 1,
+            keys: BTreeMap::from([("local-dev".into(), public.clone())]),
+        };
+        let anchor = TrustAnchor {
+            minimum_serial: 1,
+            roots: quorum(),
+            policy_admins: quorum(),
+        };
+        VerifiedTrust::verify(&signed, &anchor, 1_700_000_000_000).unwrap()
+    };
+
+    let run_case = |source: &str, allow_self_approval: bool| -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = dir.path().join("workflow.afl");
+        std::fs::write(&wf, source).unwrap();
+        let loaded = afl_ir::package::load(&wf, afl_ir::package::LockMode::Generate).unwrap();
+        let trust = make_trust(allow_self_approval);
+        let program = Program::compile_pinned(&loaded, "workflow.afl", trust.owners()).unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let inputs = json!({});
+        let policy = json!({"excluded": "principal:afl-local-dev"});
+        let ctx = RunContext {
+            run_id: "run-self-approval".into(),
+            pin_digest: format!("sha256:{}", "a".repeat(64)),
+            trust_digest: trust.digest().to_owned(),
+            trust_serial: 1,
+            workflow: "self_approval_demo".into(),
+            repository: "local/dev".into(),
+            inputs_digest: format!(
+                "sha256:{}",
+                af_contracts::hex::encode(&Sha256::digest(b"{}"))
+            ),
+            started_by: "principal:afl-local-dev".into(),
+            on_behalf_of: "principal:afl-local-dev".into(),
+        };
+        let revoked = BTreeSet::new();
+        let now_ms = 1_700_000_000_000;
+        crate::approval::admit_local_actor(&mut store, ctx.clone(), &trust, &revoked, now_ms)
+            .unwrap();
+        let admission = crate::approval::Admission {
+            trust: &trust,
+            revoked: &revoked,
+            now_ms,
+        };
+        program
+            .replay_admitted(
+                &mut store,
+                &ctx.run_id,
+                &inputs,
+                &policy,
+                &json!({}),
+                &admission,
+            )
+            .unwrap()
+    };
+
+    let default_decide = r#"afl 1
+workflow self_approval_demo {
+  limits { max_wall: 5m, max_active_wall: 30s }
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.local_dev,
+    expires: 1m
+  )
+  outputs { ok: true }
+}
+"#;
+    let explicit_exclude_decide = r#"afl 1
+workflow self_approval_demo {
+  policy { excluded: Principal }
+  limits { max_wall: 5m, max_active_wall: 30s }
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.local_dev,
+    exclude: [policy.excluded],
+    expires: 1m
+  )
+  outputs { ok: true }
+}
+"#;
+
+    // 1) Sole operator with allow_self_approval=true enters waiting_decision (not unsatisfiable).
+    assert!(matches!(
+        run_case(default_decide, true),
+        Outcome::Waiting(key) if key.step_id == "gate"
+    ));
+    // 2) Separation of duties (allow_self_approval=false) still escalates unsatisfiable.
+    assert_eq!(
+        run_case(default_decide, false),
+        Outcome::Escalated("decide_unsatisfiable_escalated".into())
+    );
+    // 3) Explicit author `exclude: [policy.excluded]` still excludes principal even when allow_self_approval=true.
+    assert_eq!(
+        run_case(explicit_exclude_decide, true),
+        Outcome::Escalated("decide_unsatisfiable_escalated".into())
+    );
 }

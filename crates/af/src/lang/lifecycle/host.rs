@@ -304,6 +304,34 @@ impl Host {
             false,
         ))
     }
+
+    /// Verify a trust document solely for preflight owner extraction in `af lang run`
+    /// before user-grant reservation runs. Production `afl-trust/1` documents still
+    /// verify against the host anchor; `afl/unsafe-local-trust@1` is only accepted when
+    /// the caller opted into a grant-bound local run (or host policy permits dev trust),
+    /// and execution admission still enforces `Self::verify` after grant reservation.
+    pub(super) fn verify_for_preflight(
+        &self,
+        bytes: &str,
+        grant_bound_opt_in: bool,
+        now: i64,
+    ) -> Result<(VerifiedTrust, bool)> {
+        let value: toml::Table = toml::from_str(bytes).map_err(refused)?;
+        if value.get("schema").and_then(toml::Value::as_str) == Some(DEV_SCHEMA) {
+            if !self.allow_unsafe_local_trust && !grant_bound_opt_in {
+                return Err(refused(
+                    "unsafe local trust requires host admission and --allow-unsafe-local-trust (or a grant-bound `af lang run`)",
+                ));
+            }
+            let dev: DevTrust = value.try_into().map_err(refused)?;
+            return Ok((
+                VerifiedTrust::verify(&dev.trust, &dev.anchor, now)
+                    .map_err(trust_verification_failure)?,
+                true,
+            ));
+        }
+        self.verify(bytes, false, now)
+    }
 }
 
 pub(super) fn safe_toml_parse_error(

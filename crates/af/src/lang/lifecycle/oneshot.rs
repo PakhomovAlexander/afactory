@@ -414,6 +414,8 @@ fn synthesize_scoped_trust(
             let op_name = rest.split('@').next().unwrap_or(rest);
             let effect = if pkg == "@std/agent@1" {
                 "sandbox_exec"
+            } else if pkg == "@std/control@1" {
+                "pure"
             } else {
                 "read_only"
             };
@@ -499,19 +501,50 @@ protected_paths = []
     Ok(path)
 }
 
+fn synthesize_empty_policy(dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("ephemeral-policy.toml");
+    fs::write(&path, "schema = \"afl/policy@9\"\n").map_err(refused)?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Ok(path)
+}
+
+fn synthesized_local_owners() -> afl_ir::OwnerGroups {
+    let mut owners = BTreeMap::new();
+    owners.insert(
+        "local_dev".to_string(),
+        BTreeSet::from(["principal:afl-local-dev".to_string()]),
+    );
+    owners
+}
+
+fn resolve_inspection_owners(
+    trust_path: Option<&Path>,
+    grant_bound_opt_in: bool,
+) -> Result<afl_ir::OwnerGroups> {
+    let Some(path) = trust_path else {
+        return Ok(synthesized_local_owners());
+    };
+    let canonical = fs::canonicalize(path).map_err(refused)?;
+    let bytes = super::read_text(&canonical)?;
+    let host = host::Host::load()?;
+    let (verified, _unsafe_local) =
+        host.verify_for_preflight(&bytes, grant_bound_opt_in, now()?)?;
+    Ok(verified.owners().clone())
+}
+
 fn inspect_workflow_requirements(
     workflow: &Path,
     env_path: &Path,
     lock_mode: LockMode<'_>,
+    pinned_owners: &afl_ir::OwnerGroups,
 ) -> Result<(String, Vec<String>, Vec<String>, bool)> {
     let loaded = package::load(workflow, lock_mode).map_err(super::load_failure)?;
     let env_bytes = fs::read_to_string(env_path).map_err(refused)?;
     let environment = super::super::config::parse_environment(&env_bytes).map_err(refused)?;
-    let empty_owners = BTreeMap::new();
     let program = afl_engine::reducer::Program::compile_pinned(
         &loaded,
         &workflow.to_string_lossy(),
-        &empty_owners,
+        pinned_owners,
     )
     .map_err(invalid)?;
     let ir = program.ir();
@@ -519,7 +552,9 @@ fn inspect_workflow_requirements(
     let mut ops = BTreeSet::new();
     let mut strictly_read_only = true;
     for op in &ir.opcodes {
-        if op.op == "call" && op.operands["harness"] == "afl-harness@1" {
+        if op.op == "decide" {
+            ops.insert(approval::STRUCTURAL_DECISION_OP.to_string());
+        } else if op.op == "call" && op.operands["harness"] == "afl-harness@1" {
             ops.insert("@std/agent@1.run@1".to_string());
             if let Some(alias) = provider::alias(&op.operands["args"]["provider"])
                 && let Some(prov) = environment.provider(alias)
@@ -816,8 +851,12 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     } else {
         LockMode::Generate
     };
+    let pinned_owners = resolve_inspection_owners(
+        args.trust.as_deref(),
+        args.grant.is_some() || args.approve_once,
+    )?;
     let (workflow_id, required_providers, required_ops, strictly_read_only) =
-        inspect_workflow_requirements(&workflow, &env_path, inspect_lock_mode)?;
+        inspect_workflow_requirements(&workflow, &env_path, inspect_lock_mode, &pinned_owners)?;
     let required_mode = if strictly_read_only {
         GrantMode::ReadOnly
     } else {
@@ -828,6 +867,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
 
     let mut bound_grant: Option<BoundUserGrant> = if !required_providers.is_empty()
         || args.trust.is_none()
+        || args.grant.is_some()
     {
         let providers_query = if required_providers.is_empty() {
             vec!["*".to_string()]
@@ -893,7 +933,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     // Setup phase before any dispatch: if anything fails here, release the unlaunched reservation.
     let setup = (|| -> Result<(LoadedPin, String, afl_engine::approval::RunContext, Store, Option<super::super::otlp::Export>, host::Host)> {
         let (trust_path, allow_unsafe) = match &args.trust {
-            Some(path) => (fs::canonicalize(path).map_err(refused)?, false),
+            Some(path) => (fs::canonicalize(path).map_err(refused)?, bound_grant.is_some()),
             None => (
                 synthesize_scoped_trust(
                     durable_inputs.path(),
@@ -905,12 +945,18 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
                 true,
             ),
         };
-        ensure_lock_for_run(&workflow, allow_unsafe, bound_grant.is_some())?;
-        let policy_path = args
-            .policy
-            .as_deref()
-            .map(|p| fs::canonicalize(p).map_err(refused))
-            .transpose()?;
+        ensure_lock_for_run(&workflow, args.trust.is_none(), bound_grant.is_some())?;
+        let policy_path = match args.policy.as_deref() {
+            Some(p) => Some(fs::canonicalize(p).map_err(refused)?),
+            None if bound_grant.is_some()
+                && required_ops
+                    .iter()
+                    .any(|op| op == approval::STRUCTURAL_DECISION_OP) =>
+            {
+                Some(synthesize_empty_policy(durable_inputs.path())?)
+            }
+            None => None,
+        };
 
         let mut host = host::Host::load()?;
         if let Some(grant) = &bound_grant {
@@ -1486,5 +1532,115 @@ mod tests {
         assert_eq!(fs::read(&simple_lock).unwrap(), v1_lock);
         assert!(ensure_lock_for_run(&simple_wf, true, true).is_err());
         assert_eq!(fs::read(&simple_lock).unwrap(), v1_lock);
+    }
+
+    #[test]
+    fn inc02_inspect_workflow_requirements_compiles_pinned_decide_groups_and_rejects_undefined_groups()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join("afl.env.toml");
+        fs::write(
+            &env_path,
+            "schema = \"afl-env/1\"\n\n[runtime]\nmax_slew_ppm = 100500\n",
+        )
+        .unwrap();
+
+        // 1) Local `decide(quorum: 1 of policy.local_dev)` passes preflight inspection with synthesized_local_owners.
+        let local_decide_wf = dir.path().join("local-decide.afl");
+        fs::write(
+            &local_decide_wf,
+            r#"afl 1
+workflow local_decide_demo {
+  limits { max_wall: 5m, max_active_wall: 30s }
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.local_dev,
+    expires: 1m
+  )
+  outputs { ok: true }
+}
+"#,
+        )
+        .unwrap();
+        let local_owners = synthesized_local_owners();
+        let (wf_id, _providers, ops, _ro) = inspect_workflow_requirements(
+            &local_decide_wf,
+            &env_path,
+            LockMode::Generate,
+            &local_owners,
+        )
+        .expect("policy.local_dev must pass preflight inspection");
+        assert_eq!(wf_id, "local_decide_demo");
+        assert!(ops.iter().any(|op| op == approval::STRUCTURAL_DECISION_OP));
+
+        // 2) Undefined owner group STILL fails closed with E0406 during preflight inspection!
+        let bad_decide_wf = dir.path().join("bad-decide.afl");
+        fs::write(
+            &bad_decide_wf,
+            r#"afl 1
+workflow bad_decide_demo {
+  limits { max_wall: 5m, max_active_wall: 30s }
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.nonexistent_group,
+    expires: 1m
+  )
+  outputs { ok: true }
+}
+"#,
+        )
+        .unwrap();
+        let err = inspect_workflow_requirements(
+            &bad_decide_wf,
+            &env_path,
+            LockMode::Generate,
+            &local_owners,
+        )
+        .expect_err("undefined policy group must fail closed");
+        assert_eq!(err.exit, 1);
+        assert!(
+            err.message.contains("E0406"),
+            "expected E0406 for undefined policy group, got: {}",
+            err.message
+        );
+
+        // 3) Explicit pinned owners permit custom groups while rejecting missing groups.
+        let mut custom_owners = afl_ir::OwnerGroups::new();
+        custom_owners.insert(
+            "nonexistent_group".into(),
+            BTreeSet::from(["principal:maintainer@example.com".into()]),
+        );
+        let (custom_wf_id, _, custom_ops, _) = inspect_workflow_requirements(
+            &bad_decide_wf,
+            &env_path,
+            LockMode::Generate,
+            &custom_owners,
+        )
+        .expect("explicitly defined pinned owner group must pass preflight inspection");
+        assert_eq!(custom_wf_id, "bad_decide_demo");
+        assert!(
+            custom_ops
+                .iter()
+                .any(|op| op == approval::STRUCTURAL_DECISION_OP)
+        );
+
+        // 4) Unsafe local trust passed without grant opt-in must still fail closed.
+        let dev_trust = synthesize_scoped_trust(
+            dir.path(),
+            "local_decide_demo",
+            "local/dev",
+            &[approval::STRUCTURAL_DECISION_OP.to_string()],
+            None,
+        )
+        .unwrap();
+        assert!(
+            resolve_inspection_owners(Some(&dev_trust), false).is_err(),
+            "unsafe local trust without grant opt-in must be refused"
+        );
+        let verified_owners = resolve_inspection_owners(Some(&dev_trust), true)
+            .expect("grant-bound unsafe local trust should verify for preflight owner extraction");
+        assert!(verified_owners.contains_key("local_dev"));
     }
 }
