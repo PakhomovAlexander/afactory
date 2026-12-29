@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""Focused unit tests for `scripts/run-golden-e2e.py` (GA 02).
+
+Exercises dynamic fixture derivation from `examples/golden-e2e/`, full positive
+validation across all 5 suites at seeds 1..100, and fail-closed negative controls
+(empty output, `/usr/bin/true`, malformed JSON, retired schemas, wrong mock mode,
+nonzero exit codes, suite errors, wrong file/digest identity, missing/duplicate
+pairs, wrong outcomes, unexpected writes on denial/escalation/read-only cases,
+and seed-8 reconciliation invariants).
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "scripts" / "run-golden-e2e.py"
+GOLDEN_DIR = ROOT / "examples" / "golden-e2e"
+
+SPEC = importlib.util.spec_from_file_location("run_golden_e2e", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+HARNESS = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = HARNESS
+SPEC.loader.exec_module(HARNESS)
+
+
+def _fake_ir_digest(name: str) -> str:
+    return HARNESS.sha256_bytes(f"fake-ir:{name}".encode("utf-8"))
+
+
+def _fake_closure_digest(name: str) -> str:
+    return HARNESS.sha256_bytes(f"fake-closure:{name}".encode("utf-8"))
+
+
+def _make_case_report(
+    exp: Any,
+    sc: Any,
+    seed: int,
+    *,
+    reconcile: bool = False,
+) -> dict[str, Any]:
+    is_write = exp.status == "succeeded" and sc.expected_remote_mutations_on_success > 0
+    rm = sc.expected_remote_mutations_on_success if is_write else 0
+    rc = rm
+    fr = 1 if (is_write and reconcile) else 0
+
+    events: list[dict[str, Any]] = [
+        {"sequence": 0, "boot_ms": 0, "step": "start", "kind": "call_started"},
+        {"sequence": 1, "boot_ms": 10, "step": "start", "kind": "call_completed"},
+    ]
+    seq = 2
+    if is_write:
+        events.append({"sequence": seq, "boot_ms": 20, "step": "pr_pub/opened_pr", "kind": "receipt_consumed"})
+        seq += 1
+        events.append({"sequence": seq, "boot_ms": 30, "step": "pr_pub/opened_pr", "kind": "remote_committed"})
+        seq += 1
+        if fr == 1:
+            events.append({"sequence": seq, "boot_ms": 40, "step": "pr_pub/opened_pr", "kind": "completion_lost"})
+            seq += 1
+            events.append({"sequence": seq, "boot_ms": 50, "step": "pr_pub/opened_pr", "kind": "reconcile_started"})
+            seq += 1
+            events.append({"sequence": seq, "boot_ms": 120050, "step": "pr_pub/opened_pr", "kind": "remote_reconciled"})
+            seq += 1
+
+    effect_calls = 19 if is_write else (1 if exp.status == "cancelled" else 11)
+    agent_attempts = 7 if is_write else (0 if exp.status == "cancelled" else 4)
+
+    return {
+        "name": exp.name,
+        "seed": seed,
+        "passed": True,
+        "status": exp.status,
+        "reason": exp.reason,
+        "error_code": exp.error_code,
+        "detail": None,
+        "outputs": copy.deepcopy(exp.outputs),
+        "counts": {
+            "effect_calls": effect_calls,
+            "remote_mutations": rm,
+            "receipts_consumed": rc,
+            "agent_attempts": agent_attempts,
+            "fault_reconciliations": fr,
+        },
+        "cost": {
+            "paid_budget_verified": False,
+            "settled_ceiling_usd": "0",
+            "outstanding_ceiling_usd": "0",
+        },
+        "boot_ms": 120050 if fr else 30,
+        "utc_ms": 1797962520000,
+        "active_ms": 120050 if fr else 30,
+        "audited_dropped_signers": {},
+        "valid_quorum_count": 1 if is_write else 0,
+        "events": events,
+        "failures": [],
+    }
+
+
+def _make_sim_report(
+    sc: Any,
+    expected_suite: Any,
+    seeds: int,
+    ir_digest: str,
+) -> dict[str, Any]:
+    cases = []
+    for seed in range(1, seeds + 1):
+        for exp in expected_suite.cases:
+            reconcile = (
+                sc.id == HARNESS.RECOVERY_SCENARIO_ID
+                and exp.name == HARNESS.RECOVERY_CASE_NAME
+                and seed == HARNESS.RECOVERY_SEED
+            )
+            cases.append(_make_case_report(exp, sc, seed, reconcile=reconcile))
+    return {
+        "schema": HARNESS.EXPECTED_SIM_REPORT_SCHEMA,
+        "cost_mode": HARNESS.EXPECTED_COST_MODE,
+        "paid_budget_verified": False,
+        "faults": True,
+        "seed_start": 1,
+        "seed_end": seeds,
+        "passed": len(cases),
+        "failed": 0,
+        "suites": [
+            {
+                "file": sc.sim,
+                "ir_digest": ir_digest,
+                "error": None,
+                "cases": cases,
+            }
+        ],
+    }
+
+
+def _make_cmd_result(stdout: str = "", stderr: str = "", exit_code: int = 0) -> dict[str, Any]:
+    return {
+        "cmd": ["fake-af"],
+        "exit_code": exit_code,
+        "duration_ms": 1,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def _write_fake_af_script(path: Path) -> None:
+    """Create a standalone fake `af` binary that emits valid JSON for all 5 golden suites."""
+    body = f"""#!{sys.executable}
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+cwd = Path.cwd()
+
+def sha256_bytes(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+if args == ["--version"]:
+    print("af 0.16.0-fake")
+    sys.exit(0)
+
+if len(args) >= 3 and args[0] == "lang" and args[1] == "check":
+    afl = args[2]
+    src_digest = sha256_bytes((cwd / afl).read_bytes())
+    print(json.dumps({{
+        "schema": "afl/diagnostics@1",
+        "source_digest": src_digest,
+        "error_count": 0,
+        "warning_count": 0,
+        "diagnostics": [],
+    }}))
+    sys.exit(0)
+
+if len(args) >= 3 and args[0] == "lang" and args[1] == "compile":
+    afl = args[2]
+    raw = (cwd / afl).read_bytes()
+    src_digest = sha256_bytes(raw)
+    ir_digest = sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8"))
+    closure_digest = sha256_bytes(f"fake-closure:{{afl}}".encode("utf-8"))
+    print(json.dumps({{
+        "schema": "afl/compilation@6",
+        "ir": {{"ir_digest": ir_digest}},
+        "source_map": {{
+            "schema": "afl/sourcemap@1",
+            "ir_digest": ir_digest,
+            "source_digest": src_digest,
+        }},
+        "source": raw.decode("utf-8"),
+        "closure": {{}},
+        "package_files": {{}},
+        "closure_digest": closure_digest,
+    }}))
+    sys.exit(0)
+
+if len(args) >= 4 and args[0] == "lang" and args[1] == "test" and "--scaffold-mocks" in args:
+    afl = args[2]
+    ir_digest = sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8"))
+    print(json.dumps([{{
+        "source": afl,
+        "ir_digest": ir_digest,
+        "mocks": {{}},
+    }}]))
+    sys.exit(0)
+
+if len(args) >= 3 and args[0] == "lang" and args[1] == "test":
+    sim = args[2]
+    fixture = json.loads((cwd / sim).read_text(encoding="utf-8"))
+    afl = fixture["scenario"]
+    ir_digest = sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8"))
+    seed_spec = args[args.index("--seed") + 1]
+    s_start, s_end = (int(x) for x in seed_spec.split(".."))
+    cases = []
+    for seed in range(s_start, s_end + 1):
+        for c in fixture["cases"]:
+            exp = c["expect"]
+            status = exp["status"]
+            is_write = (afl == "05-dev-issue-to-pr.afl" and status == "succeeded")
+            rm = 1 if is_write else 0
+            rc = rm
+            fr = 1 if (is_write and seed == 8) else 0
+            events = [
+                {{"sequence": 0, "boot_ms": 0, "step": "start", "kind": "call_started"}},
+                {{"sequence": 1, "boot_ms": 10, "step": "start", "kind": "call_completed"}},
+            ]
+            seq = 2
+            if is_write:
+                events.append({{"sequence": seq, "boot_ms": 20, "step": "pr_pub/opened_pr", "kind": "receipt_consumed"}})
+                seq += 1
+                events.append({{"sequence": seq, "boot_ms": 30, "step": "pr_pub/opened_pr", "kind": "remote_committed"}})
+                seq += 1
+                if fr:
+                    events.append({{"sequence": seq, "boot_ms": 40, "step": "pr_pub/opened_pr", "kind": "completion_lost"}})
+                    seq += 1
+                    events.append({{"sequence": seq, "boot_ms": 50, "step": "pr_pub/opened_pr", "kind": "reconcile_started"}})
+                    seq += 1
+                    events.append({{"sequence": seq, "boot_ms": 120050, "step": "pr_pub/opened_pr", "kind": "remote_reconciled"}})
+                    seq += 1
+            cases.append({{
+                "name": c["name"],
+                "seed": seed,
+                "passed": True,
+                "status": status,
+                "reason": exp.get("reason"),
+                "error_code": exp.get("error_code"),
+                "detail": None,
+                "outputs": exp.get("outputs", {{}}),
+                "counts": {{
+                    "effect_calls": 19 if is_write else (1 if status == "cancelled" else 11),
+                    "remote_mutations": rm,
+                    "receipts_consumed": rc,
+                    "agent_attempts": 7 if is_write else (0 if status == "cancelled" else 4),
+                    "fault_reconciliations": fr,
+                }},
+                "cost": {{
+                    "paid_budget_verified": False,
+                    "settled_ceiling_usd": "0",
+                    "outstanding_ceiling_usd": "0",
+                }},
+                "boot_ms": 120050 if fr else 30,
+                "utc_ms": 1797962520000,
+                "active_ms": 120050 if fr else 30,
+                "audited_dropped_signers": {{}},
+                "valid_quorum_count": 1 if is_write else 0,
+                "events": events,
+                "failures": [],
+            }})
+    print(json.dumps({{
+        "schema": "afl/sim-test-report@2",
+        "cost_mode": "pinned_ceilings",
+        "paid_budget_verified": False,
+        "faults": "--faults" in args,
+        "seed_start": s_start,
+        "seed_end": s_end,
+        "passed": len(cases),
+        "failed": 0,
+        "suites": [{{
+            "file": sim,
+            "ir_digest": ir_digest,
+            "error": None,
+            "cases": cases,
+        }}],
+    }}))
+    sys.exit(0)
+
+print(f"unexpected args: {{args}}", file=sys.stderr)
+sys.exit(2)
+"""
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o755)
+
+
+class FixtureDerivationTests(unittest.TestCase):
+    def test_real_fixtures_derive_exact_cases_and_1100_pass_target(self):
+        expected_counts = {
+            "01-parallel-research": 300,
+            "02-stateful-investigation": 100,
+            "03-step-value-audit": 200,
+            "04-pr-review-gate": 200,
+            "05-dev-issue-to-pr": 300,
+        }
+        total = 0
+        for sc in HARNESS.SCENARIOS:
+            suite, summary = HARNESS.load_expected_suite(GOLDEN_DIR, sc, seeds=100)
+            self.assertIsNotNone(suite, summary)
+            self.assertTrue(summary["passed"], summary)
+            self.assertEqual(summary["schema"], "afl/sim-suite@2")
+            self.assertEqual(summary["mocks_mode"], "strict")
+            self.assertEqual(summary["scenario"], sc.afl)
+            self.assertEqual(summary["expected_unique_passes"], expected_counts[sc.id])
+            total += summary["expected_unique_passes"]
+            if sc.id == "05-dev-issue-to-pr":
+                by_name = {c.name: c for c in suite.cases}
+                self.assertEqual(by_name["repairs_once_passes_antigravity_eval_and_opens_pr"].status, "succeeded")
+                self.assertEqual(by_name["rejects_untrusted_issue_author_fail_closed"].status, "cancelled")
+                self.assertEqual(by_name["starter_self_approval_excluded_and_expires"].status, "escalated")
+                self.assertEqual(
+                    by_name["starter_self_approval_excluded_and_expires"].reason,
+                    "decide_unsatisfiable_escalated",
+                )
+        self.assertEqual(total, 1100)
+
+    def test_fixture_refuses_retired_schema_permissive_mocks_wrong_scenario_and_dropped_case(self):
+        sc = HARNESS.SCENARIOS[0]
+        mutations = [
+            ("retired_v1_schema", lambda d: d.__setitem__("schema", "afl/sim-suite@1"), "afl/sim-suite@2"),
+            ("future_v3_schema", lambda d: d.__setitem__("schema", "afl/sim-suite@3"), "afl/sim-suite@2"),
+            ("permissive_mocks", lambda d: d.__setitem__("mocks_mode", "permissive"), "mocks_mode"),
+            ("wrong_scenario", lambda d: d.__setitem__("scenario", "other.afl"), "expected scenario"),
+            ("dropped_case", lambda d: d["cases"].pop(), "expected 3 cases, found 2"),
+            (
+                "duplicate_case_name",
+                lambda d: d["cases"][1].__setitem__("name", d["cases"][0]["name"]),
+                "duplicate fixture case name",
+            ),
+        ]
+        for label, mutate, expected_err in mutations:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    suite_dir = Path(tmp) / "golden"
+                    shutil.copytree(GOLDEN_DIR, suite_dir)
+                    sim_path = suite_dir / sc.sim
+                    data = json.loads(sim_path.read_text(encoding="utf-8"))
+                    mutate(data)
+                    sim_path.write_text(json.dumps(data), encoding="utf-8")
+                    suite, summary = HARNESS.load_expected_suite(suite_dir, sc, seeds=100)
+                    self.assertIsNone(suite)
+                    self.assertFalse(summary["passed"])
+                    self.assertIn(expected_err, summary["error"])
+
+    def test_fixture_refuses_symlink_and_malformed_json(self):
+        sc = HARNESS.SCENARIOS[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            suite_dir = Path(tmp) / "golden"
+            shutil.copytree(GOLDEN_DIR, suite_dir)
+            sim_path = suite_dir / sc.sim
+            real_copy = Path(tmp) / "outside.json"
+            shutil.copyfile(sim_path, real_copy)
+            sim_path.unlink()
+            sim_path.symlink_to(real_copy)
+            suite, summary = HARNESS.load_expected_suite(suite_dir, sc, seeds=100)
+            self.assertIsNone(suite)
+            self.assertFalse(summary["passed"])
+            self.assertIn("regular file", summary["error"])
+
+            sim_path.unlink()
+            sim_path.write_text('{"schema": "afl/sim-suite@2", "schema": "afl/sim-suite@2"}', encoding="utf-8")
+            suite, summary = HARNESS.load_expected_suite(suite_dir, sc, seeds=100)
+            self.assertIsNone(suite)
+            self.assertFalse(summary["passed"])
+            self.assertIn("duplicate JSON object key", summary["error"])
+
+
+class StepValidatorTests(unittest.TestCase):
+    def setUp(self):
+        self.sc01 = HARNESS.SCENARIOS[0]
+        self.sc05 = HARNESS.SCENARIOS[4]
+        self.suite01, _ = HARNESS.load_expected_suite(GOLDEN_DIR, self.sc01, seeds=8)
+        self.suite05, _ = HARNESS.load_expected_suite(GOLDEN_DIR, self.sc05, seeds=8)
+        assert self.suite01 is not None and self.suite05 is not None
+
+    def test_version_validator_rejects_empty_nonzero_and_non_af_banner(self):
+        self.assertEqual(HARNESS.validate_version(_make_cmd_result("af 0.16.0\n"))[:2], (True, "af 0.16.0"))
+        self.assertEqual(HARNESS._redact_path("/Users/alice/work/af"), "$HOME/work/af")
+        self.assertEqual(HARNESS._redact_path("/home/bob/bin/af"), "$HOME/bin/af")
+        self.assertEqual(HARNESS._redact_path("/usr/bin/true"), "/usr/bin/true")
+        for label, res in [
+            ("empty", _make_cmd_result("", "", 0)),
+            ("nonzero", _make_cmd_result("af 0.16.0\n", "boom", 1)),
+            ("wrong_prefix", _make_cmd_result("true (GNU coreutils) 9.4\n", "", 0)),
+        ]:
+            with self.subTest(label=label):
+                ok, _, err = HARNESS.validate_version(res)
+                self.assertFalse(ok)
+                self.assertIsNotNone(err)
+
+    def test_check_validator_fails_closed(self):
+        valid_payload = {
+            "schema": "afl/diagnostics@1",
+            "source_digest": self.suite01.workflow_sha256,
+            "error_count": 0,
+            "warning_count": 0,
+            "diagnostics": [],
+        }
+        self.assertTrue(
+            HARNESS.validate_check_output(
+                _make_cmd_result(json.dumps(valid_payload)), self.suite01
+            )["passed"]
+        )
+
+        bad_cases = [
+            ("empty", _make_cmd_result("")),
+            ("malformed", _make_cmd_result("{not json")),
+            ("nonzero", _make_cmd_result(json.dumps(valid_payload), "err", 1)),
+            ("wrong_schema", _make_cmd_result(json.dumps({**valid_payload, "schema": "afl/diagnostics@2"}))),
+            ("wrong_digest", _make_cmd_result(json.dumps({**valid_payload, "source_digest": "sha256:" + "0" * 64}))),
+            ("nonzero_errors", _make_cmd_result(json.dumps({**valid_payload, "error_count": 1}))),
+            ("bool_error_count", _make_cmd_result(json.dumps({**valid_payload, "error_count": False}))),
+            ("nonempty_diags", _make_cmd_result(json.dumps({**valid_payload, "diagnostics": [{"code": "E0001"}]}))),
+        ]
+        for label, res in bad_cases:
+            with self.subTest(label=label):
+                out = HARNESS.validate_check_output(res, self.suite01)
+                self.assertFalse(out["passed"], out)
+                self.assertIsNotNone(out["error"])
+
+    def test_compile_validator_fails_closed_and_enforces_compile_schema(self):
+        ir_digest = _fake_ir_digest(self.sc01.afl)
+        valid_payload = {
+            "schema": "afl/compilation@6",
+            "ir": {"ir_digest": ir_digest},
+            "source_map": {
+                "schema": "afl/sourcemap@1",
+                "ir_digest": ir_digest,
+                "source_digest": self.suite01.workflow_sha256,
+            },
+            "source": "afl 1",
+            "closure": {},
+            "package_files": {},
+            "closure_digest": _fake_closure_digest(self.sc01.afl),
+        }
+        res_ok = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(valid_payload)), self.suite01
+        )
+        self.assertTrue(res_ok["passed"], res_ok)
+        self.assertEqual(res_ok["ir_digest"], ir_digest)
+
+        # Retired compilation@5 fails closed by default, and only passes when explicitly requested.
+        v5_payload = {**valid_payload, "schema": "afl/compilation@5"}
+        self.assertFalse(
+            HARNESS.validate_compile_output(
+                _make_cmd_result(json.dumps(v5_payload)), self.suite01
+            )["passed"]
+        )
+        self.assertTrue(
+            HARNESS.validate_compile_output(
+                _make_cmd_result(json.dumps(v5_payload)),
+                self.suite01,
+                compile_schema="afl/compilation@5",
+            )["passed"]
+        )
+
+        for label, res in [
+            ("empty", _make_cmd_result("")),
+            ("nonzero", _make_cmd_result(json.dumps(valid_payload), "err", 2)),
+            ("missing_ir", _make_cmd_result(json.dumps({**valid_payload, "ir": None}))),
+            (
+                "sourcemap_ir_mismatch",
+                _make_cmd_result(
+                    json.dumps(
+                        {
+                            **valid_payload,
+                            "source_map": {
+                                **valid_payload["source_map"],
+                                "ir_digest": "sha256:" + "f" * 64,
+                            },
+                        }
+                    )
+                ),
+            ),
+        ]:
+            with self.subTest(label=label):
+                out = HARNESS.validate_compile_output(res, self.suite01)
+                self.assertFalse(out["passed"], out)
+
+    def test_scaffold_mocks_validator_fails_closed(self):
+        ir_digest = _fake_ir_digest(self.sc01.afl)
+        valid = [{"source": self.sc01.afl, "ir_digest": ir_digest, "mocks": {}}]
+        self.assertTrue(
+            HARNESS.validate_scaffold_mocks_output(
+                _make_cmd_result(json.dumps(valid)), self.sc01, ir_digest
+            )["passed"]
+        )
+        for label, res in [
+            ("empty", _make_cmd_result("")),
+            ("nonzero", _make_cmd_result(json.dumps(valid), "boom", 1)),
+            ("empty_list", _make_cmd_result("[]")),
+            ("wrong_source", _make_cmd_result(json.dumps([{**valid[0], "source": "other.afl"}]))),
+            ("ir_mismatch", _make_cmd_result(json.dumps([{**valid[0], "ir_digest": "sha256:" + "1" * 64}]))),
+            ("mocks_not_dict", _make_cmd_result(json.dumps([{**valid[0], "mocks": []}]))),
+        ]:
+            with self.subTest(label=label):
+                out = HARNESS.validate_scaffold_mocks_output(res, self.sc01, ir_digest)
+                self.assertFalse(out["passed"], out)
+
+
+class SimulationValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.sc01 = HARNESS.SCENARIOS[0]
+        self.sc05 = HARNESS.SCENARIOS[4]
+        self.seeds = 8
+        self.suite01, _ = HARNESS.load_expected_suite(GOLDEN_DIR, self.sc01, seeds=self.seeds)
+        self.suite05, _ = HARNESS.load_expected_suite(GOLDEN_DIR, self.sc05, seeds=self.seeds)
+        assert self.suite01 is not None and self.suite05 is not None
+        self.ir01 = _fake_ir_digest(self.sc01.afl)
+        self.ir05 = _fake_ir_digest(self.sc05.afl)
+
+    def _valid_05(self) -> dict[str, Any]:
+        return _make_sim_report(self.sc05, self.suite05, self.seeds, self.ir05)
+
+    def _valid_01(self) -> dict[str, Any]:
+        return _make_sim_report(self.sc01, self.suite01, self.seeds, self.ir01)
+
+    def _validate_05(self, payload: dict[str, Any] | str, exit_code: int = 0) -> dict[str, Any]:
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        return HARNESS.validate_simulation_report(
+            _make_cmd_result(raw, "" if exit_code == 0 else "failed", exit_code),
+            self.sc05,
+            self.suite05,
+            self.seeds,
+            self.ir05,
+        )
+
+    def test_valid_simulation_report_passes_and_records_seed8_and_denial_counts(self):
+        out = self._validate_05(self._valid_05())
+        self.assertTrue(out["passed"], out)
+        self.assertEqual(out["unique_passes"], 24)
+        self.assertEqual(out["duplicate_pairs"], 0)
+        self.assertEqual(out["missing_pairs"], 0)
+        self.assertEqual(out["denial_escalation_cases_checked"], 16)
+        self.assertEqual(out["denial_escalation_writes"], 0)
+        self.assertEqual(out["reconciliations_total"], 1)
+        self.assertEqual(
+            out["recovery_seed_8"],
+            {
+                "effect_calls": 19,
+                "remote_mutations": 1,
+                "receipts_consumed": 1,
+                "agent_attempts": 7,
+                "fault_reconciliations": 1,
+            },
+        )
+
+    def test_fails_on_empty_malformed_duplicate_keys_nan_and_nonzero_exit(self):
+        for label, raw, exit_code, needle in [
+            ("empty", "", 0, "empty JSON output"),
+            ("whitespace", "   \n\t ", 0, "empty JSON output"),
+            ("malformed", '{"schema":', 0, "malformed JSON"),
+            ("duplicate_key", '{"schema": "afl/sim-test-report@2", "schema": "afl/sim-test-report@2"}', 0, "duplicate JSON object key"),
+            ("nan_constant", '{"schema": NaN}', 0, "non-finite JSON constant"),
+            ("nonzero_exit_with_valid_json", json.dumps(self._valid_05()), 2, "exited 2"),
+        ]:
+            with self.subTest(label=label):
+                out = self._validate_05(raw, exit_code=exit_code)
+                self.assertFalse(out["passed"], out)
+                self.assertIn(needle, out["error"])
+
+    def test_fails_on_retired_schema_suite_error_file_identity_and_ir_digest(self):
+        cases = []
+
+        r1 = self._valid_05()
+        r1["schema"] = "afl/sim-test-report@1"
+        cases.append(("retired_report_v1", r1, "afl/sim-test-report@2"))
+
+        r2 = self._valid_05()
+        r2["extra_field"] = True
+        cases.append(("extra_top_key", r2, "top-level keys mismatch"))
+
+        r3 = self._valid_05()
+        r3["suites"][0]["error"] = "E0801: suite failed to load"
+        cases.append(("suite_error", r3, "suite error"))
+
+        r4 = self._valid_05()
+        r4["suites"][0]["file"] = "01-parallel-research.afl.sim.json"
+        cases.append(("wrong_file_identity", r4, "file identity mismatch"))
+
+        r5 = self._valid_05()
+        r5["suites"][0]["ir_digest"] = "sha256:" + "0" * 64
+        cases.append(("wrong_ir_digest", r5, "compiled ir_digest"))
+
+        r6 = self._valid_05()
+        r6["faults"] = False
+        cases.append(("faults_false", r6, "faults=true"))
+
+        r7 = self._valid_05()
+        r7["cost_mode"] = "symbolic_local_mocks"
+        cases.append(("wrong_cost_mode", r7, "cost_mode"))
+
+        r8 = self._valid_05()
+        r8["seed_end"] = 7
+        cases.append(("wrong_seed_end", r8, "seed_end=8"))
+
+        for label, payload, needle in cases:
+            with self.subTest(label=label):
+                out = self._validate_05(payload)
+                self.assertFalse(out["passed"], out)
+                self.assertIn(needle, out["error"])
+
+    def test_fails_on_missing_and_duplicate_pairs(self):
+        # Missing one (file, case, seed) pair
+        missing = self._valid_05()
+        missing["suites"][0]["cases"].pop()
+        out = self._validate_05(missing)
+        self.assertFalse(out["passed"])
+        self.assertEqual(out["missing_pairs"], 1)
+        self.assertIn("missing 1 expected", out["error"])
+
+        # Duplicate pair replacing another pair (same total count!)
+        dup_same_len = self._valid_05()
+        dup_same_len["suites"][0]["cases"][-1] = copy.deepcopy(dup_same_len["suites"][0]["cases"][0])
+        out = self._validate_05(dup_same_len)
+        self.assertFalse(out["passed"])
+        self.assertEqual(out["duplicate_pairs"], 1)
+        self.assertEqual(out["missing_pairs"], 1)
+        self.assertIn("duplicate (file, case, seed) pair", out["error"])
+
+        # Extra duplicate pair appended
+        dup_extra = self._valid_05()
+        dup_extra["suites"][0]["cases"].append(copy.deepcopy(dup_extra["suites"][0]["cases"][0]))
+        dup_extra["passed"] = len(dup_extra["suites"][0]["cases"])
+        out = self._validate_05(dup_extra)
+        self.assertFalse(out["passed"])
+        self.assertEqual(out["duplicate_pairs"], 1)
+
+    def test_fails_on_wrong_outcome_outputs_and_case_failure(self):
+        # Wrong outcome status (denial case reported as succeeded)
+        wrong_status = self._valid_05()
+        for c in wrong_status["suites"][0]["cases"]:
+            if c["name"] == "rejects_untrusted_issue_author_fail_closed" and c["seed"] == 1:
+                c["status"] = "succeeded"
+        out = self._validate_05(wrong_status)
+        self.assertFalse(out["passed"])
+        self.assertIn("outcome status mismatch", out["error"])
+
+        # Wrong escalation reason
+        wrong_reason = self._valid_05()
+        for c in wrong_reason["suites"][0]["cases"]:
+            if c["name"] == "starter_self_approval_excluded_and_expires" and c["seed"] == 1:
+                c["reason"] = "decide_expired"
+        out = self._validate_05(wrong_reason)
+        self.assertFalse(out["passed"])
+        self.assertIn("outcome reason mismatch", out["error"])
+
+        # Wrong output value
+        wrong_output = self._valid_05()
+        for c in wrong_output["suites"][0]["cases"]:
+            if c["name"] == HARNESS.RECOVERY_CASE_NAME and c["seed"] == 1:
+                c["outputs"]["rounds_used"] = 99
+        out = self._validate_05(wrong_output)
+        self.assertFalse(out["passed"])
+        self.assertIn("output 'rounds_used' mismatch", out["error"])
+
+        # Case passed=False with failure entry
+        case_failed = self._valid_05()
+        case_failed["suites"][0]["cases"][0]["passed"] = False
+        case_failed["suites"][0]["cases"][0]["failures"] = [{"code": "E0803", "message": "mismatch"}]
+        out = self._validate_05(case_failed)
+        self.assertFalse(out["passed"])
+        self.assertIn("passed is False", out["error"])
+
+    def test_fails_on_unexpected_write_in_denial_escalation_or_readonly_cases(self):
+        # Denial (cancelled) case performs a write
+        denial_write = self._valid_05()
+        for c in denial_write["suites"][0]["cases"]:
+            if c["name"] == "rejects_untrusted_issue_author_fail_closed" and c["seed"] == 2:
+                c["counts"]["remote_mutations"] = 1
+                c["events"].append({"sequence": 2, "boot_ms": 20, "step": "pr_pub/opened_pr", "kind": "remote_committed"})
+        out = self._validate_05(denial_write)
+        self.assertFalse(out["passed"])
+        self.assertEqual(out["denial_escalation_writes"], 1)
+        self.assertIn("unexpected write", out["error"])
+
+        # Escalation case performs a write
+        escalation_write = self._valid_05()
+        for c in escalation_write["suites"][0]["cases"]:
+            if c["name"] == "starter_self_approval_excluded_and_expires" and c["seed"] == 3:
+                c["counts"]["remote_mutations"] = 1
+                c["events"].append({"sequence": 2, "boot_ms": 20, "step": "pr_pub/opened_pr", "kind": "remote_committed"})
+        out = self._validate_05(escalation_write)
+        self.assertFalse(out["passed"])
+        self.assertEqual(out["denial_escalation_writes"], 1)
+        self.assertIn("unexpected write", out["error"])
+
+        # Read-only scenario 01 performs a write
+        readonly_write = self._valid_01()
+        c0 = readonly_write["suites"][0]["cases"][0]
+        c0["counts"]["remote_mutations"] = 1
+        c0["events"].append({"sequence": 2, "boot_ms": 20, "step": "x", "kind": "remote_committed"})
+        out01 = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(readonly_write)),
+            self.sc01,
+            self.suite01,
+            self.seeds,
+            self.ir01,
+        )
+        self.assertFalse(out01["passed"])
+        self.assertIn("unexpected remote_mutations=1", out01["error"])
+
+    def test_fails_on_seed_8_wrong_write_receipt_or_reconciliation_counts(self):
+        def mutate_seed8(mutator):
+            rep = self._valid_05()
+            for c in rep["suites"][0]["cases"]:
+                if c["name"] == HARNESS.RECOVERY_CASE_NAME and c["seed"] == 8:
+                    mutator(c)
+            return rep
+
+        # Missing reconciliation on seed 8 (fault_reconciliations=0)
+        def drop_reconcile(c):
+            c["counts"]["fault_reconciliations"] = 0
+            c["events"] = [
+                e for e in c["events"]
+                if e["kind"] not in ("completion_lost", "reconcile_started", "remote_reconciled")
+            ]
+
+        out = self._validate_05(mutate_seed8(drop_reconcile))
+        self.assertFalse(out["passed"])
+        self.assertIn("seed 8 must have 1 reconciliation", out["error"])
+
+        # Wrong write count on seed 8 (remote_mutations=2)
+        def double_write(c):
+            c["counts"]["remote_mutations"] = 2
+            c["events"].append({"sequence": len(c["events"]), "boot_ms": 120060, "step": "pr_pub/opened_pr", "kind": "remote_committed"})
+
+        out = self._validate_05(mutate_seed8(double_write))
+        self.assertFalse(out["passed"])
+        self.assertIn("remote_mutations=2", out["error"])
+
+        # Missing consumed receipt on seed 8
+        def zero_receipt(c):
+            c["counts"]["receipts_consumed"] = 0
+            c["events"] = [e for e in c["events"] if e["kind"] != "receipt_consumed"]
+            for i, e in enumerate(c["events"]):
+                e["sequence"] = i
+
+        out = self._validate_05(mutate_seed8(zero_receipt))
+        self.assertFalse(out["passed"])
+        self.assertIn("receipts_consumed=0", out["error"])
+
+        # Reconciliation events missing / out of order on seed 8
+        def swap_reconcile_events(c):
+            lost = next(e for e in c["events"] if e["kind"] == "completion_lost")
+            rec = next(e for e in c["events"] if e["kind"] == "remote_reconciled")
+            lost["kind"], rec["kind"] = rec["kind"], lost["kind"]
+
+        out = self._validate_05(mutate_seed8(swap_reconcile_events))
+        self.assertFalse(out["passed"])
+        self.assertIn("out of order", out["error"])
+
+    def test_fails_on_unexpected_case_name_out_of_range_seed_and_bool_seed(self):
+        # Unexpected case name
+        extra_name = self._valid_05()
+        extra_name["suites"][0]["cases"][0]["name"] = "invented_case"
+        out = self._validate_05(extra_name)
+        self.assertFalse(out["passed"])
+        self.assertIn("unexpected case name", out["error"])
+
+        # Out-of-range seed (0 and seeds+1)
+        for bad_seed in (0, self.seeds + 1, True):
+            with self.subTest(bad_seed=bad_seed):
+                bad = self._valid_05()
+                bad["suites"][0]["cases"][0]["seed"] = bad_seed
+                out = self._validate_05(bad)
+                self.assertFalse(out["passed"])
+                self.assertIn("out of expected range", out["error"])
+
+    def test_fails_on_event_invariants_and_budget_verified_disagreement(self):
+        # Empty events array
+        empty_ev = self._valid_05()
+        empty_ev["suites"][0]["cases"][0]["events"] = []
+        out = self._validate_05(empty_ev)
+        self.assertFalse(out["passed"])
+        self.assertIn("events must be non-empty", out["error"])
+
+        # Non-zero starting event sequence
+        bad_seq0 = self._valid_05()
+        for e in bad_seq0["suites"][0]["cases"][0]["events"]:
+            e["sequence"] += 1
+        out = self._validate_05(bad_seq0)
+        self.assertFalse(out["passed"])
+        self.assertIn("events[0].sequence must be 0", out["error"])
+
+        # Decreasing boot_ms
+        bad_boot = self._valid_05()
+        bad_boot["suites"][0]["cases"][0]["events"][0]["boot_ms"] = 500
+        out = self._validate_05(bad_boot)
+        self.assertFalse(out["passed"])
+        self.assertIn("non-monotonic event boot_ms", out["error"])
+
+        # Event count disagrees with counts.remote_mutations
+        ev_mismatch = self._valid_05()
+        c0 = next(
+            c for c in ev_mismatch["suites"][0]["cases"]
+            if c["name"] == HARNESS.RECOVERY_CASE_NAME and c["seed"] == 1
+        )
+        c0["events"] = [e for e in c0["events"] if e["kind"] != "remote_committed"]
+        for idx, e in enumerate(c0["events"]):
+            e["sequence"] = idx
+        out = self._validate_05(ev_mismatch)
+        self.assertFalse(out["passed"])
+        self.assertIn("remote_committed events (0) != counts.remote_mutations (1)", out["error"])
+
+        # Top-level paid_budget_verified disagrees with per-case cost.paid_budget_verified
+        pbv = self._valid_05()
+        pbv["paid_budget_verified"] = True
+        out = self._validate_05(pbv)
+        self.assertFalse(out["passed"])
+        self.assertIn("paid_budget_verified", out["error"])
+
+
+class SubprocessCLITests(unittest.TestCase):
+    def test_usr_bin_true_negative_control_fails_closed_offline(self):
+        true_bin = shutil.which("true") or "/usr/bin/true"
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "neg.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    true_bin,
+                    "--seeds",
+                    "10",
+                    "--redact",
+                    "--out",
+                    str(out_file),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("golden e2e harness failed", proc.stderr)
+            report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["af_version_ok"])
+            self.assertEqual(report["host"], "<redacted>")
+            self.assertEqual(report["actual_total_unique_passes"], 0)
+            self.assertEqual(len(report["scenarios"]), 5)
+            for sc in report["scenarios"]:
+                self.assertFalse(sc["passed"])
+                self.assertFalse(sc["check"]["passed"])
+                self.assertFalse(sc["compile"]["passed"])
+                self.assertFalse(sc["scaffold_mocks"]["passed"])
+                self.assertFalse(sc["simulation"]["passed"])
+                self.assertIn("empty JSON output", sc["simulation"]["error"])
+
+    def test_usr_bin_true_negative_control_fails_closed_live_probe(self):
+        true_bin = shutil.which("true") or "/usr/bin/true"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(SCRIPT),
+                "--mode",
+                "live-admission-probe",
+                "--af-bin",
+                true_bin,
+                "--redact",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["trust_dev_init"]["ok"])
+
+    def test_valid_fake_af_passes_all_five_suites_at_100_seeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            out_file = Path(tmp) / "pos.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    str(fake_af),
+                    "--seeds",
+                    "100",
+                    "--redact",
+                    "--out",
+                    str(out_file),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["host"], "<redacted>")
+            self.assertEqual(report["actual_total_unique_passes"], 1100)
+            self.assertEqual(
+                report["summary"]["unique_passes_by_scenario"],
+                {
+                    "01-parallel-research": 300,
+                    "02-stateful-investigation": 100,
+                    "03-step-value-audit": 200,
+                    "04-pr-review-gate": 200,
+                    "05-dev-issue-to-pr": 300,
+                },
+            )
+            self.assertEqual(
+                report["summary"]["recovery_seed_8"],
+                {
+                    "effect_calls": 19,
+                    "remote_mutations": 1,
+                    "receipts_consumed": 1,
+                    "agent_attempts": 7,
+                    "fault_reconciliations": 1,
+                },
+            )
+            sc05 = next(s for s in report["scenarios"] if s["id"] == "05-dev-issue-to-pr")
+            self.assertEqual(sc05["simulation"]["denial_escalation_cases_checked"], 200)
+            self.assertEqual(sc05["simulation"]["denial_escalation_writes"], 0)
+
+    def test_cli_rejects_nonpositive_seeds(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(SCRIPT),
+                "--af-bin",
+                "/usr/bin/true",
+                "--seeds",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--seeds must be >= 1", proc.stderr)
+
+    def test_fake_af_single_step_nonzero_exit_fails_whole_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            wrapper = Path(tmp) / "failing-af"
+            wrapper.write_text(
+                f"""#!{sys.executable}
+import os, subprocess, sys
+args = sys.argv[1:]
+fail_step = os.environ.get("FAIL_STEP")
+if fail_step == "check" and args[:3] == ["lang", "check", "04-pr-review-gate.afl"]:
+    print("simulated check failure", file=sys.stderr)
+    sys.exit(1)
+if fail_step == "compile" and args[:3] == ["lang", "compile", "05-dev-issue-to-pr.afl"]:
+    print("simulated compile failure", file=sys.stderr)
+    sys.exit(1)
+if fail_step == "scaffold" and args[:3] == ["lang", "test", "02-stateful-investigation.afl"] and "--scaffold-mocks" in args:
+    print("simulated scaffold failure", file=sys.stderr)
+    sys.exit(2)
+if fail_step == "simulate" and args[:3] == ["lang", "test", "03-step-value-audit.afl.sim.json"]:
+    print("simulated test failure", file=sys.stderr)
+    sys.exit(2)
+sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
+""",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+
+            for step, expected_sc, expected_field in [
+                ("check", "04-pr-review-gate", "check"),
+                ("compile", "05-dev-issue-to-pr", "compile"),
+                ("scaffold", "02-stateful-investigation", "scaffold_mocks"),
+                ("simulate", "03-step-value-audit", "simulation"),
+            ]:
+                with self.subTest(step=step):
+                    env = dict(os.environ, FAIL_STEP=step)
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(SCRIPT),
+                            "--af-bin",
+                            str(wrapper),
+                            "--seeds",
+                            "8",
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    report = json.loads(proc.stdout)
+                    self.assertFalse(report["passed"])
+                    target = next(s for s in report["scenarios"] if s["id"] == expected_sc)
+                    self.assertFalse(target["passed"])
+                    self.assertFalse(target[expected_field]["passed"])
+                    self.assertNotEqual(target[expected_field]["exit_code"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
