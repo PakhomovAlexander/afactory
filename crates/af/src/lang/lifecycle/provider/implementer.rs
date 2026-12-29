@@ -95,7 +95,9 @@ impl Configuration {
             &self.artifact_directory,
             "AFL implementer artifact directory",
         )?;
-        if !self.artifact_directory.is_dir() {
+        let metadata = std::fs::metadata(&self.artifact_directory)
+            .map_err(crate::lang::lifecycle::io_failure)?;
+        if !metadata.is_dir() {
             return Err(refused(format!(
                 "AFL implementer artifact directory '{}' must be a directory",
                 self.artifact_directory.display()

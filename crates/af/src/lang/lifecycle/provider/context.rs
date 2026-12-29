@@ -25,7 +25,7 @@ use crate::lang::lifecycle::{io_failure, local_git::mount_error, open_regular};
 
 pub(super) fn check_artifact_directory(directory: &Path) -> super::Result<()> {
     crate::lang::lifecycle::host::require_canonical(directory, "AFL inference artifact directory")?;
-    if !directory.is_dir() {
+    if !std::fs::metadata(directory).map_err(io_failure)?.is_dir() {
         return Err(refused(format!(
             "AFL inference artifact directory '{}' must be a directory",
             directory.display()

@@ -2262,14 +2262,14 @@ pub(super) fn build_native_cli_confined_command(
         use std::os::unix::fs::PermissionsExt;
 
         let bwrap = Path::new("/usr/bin/bwrap");
-        if !bwrap.is_file() {
+        if !installed_helper(bwrap)? {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: kernel confinement helper /usr/bin/bwrap is unavailable"
                     .into(),
             ));
         }
         let python3 = Path::new("/usr/bin/python3");
-        if !python3.is_file() {
+        if !installed_helper(python3)? {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: /usr/bin/python3 is unavailable for outbound egress enforcement"
                     .into(),
@@ -2466,7 +2466,7 @@ fn build_confined_command_raw(
     #[cfg(target_os = "linux")]
     {
         let bwrap = Path::new("/usr/bin/bwrap");
-        if !bwrap.is_file() {
+        if !installed_helper(bwrap)? {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: kernel confinement helper /usr/bin/bwrap is unavailable"
                     .into(),
@@ -2562,6 +2562,16 @@ pub(super) fn materialize(
         cancellation,
     )
     .map_err(super::context::not_dispatched)
+}
+
+/// Whether a host tool is installed. A failed read is not an answer, so the call stays unresolved.
+#[cfg(any(target_os = "linux", test))]
+fn installed_helper(path: &Path) -> Result<bool, Error> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error::ConfinementUnavailable),
+    }
 }
 
 /// The host could not do this, unless another entry of the declaration occupies the path.
@@ -2739,7 +2749,10 @@ fn materialize_declared(
                 host_error(&error, message)
             }
         })?;
-        if !canon_cwd.is_dir() || !canon_cwd.starts_with(&canon_root) {
+        let metadata = fs::metadata(&canon_cwd).map_err(|error| {
+            host_only_error(&error, "E_FILESYSTEM_MOUNT_ERROR: failed to read cwd")
+        })?;
+        if !metadata.is_dir() || !canon_cwd.starts_with(&canon_root) {
             return Err(Error::AgentDiagnostic(format!(
                 "E_FILESYSTEM_MOUNT_ERROR: cwd `{logical_cwd}` must be a directory confined to attempt root"
             )).into());
@@ -4687,6 +4700,19 @@ for bad_req in (
                 || err.to_string().contains("corrupt"),
             "err: {err}"
         );
+    }
+
+    #[test]
+    fn a_host_tool_that_cannot_be_checked_leaves_the_call_unresolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = directory.path().join("tool");
+        assert!(!installed_helper(&tool).unwrap());
+        fs::write(&tool, "").unwrap();
+        assert!(installed_helper(&tool).unwrap());
+
+        // The operating system refuses to look up a name of this length.
+        let error = installed_helper(&directory.path().join("x".repeat(300))).unwrap_err();
+        assert!(super::super::context::undecided(&error.into()));
     }
 
     #[test]
