@@ -19,6 +19,54 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
+## [0.16.1-rc.1] - 2026-12-29
+
+<!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
+
+### Authority compatibility
+
+Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 12, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 24 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.
+
+### Changes
+
+- Release of reviewed source `3b5d4256bf764671c204694107e35eb374fb2ebe`; collected change notes follow.
+
+- Native AFL Provider prompts can include journal source without masking its Rust token bindings.
+  Credential and login-challenge screening remains in place.
+
+- Run release PR validation on Linux and keep both Linux and macOS in the tagged release gate.
+  Keep draft release events from cancelling ready PR checks and reuse class receipts when
+  rerunning failed validation jobs.
+  [ADR-0045](../docs/adr/0045-one-release-train-and-a-pin-that-binds-bytes.md)
+- Let the release controller reuse the retained plan and passing jobs after a failed-jobs
+  rerun. A cancelled or skipped rerun with a retained plan still blocks merge.
+
+- Accept a verified signed AFL run report in the PR report gate without a duplicate legacy Task
+  report. The gate still checks the PR description, lines added, and test quarantine.
+  [Decision](../docs/adr/2026-07-07-accept-verified-afl-reports-in-the-pr-gate.md)
+
+- Restore the five golden AFL workflows' offline simulations on v0.16.0 with
+  `afl/sim-suite@2` fixtures and current Git checkout and snapshot references.
+
+- Add an AFL V1 template and offline simulations for bounded targeted repair with separate
+  bugs and correctness review and independent fix verification
+  ([ADR-0054](docs/adr/0054-keep-targeted-repair-distinct-from-complete-review.md)).
+
+- Read Task reports from one committed Store snapshot and count verified repairs for findings
+  carried forward into the closed Round used by the repair.
+
+- Add seven AFL V1 implementation and bugfix workflows with bounded targeted repair,
+  independent verification, and offline simulation suites.
+
+- Add locked AFL V1 workflows and deterministic simulations for both performance research routes,
+  with measured acceptance, independent review, and one bounded experiment revision.
+
+- Add a locked AFL V1 design workflow with required Terra and Kimi challenges, bounded revision,
+  independent verification and maintainer acceptance. Its offline suite covers three outcomes.
+
+- Add offline-tested AFL anomaly guardian and remediation workflows with ten deterministic receipt
+  detectors, cross-epoch deduplication, and signed approval for checked repair candidates.
+
 ## [0.16.0] - 2026-12-27
 
 <!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
