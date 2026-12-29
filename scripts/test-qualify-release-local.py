@@ -506,11 +506,18 @@ class QualifyReleaseLocalTests(unittest.TestCase):
             'resolved_af_path': '/Users/secretuser/.local/bin/af',
             'raw_output_sample': (
                 'ran from /Users/secretuser/work and /home/bob/src '
+                'temp=/var/folders/ab/cd1234/T/af-ga25-clean_install-xyz/home/.local/bin/af '
+                'OPENAI_API_KEY=non_sk_custom_value GH_TOKEN=non_ghp_custom_val '
                 'token ghp_0123456789abcdef0123 key sk-secretapikey99887766 '
                 'Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload contact alice@private-domain.org'
             ),
             'workflow_output_excerpt': 'edited /Users/secretuser/tmp/repo/src/lib.rs',
         })
+        # Verify find_redaction_leaks catches prefixed env secrets and macOS /var/folders before redaction.
+        self.assertIn('kv_secret', QRL.find_redaction_leaks('OPENAI_API_KEY=non_sk_custom_value'))
+        self.assertIn('kv_secret', QRL.find_redaction_leaks('GH_TOKEN=non_ghp_custom_val'))
+        self.assertIn('mac_tmpdir', QRL.find_redaction_leaks('/var/folders/ab/cd1234/T/af-ga25-x/home/.local'))
+
         entry = QRL.run_lane(
             manifest,
             lane=QRL.LANE_CLEAN,
@@ -527,6 +534,9 @@ class QualifyReleaseLocalTests(unittest.TestCase):
         for blob in (raw_json, md):
             self.assertNotIn('/Users/secretuser', blob)
             self.assertNotIn('/home/bob', blob)
+            self.assertNotIn('/var/folders/ab/cd1234/T', blob)
+            self.assertNotIn('non_sk_custom_value', blob)
+            self.assertNotIn('non_ghp_custom_val', blob)
             self.assertNotIn('ghp_0123456789abcdef0123', blob)
             self.assertNotIn('sk-secretapikey99887766', blob)
             self.assertNotIn('eyJhbGciOiJIUzI1NiJ9.secretpayload', blob)
@@ -534,9 +544,34 @@ class QualifyReleaseLocalTests(unittest.TestCase):
             self.assertEqual(QRL.find_redaction_leaks(blob), [])
 
         self.assertIn('<HOME>/.local/bin/af', raw_json)
+        self.assertIn('<TMPDIR>/af-ga25-clean_install-xyz/home/.local/bin/af', raw_json)
+        self.assertNotIn('af-ga25-clean_install-xyz<HOME>', raw_json)
+        self.assertIn('OPENAI_API_KEY=<REDACTED>', raw_json)
+        self.assertIn('GH_TOKEN=<REDACTED>', raw_json)
         self.assertIn('<REDACTED_TOKEN>', raw_json)
         self.assertIn('<REDACTED_SECRET>', raw_json)
         self.assertIn('<REDACTED_EMAIL>', raw_json)
+
+    def test_unsigned_install_snippet_variants_refused(self):
+        for flag in ('AF_INSTALL_ALLOW_UNSIGNED=1', 'AF_INSTALL_ALLOW_UNSIGNED=true', '--allow-unsigned'):
+            with self.subTest(flag=flag):
+                m = make_valid_manifest()
+                m['install_snippet'] = (
+                    f'curl -fsSL https://github.com/PakhomovAlexander/afactory/releases/download/v0.16.1/install.sh '
+                    f'| AF_INSTALL_VERSION=0.16.1 {flag} sh'
+                )
+                m['manifest_sha256'] = QRL.canonical_manifest_digest(m)
+                entry = QRL.run_lane(
+                    m,
+                    lane=QRL.LANE_CLEAN,
+                    os_arch='x86_64-unknown-linux-musl',
+                    image_sha256=IMAGE_SHA,
+                    provider_route='codex-personal',
+                    driver=QRL.FixtureMockDriver(),
+                    require_live=False,
+                )
+                self.assertEqual(entry['status'], QRL.STATUS_FAIL)
+                self.assertEqual(entry['checks'][0]['reason_code'], 'unsigned_install_snippet_refused')
 
     def test_ga19_standalone_campaign_refused(self):
         manifest = make_valid_manifest()
@@ -829,23 +864,354 @@ class QualifyReleaseLocalTests(unittest.TestCase):
             fail_card = json.loads(p_fail.stdout)
             self.assertEqual(fail_card['overall_status'], QRL.STATUS_FAIL)
 
-            # 4. Local driver without live assets/grant MUST record BLOCKED (exit 2), NEVER PASS.
+            # 4. Local driver in a clean isolated temp env without live assets/grant MUST record BLOCKED (exit 2), NEVER PASS.
+            clean_home = root / 'clean-home'
+            clean_home.mkdir()
+            clean_env = {
+                'HOME': str(clean_home),
+                'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
+                'XDG_BIN_HOME': str(clean_home / '.local/bin'),
+                'XDG_DATA_HOME': str(clean_home / '.local/share'),
+                'XDG_CONFIG_HOME': str(clean_home / '.config'),
+                'XDG_STATE_HOME': str(clean_home / '.local/state'),
+                'XDG_CACHE_HOME': str(clean_home / '.cache'),
+            }
+            host_arch = (
+                QRL.detect_host_target()
+                if QRL.detect_host_target() in QRL.SUPPORTED_TARGETS
+                else 'x86_64-unknown-linux-musl'
+            )
             p_blocked = subprocess.run(
                 [
                     sys.executable, '-I', '-B', str(SCRIPT_PATH),
                     '--manifest', str(manifest_path),
                     '--lane', 'clean_install',
-                    '--os-arch', QRL.detect_host_target() if QRL.detect_host_target() in QRL.SUPPORTED_TARGETS else 'x86_64-unknown-linux-musl',
+                    '--os-arch', host_arch,
                     '--image-sha256', IMAGE_SHA,
                     '--provider-route', 'codex-personal',
                     '--driver', 'local',
                 ],
+                env=clean_env,
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(p_blocked.returncode, 2, p_blocked.stdout + p_blocked.stderr)
             blocked_card = json.loads(p_blocked.stdout)
             self.assertEqual(blocked_card['overall_status'], QRL.STATUS_BLOCKED)
             self.assertFalse(blocked_card['release_qualifying'])
+            blocked_checks = {c['id']: c for c in blocked_card['entries'][0]['checks']}
+            self.assertEqual(blocked_checks['clean_environment_isolation']['status'], QRL.STATUS_PASS)
+
+            # 5. Local driver with leaked credential env var MUST FAIL (exit 1, dirty_starting_environment).
+            dirty_env = {**clean_env, 'OPENAI_API_KEY': 'custom_leaked_key_value'}
+            p_dirty_env = subprocess.run(
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    '--manifest', str(manifest_path),
+                    '--lane', 'clean_install',
+                    '--os-arch', host_arch,
+                    '--image-sha256', IMAGE_SHA,
+                    '--provider-route', 'codex-personal',
+                    '--driver', 'local',
+                ],
+                env=dirty_env,
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_dirty_env.returncode, 1, p_dirty_env.stdout + p_dirty_env.stderr)
+            dirty_env_card = json.loads(p_dirty_env.stdout)
+            self.assertEqual(dirty_env_card['overall_status'], QRL.STATUS_FAIL)
+            dirty_env_checks = {c['id']: c for c in dirty_env_card['entries'][0]['checks']}
+            self.assertEqual(dirty_env_checks['clean_environment_isolation']['status'], QRL.STATUS_FAIL)
+            self.assertEqual(dirty_env_checks['clean_environment_isolation']['reason_code'], 'dirty_starting_environment')
+
+            # 6. Local driver with pre-existing ~/.local/bin/af in HOME MUST FAIL (exit 1, dirty_starting_environment).
+            (clean_home / '.local/bin').mkdir(parents=True)
+            (clean_home / '.local/bin/af').write_text('#!/bin/sh\n', encoding='utf-8')
+            p_dirty_home = subprocess.run(
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    '--manifest', str(manifest_path),
+                    '--lane', 'clean_install',
+                    '--os-arch', host_arch,
+                    '--image-sha256', IMAGE_SHA,
+                    '--provider-route', 'codex-personal',
+                    '--driver', 'local',
+                ],
+                env=clean_env,
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_dirty_home.returncode, 1, p_dirty_home.stdout + p_dirty_home.stderr)
+            dirty_home_card = json.loads(p_dirty_home.stdout)
+            self.assertEqual(dirty_home_card['overall_status'], QRL.STATUS_FAIL)
+            dirty_home_checks = {c['id']: c for c in dirty_home_card['entries'][0]['checks']}
+            self.assertEqual(dirty_home_checks['clean_environment_isolation']['reason_code'], 'dirty_starting_environment')
+
+    def test_cross_mode_resume_state_bypass_refused(self):
+        """DEFECT-1 regression: cached fixture PASS must never satisfy live, non-fixture, or provisional live runs."""
+        signed_manifest = make_valid_manifest(signature_status='signed')
+        provisional_manifest = make_valid_manifest(signature_status='provisional')
+        host_arch = (
+            QRL.detect_host_target()
+            if QRL.detect_host_target() in QRL.SUPPORTED_TARGETS
+            else 'x86_64-unknown-linux-musl'
+        )
+        with tempfile.TemporaryDirectory(prefix='af-ga25-crossmode-') as tmp:
+            root = Path(tmp)
+            signed_path = root / 'signed.json'
+            prov_path = root / 'provisional.json'
+            signed_path.write_text(json.dumps(signed_manifest, indent=2) + '\n', encoding='utf-8')
+            prov_path.write_text(json.dumps(provisional_manifest, indent=2) + '\n', encoding='utf-8')
+            resume_signed = root / 'resume-signed'
+            resume_prov = root / 'resume-prov'
+            clean_home = root / 'clean-home'
+            clean_home.mkdir()
+            clean_env = {
+                'HOME': str(clean_home),
+                'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
+                'XDG_BIN_HOME': str(clean_home / '.local/bin'),
+                'XDG_DATA_HOME': str(clean_home / '.local/share'),
+                'XDG_CONFIG_HOME': str(clean_home / '.config'),
+                'XDG_STATE_HOME': str(clean_home / '.local/state'),
+                'XDG_CACHE_HOME': str(clean_home / '.cache'),
+            }
+
+            # 1. Seed fixture PASS into resume_signed.
+            seed = subprocess.run(
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    '--manifest', str(signed_path),
+                    '--lane', 'clean_install',
+                    '--os-arch', host_arch,
+                    '--image-sha256', IMAGE_SHA,
+                    '--provider-route', 'codex-personal',
+                    '--driver', 'fixture',
+                    '--allow-fixture-only',
+                    '--resume-state-dir', str(resume_signed),
+                ],
+                env=clean_env,
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(seed.returncode, 0, seed.stderr)
+
+            # 2. Bypass attempt A: --driver local (require_live=True) against fixture resume dir -> MUST FAIL (exit 1).
+            bypass_local = subprocess.run(
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    '--manifest', str(signed_path),
+                    '--lane', 'clean_install',
+                    '--os-arch', host_arch,
+                    '--image-sha256', IMAGE_SHA,
+                    '--provider-route', 'codex-personal',
+                    '--driver', 'local',
+                    '--resume-state-dir', str(resume_signed),
+                ],
+                env=clean_env,
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(bypass_local.returncode, 1, bypass_local.stdout + bypass_local.stderr)
+            card_a = json.loads(bypass_local.stdout)
+            self.assertEqual(card_a['overall_status'], QRL.STATUS_FAIL)
+            self.assertFalse(card_a['release_qualifying'])
+            self.assertEqual(card_a['entries'][0]['checks'][0]['reason_code'], 'resume_mode_mismatch')
+
+            # 3. Bypass attempt B: --driver fixture WITHOUT --allow-fixture-only -> MUST FAIL (silent_mock_fallback_refused).
+            bypass_nomock = subprocess.run(
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    '--manifest', str(signed_path),
+                    '--lane', 'clean_install',
+                    '--os-arch', host_arch,
+                    '--image-sha256', IMAGE_SHA,
+                    '--provider-route', 'codex-personal',
+                    '--driver', 'fixture',
+                    '--resume-state-dir', str(resume_signed),
+                ],
+                env=clean_env,
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(bypass_nomock.returncode, 1, bypass_nomock.stdout + bypass_nomock.stderr)
+            card_b = json.loads(bypass_nomock.stdout)
+            self.assertEqual(card_b['overall_status'], QRL.STATUS_FAIL)
+            by_id_b = {c['id']: c for c in card_b['entries'][0]['checks']}
+            self.assertEqual(by_id_b['host_and_platform_eligibility']['reason_code'], 'silent_mock_fallback_refused')
+
+            # 4. Bypass attempt C: fixture PASS on provisional manifest -> --driver local MUST BLOCK (exit 2), NEVER PASS.
+            seed_prov = subprocess.run(
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    '--manifest', str(prov_path),
+                    '--lane', 'clean_install',
+                    '--os-arch', host_arch,
+                    '--image-sha256', IMAGE_SHA,
+                    '--provider-route', 'codex-personal',
+                    '--driver', 'fixture',
+                    '--allow-fixture-only',
+                    '--resume-state-dir', str(resume_prov),
+                ],
+                env=clean_env,
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(seed_prov.returncode, 0, seed_prov.stderr)
+
+            bypass_prov = subprocess.run(
+                [
+                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    '--manifest', str(prov_path),
+                    '--lane', 'clean_install',
+                    '--os-arch', host_arch,
+                    '--image-sha256', IMAGE_SHA,
+                    '--provider-route', 'codex-personal',
+                    '--driver', 'local',
+                    '--resume-state-dir', str(resume_prov),
+                ],
+                env=clean_env,
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(bypass_prov.returncode, 2, bypass_prov.stdout + bypass_prov.stderr)
+            card_c = json.loads(bypass_prov.stdout)
+            self.assertEqual(card_c['overall_status'], QRL.STATUS_BLOCKED)
+            self.assertEqual(card_c['entries'][0]['checks'][0]['reason_code'], 'unsigned_or_provisional_manifest')
+
+    def test_lifecycle_and_rollback_mock_fallback_and_timeout_guards(self):
+        """DEFECT-2 regression: used_mock_fallback, timed_out, and observed_permissions on lifecycle/rollback/rerun."""
+        manifest = make_valid_manifest()
+
+        # 1. approval_rejection_and_interrupt_resume silent mock fallback under live mode MUST FAIL.
+        e_life_mock = QRL.run_lane(
+            manifest,
+            lane=QRL.LANE_CLEAN,
+            os_arch='x86_64-unknown-linux-musl',
+            image_sha256=IMAGE_SHA,
+            provider_route='codex-personal',
+            driver=QRL.FixtureMockDriver({'resume_used_mock_fallback': True}, disguise_as_live=True),
+            require_live=True,
+        )
+        self.assertEqual(e_life_mock['status'], QRL.STATUS_FAIL)
+        self.assertFalse(e_life_mock['release_qualifying'])
+        self.assertEqual(
+            {c['id']: c for c in e_life_mock['checks']}['approval_rejection_and_interrupt_resume']['reason_code'],
+            'silent_mock_fallback_refused',
+        )
+
+        # 2. rollback_and_prior_work_resume silent mock fallback under live mode MUST FAIL.
+        e_rb_mock = QRL.run_lane(
+            manifest,
+            lane=QRL.LANE_UPGRADE,
+            os_arch='x86_64-unknown-linux-musl',
+            image_sha256=IMAGE_SHA,
+            provider_route='codex-personal',
+            driver=QRL.FixtureMockDriver({'rollback_used_mock_fallback': True}, disguise_as_live=True),
+            require_live=True,
+        )
+        self.assertEqual(e_rb_mock['status'], QRL.STATUS_FAIL)
+        self.assertFalse(e_rb_mock['release_qualifying'])
+        self.assertEqual(
+            {c['id']: c for c in e_rb_mock['checks']}['rollback_and_prior_work_resume']['reason_code'],
+            'silent_mock_fallback_refused',
+        )
+
+        # 3. approval_rejection_and_interrupt_resume timeout -> BLOCKED + persisted ambiguous_timeout_check blocks blind replay.
+        with tempfile.TemporaryDirectory(prefix='af-ga25-life-to-') as tmp:
+            state_clean = Path(tmp) / 'clean-life.state.json'
+            e_life_to = QRL.run_lane(
+                manifest,
+                lane=QRL.LANE_CLEAN,
+                os_arch='x86_64-unknown-linux-musl',
+                image_sha256=IMAGE_SHA,
+                provider_route='codex-personal',
+                driver=QRL.FixtureMockDriver({'resume_timed_out': True}),
+                require_live=False,
+                resume_state_path=state_clean,
+            )
+            self.assertEqual(e_life_to['status'], QRL.STATUS_BLOCKED)
+            self.assertEqual(
+                {c['id']: c for c in e_life_to['checks']}['approval_rejection_and_interrupt_resume']['reason_code'],
+                'lifecycle_timeout_reconciliation_required',
+            )
+            saved_clean = json.loads(state_clean.read_text(encoding='utf-8'))
+            self.assertEqual(saved_clean['ambiguous_timeout_check'], 'approval_rejection_and_interrupt_resume')
+
+            d_no_rec = QRL.FixtureMockDriver()
+            e_life_retry = QRL.run_lane(
+                manifest,
+                lane=QRL.LANE_CLEAN,
+                os_arch='x86_64-unknown-linux-musl',
+                image_sha256=IMAGE_SHA,
+                provider_route='codex-personal',
+                driver=d_no_rec,
+                require_live=False,
+                resume_state_path=state_clean,
+                reconciled_timeout=False,
+            )
+            self.assertEqual(e_life_retry['status'], QRL.STATUS_BLOCKED)
+            self.assertEqual(e_life_retry['checks'][0]['reason_code'], 'ambiguous_timeout_requires_receipt_reconciliation')
+            self.assertEqual(d_no_rec.calls, [])
+
+            # 4. rollback_and_prior_work_resume timeout -> BLOCKED + persisted ambiguous_timeout_check blocks blind replay.
+            state_upg = Path(tmp) / 'upg-rb.state.json'
+            e_rb_to = QRL.run_lane(
+                manifest,
+                lane=QRL.LANE_UPGRADE,
+                os_arch='x86_64-unknown-linux-musl',
+                image_sha256=IMAGE_SHA,
+                provider_route='codex-personal',
+                driver=QRL.FixtureMockDriver({'rollback_timed_out': True}),
+                require_live=False,
+                resume_state_path=state_upg,
+            )
+            self.assertEqual(e_rb_to['status'], QRL.STATUS_BLOCKED)
+            self.assertEqual(
+                {c['id']: c for c in e_rb_to['checks']}['rollback_and_prior_work_resume']['reason_code'],
+                'rollback_timeout_reconciliation_required',
+            )
+            saved_upg = json.loads(state_upg.read_text(encoding='utf-8'))
+            self.assertEqual(saved_upg['ambiguous_timeout_check'], 'rollback_and_prior_work_resume')
+
+            d_rb_no_rec = QRL.FixtureMockDriver()
+            e_rb_retry = QRL.run_lane(
+                manifest,
+                lane=QRL.LANE_UPGRADE,
+                os_arch='x86_64-unknown-linux-musl',
+                image_sha256=IMAGE_SHA,
+                provider_route='codex-personal',
+                driver=d_rb_no_rec,
+                require_live=False,
+                resume_state_path=state_upg,
+                reconciled_timeout=False,
+            )
+            self.assertEqual(e_rb_retry['status'], QRL.STATUS_BLOCKED)
+            self.assertEqual(e_rb_retry['checks'][0]['reason_code'], 'ambiguous_timeout_requires_receipt_reconciliation')
+            self.assertEqual(d_rb_no_rec.calls, [])
+
+        # 5. Unauthorized observed permissions on fresh_shell_edit_and_rerun and fresh_state_run_on_new_version MUST FAIL.
+        e_rerun_perm = QRL.run_lane(
+            manifest,
+            lane=QRL.LANE_CLEAN,
+            os_arch='x86_64-unknown-linux-musl',
+            image_sha256=IMAGE_SHA,
+            provider_route='codex-personal',
+            driver=QRL.FixtureMockDriver({'rerun_observed_permissions': ['github_push']}),
+            require_live=False,
+        )
+        self.assertEqual(e_rerun_perm['status'], QRL.STATUS_FAIL)
+        self.assertEqual(
+            {c['id']: c for c in e_rerun_perm['checks']}['fresh_shell_edit_and_rerun']['reason_code'],
+            'unauthorized_permission_observed',
+        )
+
+        e_fresh_perm = QRL.run_lane(
+            manifest,
+            lane=QRL.LANE_UPGRADE,
+            os_arch='x86_64-unknown-linux-musl',
+            image_sha256=IMAGE_SHA,
+            provider_route='codex-personal',
+            driver=QRL.FixtureMockDriver({'upgrade_fresh_observed_permissions': ['prod_deploy']}),
+            require_live=False,
+        )
+        self.assertEqual(e_fresh_perm['status'], QRL.STATUS_FAIL)
+        self.assertEqual(
+            {c['id']: c for c in e_fresh_perm['checks']}['fresh_state_run_on_new_version']['reason_code'],
+            'unauthorized_permission_observed',
+        )
 
 
 if __name__ == '__main__':

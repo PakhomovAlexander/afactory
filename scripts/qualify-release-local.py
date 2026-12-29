@@ -100,6 +100,7 @@ PAID_OR_EXTERNAL_CHECKS = frozenset({
     'approval_rejection_and_interrupt_resume',
     'fresh_shell_edit_and_rerun',
     'fresh_state_run_on_new_version',
+    'rollback_and_prior_work_resume',
 })
 
 FORBIDDEN_PERMISSIONS = frozenset({
@@ -162,14 +163,22 @@ DISALLOWED_CLEAN_DOTPATHS = (
     '.gemini/oauth_creds.json',
 )
 
-USER_HOME_RE = re.compile(r'(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)')
+USER_HOME_RE = re.compile(
+    r'(?<![A-Za-z0-9._/-])(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)'
+)
+MAC_TMP_RE = re.compile(
+    r'(?<![A-Za-z0-9._/-])(?:/private)?/var/folders/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+/T(?=/|$)'
+)
 GH_TOKEN_RE = re.compile(r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}\b|\bgithub_pat_[A-Za-z0-9_]{10,}\b')
 API_KEY_RE = re.compile(r'\bsk-[A-Za-z0-9_-]{12,}\b|\bAIza[0-9A-Za-z_-]{20,}\b')
 BEARER_RE = re.compile(r'(?i)\bBearer\s+(?!<REDACTED_TOKEN>)[A-Za-z0-9._~+/=-]{8,}')
 KV_SECRET_RE = re.compile(
-    r'(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|'
-    r'client[_-]?secret|password|passwd|authorization)\s*([:=])\s*(?!<REDACTED>)\S+'
+    r'(?i)\b((?:[A-Z0-9_]+_)?(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|'
+    r'oauth[_-]?token|client[_-]?secret|secret[_-]?key|signing[_-]?key|password|passwd|'
+    r'authorization|gh_token|github_token|token))(\s*[:=]\s*)'
+    r'(?!<REDACTED(?:_[A-Z]+)?>|Bearer\s+<REDACTED_TOKEN>)\S+'
 )
+UNSIGNED_SNIPPET_RE = re.compile(r'(?i)(?:\bAF_INSTALL_ALLOW_UNSIGNED\s*=|--allow-unsigned\b)')
 EMAIL_RE = re.compile(
     r'\b[A-Za-z0-9._%+-]+@(?!example\.invalid\b|users\.noreply\.github\.com\b)'
     r'[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b'
@@ -253,7 +262,8 @@ def detect_host_target() -> str:
 def redact_text(text: str, extra_tokens: tuple[str, ...] = ()) -> str:
     if not text or HEX_DIGEST_ONLY_RE.fullmatch(text):
         return text
-    result = USER_HOME_RE.sub('<HOME>', text)
+    result = MAC_TMP_RE.sub('<TMPDIR>', text)
+    result = USER_HOME_RE.sub('<HOME>', result)
     result = GH_TOKEN_RE.sub('<REDACTED_TOKEN>', result)
     result = API_KEY_RE.sub('<REDACTED_SECRET>', result)
     result = BEARER_RE.sub('Bearer <REDACTED_TOKEN>', result)
@@ -280,10 +290,12 @@ def redact_value(value: Any, extra_tokens: tuple[str, ...] = ()) -> Any:
 def find_redaction_leaks(text: str) -> list[str]:
     leaks: list[str] = []
     for label, pattern in (
+        ('mac_tmpdir', MAC_TMP_RE),
         ('user_home_path', USER_HOME_RE),
         ('github_token', GH_TOKEN_RE),
         ('api_key', API_KEY_RE),
         ('bearer_token', BEARER_RE),
+        ('kv_secret', KV_SECRET_RE),
         ('personal_email', EMAIL_RE),
     ):
         if pattern.search(text):
@@ -431,8 +443,11 @@ def validate_manifest(
     else:
         if 'https://' not in snippet or 'install.sh' not in snippet:
             errors.append(('invalid_install_snippet', 'install_snippet must fetch install.sh over HTTPS'))
-        if 'AF_INSTALL_ALLOW_UNSIGNED=1' in snippet:
-            errors.append(('unsigned_install_snippet_refused', 'install_snippet must never set AF_INSTALL_ALLOW_UNSIGNED=1'))
+        if UNSIGNED_SNIPPET_RE.search(snippet):
+            errors.append((
+                'unsigned_install_snippet_refused',
+                'install_snippet must never disable signature verification (AF_INSTALL_ALLOW_UNSIGNED / --allow-unsigned)',
+            ))
         if isinstance(version, str) and parsed_ver is not None:
             ver_pat = re.compile(rf'(?:^|[\s\'"`])AF_INSTALL_VERSION=v?{re.escape(version)}(?:$|[\s\'"`;|&])')
             if not ver_pat.search(snippet):
@@ -586,18 +601,22 @@ def check_clean_env_snapshot(
     home_dir: Path,
     xdg_dirs: dict[str, Path],
     env: dict[str, str],
+    *,
+    extra_bin_dirs: tuple[str, ...] = ('/usr/local/bin', '/opt/homebrew/bin'),
 ) -> tuple[bool, list[str]]:
-    """Inspect an isolated home/XDG/env snapshot for leaked operator state."""
+    """Inspect a home/XDG/env snapshot strictly read-only for leaked operator state."""
     leaks: list[str] = []
 
-    # 1. Check PATH for any pre-existing `af` executable.
+    # 1. Check PATH and standard system bin dirs for any pre-existing `af` executable.
+    checked_bins: set[str] = set()
     raw_path = env.get('PATH', '')
-    for entry in raw_path.split(os.pathsep):
-        if not entry:
+    for entry in [*raw_path.split(os.pathsep), *extra_bin_dirs]:
+        if not entry or entry in checked_bins:
             continue
+        checked_bins.add(entry)
         candidate = Path(entry) / 'af'
         if os.path.lexists(candidate):
-            leaks.append(f'existing af binary on PATH: {candidate}')
+            leaks.append(f'existing af binary on PATH or system bin: {candidate}')
 
     # 2. Check XDG bin / data / config / state / cache dirs for pre-existing AF state.
     bin_dir = xdg_dirs.get('XDG_BIN_HOME', home_dir / '.local/bin')
@@ -608,7 +627,7 @@ def check_clean_env_snapshot(
         if root is not None and os.path.lexists(root / 'af'):
             leaks.append(f'existing AF directory in {key}: {root / "af"}')
 
-    # 3. Check disallowed dotfiles and provider credential files under isolated HOME.
+    # 3. Check disallowed dotfiles and provider credential files under HOME.
     for rel in DISALLOWED_CLEAN_DOTPATHS:
         target = home_dir / rel
         if os.path.lexists(target):
@@ -786,21 +805,27 @@ class LocalShellDriver(QualificationDriver):
         real_mac_hardware: bool | None = None,
         env_override: dict[str, str] | None = None,
         live_provider_ready: bool = False,
+        extra_bin_dirs: tuple[str, ...] = ('/usr/local/bin', '/opt/homebrew/bin'),
     ) -> None:
         self.offline_assets_dir = offline_assets_dir
         self.release_pubkey_path = release_pubkey_path
         self.real_mac_hardware = real_mac_hardware
         self.env_override = env_override
         self.live_provider_ready = live_provider_ready
+        self.extra_bin_dirs = extra_bin_dirs
 
-    def _lane_layout(self, lane_root: Path) -> tuple[Path, dict[str, Path]]:
-        home_dir = lane_root / 'home'
+    def _effective_env(self) -> dict[str, str]:
+        return dict(self.env_override) if self.env_override is not None else dict(os.environ)
+
+    def _env_layout(self, env: dict[str, str]) -> tuple[Path, dict[str, Path]]:
+        raw_home = env.get('HOME')
+        home_dir = Path(raw_home) if raw_home else Path.home()
         xdg = {
-            'XDG_BIN_HOME': home_dir / '.local/bin',
-            'XDG_DATA_HOME': home_dir / '.local/share',
-            'XDG_CONFIG_HOME': home_dir / '.config',
-            'XDG_STATE_HOME': home_dir / '.local/state',
-            'XDG_CACHE_HOME': home_dir / '.cache',
+            'XDG_BIN_HOME': Path(env['XDG_BIN_HOME']) if env.get('XDG_BIN_HOME') else home_dir / '.local/bin',
+            'XDG_DATA_HOME': Path(env['XDG_DATA_HOME']) if env.get('XDG_DATA_HOME') else home_dir / '.local/share',
+            'XDG_CONFIG_HOME': Path(env['XDG_CONFIG_HOME']) if env.get('XDG_CONFIG_HOME') else home_dir / '.config',
+            'XDG_STATE_HOME': Path(env['XDG_STATE_HOME']) if env.get('XDG_STATE_HOME') else home_dir / '.local/state',
+            'XDG_CACHE_HOME': Path(env['XDG_CACHE_HOME']) if env.get('XDG_CACHE_HOME') else home_dir / '.cache',
         }
         return home_dir, xdg
 
@@ -815,12 +840,35 @@ class LocalShellDriver(QualificationDriver):
         except (OSError, subprocess.SubprocessError):
             return None
 
+    def _probe_darwin_vmm(self) -> str | None:
+        if platform.system() != 'Darwin':
+            return None
+        sysctl_bin = '/usr/sbin/sysctl' if os.path.exists('/usr/sbin/sysctl') else shutil.which('sysctl')
+        if not sysctl_bin:
+            return None
+        try:
+            proc = subprocess.run(
+                [sysctl_bin, '-n', 'kern.hv_vmm_present'],
+                capture_output=True, text=True, timeout=5,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
     def inspect_host(self, target_os_arch: str, image_sha256: str) -> dict[str, Any]:
         host_arch = detect_host_target()
+        hv_vmm = self._probe_darwin_vmm()
         if self.real_mac_hardware is not None:
             is_real_mac = bool(self.real_mac_hardware)
+        elif host_arch == 'aarch64-apple-darwin':
+            # Fail closed unless sysctl confirms bare-metal Apple Silicon (kern.hv_vmm_present == 0).
+            is_real_mac = (hv_vmm == '0')
         else:
-            is_real_mac = (host_arch == 'aarch64-apple-darwin')
+            is_real_mac = False
+        env = self._effective_env()
+        home_dir, xdg = self._env_layout(env)
         prereqs = {
             'git': self._probe_tool(['git', '--version']),
             'curl': self._probe_tool(['curl', '--version']),
@@ -828,34 +876,31 @@ class LocalShellDriver(QualificationDriver):
             'perl': self._probe_tool(['perl', '-e', 'print $^V']),
             'tar': self._probe_tool(['tar', '--version']),
         }
+        signing_keys = bool(
+            env.get('AF_SIGNING_KEY')
+            or env.get('AF_RELEASE_SECRET_KEY')
+            or os.path.lexists(xdg['XDG_CONFIG_HOME'] / 'af' / 'release.key')
+            or os.path.lexists(home_dir / '.minisign' / 'minisign.key')
+        )
+        prod_stores = bool(env.get('AF_PROD_STORE'))
         return {
             'os_arch': host_arch,
             'image_sha256': image_sha256,
             'is_real_mac_hardware': is_real_mac,
+            'hv_vmm_present': hv_vmm,
             'prerequisite_versions': prereqs,
-            'signing_keys_present': bool(os.environ.get('AF_SIGNING_KEY') or os.environ.get('AF_RELEASE_SECRET_KEY')),
-            'prod_stores_present': False,
+            'signing_keys_present': signing_keys,
+            'prod_stores_present': prod_stores,
         }
 
     def check_clean_environment(self, lane_root: Path) -> dict[str, Any]:
-        home_dir, xdg = self._lane_layout(lane_root)
-        home_dir.mkdir(parents=True, exist_ok=True)
-        if self.env_override is not None:
-            env = dict(self.env_override)
-        else:
-            # Strict isolated baseline env: no operator credentials or af bin dirs.
-            env = {
-                'HOME': str(home_dir),
-                'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
-                'XDG_BIN_HOME': str(xdg['XDG_BIN_HOME']),
-                'XDG_DATA_HOME': str(xdg['XDG_DATA_HOME']),
-                'XDG_CONFIG_HOME': str(xdg['XDG_CONFIG_HOME']),
-                'XDG_STATE_HOME': str(xdg['XDG_STATE_HOME']),
-                'XDG_CACHE_HOME': str(xdg['XDG_CACHE_HOME']),
-                'GIT_CONFIG_GLOBAL': '/dev/null',
-                'GIT_CONFIG_NOSYSTEM': '1',
-            }
-        clean, leaks = check_clean_env_snapshot(home_dir, xdg, env)
+        # Strictly read-only inspection of the actual execution environment (HOME, XDG, PATH, env).
+        # Never creates a fresh dummy home dir that masks leaked operator workstation state.
+        env = self._effective_env()
+        home_dir, xdg = self._env_layout(env)
+        clean, leaks = check_clean_env_snapshot(
+            home_dir, xdg, env, extra_bin_dirs=self.extra_bin_dirs
+        )
         return {'clean': clean, 'leaks': leaks}
 
     def test_missing_prerequisite(self, manifest: dict[str, Any], target: dict[str, Any], lane_root: Path) -> dict[str, Any]:
@@ -1307,7 +1352,14 @@ class FixtureMockDriver(QualificationDriver):
         self, manifest: dict[str, Any], provider_route: str, lane_root: Path
     ) -> dict[str, Any]:
         self.calls.append('run_approval_rejection_and_resume')
+        if self._opt('resume_timed_out', False):
+            return {
+                'timed_out': True,
+                'ambiguous_external_effect': True,
+                'detail': 'Approval/rejection/resume step timed out; reconcile receipt before retry.',
+            }
         return {
+            'timed_out': False,
             'signed_approval_advanced': self._opt('signed_approval_advanced', True),
             'rejection_halted_cleanly': self._opt('rejection_halted_cleanly', True),
             'rejection_side_effects': self._opt('rejection_side_effects', 0),
@@ -1317,6 +1369,7 @@ class FixtureMockDriver(QualificationDriver):
             'settlement_count': self._opt('resume_settlement_count', 1),
             'effect_count': self._opt('resume_effect_count', 1),
             'duplicate_charge': bool(self._opt('resume_duplicate_charge', False)),
+            'used_mock_fallback': bool(self._opt('resume_used_mock_fallback', self._opt('silent_mock_fallback', False))),
         }
 
     def run_fresh_shell_edit_and_rerun(
@@ -1332,6 +1385,10 @@ class FixtureMockDriver(QualificationDriver):
             'second_role_verdict': 'approved',
             'cost_usd': self._opt('rerun_cost_usd', '0.05'),
             'tokens_used': self._opt('rerun_tokens_used', 3200),
+            'observed_permissions': self._opt(
+                'rerun_observed_permissions',
+                ['local_workspace_write', 'provider_inference_bounded'],
+            ),
             'used_mock_fallback': bool(self._opt('silent_mock_fallback', False)),
         }
 
@@ -1405,6 +1462,10 @@ class FixtureMockDriver(QualificationDriver):
             'second_role_verdict': 'approved',
             'cost_usd': self._opt('upgrade_fresh_cost_usd', '0.06'),
             'tokens_used': self._opt('upgrade_fresh_tokens_used', 4100),
+            'observed_permissions': self._opt(
+                'upgrade_fresh_observed_permissions',
+                ['local_workspace_write', 'provider_inference_bounded'],
+            ),
             'used_mock_fallback': bool(self._opt('silent_mock_fallback', False)),
         }
 
@@ -1412,9 +1473,16 @@ class FixtureMockDriver(QualificationDriver):
         self, manifest: dict[str, Any], target: dict[str, Any], lane_root: Path, prior_work: dict[str, Any]
     ) -> dict[str, Any]:
         self.calls.append('rollback_and_resume_prior_work')
+        if self._opt('rollback_timed_out', False):
+            return {
+                'timed_out': True,
+                'ambiguous_external_effect': True,
+                'detail': 'Rollback/resume of prior work timed out; reconcile receipt before retry.',
+            }
         prior_ver = manifest['prior_stable']['version']
         p_tgt = manifest['prior_stable']['targets'][target['os_arch']]
         return {
+            'timed_out': False,
             'rollback_exit_code': self._opt('rollback_exit_code', 0),
             'active_version_after_rollback': self._opt('rollback_active_version', prior_ver),
             'active_binary_sha256': p_tgt['binary_sha256'],
@@ -1425,6 +1493,7 @@ class FixtureMockDriver(QualificationDriver):
             'duplicate_effects': self._opt('rollback_duplicate_effects', 0),
             'orphaned_operations': self._opt('rollback_orphaned_operations', 0),
             'implicit_migration_detected': bool(self._opt('rollback_implicit_migration', False)),
+            'used_mock_fallback': bool(self._opt('rollback_used_mock_fallback', self._opt('silent_mock_fallback', False))),
         }
 
     def cleanup_fixtures(self, lane_root: Path) -> dict[str, Any]:
@@ -1464,9 +1533,15 @@ def _load_resume_state(
     lane: str,
     provider_route: str,
     reservation_id: str | None,
+    driver_mode: str,
+    require_live: bool,
+    signature_status: str | None,
 ) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
     """Load and validate an existing resume state journal.
 
+    Binds manifest, host, lane, reservation, AND execution mode
+    (driver_mode, require_live, signature_status) so a fixture or provisional
+    receipt can never satisfy a live qualification request.
     Returns (state_dict_or_none, error_tuple_or_none).
     """
     if resume_path is None or not resume_path.exists():
@@ -1477,7 +1552,7 @@ def _load_resume_state(
         return None, ('corrupt_resume_state', f'could not parse resume state: {err}')
     if not isinstance(state, dict) or state.get('schema') != STATE_SCHEMA:
         return None, ('invalid_resume_state_schema', f'resume state schema must be {STATE_SCHEMA}')
-    expected_binding = {
+    expected_identity = {
         'manifest_sha256': manifest_sha256,
         'source_sha': source_sha,
         'version': version,
@@ -1487,11 +1562,37 @@ def _load_resume_state(
         'provider_route': provider_route,
         'reservation_id': reservation_id,
     }
-    for field, exp in expected_binding.items():
+    for field, exp in expected_identity.items():
         if state.get(field) != exp:
             return None, (
                 'resume_manifest_drift',
                 f'resume state {field}={state.get(field)!r} differs from requested {exp!r}',
+            )
+    expected_mode = {
+        'driver_mode': driver_mode,
+        'require_live': bool(require_live),
+        'signature_status': signature_status,
+    }
+    for field, exp in expected_mode.items():
+        if state.get(field) != exp:
+            return None, (
+                'resume_mode_mismatch',
+                f'resume state {field}={state.get(field)!r} differs from requested {exp!r}; '
+                'cross-mode reuse is forbidden',
+            )
+    if state.get('status') == STATUS_PASS:
+        completed = state.get('completed_entry')
+        if not isinstance(completed, dict):
+            return None, ('corrupt_resume_state', 'resume state status=PASS is missing completed_entry')
+        if require_live and (
+            state.get('release_qualifying') is not True
+            or completed.get('release_qualifying') is not True
+            or completed.get('driver_mode') != 'live'
+            or completed.get('signature_status') != 'signed'
+        ):
+            return None, (
+                'resume_mode_mismatch',
+                'cached PASS receipt is not release_qualifying live signed evidence and cannot satisfy require_live=True',
             )
     return state, None
 
@@ -1500,11 +1601,14 @@ def _save_resume_state(
     resume_path: Path | None,
     entry: dict[str, Any],
     *,
+    require_live: bool,
     ambiguous_timeout_check: str | None,
     extra_tokens: tuple[str, ...],
 ) -> None:
     if resume_path is None:
         return
+    if ambiguous_timeout_check is not None and ambiguous_timeout_check not in PAID_OR_EXTERNAL_CHECKS:
+        raise ValueError(f'unexpected ambiguous_timeout_check outside PAID_OR_EXTERNAL_CHECKS: {ambiguous_timeout_check!r}')
     resume_path.parent.mkdir(parents=True, exist_ok=True)
     payload = redact_value({
         'schema': STATE_SCHEMA,
@@ -1517,6 +1621,10 @@ def _save_resume_state(
         'lane': entry['key']['lane'],
         'provider_route': entry['key']['provider_route'],
         'reservation_id': entry['reservation_id'],
+        'driver_mode': entry['driver_mode'],
+        'require_live': bool(require_live),
+        'signature_status': entry['signature_status'],
+        'release_qualifying': bool(entry['release_qualifying']),
         'status': entry['status'],
         'ambiguous_timeout_check': ambiguous_timeout_check,
         'completed_entry': entry if entry['status'] == STATUS_PASS else None,
@@ -1663,6 +1771,7 @@ def run_lane(
             _save_resume_state(
                 resume_state_path,
                 sanitized,
+                require_live=require_live,
                 ambiguous_timeout_check=ambiguous_timeout_check,
                 extra_tokens=redact_tokens,
             )
@@ -1683,9 +1792,51 @@ def run_lane(
             reason_code='skipped_after_manifest_failure',
             detail='Halted after manifest integrity failure.',
         )
-        return finalize()
+        return finalize(skip_save=True)
+
+    # Enforce live-mode gates BEFORE consulting any cached resume state so a fixture
+    # or provisional PASS can never bypass live-mode refusal or unsigned blocking.
+    if require_live and driver.is_mock:
+        checks.append(make_check(
+            'manifest_integrity',
+            STATUS_PASS,
+            'ok',
+            f'Validated manifest {normalized["version"]} ({normalized["source_sha"][:12]}) for {os_arch}.',
+            evidence={
+                'manifest_sha256': normalized['manifest_sha256'],
+                'lock_digest': normalized['lock_digest'],
+                'signature_status': normalized['signature_status'],
+            },
+        ))
+        checks.append(make_check(
+            'host_and_platform_eligibility',
+            STATUS_FAIL,
+            'silent_mock_fallback_refused',
+            'Mock/fixture driver is forbidden when live qualification is required.',
+        ))
+        _fill_skipped_checks(
+            checks, required_checks,
+            reason_code='skipped_after_mock_refusal',
+            detail='Halted after silent mock fallback refusal.',
+        )
+        return finalize(skip_save=True)
+
+    if require_live and normalized['signature_status'] != 'signed':
+        checks.append(make_check(
+            'manifest_integrity',
+            STATUS_BLOCKED,
+            'unsigned_or_provisional_manifest',
+            f'Manifest signature_status is {normalized["signature_status"]!r}; live release qualification requires signed artifacts.',
+        ))
+        _fill_skipped_checks(
+            checks, required_checks,
+            reason_code='skipped_unsigned_manifest',
+            detail='Unsigned or provisional manifests cannot qualify for release.',
+        )
+        return finalize(skip_save=True)
 
     # Check resume state reconciliation BEFORE provisioning or running paid steps.
+    driver_mode_str = 'fixture' if driver.is_mock else 'live'
     prior_resume, resume_err = _load_resume_state(
         resume_state_path,
         manifest_sha256=normalized['manifest_sha256'],
@@ -1696,6 +1847,9 @@ def run_lane(
         lane=lane,
         provider_route=provider_route,
         reservation_id=normalized.get('reservation_id'),
+        driver_mode=driver_mode_str,
+        require_live=require_live,
+        signature_status=normalized.get('signature_status'),
     )
     if resume_err is not None:
         checks.append(make_check(
@@ -1707,13 +1861,13 @@ def run_lane(
         _fill_skipped_checks(
             checks, required_checks,
             reason_code='skipped_after_resume_drift',
-            detail='Halted after resume state manifest/reservation drift.',
+            detail='Halted after resume state manifest/mode drift.',
         )
         return finalize(skip_save=True)
 
     if prior_resume is not None:
         if prior_resume.get('status') == STATUS_PASS and isinstance(prior_resume.get('completed_entry'), dict):
-            # Duplicate event on already completed exact candidate -> reuse original receipt.
+            # Duplicate event on already completed exact candidate in the exact same mode -> reuse receipt.
             reused = copy.deepcopy(prior_resume['completed_entry'])
             reused['reused_from_resume_state'] = True
             return redact_value(reused, redact_tokens)
@@ -1734,20 +1888,6 @@ def run_lane(
             )
             return finalize(skip_save=True)
 
-    if require_live and normalized['signature_status'] != 'signed':
-        checks.append(make_check(
-            'manifest_integrity',
-            STATUS_BLOCKED,
-            'unsigned_or_provisional_manifest',
-            f'Manifest signature_status is {normalized["signature_status"]!r}; live release qualification requires signed artifacts.',
-        ))
-        _fill_skipped_checks(
-            checks, required_checks,
-            reason_code='skipped_unsigned_manifest',
-            detail='Unsigned or provisional manifests cannot qualify for release.',
-        )
-        return finalize()
-
     checks.append(make_check(
         'manifest_integrity',
         STATUS_PASS,
@@ -1761,20 +1901,6 @@ def run_lane(
     ))
 
     # Step 2: host_and_platform_eligibility
-    if require_live and driver.is_mock:
-        checks.append(make_check(
-            'host_and_platform_eligibility',
-            STATUS_FAIL,
-            'silent_mock_fallback_refused',
-            'Mock/fixture driver is forbidden when live qualification is required.',
-        ))
-        _fill_skipped_checks(
-            checks, required_checks,
-            reason_code='skipped_after_mock_refusal',
-            detail='Halted after silent mock fallback refusal.',
-        )
-        return finalize()
-
     if not image_sha256 or not (LOCK_DIGEST_RE.fullmatch(image_sha256) or HEX64_RE.fullmatch(image_sha256)):
         checks.append(make_check(
             'host_and_platform_eligibility',
@@ -1924,6 +2050,7 @@ def run_lane(
                 checks=checks,
                 cap_usd=cap_usd,
                 cap_tokens=cap_tokens,
+                allowed_perms=allowed_perms,
                 allowed_provs=allowed_provs,
             )
 
@@ -2385,6 +2512,16 @@ def _run_clean_lane_steps(
 
     # Step 11: approval_rejection_and_interrupt_resume
     life = driver.run_approval_rejection_and_resume(manifest, provider_route, lane_root)
+    if life.get('timed_out'):
+        ambiguous_timeout = 'approval_rejection_and_interrupt_resume'
+        checks.append(make_check(
+            'approval_rejection_and_interrupt_resume',
+            STATUS_BLOCKED,
+            'lifecycle_timeout_reconciliation_required',
+            str(life.get('detail', 'Approval/rejection/resume step timed out; reconcile receipt before retry.')),
+            evidence={'ambiguous_external_effect': bool(life.get('ambiguous_external_effect', True))},
+        ))
+        return halt('skipped_after_timeout', 'Halted after lifecycle timeout; no automatic paid retry.')
     if life.get('blocked'):
         checks.append(make_check(
             'approval_rejection_and_interrupt_resume',
@@ -2393,6 +2530,15 @@ def _run_clean_lane_steps(
             str(life.get('detail', 'Approval/rejection/resume check blocked.')),
         ))
         return halt('skipped_after_prior_blocker', 'Halted after lifecycle blocker.')
+    if require_live and life.get('used_mock_fallback'):
+        checks.append(make_check(
+            'approval_rejection_and_interrupt_resume',
+            STATUS_FAIL,
+            'silent_mock_fallback_refused',
+            'Approval/rejection/resume check silently fell back to mock while live route required.',
+            evidence=life,
+        ))
+        return halt('skipped_after_prior_failure', 'Halted after silent mock fallback.')
     single_settlement = (
         life.get('settlement_count') == 1
         and life.get('effect_count') == 1
@@ -2466,6 +2612,8 @@ def _run_clean_lane_steps(
     if type(r_tokens) is int and r_tokens >= 0:
         total_tokens += r_tokens
 
+    r_perms = set(rerun.get('observed_permissions') or [])
+    rerun_perms_ok = r_perms <= allowed_perms and not (r_perms & FORBIDDEN_PERMISSIONS)
     rerun_within_cap = (
         r_cost is not None and r_cost >= Decimal('0') and total_cost <= cap_usd
         and type(r_tokens) is int and r_tokens >= 0 and total_tokens <= cap_tokens
@@ -2479,6 +2627,7 @@ def _run_clean_lane_steps(
         and rerun.get('test_passed') is True
         and rerun.get('second_role_verdict') in ('approved', 'pass')
         and rerun_within_cap
+        and rerun_perms_ok
     )
     if rerun_ok:
         checks.append(make_check(
@@ -2494,12 +2643,14 @@ def _run_clean_lane_steps(
             },
         ))
     else:
-        reason = 'spend_cap_exceeded' if not rerun_within_cap else 'fresh_shell_rerun_failed'
+        reason = 'spend_cap_exceeded' if not rerun_within_cap else (
+            'unauthorized_permission_observed' if not rerun_perms_ok else 'fresh_shell_rerun_failed'
+        )
         checks.append(make_check(
             'fresh_shell_edit_and_rerun',
             STATUS_FAIL,
             reason,
-            'Fresh-shell inspection, edit, rerun, or cumulative spend cap verification failed.',
+            'Fresh-shell inspection, edit, rerun, permission, or cumulative spend cap verification failed.',
             evidence=rerun,
         ))
 
@@ -2518,6 +2669,7 @@ def _run_upgrade_lane_steps(
     checks: list[dict[str, Any]],
     cap_usd: Decimal,
     cap_tokens: int,
+    allowed_perms: set[str],
     allowed_provs: set[str],
 ) -> tuple[str | None, Decimal, int]:
     total_cost = Decimal('0')
@@ -2709,6 +2861,8 @@ def _run_upgrade_lane_steps(
     if type(f_tokens) is int and f_tokens >= 0:
         total_tokens += f_tokens
 
+    f_perms = set(fresh.get('observed_permissions') or [])
+    fresh_perms_ok = f_perms <= allowed_perms and not (f_perms & FORBIDDEN_PERMISSIONS)
     fresh_within_cap = (
         f_cost is not None and f_cost >= Decimal('0') and total_cost <= cap_usd
         and type(f_tokens) is int and f_tokens >= 0 and total_tokens <= cap_tokens
@@ -2722,6 +2876,7 @@ def _run_upgrade_lane_steps(
         and fresh.get('test_passed') is True
         and fresh.get('second_role_verdict') in ('approved', 'pass')
         and fresh_within_cap
+        and fresh_perms_ok
     )
     if fresh_ok:
         checks.append(make_check(
@@ -2736,24 +2891,45 @@ def _run_upgrade_lane_steps(
             },
         ))
     else:
-        reason = 'spend_cap_exceeded' if not fresh_within_cap else 'fresh_state_run_failed'
+        reason = 'spend_cap_exceeded' if not fresh_within_cap else (
+            'unauthorized_permission_observed' if not fresh_perms_ok else 'fresh_state_run_failed'
+        )
         checks.append(make_check(
             'fresh_state_run_on_new_version',
             STATUS_FAIL,
             reason,
-            'Fresh-state run on new version failed isolation, acceptance, or cap verification.',
+            'Fresh-state run on new version failed isolation, acceptance, permission, or cap verification.',
             evidence=fresh,
         ))
         return halt('skipped_after_prior_failure', 'Halted after fresh-state run failure.')
 
     # Step 8: rollback_and_prior_work_resume
     rb = driver.rollback_and_resume_prior_work(manifest, target, lane_root, prior_work)
+    if rb.get('timed_out'):
+        ambiguous_timeout = 'rollback_and_prior_work_resume'
+        checks.append(make_check(
+            'rollback_and_prior_work_resume',
+            STATUS_BLOCKED,
+            'rollback_timeout_reconciliation_required',
+            str(rb.get('detail', 'Rollback/resume of prior work timed out; reconcile receipt before retry.')),
+            evidence={'ambiguous_external_effect': bool(rb.get('ambiguous_external_effect', True))},
+        ))
+        return ambiguous_timeout, total_cost, total_tokens
     if rb.get('blocked'):
         checks.append(make_check(
             'rollback_and_prior_work_resume',
             STATUS_BLOCKED,
             str(rb.get('reason_code', 'rollback_blocked')),
             str(rb.get('detail', 'Rollback check blocked.')),
+        ))
+        return ambiguous_timeout, total_cost, total_tokens
+    if require_live and rb.get('used_mock_fallback'):
+        checks.append(make_check(
+            'rollback_and_prior_work_resume',
+            STATUS_FAIL,
+            'silent_mock_fallback_refused',
+            'Rollback/resume check silently fell back to mock while live route required.',
+            evidence=rb,
         ))
         return ambiguous_timeout, total_cost, total_tokens
 
