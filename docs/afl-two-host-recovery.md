@@ -61,14 +61,14 @@ local testing, two-host release qualification strictly enforces the following bo
 
 | Requirement | Accepted | Refused (Fail Closed) |
 | --- | --- | --- |
-| Machine identities | Two distinct `host_id`, `hostname`, `machine_id`, and `boot_id` values across coordinator and worker | Identical `machine_id`, `boot_id`, `hostname`, `host_id`, or endpoint aliasing the coordinator address |
-| Transport endpoint | Non-loopback `http://host:port` or `https://host:port` over an isolated authenticated network | `unix://`, `unix:`, `ssh://`, `user@host:`, `127.0.0.0/8`, `localhost`, `::1`, `::ffff:127.0.0.1`, `0.0.0.0`, `::`, `example.com`/`.invalid`, missing port, embedded credentials |
+| Machine identities | Two distinct `host_id`, `hostname`, `machine_id`, and `boot_id` values across coordinator and worker | Identical `machine_id`, `boot_id`, `hostname`, `host_id`, or endpoint aliasing the coordinator address (including IPv4-mapped IPv6 `[::ffff:...]`) |
+| Transport endpoint (`worker.endpoint`) | Non-loopback `http://host:port` over an isolated authenticated network (WireGuard / mTLS tunnel / isolated VLAN), matching `crates/afl-engine/src/pool.rs:1463-1550` | `unix://`, `unix:`, `https://` (rejected by `pool.rs`), `ssh://`, `user@host:`, canonical or non-canonical loopback (`127.0.0.0/8`, `127.1`, `2130706433`, `0x7f000001`, `0177.0.0.1`, `localhost`, `::1`, `::ffff:127.0.0.1`), link-local (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0`, `::`), `example.com`/`.invalid`, IPv6 zone IDs, missing port, embedded credentials |
 | Transport authentication | `isolated_network: true`, `authenticated: true`, `auth_mode` in `wireguard_pinned_ed25519`, `mtls_pinned_ed25519`, `isolated_vlan_pinned_ed25519` | Unauthenticated transport, non-isolated network, or unknown `auth_mode` |
 | Worker signing key | Base64-encoded 32-byte Ed25519 verifying key pinned identically in `worker.verifying_key` and `pool.worker_verifying_key` | Missing key, mismatched pin, invalid base64, or invalid curve point |
 | Pool safety floors | `dispatch_mode: "remote"`, `require_launch_lock: true`, `min_free_disk_bytes >= 12 GiB`, worker OS in `os_targets`, `max_lanes >= 1` | `"local"` fallback, `require_launch_lock: false`, free disk below 12 GiB, OS mismatch |
 | Runtime pin parity | Both coordinator and worker match `runtime.af_version` and pinned per-`os-arch` SHA-256 binary digest | Unpinned binary, version drift, or digest mismatch |
 | Disposable effect witness | Independent ledger (`independent_ledger: true`) with explicit `owned_prefix` | Shared volatile state or missing owned resource prefix |
-| Etcd coordination | Either `etcd.advertised: false` (explicitly recorded as `excluded`) or `advertised: true` with `dedicated_cluster: true`, `fenced_keyspace: true`, `keyspace_prefix: "/af/v2/"`, and non-loopback endpoints | Advertised Etcd on a shared or unfenced cluster, wrong keyspace prefix, loopback endpoint, or silent omission |
+| Etcd coordination | Either `etcd.advertised: false` (explicit boolean; explicitly recorded as `excluded`) or `advertised: true` with `dedicated_cluster: true`, `fenced_keyspace: true`, `keyspace_prefix: "/af/v2/"`, and non-loopback `http://` or `https://` endpoints | Non-object `etcd`, non-boolean `advertised`, advertised Etcd on a shared or unfenced cluster, wrong keyspace prefix, loopback/link-local endpoint, or silent omission |
 
 ## Failure Matrix
 
@@ -107,10 +107,17 @@ The suite emits a canonical JSON document with schema `af-two-host-recovery-evid
   `release_qualifying` (`true` **only** on a passing live run), `generated_utc`, `runtime_pin`,
   `topology_summary`, `topology_violations`, `blockers`, `failure_matrix`, `trials`,
   `claims_scope`, `redaction_audit`, and `human_summary`.
-- **Host redaction**: raw machine IDs, boot IDs, worker verifying keys, and transport endpoint
-  hosts are replaced with SHA-256 digests (`coordinator_machine_id_sha256`,
-  `worker_machine_id_sha256`, `pinned_worker_key_sha256`, `transport_host_sha256`) so the bundle
-  proves two-host separation without exposing host-identifying addresses or raw credentials.
+- **Host redaction and offline signature verification**: raw machine IDs, boot IDs, and
+  transport endpoint hosts are replaced with SHA-256 digests (`coordinator_machine_id_sha256`,
+  `worker_machine_id_sha256`, `coordinator_boot_id_sha256`, `worker_boot_id_sha256`,
+  `transport_host_sha256`) so the bundle proves two-host separation without exposing private
+  addresses. `topology_summary` retains the **public** base64 Ed25519 `worker_verifying_key`
+  (cross-checked against `pinned_worker_key_sha256`) and `worker_fingerprint`, and each core trial
+  retains redacted verifiable `worker_evidence` (`input_sha256`, `adapter_digest`,
+  `idempotency_key`, `usage`, signed `lease_grant`, and signed `dispatch_receipt`) so
+  `--verify-bundle` cryptographically re-verifies every worker signature, cross-checks `trials`
+  1:1 against `failure_matrix`, and enforces `claims_scope` and `topology_summary` invariants
+  offline.
 - **Leak scanner (`redaction_audit`)**: recursively strips sensitive keys (`secret`,
   `private_key`, `signing_key`, `bearer`, `password`, `authorization`, `api_key`, `credential`,
   `cookie`, `email`, `personal_address`) and patterns (PEM private keys, Bearer/API tokens,

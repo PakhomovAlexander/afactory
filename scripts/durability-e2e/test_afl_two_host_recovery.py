@@ -192,6 +192,62 @@ class TestTopologyValidation(unittest.TestCase):
                 self.assertFalse(ok, f"expected {endpoint} to fail")
                 self.assertIn(expected_code, violations)
 
+        # Reject non-canonical IPv4 loopback, link-local, IPv4-mapped coordinator alias,
+        # https:// worker endpoint (pool.rs rejects https://), and malformed etcd config.
+        extra_bad = [
+            ("http://127.1:9443", "worker.endpoint:non_canonical_ip_literal_forbidden"),
+            ("http://2130706433:9443", "worker.endpoint:non_canonical_ip_literal_forbidden"),
+            ("http://0x7f000001:9443", "worker.endpoint:non_canonical_ip_literal_forbidden"),
+            ("http://0177.0.0.1:9443", "worker.endpoint:non_canonical_ip_literal_forbidden"),
+            ("http://169.254.169.254:9443", "worker.endpoint:link_local_endpoint_forbidden"),
+            ("http://[fe80::1]:9443", "worker.endpoint:link_local_endpoint_forbidden"),
+            ("http://[::ffff:169.254.169.254]:9443", "worker.endpoint:link_local_endpoint_forbidden"),
+            ("http://[fe80::1%25lo0]:9443", "worker.endpoint:endpoint_zone_id_forbidden"),
+            ("https://10.220.0.12:9443", "worker.endpoint:unsupported_transport_scheme:https"),
+        ]
+        for endpoint, expected_code in extra_bad:
+            with self.subTest(endpoint=endpoint):
+                topo = copy.deepcopy(base)
+                topo["worker"]["endpoint"] = endpoint
+                topo["pool"]["endpoint"] = endpoint
+                ok, violations, _ = suite.validate_two_host_topology(topo)
+                self.assertFalse(ok, f"expected {endpoint} to fail")
+                self.assertIn(expected_code, violations)
+
+        # IPv4-mapped IPv6 aliasing coordinator address MUST fail.
+        mapped_alias = copy.deepcopy(base)
+        mapped_alias["worker"]["endpoint"] = "http://[::ffff:10.220.0.11]:9443"
+        mapped_alias["pool"]["endpoint"] = mapped_alias["worker"]["endpoint"]
+        ok, violations, _ = suite.validate_two_host_topology(mapped_alias)
+        self.assertFalse(ok)
+        self.assertIn("single_host_fallback:endpoint_aliases_coordinator", violations)
+
+        # Reverse direction: coordinator has IPv4-mapped IPv6, worker uses IPv4.
+        mapped_coord = copy.deepcopy(base)
+        mapped_coord["coordinator"]["address"] = "::ffff:10.220.0.12"
+        ok, violations, _ = suite.validate_two_host_topology(mapped_coord)
+        self.assertFalse(ok)
+        self.assertIn("single_host_fallback:endpoint_aliases_coordinator", violations)
+
+        # Etcd endpoints MAY use https:// (while worker.endpoint strictly allows http://).
+        etcd_https, _ = suite.default_mock_topology(etcd_advertised=True)
+        etcd_https["etcd"]["endpoints"] = ["https://10.220.0.21:2379"]
+        ok, violations, _ = suite.validate_two_host_topology(etcd_https)
+        self.assertTrue(ok, violations)
+
+        # Malformed etcd configs MUST fail closed rather than degrading to excluded.
+        etcd_list = copy.deepcopy(base)
+        etcd_list["etcd"] = []
+        ok, violations, _ = suite.validate_two_host_topology(etcd_list)
+        self.assertFalse(ok)
+        self.assertIn("etcd:invalid_etcd_config", violations)
+
+        etcd_str_adv = copy.deepcopy(base)
+        etcd_str_adv["etcd"] = {"advertised": "true", "dedicated_cluster": False}
+        ok, violations, _ = suite.validate_two_host_topology(etcd_str_adv)
+        self.assertFalse(ok)
+        self.assertIn("etcd:advertised_must_be_boolean", violations)
+
     def test_local_dispatch_unpinned_key_disk_floor_and_unqualified_etcd_fail(self):
         base, _ = suite.default_mock_topology(etcd_advertised=True)
 
@@ -357,6 +413,85 @@ class TestFullMockSuiteAndNegativeControls(unittest.TestCase):
                 erow = next(r for r in bundle["failure_matrix"] if r["trial_id"] == "etcd_fenced_coordinator")
                 self.assertIn(expected_err, erow["violations"])
 
+    def test_evaluate_trial_rejects_signed_failed_error_bool_counts_missing_usage_input_and_etcd_counts(self):
+        topo, seed = suite.default_mock_topology(etcd_advertised=True)
+        drv = suite.MockTwoHostDriver(topo, seed)
+        try:
+            # 1) Validly signed dispatch_receipt carrying failed_error MUST fail.
+            obs_conn = drv.run_trial("connection_loss_mid_run")
+            obs_conn["dispatch_receipt"] = suite.sign_dispatch_result(
+                seed=seed,
+                worker_fingerprint=topo["pool"]["worker_fingerprint"],
+                adapter_digest=obs_conn["expected_adapter_digest"],
+                idempotency_key=obs_conn["idempotency_key"],
+                result={"ok": False},
+                usage={"cost_microusd": 4200, "tokens": 1280},
+                failed_error="remote worker crashed with error",
+            )
+            row, _ = suite.evaluate_trial("connection_loss_mid_run", obs_conn, topo)
+            self.assertEqual(row["status"], "fail")
+            self.assertIn("dispatch_receipt_unexpected_failed_error", row["violations"])
+
+            # 2) Validly signed dispatch_receipt with usage=None MUST fail.
+            obs_nousage = drv.run_trial("worker_restart_mid_run")
+            obs_nousage["dispatch_receipt"] = suite.sign_dispatch_result(
+                seed=seed,
+                worker_fingerprint=topo["pool"]["worker_fingerprint"],
+                adapter_digest=obs_nousage["expected_adapter_digest"],
+                idempotency_key=obs_nousage["idempotency_key"],
+                result={"ok": True},
+                usage=None,
+            )
+            row_nu, _ = suite.evaluate_trial("worker_restart_mid_run", obs_nousage, topo)
+            self.assertEqual(row_nu["status"], "fail")
+            self.assertIn("dispatch_receipt_missing_usage", row_nu["violations"])
+
+            # 3) Python bool passed as int counters MUST fail.
+            obs_bool = drv.run_trial("coordinator_restart_mid_run")
+            obs_bool["witness_commits"] = True
+            obs_bool["settlement_count"] = True
+            obs_bool["resubmission_count"] = False
+            row_b, _ = suite.evaluate_trial("coordinator_restart_mid_run", obs_bool, topo)
+            self.assertEqual(row_b["status"], "fail")
+            self.assertTrue(any("expected_exact_one_witness_commit" in v for v in row_b["violations"]))
+            self.assertTrue(any("expected_exact_one_settlement" in v for v in row_b["violations"]))
+            self.assertTrue(any("unexpected_resubmission" in v for v in row_b["violations"]))
+
+            # 4) Missing or mismatched input_sha256 on trials 2-5 MUST fail.
+            for tid in (
+                "connection_loss_mid_run",
+                "worker_restart_mid_run",
+                "coordinator_restart_mid_run",
+                "lost_reply_after_commit",
+            ):
+                obs_in = drv.run_trial(tid)
+                if tid == "lost_reply_after_commit":
+                    obs_in["reconciled_suspended_call"]["dispatched_input_sha256"] = suite.sha256_text("wrong")
+                else:
+                    obs_in["dispatched_input_sha256"] = suite.sha256_text("wrong")
+                row_in, _ = suite.evaluate_trial(tid, obs_in, topo)
+                self.assertEqual(row_in["status"], "fail", f"{tid} should reject mismatched input digest")
+                self.assertTrue(any("input_digest_mismatch" in v for v in row_in["violations"]))
+
+            # 5) Etcd duplicate/missing commit or settlement counts MUST fail (no silent default 1).
+            obs_etcd_dup = drv.run_trial("etcd_fenced_coordinator")
+            obs_etcd_dup["witness_commits"] = 5
+            obs_etcd_dup["settlement_count"] = 3
+            row_ed, _ = suite.evaluate_trial("etcd_fenced_coordinator", obs_etcd_dup, topo)
+            self.assertEqual(row_ed["status"], "fail")
+            self.assertIn("etcd_expected_exact_one_witness_commit:got_5", row_ed["violations"])
+            self.assertIn("etcd_expected_exact_one_settlement:got_3", row_ed["violations"])
+
+            obs_etcd_missing = drv.run_trial("etcd_fenced_coordinator")
+            obs_etcd_missing.pop("witness_commits")
+            obs_etcd_missing.pop("settlement_count")
+            row_em, _ = suite.evaluate_trial("etcd_fenced_coordinator", obs_etcd_missing, topo)
+            self.assertEqual(row_em["status"], "fail")
+            self.assertIn("etcd_expected_exact_one_witness_commit:got_None", row_em["violations"])
+            self.assertIn("etcd_expected_exact_one_settlement:got_None", row_em["violations"])
+        finally:
+            drv.close()
+
 
 class TestRedactionAndBundleVerification(unittest.TestCase):
     def test_redact_evidence_strips_secrets_paths_keys_and_emails(self):
@@ -421,7 +556,105 @@ class TestRedactionAndBundleVerification(unittest.TestCase):
         forged_dup["failure_matrix"][4]["witness_commits"] = 2
         ok, errs = suite.verify_redacted_bundle(forged_dup)
         self.assertFalse(ok)
-        self.assertIn("core_trial_witness_commits_not_one:lost_reply_after_commit:2", errs)
+        self.assertIn("core_matrix_witness_commits_not_one:lost_reply_after_commit:2", errs)
+
+    def test_verify_redacted_bundle_rechecks_ed25519_trials_claims_and_topology(self):
+        topo, seed = suite.default_mock_topology(etcd_advertised=True)
+        bundle = suite.run_suite(
+            mode="mock_fixture",
+            topology=topo,
+            driver_factory=lambda t: suite.MockTwoHostDriver(t, seed),
+        )
+        ok, errs = suite.verify_redacted_bundle(bundle)
+        self.assertTrue(ok, errs)
+
+        # 1) Stripping trials MUST fail.
+        stripped = copy.deepcopy(bundle)
+        stripped["trials"] = []
+        ok, errs = suite.verify_redacted_bundle(stripped)
+        self.assertFalse(ok)
+        self.assertIn("pass_missing_required_trials", errs)
+
+        # 2) Tampering ambiguous subchecks in trials[4] MUST fail.
+        amb_tamper = copy.deepcopy(bundle)
+        amb_tamper["trials"][4]["subchecks"]["ambiguous_marked_recovered"] = True
+        amb_tamper["trials"][4]["subchecks"]["ambiguous_outcome"] = "recovered"
+        amb_tamper["trials"][4]["subchecks"]["ambiguous_replay_attempted"] = True
+        ok, errs = suite.verify_redacted_bundle(amb_tamper)
+        self.assertFalse(ok)
+        self.assertIn("bundle_ambiguous_marked_recovered_forbidden", errs)
+        self.assertIn("bundle_ambiguous_outcome_not_unresolved_safe_stop", errs)
+        self.assertIn("bundle_ambiguous_replay_attempted_forbidden", errs)
+
+        # 3) Tampering trials[0] status/commits/cleanup MUST fail.
+        t0_tamper = copy.deepcopy(bundle)
+        t0_tamper["trials"][0]["status"] = "fail"
+        t0_tamper["trials"][0]["witness_commits"] = 2
+        t0_tamper["trials"][0]["cleanup"]["non_owned_touched_count"] = 9
+        ok, errs = suite.verify_redacted_bundle(t0_tamper)
+        self.assertFalse(ok)
+        self.assertTrue(any("matrix_trial_status_mismatch" in e for e in errs))
+        self.assertTrue(any("core_trial_witness_commits_not_one" in e for e in errs))
+        self.assertTrue(any("trial_non_owned_touched_nonzero" in e for e in errs))
+
+        # 4) Forged Ed25519 signature in dispatch_receipt or lease_grant MUST fail (including via CLI).
+        forged_sig = copy.deepcopy(bundle)
+        forged_sig["trials"][2]["worker_evidence"]["dispatch_receipt"]["signature"] = suite.encode_b64(b"\x00" * 64)
+        ok, errs = suite.verify_redacted_bundle(forged_sig)
+        self.assertFalse(ok)
+        self.assertIn("trial_bundle_verify:worker_restart_mid_run:dispatch_receipt_signature_invalid", errs)
+
+        forged_lease = copy.deepcopy(bundle)
+        forged_lease["trials"][1]["worker_evidence"]["lease_grant"]["signature"] = suite.encode_b64(b"\x00" * 64)
+        ok, errs = suite.verify_redacted_bundle(forged_lease)
+        self.assertFalse(ok)
+        self.assertIn("trial_bundle_verify:connection_loss_mid_run:lease_receipt_signature_invalid", errs)
+
+        with tempfile.TemporaryDirectory(prefix="af-ga22-verify-cli-") as tmp:
+            bad_bundle_path = Path(tmp) / "forged-sig.json"
+            bad_bundle_path.write_text(json.dumps(forged_sig), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", str(SCRIPT_PATH), "--verify-bundle", str(bad_bundle_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, suite.EXIT_FAIL)
+            out = json.loads(proc.stdout)
+            self.assertFalse(out["verified"])
+            self.assertIn("trial_bundle_verify:worker_restart_mid_run:dispatch_receipt_signature_invalid", out["errors"])
+
+        # 5) Tampering claims_scope on mock_fixture MUST fail.
+        claims_tamper = copy.deepcopy(bundle)
+        claims_tamper["claims_scope"]["two_host_recovery_qualified"] = True
+        claims_tamper["claims_scope"]["etcd_coordination_qualified"] = True
+        ok, errs = suite.verify_redacted_bundle(claims_tamper)
+        self.assertFalse(ok)
+        self.assertIn("non_qualifying_bundle_cannot_claim_two_host_recovery_qualified", errs)
+        self.assertIn("non_qualifying_bundle_cannot_claim_etcd_coordination_qualified", errs)
+
+        # 6) Tampering topology_summary invariants MUST fail.
+        topo_tamper = copy.deepcopy(bundle)
+        topo_tamper["topology_summary"]["topology_valid"] = False
+        topo_tamper["topology_summary"]["dispatch_mode"] = "local"
+        topo_tamper["topology_summary"]["transport_scheme"] = "unix"
+        topo_tamper["topology_summary"]["worker_boot_id_sha256"] = topo_tamper["topology_summary"]["coordinator_boot_id_sha256"]
+        ok, errs = suite.verify_redacted_bundle(topo_tamper)
+        self.assertFalse(ok)
+        self.assertIn("pass_without_topology_valid", errs)
+        self.assertIn("pass_invalid_dispatch_mode:'local'", errs)
+        self.assertIn("pass_invalid_transport_scheme:'unix'", errs)
+        self.assertIn("pass_with_invalid_or_identical_boot_id_hashes", errs)
+
+        # 7) Python bool counters in bundle MUST fail.
+        bool_tamper = copy.deepcopy(bundle)
+        bool_tamper["failure_matrix"][0]["witness_commits"] = True
+        bool_tamper["trials"][0]["resubmission_count"] = False
+        ok, errs = suite.verify_redacted_bundle(bool_tamper)
+        self.assertFalse(ok)
+        self.assertIn("core_matrix_witness_commits_not_one:placement_and_wrong_target_rejection:True", errs)
+        self.assertIn("core_trial_resubmission_nonzero:placement_and_wrong_target_rejection:False", errs)
 
 
 class TestLiveModeFailClosedAndCli(unittest.TestCase):
@@ -660,7 +893,66 @@ class TestLiveModeFailClosedAndCli(unittest.TestCase):
             self.assertFalse(bundle_loop["release_qualifying"])
             self.assertIn("worker.endpoint:loopback_endpoint_forbidden", bundle_loop["topology_violations"])
 
-            # 3) Crashing driver produces a clean FAIL redacted bundle (never unhandled crash).
+            # 3) Live single-host fallback (identical machine_id) with full grant/auth/keys/driver
+            # MUST exit 1 (FAIL), matching same_boot_id/loopback and briefs/22.md ("A single-host fallback fails the test").
+            same_mid_topo = copy.deepcopy(topo)
+            same_mid_topo["worker"]["machine_id"] = same_mid_topo["coordinator"]["machine_id"]
+            same_mid_path = tmp_path / "live-same-machine-id.json"
+            same_mid_path.write_text(json.dumps(same_mid_topo), encoding="utf-8")
+            proc_same_mid = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT_PATH),
+                    "--mode",
+                    "live",
+                    "--topology",
+                    str(same_mid_path),
+                    "--driver",
+                    str(good_driver),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(proc_same_mid.returncode, suite.EXIT_FAIL, proc_same_mid.stderr)
+            bundle_same_mid = json.loads(proc_same_mid.stdout)
+            self.assertEqual(bundle_same_mid["verdict"], "FAIL")
+            self.assertEqual(bundle_same_mid["exit_code"], suite.EXIT_FAIL)
+            self.assertFalse(bundle_same_mid["release_qualifying"])
+            self.assertIn("single_host_fallback:identical_machine_id", bundle_same_mid["topology_violations"])
+
+            # 4) Missing host machine_id in live mode still exits 2 (BLOCKED).
+            missing_mid_topo = copy.deepcopy(topo)
+            missing_mid_topo["worker"]["machine_id"] = ""
+            missing_mid_path = tmp_path / "live-missing-machine-id.json"
+            missing_mid_path.write_text(json.dumps(missing_mid_topo), encoding="utf-8")
+            proc_missing_mid = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT_PATH),
+                    "--mode",
+                    "live",
+                    "--topology",
+                    str(missing_mid_path),
+                    "--driver",
+                    str(good_driver),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(proc_missing_mid.returncode, suite.EXIT_BLOCKED, proc_missing_mid.stderr)
+            bundle_missing_mid = json.loads(proc_missing_mid.stdout)
+            self.assertEqual(bundle_missing_mid["verdict"], "BLOCKED")
+            self.assertIn("live_mode_missing_host_machine_ids", bundle_missing_mid["blockers"])
+
+            # 5) Crashing driver produces a clean FAIL redacted bundle (never unhandled crash).
             crash_driver = tmp_path / "driver_crash.py"
             crash_driver.write_text(
                 f"#!{sys.executable}\nimport sys\nsys.exit(7)\n",

@@ -38,6 +38,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,23 @@ EXIT_BLOCKED = 2
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SHA256_PREF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 SSH_SCP_STYLE_RE = re.compile(r"^[^/:\s]+@[^/:\s]+:")
+DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _is_exact_int(value: Any) -> bool:
+    """Return True strictly for Python `int`, rejecting `bool` subclasses."""
+    return type(value) is int
+
+
+def _is_valid_usage(usage: Any) -> bool:
+    return (
+        isinstance(usage, dict)
+        and set(usage.keys()) == {"cost_microusd", "tokens"}
+        and _is_exact_int(usage["cost_microusd"])
+        and _is_exact_int(usage["tokens"])
+        and usage["cost_microusd"] >= 0
+        and usage["tokens"] >= 0
+    )
 
 # ---------------------------------------------------------------------------
 # Pure-Python RFC 8032 Ed25519 (stdlib-only, compatible with `ed25519_dalek`)
@@ -440,6 +458,8 @@ def verify_dispatch_result_receipt(
     expected_adapter_digest: str,
     expected_idempotency_key: str,
     pinned_verifying_key_b64: str,
+    allow_failed_error: bool = False,
+    require_usage: bool = True,
 ) -> list[str]:
     """Verify `afl/remote-worker-dispatch-result@1` matching `pool.rs::verify_dispatch_response`."""
     errors: list[str] = []
@@ -463,19 +483,17 @@ def verify_dispatch_result_receipt(
         if result_digest != computed:
             errors.append("dispatch_receipt_result_digest_mismatch")
     usage = receipt.get("usage")
-    if usage is not None:
-        if (
-            not isinstance(usage, dict)
-            or set(usage.keys()) != {"cost_microusd", "tokens"}
-            or type(usage["cost_microusd"]) is not int
-            or type(usage["tokens"]) is not int
-            or usage["cost_microusd"] < 0
-            or usage["tokens"] < 0
-        ):
-            errors.append("dispatch_receipt_invalid_usage")
+    if usage is None:
+        if require_usage:
+            errors.append("dispatch_receipt_missing_usage")
+    elif not _is_valid_usage(usage):
+        errors.append("dispatch_receipt_invalid_usage")
     failed_error = receipt.get("failed_error")
-    if failed_error is not None and not isinstance(failed_error, str):
-        errors.append("dispatch_receipt_invalid_failed_error")
+    if failed_error is not None:
+        if not isinstance(failed_error, str):
+            errors.append("dispatch_receipt_invalid_failed_error")
+        elif not allow_failed_error:
+            errors.append("dispatch_receipt_unexpected_failed_error")
     sig_b64 = receipt.get("signature")
     if not isinstance(sig_b64, str) or not sig_b64.strip():
         errors.append("dispatch_receipt_missing_signature")
@@ -526,11 +544,46 @@ def _is_loopback_hostname(host: str) -> bool:
     )
 
 
-def validate_remote_http_endpoint(raw_endpoint: Any, *, field_name: str = "worker.endpoint") -> tuple[dict[str, Any] | None, list[str]]:
-    """Strictly validate a non-loopback HTTP/HTTPS endpoint for two-host qualification.
+def _canonicalize_host(host: str) -> str:
+    """Canonicalize an IP (unwrapping IPv4-mapped IPv6) or lowercase DNS hostname."""
+    cleaned = host.strip().lower().rstrip(".")
+    if not cleaned:
+        return ""
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return cleaned
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return str(ip.ipv4_mapped)
+    return str(ip)
+
+
+def _is_valid_dns_hostname(host: str) -> bool:
+    if not host or len(host) > 253 or ".." in host:
+        return False
+    labels = host.split(".")
+    if not all(DNS_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    # Reject numeric-only or hex-prefixed final labels (ambiguous IPv4 literals).
+    tld = labels[-1]
+    if tld.isdigit() or tld.startswith("0x"):
+        return False
+    return True
+
+
+def validate_remote_http_endpoint(
+    raw_endpoint: Any,
+    *,
+    field_name: str = "worker.endpoint",
+    allowed_schemes: frozenset[str] = frozenset({"http"}),
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Strictly validate a non-loopback HTTP endpoint for two-host qualification.
 
     Explicitly rejects Unix sockets (`unix://`, `unix:`), SSH URIs (`ssh://`,
-    `user@host:`), loopback (`127.0.0.1`, `localhost`, `::1`, `::ffff:127.0.0.1`),
+    `user@host:`), unsupported schemes (`https://` for `worker.endpoint`, matching
+    `crates/afl-engine/src/pool.rs:1463-1550`), loopback (`127.0.0.1`, `localhost`,
+    `::1`, `::ffff:127.0.0.1`), non-canonical IPv4 literals (`127.1`, `2130706433`,
+    `0x7f000001`, `0177.0.0.1`), link-local (`169.254.0.0/16`, `fe80::/10`),
     unspecified addresses (`0.0.0.0`, `::`), example domains (`example.com`),
     embedded credentials, and missing explicit ports.
     """
@@ -550,7 +603,7 @@ def validate_remote_http_endpoint(raw_endpoint: Any, *, field_name: str = "worke
         return None, [f"{field_name}:ssh_uri_endpoint_forbidden"]
 
     parsed = urllib.parse.urlsplit(raw_endpoint)
-    if parsed.scheme not in {"http", "https"}:
+    if parsed.scheme not in allowed_schemes:
         return None, [f"{field_name}:unsupported_transport_scheme:{parsed.scheme or 'none'}"]
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         violations.append(f"{field_name}:endpoint_credentials_forbidden")
@@ -561,6 +614,8 @@ def validate_remote_http_endpoint(raw_endpoint: Any, *, field_name: str = "worke
     if not host:
         violations.append(f"{field_name}:endpoint_missing_host")
         return None, violations
+    if "%" in host:
+        violations.append(f"{field_name}:endpoint_zone_id_forbidden")
 
     # Require explicit port to match `crates/afl-engine/src/pool.rs`.
     netloc_no_creds = parsed.netloc.rsplit("@", 1)[-1]
@@ -575,6 +630,7 @@ def validate_remote_http_endpoint(raw_endpoint: Any, *, field_name: str = "worke
         violations.append(f"{field_name}:endpoint_port_required")
 
     norm_host = host.lower().rstrip(".")
+    canonical_host = norm_host
     if _is_loopback_hostname(norm_host):
         violations.append(f"{field_name}:loopback_endpoint_forbidden")
     elif _is_example_domain(norm_host):
@@ -585,19 +641,43 @@ def validate_remote_http_endpoint(raw_endpoint: Any, *, field_name: str = "worke
         except ValueError:
             ip = None
         if ip is not None:
-            mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
-            if ip.is_loopback or (mapped is not None and mapped.is_loopback):
+            canonical_ip = (
+                ip.ipv4_mapped
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None
+                else ip
+            )
+            canonical_host = str(canonical_ip)
+            if canonical_ip.is_loopback:
                 violations.append(f"{field_name}:loopback_endpoint_forbidden")
-            elif ip.is_unspecified or (mapped is not None and mapped.is_unspecified):
+            elif canonical_ip.is_unspecified:
                 violations.append(f"{field_name}:unspecified_endpoint_forbidden")
-            elif ip.is_multicast:
+            elif canonical_ip.is_link_local:
+                violations.append(f"{field_name}:link_local_endpoint_forbidden")
+            elif canonical_ip.is_multicast:
                 violations.append(f"{field_name}:multicast_endpoint_forbidden")
+        else:
+            # Catch non-canonical IPv4 literals (127.1, 2130706433, 0x7f000001, 0177.0.0.1).
+            aton_ip = None
+            try:
+                aton_ip = ipaddress.IPv4Address(socket.inet_aton(norm_host))
+            except OSError:
+                aton_ip = None
+            if aton_ip is not None:
+                violations.append(f"{field_name}:non_canonical_ip_literal_forbidden")
+                if aton_ip.is_loopback:
+                    violations.append(f"{field_name}:loopback_endpoint_forbidden")
+                elif aton_ip.is_unspecified:
+                    violations.append(f"{field_name}:unspecified_endpoint_forbidden")
+                elif aton_ip.is_link_local:
+                    violations.append(f"{field_name}:link_local_endpoint_forbidden")
+            elif not _is_valid_dns_hostname(norm_host):
+                violations.append(f"{field_name}:invalid_endpoint_hostname")
 
     if violations:
         return None, violations
     return {
         "scheme": parsed.scheme,
-        "host": norm_host,
+        "host": canonical_host,
         "port": port,
         "base_path": parsed.path.rstrip("/"),
     }, []
@@ -621,7 +701,7 @@ def _validate_host_identity(host: Any, role: str) -> list[str]:
     if not isinstance(bin_sha, str) or not HEX64_RE.fullmatch(bin_sha):
         violations.append(f"{role}:invalid_af_binary_sha256")
     free_disk = host.get("free_disk_bytes")
-    if type(free_disk) is not int or free_disk < MANDATORY_MIN_FREE_DISK_BYTES:
+    if not _is_exact_int(free_disk) or free_disk < MANDATORY_MIN_FREE_DISK_BYTES:
         violations.append(f"{role}:disk_floor_refused")
     return violations
 
@@ -640,7 +720,8 @@ def validate_two_host_topology(topology: Any) -> tuple[bool, list[str], dict[str
     transport = topology.get("transport")
     runtime = topology.get("runtime")
     witness = topology.get("witness")
-    etcd = topology.get("etcd") or {"advertised": False}
+    has_etcd = "etcd" in topology and topology["etcd"] is not None
+    etcd = topology["etcd"] if has_etcd else {"advertised": False}
 
     violations.extend(_validate_host_identity(coord, "coordinator"))
     violations.extend(_validate_host_identity(worker, "worker"))
@@ -669,12 +750,13 @@ def validate_two_host_topology(topology: Any) -> tuple[bool, list[str], dict[str
     parsed_endpoint, ep_violations = validate_remote_http_endpoint(
         worker.get("endpoint") if isinstance(worker, dict) else None,
         field_name="worker.endpoint",
+        allowed_schemes=frozenset({"http"}),
     )
     violations.extend(ep_violations)
 
     if parsed_endpoint and isinstance(coord, dict):
-        coord_addr = str(coord.get("address", "")).strip().lower().rstrip(".")
-        coord_hn = str(coord.get("hostname", "")).strip().lower().rstrip(".")
+        coord_addr = _canonicalize_host(str(coord.get("address", "")))
+        coord_hn = _canonicalize_host(str(coord.get("hostname", "")))
         if parsed_endpoint["host"] in {coord_addr, coord_hn} and parsed_endpoint["host"]:
             violations.append("single_host_fallback:endpoint_aliases_coordinator")
 
@@ -689,7 +771,7 @@ def validate_two_host_topology(topology: Any) -> tuple[bool, list[str], dict[str
         if pool.get("require_launch_lock") is not True:
             violations.append("pool:launch_lock_must_be_true")
         max_lanes = pool.get("max_lanes")
-        if type(max_lanes) is not int or max_lanes < 1:
+        if not _is_exact_int(max_lanes) or max_lanes < 1:
             violations.append("pool:invalid_max_lanes")
         os_targets = pool.get("os_targets")
         if not isinstance(os_targets, list) or not os_targets:
@@ -697,7 +779,7 @@ def validate_two_host_topology(topology: Any) -> tuple[bool, list[str], dict[str
         elif isinstance(worker, dict) and worker.get("os") not in os_targets:
             violations.append("pool:worker_os_not_in_os_targets")
         min_disk = pool.get("min_free_disk_bytes")
-        if type(min_disk) is not int or min_disk < MANDATORY_MIN_FREE_DISK_BYTES:
+        if not _is_exact_int(min_disk) or min_disk < MANDATORY_MIN_FREE_DISK_BYTES:
             violations.append("pool:min_free_disk_below_mandatory_12gib")
         pool_fp = pool.get("worker_fingerprint")
         worker_fp = worker.get("worker_fingerprint") if isinstance(worker, dict) else None
@@ -773,7 +855,11 @@ def validate_two_host_topology(topology: Any) -> tuple[bool, list[str], dict[str
     etcd_status = "excluded_not_advertised"
     if not isinstance(etcd, dict):
         violations.append("etcd:invalid_etcd_config")
-    elif etcd.get("advertised") is True:
+        etcd_status = "invalid_config"
+    elif type(etcd.get("advertised")) is not bool:
+        violations.append("etcd:advertised_must_be_boolean")
+        etcd_status = "invalid_config"
+    elif etcd["advertised"] is True:
         etcd_violations: list[str] = []
         if etcd.get("dedicated_cluster") is not True:
             etcd_violations.append("etcd:unqualified_shared_cluster_forbidden")
@@ -786,7 +872,11 @@ def validate_two_host_topology(topology: Any) -> tuple[bool, list[str], dict[str
             etcd_violations.append("etcd:missing_endpoints")
         else:
             for idx, ep in enumerate(endpoints):
-                _, ev = validate_remote_http_endpoint(ep, field_name=f"etcd.endpoints[{idx}]")
+                _, ev = validate_remote_http_endpoint(
+                    ep,
+                    field_name=f"etcd.endpoints[{idx}]",
+                    allowed_schemes=frozenset({"http", "https"}),
+                )
                 etcd_violations.extend(ev)
         violations.extend(etcd_violations)
         etcd_status = "advertised_dedicated_fenced" if not etcd_violations else "advertised_unqualified"
@@ -821,6 +911,7 @@ def _build_redacted_topology_summary(
         "coordinator_os_arch": f"{coord.get('os', 'unknown')}-{coord.get('arch', 'unknown')}",
         "worker_os_arch": f"{worker.get('os', 'unknown')}-{worker.get('arch', 'unknown')}",
         "pool_id": pool.get("pool_id"),
+        "worker_fingerprint": pool.get("worker_fingerprint"),
         "dispatch_mode": pool.get("dispatch_mode"),
         "transport_scheme": parsed_endpoint["scheme"] if parsed_endpoint else None,
         "transport_port": parsed_endpoint["port"] if parsed_endpoint else None,
@@ -830,6 +921,7 @@ def _build_redacted_topology_summary(
         "transport_auth_mode": transport.get("auth_mode"),
         "isolated_network": transport.get("isolated_network") is True,
         "authenticated_transport": transport.get("authenticated") is True,
+        "worker_verifying_key": pool_vk if pool_vk else None,
         "pinned_worker_key_sha256": sha256_text(pool_vk) if pool_vk else None,
         "etcd_status": etcd_status,
     }
@@ -842,8 +934,10 @@ def validate_live_admission(
     """Fail-closed admission check for `--mode live`.
 
     Returns a non-empty list of blockers whenever live execution lacks explicit
-    authorization, two distinct authorized hosts, pinned keys, an approved
-    capacity grant, or an executable live driver.
+    authorization, host identities, pinned keys, an approved capacity grant, or
+    an executable live driver. Note: when both authorized hosts supply non-empty
+    identical machine IDs, admission lets `validate_two_host_topology` run so the
+    single-host fallback deterministically fails (`FAIL`, exit 1) per `briefs/22.md`.
     """
     blockers: list[str] = []
     if topology is None:
@@ -877,8 +971,8 @@ def validate_live_admission(
 
     c_mid = str(coord.get("machine_id", "")).strip().lower()
     w_mid = str(worker.get("machine_id", "")).strip().lower()
-    if not c_mid or not w_mid or c_mid == w_mid:
-        blockers.append("live_mode_requires_two_distinct_authorized_hosts")
+    if not c_mid or not w_mid:
+        blockers.append("live_mode_missing_host_machine_ids")
 
     pool_vk = pool.get("worker_verifying_key")
     worker_vk = worker.get("verifying_key")
@@ -1109,6 +1203,20 @@ def _check_distinct_host_witness(obs: dict[str, Any], topology: dict[str, Any]) 
     return violations
 
 
+def _check_input_digest_parity(obs: dict[str, Any], *, prefix: str = "") -> list[str]:
+    expected = obs.get("expected_input_sha256")
+    dispatched = obs.get("dispatched_input_sha256")
+    if (
+        not isinstance(expected, str)
+        or not SHA256_PREF_RE.fullmatch(expected)
+        or not isinstance(dispatched, str)
+        or not SHA256_PREF_RE.fullmatch(dispatched)
+        or expected != dispatched
+    ):
+        return [f"{prefix}input_digest_mismatch"]
+    return []
+
+
 def _check_signed_worker_receipts(obs: dict[str, Any], topology: dict[str, Any]) -> tuple[bool, list[str]]:
     pool = topology["pool"]
     violations: list[str] = []
@@ -1134,9 +1242,27 @@ def _check_signed_worker_receipts(obs: dict[str, Any], topology: dict[str, Any])
                 expected_adapter_digest=expected_adapter_digest,
                 expected_idempotency_key=expected_idempotency_key,
                 pinned_verifying_key_b64=pool["worker_verifying_key"],
+                allow_failed_error=False,
+                require_usage=True,
             )
         )
     return (len(violations) == 0), violations
+
+
+def _extract_worker_evidence(source: Any) -> dict[str, Any] | None:
+    """Extract redacted, cryptographically verifiable worker receipt evidence for a core trial."""
+    if not isinstance(source, dict):
+        return None
+    dispatch = source.get("dispatch_receipt")
+    usage = dispatch.get("usage") if isinstance(dispatch, dict) else None
+    return {
+        "input_sha256": source.get("dispatched_input_sha256"),
+        "adapter_digest": source.get("expected_adapter_digest"),
+        "idempotency_key": source.get("idempotency_key"),
+        "usage": usage,
+        "lease_grant": source.get("lease_grant"),
+        "dispatch_receipt": dispatch,
+    }
 
 
 def evaluate_trial(
@@ -1149,7 +1275,7 @@ def evaluate_trial(
     max_recovery_s = float(topology.get("limits", {}).get("max_recovery_s", 30.0))
 
     if trial_id == "etcd_fenced_coordinator" and obs.get("status") == "excluded":
-        etcd_cfg = topology.get("etcd") or {"advertised": False}
+        etcd_cfg = topology.get("etcd") if isinstance(topology.get("etcd"), dict) else {"advertised": False}
         if etcd_cfg.get("advertised") is True:
             violations.append("etcd_advertised_cannot_be_excluded")
         else:
@@ -1180,13 +1306,14 @@ def evaluate_trial(
     violations.extend(_check_clean_lifecycle(obs))
 
     signed_ok: bool | None = None
-    witness_commits: int | None = None
-    settlement_count: int | None = None
-    resubmission_count: int | None = None
+    witness_commits: Any = None
+    settlement_count: Any = None
+    resubmission_count: Any = None
     fault_injected = obs.get("fault_injected")
     fault_witnessed = obs.get("fault_witnessed") is True
     recovery_mode = str(obs.get("recovery_mode", "unknown"))
     elapsed_s = float(obs.get("elapsed_s", 0.0))
+    worker_evidence: dict[str, Any] | None = None
 
     if trial_id == "placement_and_wrong_target_rejection":
         missing = obs.get("missing_target")
@@ -1199,7 +1326,8 @@ def evaluate_trial(
                 violations.append("missing_target_local_fallback_forbidden")
             if missing.get("remote_dispatched") is not False:
                 violations.append("missing_target_dispatched_unexpectedly")
-            if missing.get("witness_commits") != 0:
+            m_commits = missing.get("witness_commits")
+            if not _is_exact_int(m_commits) or m_commits != 0:
                 violations.append("missing_target_committed_effect")
 
         ineligible = obs.get("ineligible_target")
@@ -1215,7 +1343,8 @@ def evaluate_trial(
                 violations.append("ineligible_target_local_fallback_forbidden")
             if ineligible.get("remote_dispatched") is not False:
                 violations.append("ineligible_target_dispatched_unexpectedly")
-            if ineligible.get("witness_commits") != 0:
+            i_commits = ineligible.get("witness_commits")
+            if not _is_exact_int(i_commits) or i_commits != 0:
                 violations.append("ineligible_target_committed_effect")
 
         valid_run = obs.get("valid_two_host")
@@ -1225,21 +1354,18 @@ def evaluate_trial(
             if not isinstance(valid_run.get("run_id"), str) or not valid_run["run_id"]:
                 violations.append("missing_run_id")
             violations.extend(_check_distinct_host_witness(valid_run, topology))
-            if (
-                not valid_run.get("expected_input_sha256")
-                or valid_run.get("dispatched_input_sha256") != valid_run.get("expected_input_sha256")
-            ):
-                violations.append("input_digest_mismatch")
+            violations.extend(_check_input_digest_parity(valid_run))
             signed_ok, sig_errs = _check_signed_worker_receipts(valid_run, topology)
             violations.extend(sig_errs)
+            worker_evidence = _extract_worker_evidence(valid_run)
             witness_commits = valid_run.get("witness_commits")
             settlement_count = valid_run.get("settlement_count")
-            resubmission_count = valid_run.get("resubmission_count", 0)
-            if witness_commits != 1:
+            resubmission_count = valid_run.get("resubmission_count")
+            if not _is_exact_int(witness_commits) or witness_commits != 1:
                 violations.append(f"expected_exact_one_witness_commit:got_{witness_commits}")
-            if settlement_count != 1:
+            if not _is_exact_int(settlement_count) or settlement_count != 1:
                 violations.append(f"expected_exact_one_settlement:got_{settlement_count}")
-            if resubmission_count != 0:
+            if not _is_exact_int(resubmission_count) or resubmission_count != 0:
                 violations.append(f"unexpected_resubmission:got_{resubmission_count}")
         fault_witnessed = True
         recovery_mode = "fail_closed_placement_and_valid_two_host"
@@ -1248,6 +1374,7 @@ def evaluate_trial(
         if not isinstance(obs.get("run_id"), str) or not obs["run_id"]:
             violations.append("missing_run_id")
         violations.extend(_check_distinct_host_witness(obs, topology))
+        violations.extend(_check_input_digest_parity(obs))
         if fault_injected != "transport_connection_loss_mid_run":
             violations.append("unexpected_fault_type")
         if not fault_witnessed:
@@ -1259,14 +1386,15 @@ def evaluate_trial(
             violations.append("pool_reconcile_path_not_used")
         signed_ok, sig_errs = _check_signed_worker_receipts(obs, topology)
         violations.extend(sig_errs)
+        worker_evidence = _extract_worker_evidence(obs)
         witness_commits = obs.get("witness_commits")
         settlement_count = obs.get("settlement_count")
         resubmission_count = obs.get("resubmission_count")
-        if witness_commits != 1:
+        if not _is_exact_int(witness_commits) or witness_commits != 1:
             violations.append(f"expected_exact_one_witness_commit:got_{witness_commits}")
-        if settlement_count != 1:
+        if not _is_exact_int(settlement_count) or settlement_count != 1:
             violations.append(f"expected_exact_one_settlement:got_{settlement_count}")
-        if resubmission_count != 0:
+        if not _is_exact_int(resubmission_count) or resubmission_count != 0:
             violations.append(f"unexpected_resubmission:got_{resubmission_count}")
         recovery_mode = "bounded_reconcile_after_connection_loss"
 
@@ -1274,6 +1402,7 @@ def evaluate_trial(
         if not isinstance(obs.get("run_id"), str) or not obs["run_id"]:
             violations.append("missing_run_id")
         violations.extend(_check_distinct_host_witness(obs, topology))
+        violations.extend(_check_input_digest_parity(obs))
         if fault_injected != "worker_process_restart_mid_run":
             violations.append("unexpected_fault_type")
         if not fault_witnessed:
@@ -1281,8 +1410,8 @@ def evaluate_trial(
         pid_before = obs.get("worker_pid_before")
         pid_after = obs.get("worker_pid_after")
         if (
-            type(pid_before) is not int
-            or type(pid_after) is not int
+            not _is_exact_int(pid_before)
+            or not _is_exact_int(pid_after)
             or pid_before <= 0
             or pid_after <= 0
             or pid_before == pid_after
@@ -1297,14 +1426,15 @@ def evaluate_trial(
             violations.append("worker_reconcile_not_used")
         signed_ok, sig_errs = _check_signed_worker_receipts(obs, topology)
         violations.extend(sig_errs)
+        worker_evidence = _extract_worker_evidence(obs)
         witness_commits = obs.get("witness_commits")
         settlement_count = obs.get("settlement_count")
         resubmission_count = obs.get("resubmission_count")
-        if witness_commits != 1:
+        if not _is_exact_int(witness_commits) or witness_commits != 1:
             violations.append(f"expected_exact_one_witness_commit:got_{witness_commits}")
-        if settlement_count != 1:
+        if not _is_exact_int(settlement_count) or settlement_count != 1:
             violations.append(f"expected_exact_one_settlement:got_{settlement_count}")
-        if resubmission_count != 0:
+        if not _is_exact_int(resubmission_count) or resubmission_count != 0:
             violations.append(f"unexpected_resubmission:got_{resubmission_count}")
         recovery_mode = "signed_receipt_and_lease_reconcile_after_worker_restart"
 
@@ -1314,6 +1444,7 @@ def evaluate_trial(
         if not isinstance(run_before, str) or not run_before or run_before != run_after:
             violations.append("coordinator_restart_run_id_not_preserved")
         violations.extend(_check_distinct_host_witness(obs, topology))
+        violations.extend(_check_input_digest_parity(obs))
         if fault_injected != "coordinator_process_restart_mid_run":
             violations.append("unexpected_fault_type")
         if not fault_witnessed:
@@ -1321,8 +1452,8 @@ def evaluate_trial(
         pid_before = obs.get("coordinator_pid_before")
         pid_after = obs.get("coordinator_pid_after")
         if (
-            type(pid_before) is not int
-            or type(pid_after) is not int
+            not _is_exact_int(pid_before)
+            or not _is_exact_int(pid_after)
             or pid_before <= 0
             or pid_after <= 0
             or pid_before == pid_after
@@ -1339,14 +1470,15 @@ def evaluate_trial(
             violations.append(f"recovery_latency_out_of_bounds:{rec_s}")
         signed_ok, sig_errs = _check_signed_worker_receipts(obs, topology)
         violations.extend(sig_errs)
+        worker_evidence = _extract_worker_evidence(obs)
         witness_commits = obs.get("witness_commits")
         settlement_count = obs.get("settlement_count")
         resubmission_count = obs.get("resubmission_count")
-        if witness_commits != 1:
+        if not _is_exact_int(witness_commits) or witness_commits != 1:
             violations.append(f"expected_exact_one_witness_commit:got_{witness_commits}")
-        if settlement_count != 1:
+        if not _is_exact_int(settlement_count) or settlement_count != 1:
             violations.append(f"expected_exact_one_settlement:got_{settlement_count}")
-        if resubmission_count != 0:
+        if not _is_exact_int(resubmission_count) or resubmission_count != 0:
             violations.append(f"unexpected_resubmission:got_{resubmission_count}")
         recovery_mode = "cold_coordinator_restart_reconcile"
 
@@ -1359,6 +1491,7 @@ def evaluate_trial(
             if not isinstance(reconciled.get("run_id"), str) or not reconciled["run_id"]:
                 violations.append("reconciled_missing_run_id")
             violations.extend(_check_distinct_host_witness(reconciled, topology))
+            violations.extend(_check_input_digest_parity(reconciled, prefix="reconciled_"))
             if reconciled.get("initial_status") != "suspended_call":
                 violations.append("reconciled_expected_suspended_call_status")
             if reconciled.get("reply_dropped_after_commit") is not True:
@@ -1376,14 +1509,15 @@ def evaluate_trial(
                 violations.append(f"reconciled_recovery_latency_out_of_bounds:{rec_s}")
             signed_ok, sig_errs = _check_signed_worker_receipts(reconciled, topology)
             violations.extend(sig_errs)
+            worker_evidence = _extract_worker_evidence(reconciled)
             witness_commits = reconciled.get("witness_commits")
             settlement_count = reconciled.get("settlement_count")
             resubmission_count = reconciled.get("resubmission_count")
-            if witness_commits != 1:
+            if not _is_exact_int(witness_commits) or witness_commits != 1:
                 violations.append(f"duplicate_or_missing_effect_commit:got_{witness_commits}")
-            if settlement_count != 1:
+            if not _is_exact_int(settlement_count) or settlement_count != 1:
                 violations.append(f"expected_exact_one_settlement:got_{settlement_count}")
-            if resubmission_count != 0:
+            if not _is_exact_int(resubmission_count) or resubmission_count != 0:
                 violations.append(f"unexpected_resubmission:got_{resubmission_count}")
 
         if not isinstance(ambiguous, dict):
@@ -1406,10 +1540,11 @@ def evaluate_trial(
                 violations.append(f"ambiguous_expected_unresolved_safe_stop:got_{ambiguous.get('outcome')!r}")
             if ambiguous.get("replay_attempted") is not False:
                 violations.append("ambiguous_case_replay_forbidden")
-            if ambiguous.get("resubmission_count") != 0:
-                violations.append(f"ambiguous_case_resubmission_forbidden:got_{ambiguous.get('resubmission_count')}")
+            amb_resub = ambiguous.get("resubmission_count")
+            if not _is_exact_int(amb_resub) or amb_resub != 0:
+                violations.append(f"ambiguous_case_resubmission_forbidden:got_{amb_resub}")
             amb_commits = ambiguous.get("witness_commits")
-            if type(amb_commits) is not int or amb_commits > 1 or amb_commits < 0:
+            if not _is_exact_int(amb_commits) or amb_commits > 1 or amb_commits < 0:
                 violations.append(f"ambiguous_case_duplicate_effect_commit:got_{amb_commits}")
             if ambiguous.get("exposure_preserved") is not True:
                 violations.append("ambiguous_case_exposure_not_preserved")
@@ -1422,7 +1557,7 @@ def evaluate_trial(
         recovery_mode = "provider_reconcile_or_unresolved_safe_stop"
 
     elif trial_id == "etcd_fenced_coordinator":
-        etcd_cfg = topology.get("etcd") or {}
+        etcd_cfg = topology.get("etcd") if isinstance(topology.get("etcd"), dict) else {}
         if etcd_cfg.get("advertised") is not True:
             violations.append("etcd_trial_ran_when_not_advertised")
         if etcd_cfg.get("dedicated_cluster") is not True or etcd_cfg.get("fenced_keyspace") is not True:
@@ -1434,8 +1569,8 @@ def evaluate_trial(
             old_ep = takeover.get("old_owner_epoch")
             new_ep = takeover.get("new_owner_epoch")
             if (
-                type(old_ep) is not int
-                or type(new_ep) is not int
+                not _is_exact_int(old_ep)
+                or not _is_exact_int(new_ep)
                 or new_ep <= old_ep
                 or not takeover.get("old_owner_id")
                 or not takeover.get("new_owner_id")
@@ -1447,11 +1582,13 @@ def evaluate_trial(
         if not isinstance(stale, dict):
             violations.append("etcd_stale_writer_fencing_missing")
         else:
+            stale_muts = stale.get("post_takeover_stale_mutations")
             if (
                 stale.get("stale_writer_rejected") is not True
-                or stale.get("post_takeover_stale_mutations") != 0
-                or not isinstance(stale.get("stale_epoch"), int)
-                or not isinstance(stale.get("active_epoch"), int)
+                or not _is_exact_int(stale_muts)
+                or stale_muts != 0
+                or not _is_exact_int(stale.get("stale_epoch"))
+                or not _is_exact_int(stale.get("active_epoch"))
                 or stale["stale_epoch"] >= stale["active_epoch"]
             ):
                 violations.append("etcd_stale_writer_not_fenced")
@@ -1465,8 +1602,8 @@ def evaluate_trial(
             if (
                 drift.get("alarm_emitted") is not True
                 or not msg.startswith(ETCD_DRIFT_ALARM_PREFIX)
-                or type(exp_rev) is not int
-                or type(com_rev) is not int
+                or not _is_exact_int(exp_rev)
+                or not _is_exact_int(com_rev)
                 or com_rev <= exp_rev
                 or drift.get("committed_write_preserved") is not True
                 or drift.get("mvcc_guard_key") != ETCD_MVCC_GUARD_KEY
@@ -1483,9 +1620,15 @@ def evaluate_trial(
             ):
                 violations.append("etcd_projection_recovery_failed")
         fault_witnessed = True
-        witness_commits = obs.get("witness_commits", 1)
-        settlement_count = obs.get("settlement_count", 1)
-        resubmission_count = 0
+        witness_commits = obs.get("witness_commits")
+        settlement_count = obs.get("settlement_count")
+        resubmission_count = obs.get("resubmission_count")
+        if not _is_exact_int(witness_commits) or witness_commits != 1:
+            violations.append(f"etcd_expected_exact_one_witness_commit:got_{witness_commits}")
+        if not _is_exact_int(settlement_count) or settlement_count != 1:
+            violations.append(f"etcd_expected_exact_one_settlement:got_{settlement_count}")
+        if not _is_exact_int(resubmission_count) or resubmission_count != 0:
+            violations.append(f"etcd_unexpected_resubmission:got_{resubmission_count}")
         recovery_mode = "dedicated_fenced_etcd_takeover_and_projection"
     else:
         violations.append(f"unknown_trial_id:{trial_id}")
@@ -1565,7 +1708,7 @@ def evaluate_trial(
             "projection_recovered": isinstance(obs.get("projection_recovery"), dict) and obs["projection_recovery"].get("projection_matches_authoritative") is True,
         }
 
-    redacted_record = redact_evidence({
+    record_payload: dict[str, Any] = {
         "trial_id": trial_id,
         "status": status,
         "fault_injected": fault_injected,
@@ -1593,7 +1736,10 @@ def evaluate_trial(
         },
         "elapsed_s": round(elapsed_s, 4),
         "violations": violations,
-    })
+    }
+    if worker_evidence is not None:
+        record_payload["worker_evidence"] = worker_evidence
+    redacted_record = redact_evidence(record_payload)
     return row, redacted_record
 
 
@@ -1914,6 +2060,8 @@ class MockTwoHostDriver:
                 "pre_trial_clean_reset": pre_clean,
                 "run_id": "run-ga22-connloss-001",
                 **self._host_fields(),
+                "expected_input_sha256": input_digest,
+                "dispatched_input_sha256": input_digest,
                 "fault_injected": "transport_connection_loss_mid_run",
                 "fault_witnessed": True,
                 "recovery_elapsed_s": rec_delay,
@@ -1942,6 +2090,8 @@ class MockTwoHostDriver:
                 "pre_trial_clean_reset": pre_clean,
                 "run_id": "run-ga22-wrestart-001",
                 **self._host_fields(),
+                "expected_input_sha256": input_digest,
+                "dispatched_input_sha256": input_digest,
                 "fault_injected": "worker_process_restart_mid_run",
                 "fault_witnessed": True,
                 "worker_pid_before": 41001,
@@ -1974,6 +2124,8 @@ class MockTwoHostDriver:
                 "run_id_before": "run-ga22-crestart-001",
                 "run_id_after": "run-ga22-crestart-001",
                 **self._host_fields(),
+                "expected_input_sha256": input_digest,
+                "dispatched_input_sha256": input_digest,
                 "fault_injected": "coordinator_process_restart_mid_run",
                 "fault_witnessed": True,
                 "coordinator_pid_before": 52010,
@@ -2008,6 +2160,8 @@ class MockTwoHostDriver:
                 "reconciled_suspended_call": {
                     "run_id": "run-ga22-lostreply-rec-001",
                     **self._host_fields(),
+                    "expected_input_sha256": input_digest,
+                    "dispatched_input_sha256": input_digest,
                     "initial_status": "suspended_call",
                     "reply_dropped_after_commit": True,
                     "provider_reconcile_path": PROVIDER_RECONCILE_PATH,
@@ -2049,6 +2203,7 @@ class MockTwoHostDriver:
                 "fault_witnessed": True,
                 "witness_commits": 1,
                 "settlement_count": 1,
+                "resubmission_count": 0,
                 "takeover": {
                     "old_owner_id": "coord-01",
                     "old_owner_epoch": 1,
@@ -2379,12 +2534,30 @@ def run_suite(
         bundle["claims_scope"]["two_host_recovery_qualified"] = False
         bundle["claims_scope"]["etcd_coordination_qualified"] = False
     bundle["redaction_audit"] = {"clean": len(leaks) == 0, "violations": leaks}
+    if bundle["verdict"] == "PASS":
+        ok_self, self_errs = verify_redacted_bundle(bundle)
+        if not ok_self:
+            bundle["verdict"] = "FAIL"
+            bundle["exit_code"] = EXIT_FAIL
+            bundle["release_qualifying"] = False
+            bundle["claims_scope"]["two_host_recovery_qualified"] = False
+            bundle["claims_scope"]["etcd_coordination_qualified"] = False
+            bundle["redaction_audit"] = {
+                "clean": False,
+                "violations": [*leaks, *(f"post_redaction_verify:{e}" for e in self_errs)],
+            }
     bundle["human_summary"] = render_human_summary(bundle)
     return bundle
 
 
 def verify_redacted_bundle(bundle: Any) -> tuple[bool, list[str]]:
-    """Independently verify a saved `af-two-host-recovery-evidence/1` bundle."""
+    """Independently verify a saved `af-two-host-recovery-evidence/1` bundle.
+
+    Enforces schema/verdict consistency, `claims_scope` and `topology_summary`
+    invariants, 1:1 `failure_matrix` <-> `trials` parity, exact integer counters,
+    cryptographic Ed25519 verification of every core trial's `lease_grant` and
+    `dispatch_receipt`, ambiguous safe-stop invariants, and zero redaction leaks.
+    """
     errors: list[str] = []
     if not isinstance(bundle, dict):
         return False, ["bundle_not_object"]
@@ -2401,14 +2574,35 @@ def verify_redacted_bundle(bundle: Any) -> tuple[bool, list[str]]:
     if verdict not in {"PASS", "FAIL", "BLOCKED"}:
         errors.append(f"invalid_verdict:{verdict!r}")
     expected_code = {"PASS": EXIT_PASS, "FAIL": EXIT_FAIL, "BLOCKED": EXIT_BLOCKED}.get(verdict)
-    if exit_code != expected_code:
+    if not _is_exact_int(exit_code) or exit_code != expected_code:
         errors.append(f"exit_code_verdict_mismatch:{exit_code}!={expected_code}")
+    if type(rq) is not bool:
+        errors.append("release_qualifying_not_bool")
     if mode == "mock_fixture" and rq is not False:
         errors.append("mock_fixture_cannot_be_release_qualifying")
     if verdict != "PASS" and rq is not False:
         errors.append("non_pass_cannot_be_release_qualifying")
-    if bundle.get("claims_scope", {}).get("public_demo_excluded") is not True:
-        errors.append("public_demo_exclusion_missing")
+    if mode == "live" and verdict == "PASS" and rq is not True:
+        errors.append("live_pass_must_set_release_qualifying")
+
+    claims = bundle.get("claims_scope")
+    if not isinstance(claims, dict):
+        errors.append("claims_scope_missing_or_not_object")
+        claims = {}
+    else:
+        if claims.get("public_demo_excluded") is not True:
+            errors.append("public_demo_exclusion_missing")
+        if type(claims.get("two_host_recovery_qualified")) is not bool:
+            errors.append("claims_scope_two_host_recovery_qualified_not_bool")
+        if type(claims.get("etcd_coordination_qualified")) is not bool:
+            errors.append("claims_scope_etcd_coordination_qualified_not_bool")
+        if mode == "mock_fixture" or verdict != "PASS":
+            if claims.get("two_host_recovery_qualified") is not False:
+                errors.append("non_qualifying_bundle_cannot_claim_two_host_recovery_qualified")
+            if claims.get("etcd_coordination_qualified") is not False:
+                errors.append("non_qualifying_bundle_cannot_claim_etcd_coordination_qualified")
+        elif claims.get("two_host_recovery_qualified") is not True:
+            errors.append("live_pass_must_claim_two_host_recovery_qualified")
 
     # Independent redaction leak scan over the entire bundle.
     leaks = scan_for_redaction_leaks(bundle)
@@ -2416,54 +2610,307 @@ def verify_redacted_bundle(bundle: Any) -> tuple[bool, list[str]]:
         errors.extend(leaks)
 
     matrix = bundle.get("failure_matrix")
+    trials = bundle.get("trials")
     if not isinstance(matrix, list):
         errors.append("failure_matrix_not_list")
         return False, errors
+    if not isinstance(trials, list):
+        errors.append("trials_not_list")
+        return False, errors
 
     if verdict == "PASS":
-        if bundle.get("redaction_audit", {}).get("clean") is not True:
+        redaction_audit = bundle.get("redaction_audit")
+        if (
+            not isinstance(redaction_audit, dict)
+            or redaction_audit.get("clean") is not True
+            or redaction_audit.get("violations") != []
+        ):
             errors.append("pass_without_clean_redaction_audit")
         if bundle.get("topology_violations"):
             errors.append("pass_with_topology_violations")
         if bundle.get("blockers"):
             errors.append("pass_with_blockers")
-        topo = bundle.get("topology_summary", {})
+
+        topo = bundle.get("topology_summary")
+        if not isinstance(topo, dict):
+            errors.append("pass_missing_topology_summary")
+            topo = {}
+        if topo.get("topology_valid") is not True:
+            errors.append("pass_without_topology_valid")
         if topo.get("distinct_machines_verified") is not True:
             errors.append("pass_without_distinct_machines_verified")
         if topo.get("distinct_boot_ids_verified") is not True:
             errors.append("pass_without_distinct_boot_ids_verified")
-        if topo.get("coordinator_machine_id_sha256") == topo.get("worker_machine_id_sha256"):
-            errors.append("pass_with_identical_machine_id_hashes")
+
+        c_mid_h = topo.get("coordinator_machine_id_sha256")
+        w_mid_h = topo.get("worker_machine_id_sha256")
+        if (
+            not isinstance(c_mid_h, str)
+            or not SHA256_PREF_RE.fullmatch(c_mid_h)
+            or not isinstance(w_mid_h, str)
+            or not SHA256_PREF_RE.fullmatch(w_mid_h)
+            or c_mid_h == w_mid_h
+        ):
+            errors.append("pass_with_invalid_or_identical_machine_id_hashes")
+
+        c_bid_h = topo.get("coordinator_boot_id_sha256")
+        w_bid_h = topo.get("worker_boot_id_sha256")
+        if (
+            not isinstance(c_bid_h, str)
+            or not SHA256_PREF_RE.fullmatch(c_bid_h)
+            or not isinstance(w_bid_h, str)
+            or not SHA256_PREF_RE.fullmatch(w_bid_h)
+            or c_bid_h == w_bid_h
+        ):
+            errors.append("pass_with_invalid_or_identical_boot_id_hashes")
+
+        if topo.get("dispatch_mode") != "remote":
+            errors.append(f"pass_invalid_dispatch_mode:{topo.get('dispatch_mode')!r}")
+        if topo.get("transport_scheme") != "http":
+            errors.append(f"pass_invalid_transport_scheme:{topo.get('transport_scheme')!r}")
+        t_port = topo.get("transport_port")
+        if not _is_exact_int(t_port) or not (1 <= t_port <= 65535):
+            errors.append(f"pass_invalid_transport_port:{t_port!r}")
+        t_host_h = topo.get("transport_host_sha256")
+        if not isinstance(t_host_h, str) or not SHA256_PREF_RE.fullmatch(t_host_h):
+            errors.append("pass_missing_transport_host_sha256")
+        if topo.get("transport_auth_mode") not in ALLOWED_AUTH_MODES:
+            errors.append(f"pass_invalid_transport_auth_mode:{topo.get('transport_auth_mode')!r}")
         if topo.get("isolated_network") is not True or topo.get("authenticated_transport") is not True:
             errors.append("pass_without_authenticated_isolated_transport")
-        if not topo.get("pinned_worker_key_sha256"):
-            errors.append("pass_without_pinned_worker_key")
-        observed_ids = [r.get("trial_id") for r in matrix]
-        if observed_ids != list(TRIAL_ORDER):
+
+        pool_id = topo.get("pool_id")
+        worker_fp = topo.get("worker_fingerprint")
+        worker_vk = topo.get("worker_verifying_key")
+        pinned_vk_sha = topo.get("pinned_worker_key_sha256")
+        if not isinstance(pool_id, str) or not pool_id.strip():
+            errors.append("pass_missing_pool_id")
+        if not isinstance(worker_fp, str) or not worker_fp.strip():
+            errors.append("pass_missing_worker_fingerprint")
+        valid_worker_vk = False
+        if not isinstance(worker_vk, str) or not worker_vk.strip():
+            errors.append("pass_missing_worker_verifying_key")
+        else:
+            try:
+                decode_verifying_key_b64(worker_vk)
+                valid_worker_vk = True
+            except ValueError:
+                errors.append("pass_invalid_worker_verifying_key")
+        if (
+            not isinstance(pinned_vk_sha, str)
+            or not SHA256_PREF_RE.fullmatch(pinned_vk_sha)
+            or (isinstance(worker_vk, str) and worker_vk.strip() and sha256_text(worker_vk.strip()) != pinned_vk_sha)
+        ):
+            errors.append("pass_pinned_worker_key_sha256_mismatch")
+
+        etcd_status = topo.get("etcd_status")
+        if etcd_status not in {"excluded_not_advertised", "advertised_dedicated_fenced"}:
+            errors.append(f"pass_invalid_etcd_status:{etcd_status!r}")
+
+        observed_matrix_ids = [r.get("trial_id") if isinstance(r, dict) else None for r in matrix]
+        observed_trial_ids = [t.get("trial_id") if isinstance(t, dict) else None for t in trials]
+        if observed_matrix_ids != list(TRIAL_ORDER):
             errors.append("pass_missing_required_trial_matrix")
-        for row in matrix:
-            tid = row.get("trial_id")
-            st = row.get("status")
-            if tid != "etcd_fenced_coordinator":
-                if st != "pass":
-                    errors.append(f"core_trial_not_passed:{tid}:{st}")
-                if row.get("witness_commits") != 1:
-                    errors.append(f"core_trial_witness_commits_not_one:{tid}:{row.get('witness_commits')}")
-                if row.get("settlement_count") != 1:
-                    errors.append(f"core_trial_settlement_count_not_one:{tid}:{row.get('settlement_count')}")
-                if row.get("resubmission_count") != 0:
-                    errors.append(f"core_trial_resubmission_nonzero:{tid}:{row.get('resubmission_count')}")
-                if row.get("signed_receipt_verified") is not True:
-                    errors.append(f"core_trial_signed_receipt_unverified:{tid}")
-                if row.get("fault_witnessed") is not True:
-                    errors.append(f"core_trial_fault_not_witnessed:{tid}")
-            else:
-                if st not in {"pass", "excluded"}:
-                    errors.append(f"etcd_trial_invalid_pass_status:{st}")
-            if row.get("violations"):
-                errors.append(f"pass_row_has_violations:{tid}")
-            if st == "pass" and row.get("cleanup_confirmed") is not True:
-                errors.append(f"pass_row_cleanup_unconfirmed:{tid}")
+        if observed_trial_ids != list(TRIAL_ORDER):
+            errors.append("pass_missing_required_trials")
+
+        if observed_matrix_ids == list(TRIAL_ORDER) and observed_trial_ids == list(TRIAL_ORDER):
+            for row, trial in zip(matrix, trials):
+                tid = row["trial_id"]
+                st = row.get("status")
+                t_st = trial.get("status")
+                if st != t_st:
+                    errors.append(f"matrix_trial_status_mismatch:{tid}:{st}!={t_st}")
+                if row.get("violations"):
+                    errors.append(f"pass_row_has_violations:{tid}")
+                if trial.get("violations"):
+                    errors.append(f"pass_trial_has_violations:{tid}")
+
+                if tid != "etcd_fenced_coordinator":
+                    if st != "pass":
+                        errors.append(f"core_trial_not_passed:{tid}:{st}")
+                    for source_label, obj in (("matrix", row), ("trial", trial)):
+                        wc = obj.get("witness_commits")
+                        sc = obj.get("settlement_count")
+                        rc = obj.get("resubmission_count")
+                        if not _is_exact_int(wc) or wc != 1:
+                            errors.append(f"core_{source_label}_witness_commits_not_one:{tid}:{wc}")
+                        if not _is_exact_int(sc) or sc != 1:
+                            errors.append(f"core_{source_label}_settlement_count_not_one:{tid}:{sc}")
+                        if not _is_exact_int(rc) or rc != 0:
+                            errors.append(f"core_{source_label}_resubmission_nonzero:{tid}:{rc}")
+                        if obj.get("signed_receipt_verified") is not True:
+                            errors.append(f"core_{source_label}_signed_receipt_unverified:{tid}")
+                        if obj.get("fault_witnessed") is not True:
+                            errors.append(f"core_{source_label}_fault_not_witnessed:{tid}")
+
+                    if row.get("cleanup_confirmed") is not True:
+                        errors.append(f"pass_row_cleanup_unconfirmed:{tid}")
+                    if trial.get("pre_trial_clean_reset") is not True:
+                        errors.append(f"trial_clean_reset_unconfirmed:{tid}")
+                    t_cleanup = trial.get("cleanup")
+                    if not isinstance(t_cleanup, dict):
+                        errors.append(f"trial_cleanup_missing:{tid}")
+                    else:
+                        leftover_cnt = t_cleanup.get("leftover_owned_resources_count")
+                        non_owned_cnt = t_cleanup.get("non_owned_touched_count")
+                        if t_cleanup.get("cleanup_confirmed") is not True:
+                            errors.append(f"trial_cleanup_unconfirmed:{tid}")
+                        if not _is_exact_int(leftover_cnt) or leftover_cnt != 0:
+                            errors.append(f"trial_leftover_owned_resources_nonzero:{tid}:{leftover_cnt}")
+                        if not _is_exact_int(non_owned_cnt) or non_owned_cnt != 0:
+                            errors.append(f"trial_non_owned_touched_nonzero:{tid}:{non_owned_cnt}")
+                        if t_cleanup.get("non_owned_sentinel_preserved") is not True:
+                            errors.append(f"trial_non_owned_sentinel_unconfirmed:{tid}")
+
+                    # Cryptographically re-verify attached signed worker receipts.
+                    we = trial.get("worker_evidence")
+                    if not isinstance(we, dict):
+                        errors.append(f"trial_worker_evidence_missing:{tid}")
+                    else:
+                        if not isinstance(we.get("input_sha256"), str) or not SHA256_PREF_RE.fullmatch(we["input_sha256"]):
+                            errors.append(f"trial_worker_evidence_invalid_input_sha256:{tid}")
+                        if not isinstance(we.get("adapter_digest"), str) or not SHA256_PREF_RE.fullmatch(we["adapter_digest"]):
+                            errors.append(f"trial_worker_evidence_invalid_adapter_digest:{tid}")
+                        if not isinstance(we.get("idempotency_key"), str) or not we["idempotency_key"]:
+                            errors.append(f"trial_worker_evidence_missing_idempotency_key:{tid}")
+                        if not _is_valid_usage(we.get("usage")):
+                            errors.append(f"trial_worker_evidence_invalid_usage:{tid}")
+                        if (
+                            valid_worker_vk
+                            and isinstance(pool_id, str)
+                            and pool_id.strip()
+                            and isinstance(worker_fp, str)
+                            and worker_fp.strip()
+                        ):
+                            lease_errs = verify_lease_grant_receipt(
+                                we.get("lease_grant"),
+                                expected_pool_id=pool_id,
+                                expected_worker_fingerprint=worker_fp,
+                                pinned_verifying_key_b64=worker_vk,
+                            )
+                            for le in lease_errs:
+                                errors.append(f"trial_bundle_verify:{tid}:{le}")
+                            if (
+                                isinstance(we.get("adapter_digest"), str)
+                                and isinstance(we.get("idempotency_key"), str)
+                                and we["idempotency_key"]
+                            ):
+                                disp_errs = verify_dispatch_result_receipt(
+                                    we.get("dispatch_receipt"),
+                                    expected_worker_fingerprint=worker_fp,
+                                    expected_adapter_digest=we["adapter_digest"],
+                                    expected_idempotency_key=we["idempotency_key"],
+                                    pinned_verifying_key_b64=worker_vk,
+                                    allow_failed_error=False,
+                                    require_usage=True,
+                                )
+                                for de in disp_errs:
+                                    errors.append(f"trial_bundle_verify:{tid}:{de}")
+                                disp_obj = we.get("dispatch_receipt")
+                                if isinstance(disp_obj, dict) and disp_obj.get("usage") != we.get("usage"):
+                                    errors.append(f"trial_worker_evidence_usage_mismatch:{tid}")
+
+                    # Verify trial-specific subchecks.
+                    sub = trial.get("subchecks")
+                    if not isinstance(sub, dict):
+                        errors.append(f"trial_subchecks_missing:{tid}")
+                    else:
+                        disp_digest = (
+                            we["dispatch_receipt"].get("result_digest")
+                            if isinstance(we, dict) and isinstance(we.get("dispatch_receipt"), dict)
+                            else None
+                        )
+                        if tid == "placement_and_wrong_target_rejection":
+                            if sub.get("missing_target_rejected") is not True:
+                                errors.append("bundle_placement_missing_target_not_rejected")
+                            if sub.get("ineligible_target_rejected") is not True:
+                                errors.append("bundle_placement_ineligible_target_not_rejected")
+                            if not isinstance(sub.get("run_id"), str) or not sub["run_id"]:
+                                errors.append("bundle_placement_missing_run_id")
+                            if disp_digest and sub.get("result_digest") != disp_digest:
+                                errors.append("bundle_placement_result_digest_mismatch")
+                        elif tid in {"connection_loss_mid_run", "worker_restart_mid_run", "coordinator_restart_mid_run"}:
+                            if not isinstance(sub.get("run_id"), str) or not sub["run_id"]:
+                                errors.append(f"bundle_missing_run_id:{tid}")
+                            if sub.get("reconcile_used") is not True:
+                                errors.append(f"bundle_reconcile_not_used:{tid}")
+                            rec_s = sub.get("recovery_elapsed_s")
+                            if not isinstance(rec_s, (int, float)) or isinstance(rec_s, bool) or rec_s <= 0:
+                                errors.append(f"bundle_invalid_recovery_elapsed:{tid}")
+                            if disp_digest and sub.get("result_digest") != disp_digest:
+                                errors.append(f"bundle_result_digest_mismatch:{tid}")
+                        elif tid == "lost_reply_after_commit":
+                            if sub.get("reconciled_initial_status") != "suspended_call":
+                                errors.append("bundle_lost_reply_not_suspended_call")
+                            if sub.get("reconciled_provider_path") != PROVIDER_RECONCILE_PATH:
+                                errors.append("bundle_lost_reply_provider_path_mismatch")
+                            if sub.get("reconciled_outcome") != "recovered":
+                                errors.append("bundle_lost_reply_reconciled_outcome_mismatch")
+                            if disp_digest and sub.get("reconciled_result_digest") != disp_digest:
+                                errors.append("bundle_lost_reply_result_digest_mismatch")
+                            if sub.get("ambiguous_observation") != "Unknown":
+                                errors.append("bundle_ambiguous_observation_not_unknown")
+                            if sub.get("ambiguous_outcome") != "unresolved_safe_stop":
+                                errors.append("bundle_ambiguous_outcome_not_unresolved_safe_stop")
+                            if sub.get("ambiguous_marked_recovered") is not False:
+                                errors.append("bundle_ambiguous_marked_recovered_forbidden")
+                            if sub.get("ambiguous_replay_attempted") is not False:
+                                errors.append("bundle_ambiguous_replay_attempted_forbidden")
+                            if sub.get("ambiguous_exposure_preserved") is not True:
+                                errors.append("bundle_ambiguous_exposure_not_preserved")
+                else:
+                    # Conditional Etcd coordinator trial parity with topology & claims_scope.
+                    if etcd_status == "excluded_not_advertised":
+                        if st != "excluded":
+                            errors.append(f"etcd_unadvertised_must_be_excluded:got_{st}")
+                        if trial.get("included_in_claims") is not False:
+                            errors.append("etcd_excluded_trial_cannot_be_in_claims")
+                        if claims.get("etcd_coordination_qualified") is not False:
+                            errors.append("etcd_excluded_cannot_claim_etcd_qualified")
+                        if claims.get("etcd_coordination_excluded_reason") != "etcd_coordination_not_advertised":
+                            errors.append("etcd_excluded_reason_mismatch")
+                    elif etcd_status == "advertised_dedicated_fenced":
+                        if st != "pass":
+                            errors.append(f"etcd_advertised_must_pass:got_{st}")
+                        for source_label, obj in (("matrix", row), ("trial", trial)):
+                            wc = obj.get("witness_commits")
+                            sc = obj.get("settlement_count")
+                            rc = obj.get("resubmission_count")
+                            if not _is_exact_int(wc) or wc != 1:
+                                errors.append(f"etcd_{source_label}_witness_commits_not_one:{wc}")
+                            if not _is_exact_int(sc) or sc != 1:
+                                errors.append(f"etcd_{source_label}_settlement_count_not_one:{sc}")
+                            if not _is_exact_int(rc) or rc != 0:
+                                errors.append(f"etcd_{source_label}_resubmission_nonzero:{rc}")
+                        if row.get("cleanup_confirmed") is not True:
+                            errors.append("pass_row_cleanup_unconfirmed:etcd_fenced_coordinator")
+                        if trial.get("pre_trial_clean_reset") is not True:
+                            errors.append("trial_clean_reset_unconfirmed:etcd_fenced_coordinator")
+                        t_cleanup = trial.get("cleanup")
+                        if not isinstance(t_cleanup, dict) or t_cleanup.get("cleanup_confirmed") is not True:
+                            errors.append("trial_cleanup_unconfirmed:etcd_fenced_coordinator")
+                        else:
+                            if not _is_exact_int(t_cleanup.get("leftover_owned_resources_count")) or t_cleanup["leftover_owned_resources_count"] != 0:
+                                errors.append("trial_leftover_owned_resources_nonzero:etcd_fenced_coordinator")
+                            if not _is_exact_int(t_cleanup.get("non_owned_touched_count")) or t_cleanup["non_owned_touched_count"] != 0:
+                                errors.append("trial_non_owned_touched_nonzero:etcd_fenced_coordinator")
+                            if t_cleanup.get("non_owned_sentinel_preserved") is not True:
+                                errors.append("trial_non_owned_sentinel_unconfirmed:etcd_fenced_coordinator")
+                        sub = trial.get("subchecks")
+                        if not isinstance(sub, dict):
+                            errors.append("trial_subchecks_missing:etcd_fenced_coordinator")
+                        else:
+                            for req_flag in (
+                                "takeover_committed",
+                                "stale_writer_rejected",
+                                "revision_drift_alarm_emitted",
+                                "projection_recovered",
+                            ):
+                                if sub.get(req_flag) is not True:
+                                    errors.append(f"bundle_etcd_subcheck_failed:{req_flag}")
+                        if mode == "live" and claims.get("etcd_coordination_qualified") is not True:
+                            errors.append("live_etcd_pass_must_claim_etcd_qualified")
     elif verdict == "BLOCKED":
         if not bundle.get("blockers"):
             errors.append("blocked_without_blockers")
