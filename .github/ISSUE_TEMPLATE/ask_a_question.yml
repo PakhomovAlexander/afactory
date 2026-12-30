@@ -1,0 +1,55 @@
+name: Ask a question
+description: Ask how to install AFactory, connect a provider, or run an AFL workflow.
+title: "question: "
+labels: [triage/pending]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Audience and visibility:** This form opens a **public GitHub issue** visible to the AFactory maintainer and anyone on the internet. Submitting requires signing in to GitHub.
+
+        **Sensitive or security reports:** Do **not** post vulnerabilities or private account details here. Submit privately via [GitHub Private Vulnerability Reporting](https://github.com/PakhomovAlexander/afactory/security/advisories/new) (see [SECURITY.md](https://github.com/PakhomovAlexander/afactory/blob/main/SECURITY.md#reporting-a-vulnerability) for what to omit).
+
+        **What to omit before submitting:** Never include prompts, API keys, OAuth tokens, login URLs or codes, private repository names, personal home paths, or raw log files.
+
+        **Quick redaction example:** Replace `/home/sam/work/private-repo` with `/path/to/repo`, replace `sk-...` or `Bearer ...` with `<REDACTED_TOKEN>`, and share only a short redacted snippet instead of full output.
+  - type: textarea
+    id: question
+    attributes:
+      label: What is your question?
+      description: Describe what you are trying to do in plain words.
+      placeholder: "Example: How do I run an AFL code review on a local branch without pushing to GitHub?"
+    validations:
+      required: true
+  - type: input
+    id: af_version
+    attributes:
+      label: AFactory version (optional)
+      description: Optional — run `af --version` if relevant to your question.
+      placeholder: "Example: af 0.16.0"
+    validations:
+      required: false
+  - type: input
+    id: os_arch
+    attributes:
+      label: Operating system and architecture (optional)
+      description: Optional — helpful for install or shell setup questions.
+      placeholder: "Example: macOS 15 (arm64) or Debian 12 (x86_64)"
+    validations:
+      required: false
+  - type: textarea
+    id: expected_result
+    attributes:
+      label: What you expected or want to achieve (optional)
+      description: Optional — describe the result you are aiming for.
+    validations:
+      required: false
+  - type: textarea
+    id: redacted_error
+    attributes:
+      label: Short redacted command or error snippet (optional)
+      description: Optional — paste only 1–5 redacted lines. Omit prompts, tokens, private repository names, personal paths, and raw log files.
+      placeholder: "Example: $ af doctor -> missing tool: minisign"
+      render: text
+    validations:
+      required: false

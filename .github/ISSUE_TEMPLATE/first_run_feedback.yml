@@ -1,0 +1,69 @@
+name: First-run feedback
+description: Share what worked, what felt unclear, or where your first run stopped.
+title: "first-run: "
+labels: [triage/pending]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Audience and visibility:** This form opens a **public GitHub issue** visible to the AFactory maintainer and anyone on the internet. Submitting requires signing in to GitHub.
+
+        **Sensitive or security reports:** Do **not** post vulnerabilities or private account details here. Submit privately via [GitHub Private Vulnerability Reporting](https://github.com/PakhomovAlexander/afactory/security/advisories/new) (see [SECURITY.md](https://github.com/PakhomovAlexander/afactory/blob/main/SECURITY.md#reporting-a-vulnerability) for what to omit).
+
+        **What to omit before submitting:** Never include prompts, API keys, OAuth tokens, login URLs or codes, private repository names, personal home paths, or raw log files.
+
+        **Quick redaction example:** Replace `/Users/alex/work/private-app` with `/path/to/repo`, replace `Bearer eyJ...` or `sk-...` with `<REDACTED_TOKEN>`, and paste only 1–5 error lines instead of a full log.
+  - type: textarea
+    id: description
+    attributes:
+      label: How did your first run go?
+      description: Tell us in a few sentences what you tried, what worked, or where you got stuck.
+      placeholder: "Example: Installed AFactory on macOS, ran the first example, and got confused at the provider sign-in step."
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Which step were you on? (optional)
+      description: Pick the closest step, or leave this blank.
+      options:
+        - Installing AFactory
+        - Connecting a provider
+        - Running the first AFL workflow
+        - Reading documentation or CLI help
+        - Updating or removing AFactory
+        - Other
+    validations:
+      required: false
+  - type: input
+    id: af_version
+    attributes:
+      label: AFactory version (optional)
+      description: Optional — run `af --version` if you have it handy.
+      placeholder: "Example: af 0.16.0"
+    validations:
+      required: false
+  - type: input
+    id: os_arch
+    attributes:
+      label: Operating system and architecture (optional)
+      description: Optional — for example, macOS (arm64) or Ubuntu Linux (x86_64).
+      placeholder: "Example: macOS 15 (arm64) or Ubuntu 24.04 (x86_64)"
+    validations:
+      required: false
+  - type: textarea
+    id: expected_result
+    attributes:
+      label: What you expected to happen (optional)
+      description: Optional — describe the outcome or next step you expected to see.
+    validations:
+      required: false
+  - type: textarea
+    id: redacted_error
+    attributes:
+      label: Short redacted error message (optional)
+      description: Optional — paste only 1–5 relevant lines with paths, tokens, private repository names, and prompts removed. Never paste raw log files.
+      placeholder: "Example: error: provider login expired — run `af provider status` (local path replaced with /path/to/repo)"
+      render: text
+    validations:
+      required: false
