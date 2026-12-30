@@ -374,21 +374,20 @@ pub(crate) fn inspect_store_for_pin(store_dir: &Path, pinned_version: &str) -> O
     inspect_store_for_pin_with_after_read(store_dir, pinned_version, || {})
 }
 
-fn inspect_store_for_pin_with_after_read(
+fn inspect_task_store_header_for_pin_with_after_read(
     store_dir: &Path,
-    pinned_version: &str,
     after_header_read: impl FnOnce(),
-) -> Option<String> {
+) -> Result<bool, String> {
     match std::fs::symlink_metadata(store_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => {
-            return Some(format!(
+            return Err(format!(
                 "Store {} could not be inspected ({error})",
                 store_dir.display()
             ));
         }
         Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-            return Some(format!(
+            return Err(format!(
                 "Store {} is a symlink or not a directory",
                 store_dir.display()
             ));
@@ -396,7 +395,7 @@ fn inspect_store_for_pin_with_after_read(
         Ok(_) => {}
     }
     if let Some(lock_name) = held_lock_in(store_dir) {
-        return Some(format!(
+        return Err(format!(
             "Store {} has an active lock ({lock_name})",
             store_dir.display()
         ));
@@ -405,40 +404,38 @@ fn inspect_store_for_pin_with_after_read(
     match std::fs::symlink_metadata(&events_db) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return match inspect_wal(&events_db) {
-                WalState::AbsentOrEmpty => None,
-                WalState::NonEmpty => Some(format!(
+                WalState::AbsentOrEmpty => Ok(false),
+                WalState::NonEmpty => Err(format!(
                     "Store {} has uncheckpointed WAL frames without events.sqlite",
                     store_dir.display()
                 )),
-                WalState::Unreadable(error) => Some(format!(
+                WalState::Unreadable(error) => Err(format!(
                     "Store {} WAL sidecar could not be verified ({error})",
                     store_dir.display()
                 )),
             };
         }
         Err(error) => {
-            return Some(format!(
+            return Err(format!(
                 "Store {} could not be inspected ({error})",
                 store_dir.display()
             ));
         }
         Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
-            return Some(format!(
+            return Err(format!(
                 "Store {} has a symlink or non-regular events.sqlite",
                 store_dir.display()
             ));
         }
         Ok(_) => {}
     }
-    let header = match read_task_store_header_with_after_read(&events_db, after_header_read) {
-        Ok(header) => header,
-        Err(error) => {
-            return Some(format!(
+    let header =
+        read_task_store_header_with_after_read(&events_db, after_header_read).map_err(|error| {
+            format!(
                 "Store {} could not be read safely ({error})",
                 store_dir.display()
-            ));
-        }
-    };
+            )
+        })?;
     match header.wal_state {
         WalState::AbsentOrEmpty => {}
         WalState::NonEmpty => {
@@ -453,13 +450,13 @@ fn inspect_store_for_pin_with_after_read(
                     .join(", ");
                 format!(" (was written by {list})")
             };
-            return Some(format!(
+            return Err(format!(
                 "Store {} has uncheckpointed WAL frames (events.sqlite-wal){writer_note}",
                 store_dir.display()
             ));
         }
         WalState::Unreadable(error) => {
-            return Some(format!(
+            return Err(format!(
                 "Store {} WAL sidecar could not be verified ({error})",
                 store_dir.display()
             ));
@@ -467,35 +464,32 @@ fn inspect_store_for_pin_with_after_read(
     }
     if !header.has_events && header.writers.is_empty() {
         if let Err(layout_error) = header.current_layout {
-            return Some(format!(
+            return Err(format!(
                 "Store {} does not have a valid current Task Store layout ({layout_error})",
                 store_dir.display()
             ));
         }
-        return None;
+        return Ok(false);
     }
     let running = running_version();
     match sole_durable_writer(&header.writers, false) {
         Some(writer) if writer == running && writer == VERSION => {
             if let Err(layout_error) = header.current_layout {
-                return Some(format!(
+                return Err(format!(
                     "Store {} does not have a valid current Task Store layout ({layout_error})",
                     store_dir.display()
                 ));
             }
+            Ok(true)
         }
-        Some(writer) => {
-            return Some(format!(
-                "Store {} was written by af {writer} (this is af {running})",
-                store_dir.display()
-            ));
-        }
-        None if header.writers.is_empty() => {
-            return Some(format!(
-                "Store {} was written by an older af release (no version marker; this is af {running})",
-                store_dir.display()
-            ));
-        }
+        Some(writer) => Err(format!(
+            "Store {} was written by af {writer} (this is af {running})",
+            store_dir.display()
+        )),
+        None if header.writers.is_empty() => Err(format!(
+            "Store {} was written by an older af release (no version marker; this is af {running})",
+            store_dir.display()
+        )),
         None => {
             let distinct: BTreeSet<&str> = header.writers.iter().map(String::as_str).collect();
             let list = distinct
@@ -503,11 +497,26 @@ fn inspect_store_for_pin_with_after_read(
                 .map(|w| format!("af {w}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Some(format!(
+            Err(format!(
                 "Store {} was written by multiple releases ({list}; unproven mixed-release ownership; this is af {running})",
                 store_dir.display()
-            ));
+            ))
         }
+    }
+}
+
+fn inspect_store_for_pin_with_after_read(
+    store_dir: &Path,
+    pinned_version: &str,
+    after_header_read: impl FnOnce(),
+) -> Option<String> {
+    let has_current_events =
+        match inspect_task_store_header_for_pin_with_after_read(store_dir, after_header_read) {
+            Ok(has_current_events) => has_current_events,
+            Err(reason) => return Some(reason),
+        };
+    if !has_current_events {
+        return None;
     }
     // Solely written by this release with a validated layout and empty WAL: check for unfinished Tasks.
     let mut items = Vec::new();
@@ -522,6 +531,44 @@ fn inspect_store_for_pin_with_after_read(
             item.state
         )
     })
+}
+
+/// Inspect every Task Store and Project Store scanned by `af storage` / `af storage prune`
+/// (`stores.toml`, `$XDG_STATE_HOME/af/project/*`, and default Task/Review roots) strictly
+/// immutably before allowing pinned-version fallback.
+pub(crate) fn inspect_storage_stores_for_pin(pinned_version: &str) -> Option<String> {
+    let state_home = match config::state_home() {
+        Ok(dir) => dir,
+        Err(error) => {
+            return Some(format!(
+                "could not safely determine XDG state directory ({error})"
+            ));
+        }
+    };
+    let af_state = state_home.join("af");
+    let mut failures = Vec::new();
+    let discovered = discover_stores(&state_home, &af_state, &mut failures);
+    if let Some(failure) = failures
+        .iter()
+        .find(|item| !matches!(item.id.as_str(), "scenarios" | "runs" | "afl"))
+    {
+        return Some(format!(
+            "Store discovery failed for {} ({})",
+            failure.store.display(),
+            failure.state
+        ));
+    }
+    for project_dir in &discovered.project_stores {
+        if let Some(reason) = inspect_project_store_header(project_dir, pinned_version) {
+            return Some(reason);
+        }
+    }
+    for task_dir in &discovered.task_stores {
+        if let Err(reason) = inspect_task_store_header_for_pin_with_after_read(task_dir, || {}) {
+            return Some(reason);
+        }
+    }
+    None
 }
 
 /// Inspect a Project Store's lock, WAL, layout, and writer header strictly immutably before
@@ -933,6 +980,7 @@ pub(crate) fn format_status_line(report: &ActiveWorkReport) -> String {
 
 struct DiscoveredStores {
     task_stores: BTreeSet<PathBuf>,
+    project_stores: BTreeSet<PathBuf>,
     /// Scenario Store root -> `true` when this is the dedicated default Scenario Store
     /// (`$XDG_STATE_HOME/af/scenarios`), `false` when discovered as a Store with a `runs/` dir.
     scenario_stores: BTreeMap<PathBuf, bool>,
@@ -1179,6 +1227,7 @@ fn discover_stores(
 
     DiscoveredStores {
         task_stores,
+        project_stores,
         scenario_stores,
         afl_dirs,
     }
@@ -1418,6 +1467,14 @@ const KNOWN_EVENT_STORE_TABLES: &[&str] = &[
     "wake_session_stores_v1",
 ];
 
+/// SQLite reserves every table name beginning with `sqlite_` (ASCII case-insensitive) for
+/// internal tables (`sqlite_sequence`, `sqlite_stat1`, ...). Filter in Rust rather than SQL
+/// `LIKE 'sqlite_%'`, where `_` is a single-character wildcard that would skip user tables such
+/// as `sqliteXnotes`.
+fn is_sqlite_internal_table(name: &str) -> bool {
+    name.len() >= "sqlite_".len() && name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_")
+}
+
 struct TaskStoreHeader {
     writers: Vec<String>,
     has_events: bool,
@@ -1490,7 +1547,7 @@ fn read_task_store_header_with_after_read(
     let unexpected_tables: Vec<String> = {
         let mut stmt = conn
             .prepare(
-                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+                "SELECT name FROM sqlite_schema WHERE type IN ('table', 'view') ORDER BY name ASC",
             )
             .map_err(|error| error.to_string())?;
         let rows = stmt
@@ -1499,7 +1556,9 @@ fn read_task_store_header_with_after_read(
         let mut extra = Vec::new();
         for row in rows {
             let name = row.map_err(|error| error.to_string())?;
-            if !KNOWN_EVENT_STORE_TABLES.contains(&name.as_str()) {
+            if !is_sqlite_internal_table(&name)
+                && !KNOWN_EVENT_STORE_TABLES.contains(&name.as_str())
+            {
                 extra.push(name);
             }
         }
@@ -3856,5 +3915,66 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("missing `store_writers` table"))
         );
+
+        // 4. SQLite wildcard regression: a legal user table named `sqliteXnotes` (where SQL
+        //    `LIKE 'sqlite_%'` treats `_` as a wildcard!) MUST be rejected fail-closed, while
+        //    genuine SQLite internal tables such as `sqlite_stat1` (created by `ANALYZE`) remain
+        //    accepted on an otherwise valid empty Store!
+        let wildcard_dir = root.path().join("sqlite-wildcard-table-db");
+        std::fs::create_dir_all(wildcard_dir.join("cas/objects")).unwrap();
+        drop(EventStore::open(wildcard_dir.join("events.sqlite")).unwrap());
+        {
+            let conn = Connection::open(wildcard_dir.join("events.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sqliteXnotes (id INTEGER PRIMARY KEY, body TEXT);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_file(wildcard_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(wildcard_dir.join("events.sqlite-shm"));
+        let mut wc_items = Vec::new();
+        inspect_task_store(
+            &wildcard_dir,
+            &BTreeSet::from([VERSION.to_string()]),
+            false,
+            unix_now_ms(),
+            &mut wc_items,
+        );
+        assert_eq!(wc_items.len(), 1, "{wc_items:?}");
+        assert_eq!(wc_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(wc_items[0].writer_release, None);
+        assert!(wc_items[0].state.contains("sqliteXnotes"), "{wc_items:?}");
+        assert!(
+            inspect_store_for_pin(&wildcard_dir, "0.8.1")
+                .as_deref()
+                .is_some_and(|r| r.contains("sqliteXnotes"))
+        );
+
+        // Positive control: genuine SQLite internal `sqlite_stat1` (created by `ANALYZE`) is
+        // still permitted on a valid empty Store.
+        let stat_dir = root.path().join("sqlite-stat1-db");
+        std::fs::create_dir_all(stat_dir.join("cas/objects")).unwrap();
+        drop(EventStore::open(stat_dir.join("events.sqlite")).unwrap());
+        {
+            let conn = Connection::open(stat_dir.join("events.sqlite")).unwrap();
+            conn.execute_batch("ANALYZE; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(stat_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(stat_dir.join("events.sqlite-shm"));
+        let mut stat_items = Vec::new();
+        inspect_task_store(
+            &stat_dir,
+            &BTreeSet::from([VERSION.to_string()]),
+            false,
+            unix_now_ms(),
+            &mut stat_items,
+        );
+        assert!(
+            stat_items.is_empty(),
+            "genuine SQLite internal sqlite_stat1 must still be allowed: {stat_items:?}"
+        );
+        assert_eq!(inspect_store_for_pin(&stat_dir, "0.8.1"), None);
     }
 }

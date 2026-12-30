@@ -2618,9 +2618,9 @@ fn pin_installed(
     Ok(Some(binary))
 }
 
-fn flag_path_from_argv(argv: &[String], flag: &str) -> Option<PathBuf> {
+fn flag_path_in_slice(args: &[String], flag: &str) -> Option<PathBuf> {
     let prefix = format!("{flag}=");
-    let mut iter = argv.iter().skip(1);
+    let mut iter = args.iter();
     while let Some(word) = iter.next() {
         if word == "--" {
             break;
@@ -2733,6 +2733,118 @@ fn review_store_selector(command: &crate::cli::ReviewCommand) -> TaskStoreSelect
     }
 }
 
+/// Inspect the Project Store for `repo` when a command requires a git checkout (`af backlog`,
+/// `af report`, `af project`, `af ant backlog`). Fails closed if checkout discovery, XDG state
+/// lookup, or immutable Project Store header inspection fails.
+fn inspect_required_project_store_for_pin(repo: &Path, pinned_version: &str) -> Option<String> {
+    let xdg = match crate::xdg_state_root() {
+        Ok(xdg) => xdg,
+        Err(error) => {
+            return Some(format!(
+                "could not safely determine XDG state directory ({error})"
+            ));
+        }
+    };
+    match af_project::require_checkout(repo) {
+        Ok(checkout) => {
+            let project_dir = af_project::store_directory(&xdg, &checkout.project_id);
+            active_work::inspect_project_store_header(&project_dir, pinned_version)
+        }
+        Err(error) => Some(format!(
+            "could not safely determine the target Project Store ({error})"
+        )),
+    }
+}
+
+/// Inspect the Project Store for `repo` when a command lazily adopts or reads it (e.g.,
+/// `project::register_lazily`, `project::register_delivered`, `project::brief::capture`,
+/// `project::survey::after_onboard`). Non-checkouts (`NotGit`, `NoCommit`, `Shallow`) never open
+/// a Project Store and return `None`; checkout discovery or Project Store errors fail closed.
+fn inspect_lazy_project_store_for_pin(repo: &Path, pinned_version: &str) -> Option<String> {
+    match af_project::locate(repo) {
+        Ok(af_project::Located::Checkout(checkout)) => match crate::xdg_state_root() {
+            Ok(xdg) => {
+                let project_dir = af_project::store_directory(&xdg, &checkout.project_id);
+                active_work::inspect_project_store_header(&project_dir, pinned_version)
+            }
+            Err(error) => Some(format!(
+                "could not safely determine XDG state directory ({error})"
+            )),
+        },
+        Ok(
+            af_project::Located::NotGit
+            | af_project::Located::NoCommit
+            | af_project::Located::Shallow,
+        ) => None,
+        Err(error) => Some(format!(
+            "could not safely determine the target Project Store ({error})"
+        )),
+    }
+}
+
+fn inspect_scenario_and_task_for_pin(
+    subcommand_argv: &[String],
+    pinned_version: &str,
+) -> Option<String> {
+    let scenario_conflict = match flag_path_in_slice(subcommand_argv, "--state") {
+        Some(explicit) => match crate::resolve_filesystem_path(&explicit) {
+            Ok(dir) => active_work::inspect_scenario_store_for_pin(&dir, false),
+            Err(error) => Some(format!(
+                "could not safely determine Scenario Store ({error})"
+            )),
+        },
+        None => match crate::xdg_state_root() {
+            Ok(xdg) => active_work::inspect_scenario_store_for_pin(&xdg.join("af/scenarios"), true),
+            Err(error) => Some(format!(
+                "could not safely determine Scenario Store ({error})"
+            )),
+        },
+    };
+    scenario_conflict.or_else(|| {
+        let task_state = flag_path_in_slice(subcommand_argv, "--task-state")?;
+        match crate::resolve_filesystem_path(&task_state) {
+            Ok(dir) => active_work::inspect_store_for_pin(&dir, pinned_version),
+            Err(error) => Some(format!(
+                "could not safely determine referenced Task Store ({error})"
+            )),
+        }
+    })
+}
+
+fn inspect_afl_stores_for_pin() -> Option<String> {
+    match crate::xdg_state_root() {
+        Ok(xdg) => [xdg.join("afl"), xdg.join("af/afl")]
+            .into_iter()
+            .find_map(|dir| active_work::inspect_afl_store_for_pin(&dir)),
+        Err(error) => Some(format!("could not safely determine AFL Store ({error})")),
+    }
+}
+
+fn inspect_storage_for_pin(request: &Request) -> Option<String> {
+    let pinned_repo_conflict = request
+        .lock
+        .as_deref()
+        .and_then(|lock| lock.parent()?.parent())
+        .and_then(|repo| {
+            let task_conflict = std::fs::canonicalize(repo)
+                .map_err(|error| format!("resolving repository {}: {error}", repo.display()))
+                .and_then(|canonical| {
+                    let xdg = crate::xdg_state_root()?;
+                    crate::task_commands::default_task_state(&xdg, &canonical)
+                })
+                .map_or_else(
+                    |error| {
+                        Some(format!(
+                            "could not safely determine the target Task Store ({error})"
+                        ))
+                    },
+                    |dir| active_work::inspect_store_for_pin(&dir, &request.version),
+                );
+            task_conflict.or_else(|| inspect_lazy_project_store_for_pin(repo, &request.version))
+        });
+    pinned_repo_conflict.or_else(|| active_work::inspect_storage_stores_for_pin(&request.version))
+}
+
 fn resolve_workspace_store_for_pin(
     repo: &Path,
     workspace: &str,
@@ -2819,9 +2931,10 @@ fn inspect_selector_for_pin(
     }
 }
 
-/// Refuse falling back to this newer binary under an uninstalled older project pin when the
-/// target Store cannot be determined safely or already exists with state written by another
-/// release or unfinished work.
+/// Refuse falling back to this newer binary under an uninstalled older project pin when any
+/// Store the command will open, adopt, or lazily register cannot be determined safely or already
+/// exists with state written by another release, mixed writers, an uncheckpointed WAL, or
+/// unfinished work.
 fn refuse_if_pin_store_conflicts(
     argv: &[String],
     request: &Request,
@@ -2829,101 +2942,86 @@ fn refuse_if_pin_store_conflicts(
     reason: &str,
     fix: &str,
 ) {
+    use crate::cli::{
+        Command as C, ProjectCli, ProjectCommand, ProviderCommand, ReviewCommand, SelfCommand,
+        TaskCommand, WorkspaceCommand,
+    };
+    use crate::scenario::{AntCommand, ScenarioCommand, SchedulerCommand};
     use clap::Parser as _;
 
-    let conflict = match crate::cli::Af::try_parse_from(argv) {
-        Ok(parsed) => match parsed.command {
-            Some(crate::cli::Command::Task { command }) => {
-                let Some(selector) = task_store_selector(&command) else {
-                    return;
+    let parsed = match crate::cli::Af::try_parse_from(argv) {
+        Ok(parsed) => parsed,
+        // Usage errors / `--help` / `--version` exit inside clap without touching any Store.
+        Err(_) => return,
+    };
+    let Some(command) = parsed.command else {
+        return;
+    };
+    let subcommand_argv = &argv[command_index(argv).min(argv.len())..];
+
+    // Guard every Project Store touched by main.rs's lazy-registration (`af task plan|start`,
+    // `af review plan|run`, `af onboard --apply`) and post-delivery (`af task deliver`) hooks,
+    // even when an explicit `--state <fresh-dir>` is given without `--workspace`.
+    let lazy_project_conflict = crate::project::lazy_target(&command)
+        .and_then(|lazy| inspect_lazy_project_store_for_pin(&lazy.repo, &request.version));
+    let delivered_project_conflict = match &command {
+        C::Task {
+            command: TaskCommand::Deliver { repo, .. },
+        } => inspect_lazy_project_store_for_pin(repo, &request.version),
+        _ => None,
+    };
+
+    // Exhaustive over EVERY `cli::Command` variant (no wildcard fallback): adding a new command
+    // forces explicit classification of every Store it reads, writes, adopts, or registers.
+    let command_conflict = lazy_project_conflict
+        .or(delivered_project_conflict)
+        .or_else(|| match &command {
+            C::Task { command } => {
+                let task_conflict = task_store_selector(command)
+                    .and_then(|selector| inspect_selector_for_pin(&selector, &request.version));
+                let brief_project_conflict = match command {
+                    TaskCommand::Run {
+                        from: Some(_),
+                        inspect,
+                        ..
+                    } => inspect_lazy_project_store_for_pin(&inspect.repo, &request.version),
+                    _ => None,
                 };
-                inspect_selector_for_pin(&selector, &request.version)
+                task_conflict.or(brief_project_conflict)
             }
-            Some(crate::cli::Command::Review(review)) => {
+            C::Review(review) => {
                 let selector = review_store_selector(&review.command);
-                inspect_selector_for_pin(&selector, &request.version)
-            }
-            Some(crate::cli::Command::Provider {
-                command: crate::cli::ProviderCommand::Doctor(args),
-            }) => {
-                let selector = TaskStoreSelector {
-                    repo: args.inspect.repo.as_path(),
-                    state: args.inspect.state.as_deref(),
-                    workspace: args.inspect.workspace.as_deref(),
-                    lazy_register: false,
+                let task_conflict = inspect_selector_for_pin(&selector, &request.version);
+                let brief_project_conflict = match &review.command {
+                    ReviewCommand::Continue { inspect, .. }
+                    | ReviewCommand::Decide { inspect, .. } => {
+                        inspect_lazy_project_store_for_pin(&inspect.repo, &request.version)
+                    }
+                    ReviewCommand::Run(_)
+                    | ReviewCommand::Plan(_)
+                    | ReviewCommand::Inspect { .. }
+                    | ReviewCommand::Show { .. }
+                    | ReviewCommand::Ledger { .. }
+                    | ReviewCommand::Report { .. }
+                    | ReviewCommand::Resume { .. }
+                    | ReviewCommand::Export { .. }
+                    | ReviewCommand::DecisionContext { .. } => None,
                 };
-                inspect_selector_for_pin(&selector, &request.version)
+                task_conflict.or(brief_project_conflict)
             }
-            Some(crate::cli::Command::SelfCmd {
-                command: crate::cli::SelfCommand::Optimize { repo, state, .. },
-            }) => {
-                let selector = TaskStoreSelector {
-                    repo: repo.as_path(),
-                    state: state.as_deref(),
-                    workspace: None,
-                    lazy_register: false,
-                };
-                inspect_selector_for_pin(&selector, &request.version)
+            C::Backlog { command: _ } => {
+                let repo = parsed.repo.as_deref().unwrap_or(Path::new("."));
+                inspect_required_project_store_for_pin(repo, &request.version)
             }
-            Some(crate::cli::Command::Project { command }) => match crate::xdg_state_root() {
-                Err(error) => Some(format!(
-                    "could not safely determine XDG state directory ({error})"
-                )),
-                Ok(xdg) => {
-                    let project_conflict = match af_project::require_checkout(Path::new(".")) {
-                        Ok(checkout) => {
-                            let project_dir =
-                                af_project::store_directory(&xdg, &checkout.project_id);
-                            active_work::inspect_project_store_header(
-                                &project_dir,
-                                &request.version,
-                            )
-                        }
-                        Err(error) => Some(format!(
-                            "could not safely determine the target Project Store ({error})"
-                        )),
-                    };
-                    project_conflict.or_else(|| {
-                        if let crate::cli::ProjectCli::Core(
-                            crate::cli::ProjectCommand::Workspace {
-                                command: crate::cli::WorkspaceCommand::Add { path, state, .. },
-                            },
-                        ) = command
-                        {
-                            let target = if let Some(explicit) = state {
-                                crate::resolve_filesystem_path(&explicit)
-                            } else {
-                                std::fs::canonicalize(&path)
-                                    .map_err(|error| {
-                                        format!("resolving {}: {error}", path.display())
-                                    })
-                                    .and_then(|canon| {
-                                        crate::task_commands::default_task_state(&xdg, &canon)
-                                    })
-                            };
-                            match target {
-                                Ok(store_dir) => {
-                                    active_work::inspect_store_for_pin(&store_dir, &request.version)
-                                }
-                                Err(error) => Some(format!(
-                                    "could not safely determine Workspace Task Store ({error})"
-                                )),
-                            }
-                        } else {
-                            None
-                        }
-                    })
-                }
-            },
-            Some(crate::cli::Command::Scenario { .. } | crate::cli::Command::Ant { .. }) => {
-                let scenario_conflict = match flag_path_from_argv(argv, "--state") {
-                    Some(explicit) => match crate::resolve_filesystem_path(&explicit) {
-                        Ok(dir) => active_work::inspect_scenario_store_for_pin(&dir, false),
-                        Err(error) => Some(format!(
-                            "could not safely determine Scenario Store ({error})"
-                        )),
-                    },
-                    None => match crate::xdg_state_root() {
+            C::Report { command } => {
+                let repo = parsed.repo.as_deref().unwrap_or(Path::new("."));
+                let project_conflict =
+                    inspect_required_project_store_for_pin(repo, &request.version);
+                let scenario_conflict = match command {
+                    crate::report::Command::Collection {
+                        command: crate::report::CollectionCommand::Run { .. },
+                        ..
+                    } => match crate::xdg_state_root() {
                         Ok(xdg) => active_work::inspect_scenario_store_for_pin(
                             &xdg.join("af/scenarios"),
                             true,
@@ -2932,39 +3030,238 @@ fn refuse_if_pin_store_conflicts(
                             "could not safely determine Scenario Store ({error})"
                         )),
                     },
+                    crate::report::Command::Record(_)
+                    | crate::report::Command::CollectionScenario
+                    | crate::report::Command::Collection {
+                        command:
+                            crate::report::CollectionCommand::Export { .. }
+                            | crate::report::CollectionCommand::Accept { .. }
+                            | crate::report::CollectionCommand::Ack { .. }
+                            | crate::report::CollectionCommand::Outbox
+                            | crate::report::CollectionCommand::Show
+                            | crate::report::CollectionCommand::Freeze { .. }
+                            | crate::report::CollectionCommand::Analyze { .. }
+                            | crate::report::CollectionCommand::Withdraw { .. },
+                        ..
+                    } => None,
                 };
-                scenario_conflict.or_else(|| {
-                    let task_state = flag_path_from_argv(argv, "--task-state")?;
-                    match crate::resolve_filesystem_path(&task_state) {
-                        Ok(dir) => active_work::inspect_store_for_pin(&dir, &request.version),
-                        Err(error) => Some(format!(
-                            "could not safely determine referenced Task Store ({error})"
-                        )),
+                project_conflict.or(scenario_conflict)
+            }
+            C::Project { command } => {
+                let project_conflict =
+                    inspect_required_project_store_for_pin(Path::new("."), &request.version);
+                project_conflict.or_else(|| match command {
+                    ProjectCli::Core(ProjectCommand::Workspace {
+                        command: WorkspaceCommand::Add { path, state, .. },
+                    }) => {
+                        let target = if let Some(explicit) = state {
+                            crate::resolve_filesystem_path(explicit)
+                        } else {
+                            std::fs::canonicalize(path)
+                                .map_err(|error| format!("resolving {}: {error}", path.display()))
+                                .and_then(|canon| {
+                                    let xdg = crate::xdg_state_root()?;
+                                    crate::task_commands::default_task_state(&xdg, &canon)
+                                })
+                        };
+                        match target {
+                            Ok(store_dir) => {
+                                active_work::inspect_store_for_pin(&store_dir, &request.version)
+                            }
+                            Err(error) => Some(format!(
+                                "could not safely determine Workspace Task Store ({error})"
+                            )),
+                        }
                     }
+                    ProjectCli::Core(ProjectCommand::Workspace {
+                        command: WorkspaceCommand::Remove { label, .. },
+                    }) => {
+                        // `af project workspace remove` reads the removed Workspace's Task Store
+                        // via `store_note(&paths.state)`. When the Project Store already exists,
+                        // resolve `label` immutably and guard its Task Store as well.
+                        let xdg = match crate::xdg_state_root() {
+                            Ok(xdg) => xdg,
+                            Err(error) => {
+                                return Some(format!(
+                                    "could not safely determine XDG state directory ({error})"
+                                ));
+                            }
+                        };
+                        let checkout = match af_project::require_checkout(Path::new(".")) {
+                            Ok(checkout) => checkout,
+                            Err(error) => {
+                                return Some(format!(
+                                    "could not safely determine the target Project Store ({error})"
+                                ));
+                            }
+                        };
+                        let project_dir = af_project::store_directory(&xdg, &checkout.project_id);
+                        match std::fs::symlink_metadata(&project_dir) {
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                            _ => match resolve_workspace_store_for_pin(
+                                Path::new("."),
+                                label,
+                                false,
+                                &request.version,
+                            ) {
+                                Ok(store_dir) => {
+                                    active_work::inspect_store_for_pin(&store_dir, &request.version)
+                                }
+                                Err(error) => Some(format!(
+                                    "could not safely determine Workspace `{label}` Task Store ({error})"
+                                )),
+                            },
+                        }
+                    }
+                    ProjectCli::Brief { .. }
+                    | ProjectCli::Core(
+                        ProjectCommand::Show { .. }
+                        | ProjectCommand::Workspaces { .. }
+                        | ProjectCommand::Survey { .. }
+                        | ProjectCommand::Refresh { .. }
+                        | ProjectCommand::History { .. }
+                        | ProjectCommand::Workspace {
+                            command: WorkspaceCommand::New { .. },
+                        },
+                    ) => None,
                 })
             }
-            Some(crate::cli::Command::Fleet(_)) => match crate::xdg_state_root() {
-                Ok(xdg) => [xdg.join("afl"), xdg.join("af/afl")]
-                    .into_iter()
-                    .find_map(|dir| active_work::inspect_afl_store_for_pin(&dir)),
-                Err(error) => Some(format!("could not safely determine AFL Store ({error})")),
-            },
-            Some(_) => {
-                let store_dir = flag_path_from_argv(argv, "--state").or_else(|| {
-                    let lock = request.lock.as_ref()?;
-                    let repo = lock.parent()?.parent()?;
-                    let canonical = std::fs::canonicalize(repo).ok()?;
-                    let xdg = crate::xdg_state_root().ok()?;
-                    crate::task_commands::default_task_state(&xdg, &canonical).ok()
-                });
-                store_dir.and_then(|dir| active_work::inspect_store_for_pin(&dir, &request.version))
+            C::Scenario { command } => {
+                let base_conflict =
+                    inspect_scenario_and_task_for_pin(subcommand_argv, &request.version);
+                let project_conflict = match command {
+                    ScenarioCommand::Prepare { repo, .. }
+                    | ScenarioCommand::TemplatePin { repo, .. } => {
+                        inspect_lazy_project_store_for_pin(repo, &request.version)
+                    }
+                    ScenarioCommand::Start { .. }
+                    | ScenarioCommand::Resume { .. }
+                    | ScenarioCommand::Drive { .. } => {
+                        inspect_lazy_project_store_for_pin(Path::new("."), &request.version)
+                    }
+                    ScenarioCommand::Output { .. }
+                    | ScenarioCommand::EvidenceSource { .. }
+                    | ScenarioCommand::ImplementationProof { .. }
+                    | ScenarioCommand::PerformanceProof { .. }
+                    | ScenarioCommand::CandidateSource { .. }
+                    | ScenarioCommand::ExperimentSource { .. }
+                    | ScenarioCommand::Roadmap { .. }
+                    | ScenarioCommand::Validate { .. }
+                    | ScenarioCommand::Show { .. }
+                    | ScenarioCommand::List { .. }
+                    | ScenarioCommand::DriverStatus { .. }
+                    | ScenarioCommand::Cancel { .. }
+                    | ScenarioCommand::DecisionPayload { .. }
+                    | ScenarioCommand::Decide { .. } => None,
+                };
+                base_conflict.or(project_conflict)
             }
-            None => return,
-        },
-        // Usage errors / `--help` / `--version` exit inside clap without touching any Store.
-        Err(_) => return,
-    };
-    let Some(store_reason) = conflict else {
+            C::Ant { command } => {
+                let base_conflict =
+                    inspect_scenario_and_task_for_pin(subcommand_argv, &request.version);
+                let project_conflict = match command {
+                    AntCommand::Backlog {
+                        command: backlog_cmd,
+                        ..
+                    } => match backlog_cmd {
+                        crate::scenario::backlog::Command::Validate { .. }
+                        | crate::scenario::backlog::Command::Enroll { .. } => {
+                            let repo = flag_path_in_slice(subcommand_argv, "--repo")
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            inspect_required_project_store_for_pin(&repo, &request.version)
+                        }
+                        crate::scenario::backlog::Command::Show { repo }
+                        | crate::scenario::backlog::Command::Pause { repo }
+                        | crate::scenario::backlog::Command::Resume { repo } => {
+                            inspect_required_project_store_for_pin(repo, &request.version)
+                        }
+                    },
+                    AntCommand::Tick { .. }
+                    | AntCommand::Scheduler {
+                        command: SchedulerCommand::Run { .. },
+                    } => inspect_lazy_project_store_for_pin(Path::new("."), &request.version),
+                    AntCommand::Output { .. }
+                    | AntCommand::Validate { .. }
+                    | AntCommand::Add { .. }
+                    | AntCommand::Show { .. }
+                    | AntCommand::List { .. }
+                    | AntCommand::Enable { .. }
+                    | AntCommand::Pause { .. }
+                    | AntCommand::Disable { .. }
+                    | AntCommand::CancelActive { .. }
+                    | AntCommand::Scheduler {
+                        command: SchedulerCommand::Stop { .. } | SchedulerCommand::Status { .. },
+                    } => None,
+                };
+                base_conflict.or(project_conflict)
+            }
+            C::Provider { command } => match command {
+                ProviderCommand::Doctor(args) => {
+                    let selector = TaskStoreSelector {
+                        repo: args.inspect.repo.as_path(),
+                        state: args.inspect.state.as_deref(),
+                        workspace: args.inspect.workspace.as_deref(),
+                        lazy_register: false,
+                    };
+                    inspect_selector_for_pin(&selector, &request.version)
+                }
+                ProviderCommand::Detect { .. }
+                | ProviderCommand::Disable { .. }
+                | ProviderCommand::Enable { .. }
+                | ProviderCommand::Status { .. }
+                | ProviderCommand::Models { .. }
+                | ProviderCommand::Setup { .. }
+                | ProviderCommand::Add { .. }
+                | ProviderCommand::Remove { .. }
+                | ProviderCommand::Auth { .. }
+                | ProviderCommand::Recover => None,
+            },
+            C::SelfCmd { command } => match command {
+                SelfCommand::Optimize { repo, state, .. } => {
+                    let selector = TaskStoreSelector {
+                        repo: repo.as_path(),
+                        state: state.as_deref(),
+                        workspace: None,
+                        lazy_register: false,
+                    };
+                    inspect_selector_for_pin(&selector, &request.version)
+                        .or_else(|| inspect_lazy_project_store_for_pin(repo, &request.version))
+                }
+                SelfCommand::Status { .. }
+                | SelfCommand::Update { .. }
+                | SelfCommand::Channel { .. }
+                | SelfCommand::Rollback
+                | SelfCommand::Install { .. }
+                | SelfCommand::Remove { .. }
+                | SelfCommand::Prune
+                | SelfCommand::SetupShell { .. }
+                | SelfCommand::Uninstall { .. }
+                | SelfCommand::Man { .. }
+                | SelfCommand::RefreshCheck => None,
+            },
+            // `af onboard --apply` is guarded by `lazy_project_conflict` above; preview and
+            // `--refresh-lock` never open any Store.
+            C::Onboard(_) => None,
+            // `af storage` / `af storage prune` inventory and open registered Task & Project Stores.
+            C::Storage { .. } => inspect_storage_for_pin(request),
+            // Early-dispatched in main.rs; guarded here for defense-in-depth.
+            C::Fleet(_) | C::Lang { .. } => inspect_afl_stores_for_pin(),
+            // Stateless, machine-local, or exempt-from-dispatch commands that open no Task,
+            // Project, Scenario, or AFL Store under fallback dispatch.
+            C::Auth(_)
+            | C::Worker(_)
+            | C::Infra(_)
+            | C::Cluster(_)
+            | C::Catalog { .. }
+            | C::Telemetry { .. }
+            | C::Config { .. }
+            | C::Completions { .. }
+            | C::Doctor(_)
+            | C::Setup { .. }
+            | C::Help { .. }
+            | C::Schema { .. } => None,
+        });
+    let Some(store_reason) = command_conflict else {
         return;
     };
     eprintln!(

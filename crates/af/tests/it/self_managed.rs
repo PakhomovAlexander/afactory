@@ -4101,3 +4101,332 @@ fn pinned_fallback_resolves_workspace_selector_and_refuses_older_workspace_store
     );
     std::fs::remove_file(project_dir.join("events.sqlite-wal")).unwrap();
 }
+
+#[test]
+fn pinned_fallback_guards_project_store_on_backlog_report_lazy_register_and_sqlitex_tables() {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+
+    // Create a git repository, adopt its Project Store once, then rewrite the Project Store's
+    // sole durable writer to an older uninstalled release `0.8.1` and pin `.af/af.lock` to `0.8.1`.
+    let repo = sandbox.path("pinned-project-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let init_project = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["project", "show"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(init_project.status.success(), "{}", err(&init_project));
+
+    let checkout = af_project::require_checkout(&repo).unwrap();
+    let project_dir = af_project::store_directory(&sandbox.path("state"), &checkout.project_id);
+    let project_db = project_dir.join("events.sqlite");
+    assert!(project_db.is_file(), "{}", project_db.display());
+    {
+        let conn = rusqlite::Connection::open(&project_db).unwrap();
+        conn.execute("DELETE FROM store_writers", []).unwrap();
+        conn.execute(
+            "INSERT INTO store_writers (af_version, record) VALUES ('0.8.1', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(project_dir.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(project_dir.join("events.sqlite-shm"));
+    let project_before = sha256_path(&project_db);
+
+    // Ensure the repo's default Task Store does NOT exist so every refusal below must come
+    // from guarding the Project Store rather than any default Task Store.
+    let default_task_dir = sandbox.path("state/af/task/local");
+    if default_task_dir.exists() {
+        std::fs::remove_dir_all(&default_task_dir).unwrap();
+    }
+
+    // Now pin `.af/af.lock` to uninstalled older release `0.8.1`.
+    write(&repo.join(".af/af.lock"), &Sandbox::lock("0.8.1", None));
+
+    // Case 1: `af backlog` and `af report` (both write and read-only subcommands, inside the
+    // repo and via top-level `--repo <repo>` from outside) MUST refuse pinned fallback rather
+    // than opening or calling `project::adopt` on the `0.8.1` Project Store!
+    let dummy_grant = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let repo_str = repo.to_string_lossy().into_owned();
+    let outside = sandbox.path("home");
+    for (cwd, args) in [
+        (
+            repo.as_path(),
+            vec![
+                "backlog",
+                "record",
+                "--title",
+                "bug",
+                "--observed",
+                "observed behavior",
+            ],
+        ),
+        (repo.as_path(), vec!["backlog", "list"]),
+        (repo.as_path(), vec!["backlog", "outbox"]),
+        (
+            repo.as_path(),
+            vec![
+                "report",
+                "record",
+                "--title",
+                "rep",
+                "--observed",
+                "observed report",
+            ],
+        ),
+        (
+            repo.as_path(),
+            vec!["report", "collection", "--grant-id", dummy_grant, "show"],
+        ),
+        (
+            outside.as_path(),
+            vec!["--repo", repo_str.as_str(), "backlog", "list"],
+        ),
+        (
+            outside.as_path(),
+            vec![
+                "--repo",
+                repo_str.as_str(),
+                "report",
+                "record",
+                "--title",
+                "rep-out",
+                "--observed",
+                "from outside",
+            ],
+        ),
+        (repo.as_path(), vec!["storage", "--json"]),
+    ] {
+        let output = sandbox
+            .command(&real)
+            .current_dir(cwd)
+            .args(&args)
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", out(&output));
+        let stderr = err(&output);
+        assert!(
+            stderr.contains("Project Store")
+                && stderr.contains("was written by af 0.8.1")
+                && stderr.contains("No implicit Store migration"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(sha256_path(&project_db), project_before, "{args:?}");
+        assert!(!project_dir.join("events.sqlite-wal").exists(), "{args:?}");
+        assert!(!project_dir.join("events.sqlite-shm").exists(), "{args:?}");
+    }
+
+    // Case 2: Commands that call `project::register_lazily` (`af task plan`, `af task start`,
+    // `af review plan`, `af review run`, and `af onboard --apply`) MUST refuse pinned fallback
+    // even when given an explicit fresh `--state <fresh-dir>` and no `--workspace`!
+    let dummy_file = sandbox.path("dummy-task.json");
+    write(&dummy_file, "{}");
+    let fresh_state = sandbox.path("fresh-lazy-state");
+    let dummy_str = dummy_file.to_string_lossy().into_owned();
+    let fresh_str = fresh_state.to_string_lossy().into_owned();
+    for args in [
+        vec!["task", "plan", "--file", &dummy_str, "--state", &fresh_str],
+        vec!["task", "start", "--file", &dummy_str, "--state", &fresh_str],
+        vec![
+            "review", "plan", "--file", &dummy_str, "--state", &fresh_str,
+        ],
+        vec!["review", "run", "--file", &dummy_str, "--state", &fresh_str],
+        vec!["onboard", "--apply"],
+    ] {
+        let output = sandbox
+            .command(&real)
+            .current_dir(&repo)
+            .args(&args)
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", out(&output));
+        let stderr = err(&output);
+        assert!(
+            stderr.contains("Project Store")
+                && stderr.contains("was written by af 0.8.1")
+                && stderr.contains("No implicit Store migration"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(sha256_path(&project_db), project_before, "{args:?}");
+        assert!(!project_dir.join("events.sqlite-wal").exists(), "{args:?}");
+        assert!(!project_dir.join("events.sqlite-shm").exists(), "{args:?}");
+        assert!(
+            !fresh_state.exists(),
+            "{args:?} must refuse before creating fresh state"
+        );
+    }
+
+    // Positive control: read-only `af task list --state <fresh>` does NOT call
+    // `project::register_lazily` or open the Project Store, so it succeeds while leaving the
+    // `0.8.1` Project Store untouched.
+    let ok_fresh_list = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--state", &fresh_str])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(ok_fresh_list.status.success(), "{}", err(&ok_fresh_list));
+    assert_eq!(sha256_path(&project_db), project_before);
+    assert!(!project_dir.join("events.sqlite-wal").exists());
+    assert!(!project_dir.join("events.sqlite-shm").exists());
+
+    // Case 3: SQL `LIKE` wildcard `_` regression — a legal user table named `sqliteXnotes` in an
+    // otherwise valid empty `events.sqlite` MUST be rejected fail-closed by BOTH pinned fallback
+    // AND `af self status --json` / `af self uninstall --purge`, whereas SQLite's own internal
+    // `sqlite_stat1` table (created by `ANALYZE`) MUST remain allowed.
+    let wildcard_state = sandbox.path("state/af/task/local/wildcard00000000");
+    std::fs::create_dir_all(&wildcard_state).unwrap();
+    drop(af_store::EventStore::open(wildcard_state.join("events.sqlite")).unwrap());
+    {
+        let conn = rusqlite::Connection::open(wildcard_state.join("events.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sqliteXnotes (id INTEGER PRIMARY KEY, note TEXT);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+    let _ = std::fs::remove_file(wildcard_state.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(wildcard_state.join("events.sqlite-shm"));
+    let wildcard_before = sha256_path(&wildcard_state.join("events.sqlite"));
+
+    let refused_wildcard = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--state"])
+        .arg(&wildcard_state)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_wildcard.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_wildcard)
+    );
+    assert!(
+        err(&refused_wildcard).contains("sqliteXnotes"),
+        "{}",
+        err(&refused_wildcard)
+    );
+    assert_eq!(
+        sha256_path(&wildcard_state.join("events.sqlite")),
+        wildcard_before
+    );
+    assert!(!wildcard_state.join("events.sqlite-wal").exists());
+    assert!(!wildcard_state.join("events.sqlite-shm").exists());
+
+    let status_wildcard = sandbox
+        .command(&real)
+        .current_dir(&outside)
+        .args(["self", "status", "--json"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        status_wildcard.status.success(),
+        "{}",
+        err(&status_wildcard)
+    );
+    let status_doc: serde_json::Value = serde_json::from_slice(&status_wildcard.stdout).unwrap();
+    crate::schemas::valid(
+        &crate::schemas::validator("self-status-v3.json"),
+        &status_doc,
+    );
+    assert!(
+        status_doc["active_work"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "unreadable_store"
+                && item["writer_release"].is_null()
+                && item["state"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("sqliteXnotes"))),
+        "{status_doc}"
+    );
+    let purge_wildcard = sandbox
+        .command(&real)
+        .current_dir(&outside)
+        .args(["self", "uninstall", "--purge"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        purge_wildcard.status.code(),
+        Some(1),
+        "{}",
+        out(&purge_wildcard)
+    );
+    assert!(
+        err(&purge_wildcard).contains("purge refused:"),
+        "{}",
+        err(&purge_wildcard)
+    );
+
+    // Positive control: `ANALYZE` creates SQLite internal `sqlite_stat1`, which is ignored.
+    let stat_state = sandbox.path("sqlite-stat1-state");
+    std::fs::create_dir_all(&stat_state).unwrap();
+    drop(af_store::Cas::open(stat_state.join("cas")).unwrap());
+    drop(af_store::EventStore::open(stat_state.join("events.sqlite")).unwrap());
+    {
+        let conn = rusqlite::Connection::open(stat_state.join("events.sqlite")).unwrap();
+        conn.execute_batch("ANALYZE; PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(stat_state.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(stat_state.join("events.sqlite-shm"));
+    let ok_stat = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--state"])
+        .arg(&stat_state)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(ok_stat.status.success(), "{}", err(&ok_stat));
+}
