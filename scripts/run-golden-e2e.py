@@ -19,6 +19,7 @@ Safety guarantees:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -31,7 +32,7 @@ import tempfile
 import time
 import tomllib
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -126,6 +127,28 @@ TRUST_PACKAGE_REQ_KEYS = frozenset({"allowed_ops", "allowed_effect_classes"})
 TRUST_PACKAGE_OPT_KEYS = frozenset(
     {"protected_paths", "max_output_trust", "allowed_attestations"}
 )
+TRUST_GRANT_REQ_KEYS = frozenset({"authority_group", "allowed_ops", "max_sends"})
+TRUST_GRANT_OPT_KEYS = frozenset({"scope_keys"})
+EFFECT_CLASS_ORDER = (
+    "pure",
+    "read_only",
+    "sandbox_exec",
+    "idempotent_notify",
+    "cas_mutation",
+    "reconcilable_mutation",
+)
+EFFECT_CLASS_INDEX = {name: idx for idx, name in enumerate(EFFECT_CLASS_ORDER)}
+TRUST_LEVEL_VALUES = frozenset(
+    {
+        "Untrusted",
+        "TaskOutput",
+        "VerifiedOp",
+        "PolicyLiteral",
+        "HumanSigned",
+        "Top",
+    }
+)
+JCS_MAX_SAFE_INT = (1 << 53) - 1
 
 TRUST_INIT_OUT_KEYS = frozenset({"trust"})
 PKG_LOCK_OUT_KEYS = frozenset({"lock", "closure_digest"})
@@ -208,14 +231,17 @@ COST_KEYS = frozenset(
 )
 EVENT_KEYS = frozenset({"sequence", "boot_ms", "step", "kind"})
 
-SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-DECIMAL_USD_RE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{0,17}[1-9])?$")
-AF_VERSION_RE = re.compile(r"^af\s+\S+")
-PACKAGE_SELECTOR_RE = re.compile(r"^@(?:std|af|ext)/[a-z][a-z0-9_-]*@[1-9][0-9]*$")
-ED25519_PUBKEY_RE = re.compile(r"^ed25519:[0-9a-f]{64}$")
-ED25519_SIG_RE = re.compile(r"^ed25519:[A-Za-z0-9_-]{86}$")
-PRINCIPAL_RE = re.compile(r"^principal:[A-Za-z0-9._@:/-]+$")
-IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+SHA256_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+DECIMAL_USD_RE = re.compile(r"\A(0|[1-9][0-9]*)(\.[0-9]{0,17}[1-9])?\Z")
+AF_VERSION_RE = re.compile(r"\Aaf[ \t]+\S+")
+PACKAGE_SELECTOR_RE = re.compile(r"\A@(?:std|af|ext)/[a-z][a-z0-9_-]*@[1-9][0-9]*\Z")
+ED25519_PUBKEY_RE = re.compile(r"\Aed25519:[0-9a-f]{64}\Z")
+ED25519_SIG_RE = re.compile(r"\Aed25519:[A-Za-z0-9_-]{86}\Z")
+PRINCIPAL_RE = re.compile(r"\Aprincipal:[a-z0-9_.@+-]+\Z")
+IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
+RFC3339_RE = re.compile(
+    r"\A\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})\Z"
+)
 
 RECOVERY_SCENARIO_ID = "05-dev-issue-to-pr"
 RECOVERY_CASE_NAME = "repairs_once_passes_antigravity_eval_and_opens_pr"
@@ -313,7 +339,7 @@ def _is_nonneg_int(value: Any) -> bool:
 
 
 def _is_sha256_digest(value: Any) -> bool:
-    return isinstance(value, str) and bool(SHA256_RE.match(value))
+    return isinstance(value, str) and bool(SHA256_RE.fullmatch(value))
 
 
 def _strict_json_equal(actual: Any, expected: Any) -> bool:
@@ -1173,7 +1199,7 @@ def validate_simulation_report(
                 observed_cost_verified.append(cost["paid_budget_verified"])
             for usd_field in ("settled_ceiling_usd", "outstanding_ceiling_usd"):
                 usd_val = cost[usd_field]
-                if not isinstance(usd_val, str) or not DECIMAL_USD_RE.match(usd_val):
+                if not isinstance(usd_val, str) or not DECIMAL_USD_RE.fullmatch(usd_val):
                     case_errors.append(f"{ctx}: invalid cost.{usd_field}={usd_val!r}")
 
         counts = case["counts"]
@@ -1654,7 +1680,7 @@ def validate_and_hash_lock_closure(
         imp_val = imports[imp_key]
         if not isinstance(imp_key, str) or not imp_key:
             raise ValueError(f"{label}: closure.imports key must be non-empty string")
-        if not isinstance(imp_val, str) or not PACKAGE_SELECTOR_RE.match(imp_val):
+        if not isinstance(imp_val, str) or not PACKAGE_SELECTOR_RE.fullmatch(imp_val):
             raise ValueError(
                 f"{label}: closure.imports[{imp_key!r}] invalid selector {imp_val!r}"
             )
@@ -1680,7 +1706,7 @@ def validate_and_hash_lock_closure(
                 f"extra={sorted(pkg_keys - LOCK_PACKAGE_KEYS)})"
             )
         selector = pkg["selector"]
-        if not isinstance(selector, str) or not PACKAGE_SELECTOR_RE.match(selector):
+        if not isinstance(selector, str) or not PACKAGE_SELECTOR_RE.fullmatch(selector):
             raise ValueError(f"{pkg_ctx}.selector invalid: {selector!r}")
         if selector in seen_selectors:
             raise ValueError(f"{pkg_ctx}.selector duplicate: {selector!r}")
@@ -1698,7 +1724,7 @@ def validate_and_hash_lock_closure(
             raise ValueError(f"{pkg_ctx}.dependencies must be an array")
         seen_deps: set[str] = set()
         for dep in deps:
-            if not isinstance(dep, str) or not PACKAGE_SELECTOR_RE.match(dep):
+            if not isinstance(dep, str) or not PACKAGE_SELECTOR_RE.fullmatch(dep):
                 raise ValueError(f"{pkg_ctx}.dependencies invalid selector: {dep!r}")
             if dep in seen_deps:
                 raise ValueError(f"{pkg_ctx}.dependencies duplicate selector: {dep!r}")
@@ -1748,6 +1774,183 @@ def validate_and_hash_lock_closure(
     return sha256_bytes(f"{EXPECTED_LOCK_SCHEMA}\n{encoded}".encode("utf-8"))
 
 
+_ED_P = (1 << 255) - 19
+_ED_L = (1 << 252) + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202
+_ED_IDENT = (0, 1, 1, 0)
+_ED_B = (_ED_BX, _ED_BY, 1, (_ED_BX * _ED_BY) % _ED_P)
+
+
+def _ed_add(
+    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _ED_P
+    b = ((y1 + x1) * (y2 + x2)) % _ED_P
+    c = (t1 * 2 * _ED_D * t2) % _ED_P
+    d = (z1 * 2 * z2) % _ED_P
+    e = (b - a) % _ED_P
+    f = (d - c) % _ED_P
+    g = (d + c) % _ED_P
+    h = (b + a) % _ED_P
+    return ((e * f) % _ED_P, (g * h) % _ED_P, (f * g) % _ED_P, (e * h) % _ED_P)
+
+
+def _ed_scalarmult(
+    point: tuple[int, int, int, int], scalar: int
+) -> tuple[int, int, int, int]:
+    acc = _ED_IDENT
+    addend = point
+    k = scalar
+    while k > 0:
+        if k & 1:
+            acc = _ed_add(acc, addend)
+        addend = _ed_add(addend, addend)
+        k >>= 1
+    return acc
+
+
+def _ed_equal(
+    p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+) -> bool:
+    x1, y1, z1, _ = p1
+    x2, y2, z2, _ = p2
+    return (x1 * z2 - x2 * z1) % _ED_P == 0 and (y1 * z2 - y2 * z1) % _ED_P == 0
+
+
+def _ed_is_small_order(point: tuple[int, int, int, int]) -> bool:
+    p2 = _ed_add(point, point)
+    p4 = _ed_add(p2, p2)
+    p8 = _ed_add(p4, p4)
+    return _ed_equal(p8, _ED_IDENT)
+
+
+def _ed_decode_point(raw: bytes) -> tuple[int, int, int, int] | None:
+    if len(raw) != 32:
+        return None
+    y_int = int.from_bytes(raw, "little")
+    sign = y_int >> 255
+    y = y_int & ((1 << 255) - 1)
+    if y >= _ED_P:
+        return None
+    u = (y * y - 1) % _ED_P
+    v = (_ED_D * y * y + 1) % _ED_P
+    x = (
+        u
+        * pow(v, 3, _ED_P)
+        * pow((u * pow(v, 7, _ED_P)) % _ED_P, (_ED_P - 5) // 8, _ED_P)
+    ) % _ED_P
+    vx2 = (v * x * x) % _ED_P
+    if vx2 == (-u) % _ED_P:
+        x = (x * _ED_I) % _ED_P
+    elif vx2 != u:
+        return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = (_ED_P - x) % _ED_P
+    return (x, y, 1, (x * y) % _ED_P)
+
+
+def _ed_decode_pubkey(encoded: Any, label: str) -> tuple[bytes, tuple[int, int, int, int]]:
+    if not isinstance(encoded, str) or not ED25519_PUBKEY_RE.fullmatch(encoded):
+        raise ValueError(f"{label}: invalid ed25519 pubkey {encoded!r}")
+    raw = bytes.fromhex(encoded[8:])
+    point = _ed_decode_point(raw)
+    if point is None:
+        raise ValueError(f"{label}: non-canonical or off-curve ed25519 pubkey")
+    if _ed_is_small_order(point):
+        raise ValueError(f"{label}: weak small-order ed25519 pubkey")
+    return raw, point
+
+
+def _ed_verify_strict(pubkey_encoded: str, sig_encoded: Any, message: bytes) -> bool:
+    """Strict RFC 8032 / ed25519-dalek verify_strict (no cofactor, canonical R/A, non-weak, S < L)."""
+    try:
+        pub_raw, pub_point = _ed_decode_pubkey(pubkey_encoded, "pubkey")
+    except ValueError:
+        return False
+    if not isinstance(sig_encoded, str) or not ED25519_SIG_RE.fullmatch(sig_encoded):
+        return False
+    sig_b64 = sig_encoded[8:]
+    try:
+        sig_raw = base64.urlsafe_b64decode(sig_b64 + "==")
+    except ValueError:
+        return False
+    if (
+        len(sig_raw) != 64
+        or base64.urlsafe_b64encode(sig_raw).rstrip(b"=").decode("ascii") != sig_b64
+    ):
+        return False
+    r_bytes = sig_raw[:32]
+    s = int.from_bytes(sig_raw[32:], "little")
+    if s >= _ED_L:
+        return False
+    r_point = _ed_decode_point(r_bytes)
+    if r_point is None or _ed_is_small_order(r_point):
+        return False
+    k = int.from_bytes(hashlib.sha512(r_bytes + pub_raw + message).digest(), "little") % _ED_L
+    return _ed_equal(_ed_scalarmult(_ED_B, s), _ed_add(r_point, _ed_scalarmult(pub_point, k)))
+
+
+def _canonical_json_bytes(value: Any) -> bytes:
+    """RFC 8785 / af_contracts::canonical_json::canonicalize for trust Body signing preimage."""
+    if value is None:
+        return b"null"
+    if type(value) is bool:
+        return b"true" if value else b"false"
+    if _is_strict_int(value):
+        if abs(value) > JCS_MAX_SAFE_INT:
+            raise ValueError(f"canonical JSON integer exceeds interoperable range: {value}")
+        return str(value).encode("ascii")
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False).encode("utf-8")
+    if isinstance(value, list):
+        return b"[" + b",".join(_canonical_json_bytes(item) for item in value) + b"]"
+    if isinstance(value, dict):
+        items = sorted(value.items(), key=lambda kv: kv[0].encode("utf-16-be"))
+        parts = [
+            json.dumps(k, ensure_ascii=False).encode("utf-8") + b":" + _canonical_json_bytes(v)
+            for k, v in items
+        ]
+        return b"{" + b",".join(parts) + b"}"
+    raise ValueError(f"unsupported canonical JSON value type: {type(value).__name__}")
+
+
+def _validate_glob_pattern(pattern: Any, label: str) -> str:
+    if not isinstance(pattern, str) or not pattern or "\x00" in pattern:
+        raise ValueError(f"{label}: invalid protected path pattern {pattern!r}")
+    in_class = False
+    brace_depth = 0
+    idx = 0
+    while idx < len(pattern):
+        ch = pattern[idx]
+        if in_class:
+            if ch == "]":
+                in_class = False
+        else:
+            if ch == "[":
+                in_class = True
+                if idx + 1 < len(pattern) and pattern[idx + 1] in ("!", "^"):
+                    idx += 1
+                if idx + 1 < len(pattern) and pattern[idx + 1] == "]":
+                    idx += 1
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                if brace_depth == 0:
+                    raise ValueError(f"{label}: unmatched '}}' in glob pattern {pattern!r}")
+                brace_depth -= 1
+        idx += 1
+    if in_class or brace_depth != 0:
+        raise ValueError(f"{label}: unbalanced glob pattern {pattern!r}")
+    return pattern
+
+
 def _validate_key_quorum(quorum: Any, label: str) -> dict[str, Any]:
     if not isinstance(quorum, dict):
         raise ValueError(f"{label}: expected quorum table")
@@ -1763,20 +1966,23 @@ def _validate_key_quorum(quorum: Any, label: str) -> dict[str, Any]:
     key_map = quorum["keys"]
     if not isinstance(key_map, dict) or not key_map:
         raise ValueError(f"{label}: keys must be a non-empty table")
+    distinct_raw: set[bytes] = set()
     for signer, pubkey in key_map.items():
         if not isinstance(signer, str) or not signer:
             raise ValueError(f"{label}: signer key must be non-empty string")
-        if not isinstance(pubkey, str) or not ED25519_PUBKEY_RE.match(pubkey):
-            raise ValueError(f"{label}: invalid ed25519 pubkey for {signer!r}: {pubkey!r}")
-    if threshold > len(key_map):
+        raw, _ = _ed_decode_pubkey(pubkey, f"{label}.keys[{signer!r}]")
+        if raw in distinct_raw:
+            raise ValueError(f"{label}: duplicate public key in quorum for {signer!r}")
+        distinct_raw.add(raw)
+    if threshold > len(distinct_raw):
         raise ValueError(
-            f"{label}: threshold {threshold} exceeds available keys ({len(key_map)})"
+            f"{label}: threshold {threshold} exceeds available keys ({len(distinct_raw)})"
         )
     return quorum
 
 
 def _validate_trust_proofs(
-    proofs: Any, quorum: dict[str, Any], label: str
+    proofs: Any, quorum: dict[str, Any], message: bytes, label: str
 ) -> None:
     if not isinstance(proofs, list) or not proofs:
         raise ValueError(f"{label}: expected non-empty signature list")
@@ -1790,8 +1996,12 @@ def _validate_trust_proofs(
             raise ValueError(f"{label}[{idx}]: signer {signer!r} not in anchor quorum keys")
         if signer in valid_signers:
             raise ValueError(f"{label}[{idx}]: duplicate signature for signer {signer!r}")
-        if not isinstance(sig, str) or not ED25519_SIG_RE.match(sig):
+        if not isinstance(sig, str) or not ED25519_SIG_RE.fullmatch(sig):
             raise ValueError(f"{label}[{idx}]: invalid ed25519 signature format")
+        if not _ed_verify_strict(quorum["keys"][signer], sig, message):
+            raise ValueError(
+                f"{label}[{idx}]: ed25519 signature verification failed for signer {signer!r}"
+            )
         valid_signers.add(signer)
     if len(valid_signers) < quorum["threshold"]:
         raise ValueError(
@@ -1801,11 +2011,15 @@ def _validate_trust_proofs(
 
 def validate_trust_dev_init_output(
     cmd_res: dict[str, Any], trust_file: Path
-) -> tuple[bool, str | None, str | None]:
-    """Validate `af lang trust-dev-init --json` stdout and complete `DevTrust` + `afl-trust/1` artifact."""
+) -> tuple[bool, str | None, str | None, str | None]:
+    """Validate `af lang trust-dev-init --json` stdout, complete `DevTrust` + `afl-trust/1` schema,
+    and cryptographic Ed25519 proofs over the canonical trust body.
+
+    Returns `(ok, error, trust_document_digest, trust_digest)`.
+    """
     if cmd_res["exit_code"] != 0:
         detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:300]
-        return False, f"trust-dev-init exited {cmd_res['exit_code']}: {detail}", None
+        return False, f"trust-dev-init exited {cmd_res['exit_code']}: {detail}", None, None
     try:
         parsed = parse_json_strict(cmd_res["stdout"], "trust-dev-init")
         if not isinstance(parsed, dict):
@@ -1856,7 +2070,7 @@ def validate_trust_dev_init_output(
                 f"extra={sorted(anchor_keys - TRUST_ANCHOR_KEYS)})"
             )
         min_serial = anchor["minimum_serial"]
-        if not _is_strict_int(min_serial) or min_serial < 1:
+        if not _is_strict_int(min_serial) or min_serial < 1 or min_serial > JCS_MAX_SAFE_INT:
             raise ValueError(
                 f"trust-dev-init: anchor.minimum_serial must be >= 1, got {min_serial!r}"
             )
@@ -1887,13 +2101,13 @@ def validate_trust_dev_init_output(
                 f"got {inner['schema']!r}"
             )
         serial = inner["serial"]
-        if not _is_strict_int(serial) or serial < 1 or serial < min_serial:
+        if not _is_strict_int(serial) or serial < 1 or serial < min_serial or serial > JCS_MAX_SAFE_INT:
             raise ValueError(
                 f"trust-dev-init: embedded serial {serial!r} must be >= {min_serial}"
             )
         expires_at = inner["expires_at"]
-        if not isinstance(expires_at, str) or not expires_at:
-            raise ValueError("trust-dev-init: embedded expires_at must be non-empty RFC 3339 string")
+        if not isinstance(expires_at, str) or not RFC3339_RE.fullmatch(expires_at):
+            raise ValueError("trust-dev-init: embedded expires_at must be valid RFC 3339 string")
         try:
             parsed_expiry = datetime.fromisoformat(expires_at)
         except ValueError as exc:
@@ -1902,42 +2116,48 @@ def validate_trust_dev_init_output(
             ) from exc
         if parsed_expiry.tzinfo is None:
             raise ValueError("trust-dev-init: embedded expires_at must include timezone offset")
+        if parsed_expiry <= datetime.now(timezone.utc):
+            raise ValueError(f"trust-dev-init: embedded trust document expired at {expires_at!r}")
 
         principals = inner["principals"]
         if not isinstance(principals, dict) or not principals:
             raise ValueError("trust-dev-init: embedded principals must be a non-empty table")
-        seen_pubkeys: set[str] = set()
+        seen_pubkeys: set[bytes] = set()
+        normalized_principals: dict[str, dict[str, str]] = {}
         for pname, pentry in principals.items():
-            if not isinstance(pname, str) or not PRINCIPAL_RE.match(pname):
+            if not isinstance(pname, str) or not PRINCIPAL_RE.fullmatch(pname):
                 raise ValueError(f"trust-dev-init: invalid principal name {pname!r}")
             if not isinstance(pentry, dict) or set(pentry.keys()) != TRUST_PRINCIPAL_KEYS:
                 raise ValueError(f"trust-dev-init: principal {pname!r} must declare only pubkey")
             pk = pentry["pubkey"]
-            if not isinstance(pk, str) or not ED25519_PUBKEY_RE.match(pk):
-                raise ValueError(f"trust-dev-init: principal {pname!r} invalid pubkey {pk!r}")
-            if pk in seen_pubkeys:
+            pk_raw, _ = _ed_decode_pubkey(pk, f"trust-dev-init: principal {pname!r}")
+            if pk_raw in seen_pubkeys:
                 raise ValueError(f"trust-dev-init: duplicate principal pubkey on {pname!r}")
-            seen_pubkeys.add(pk)
+            seen_pubkeys.add(pk_raw)
+            normalized_principals[pname] = {"pubkey": pk}
 
         owners = inner["owners"]
         if not isinstance(owners, dict) or not owners:
             raise ValueError("trust-dev-init: embedded owners must be a non-empty table")
+        normalized_owners: dict[str, list[str]] = {}
         for gname, members in owners.items():
-            if not isinstance(gname, str) or not IDENTIFIER_RE.match(gname):
+            if not isinstance(gname, str) or not IDENTIFIER_RE.fullmatch(gname):
                 raise ValueError(f"trust-dev-init: invalid owner group {gname!r}")
             if not isinstance(members, list) or not members:
                 raise ValueError(f"trust-dev-init: owner group {gname!r} must be non-empty list")
             for member in members:
-                if not isinstance(member, str) or member not in principals:
+                if not isinstance(member, str) or member not in normalized_principals:
                     raise ValueError(
                         f"trust-dev-init: owner group {gname!r} references unknown principal {member!r}"
                     )
+            normalized_owners[gname] = sorted(set(members))
 
         workflows = inner["workflows"]
         if not isinstance(workflows, dict) or not workflows:
             raise ValueError("trust-dev-init: embedded workflows must be a non-empty table")
+        normalized_workflows: dict[str, dict[str, Any]] = {}
         for wname, wpol in workflows.items():
-            if not isinstance(wname, str) or not IDENTIFIER_RE.match(wname):
+            if not isinstance(wname, str) or not IDENTIFIER_RE.fullmatch(wname):
                 raise ValueError(f"trust-dev-init: invalid workflow identifier {wname!r}")
             if not isinstance(wpol, dict):
                 raise ValueError(f"trust-dev-init: workflow {wname!r} must be a table")
@@ -1959,37 +2179,56 @@ def validate_trust_dev_init_output(
                 raise ValueError(f"trust-dev-init: workflow {wname!r} allowed_ops must be non-empty string list")
             if type(wpol["allow_self_approval"]) is not bool:
                 raise ValueError(f"trust-dev-init: workflow {wname!r} allow_self_approval must be bool")
-            if not isinstance(wpol["quorum_group"], str) or wpol["quorum_group"] not in owners:
+            if not isinstance(wpol["quorum_group"], str) or wpol["quorum_group"] not in normalized_owners:
                 raise ValueError(f"trust-dev-init: workflow {wname!r} quorum_group must reference owners")
-            if not _is_strict_int(wpol["minimum_quorum"]) or wpol["minimum_quorum"] < 1:
+            if (
+                not _is_strict_int(wpol["minimum_quorum"])
+                or wpol["minimum_quorum"] < 1
+                or wpol["minimum_quorum"] > JCS_MAX_SAFE_INT
+            ):
                 raise ValueError(f"trust-dev-init: workflow {wname!r} minimum_quorum must be >= 1")
             if not isinstance(wpol["required_groups"], list) or not all(
-                isinstance(g, str) and g in owners for g in wpol["required_groups"]
+                isinstance(g, str) and g in normalized_owners for g in wpol["required_groups"]
             ):
                 raise ValueError(f"trust-dev-init: workflow {wname!r} invalid required_groups")
-            if not isinstance(wpol["protected_paths"], list) or not all(
-                isinstance(p, str) and bool(p) for p in wpol["protected_paths"]
-            ):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} invalid protected_paths")
+            if not isinstance(wpol["protected_paths"], list):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} protected_paths must be list")
+            for pp in wpol["protected_paths"]:
+                _validate_glob_pattern(pp, f"trust-dev-init: workflow {wname!r} protected_paths")
             if "sole_operator" in wpol and (
-                not isinstance(wpol["sole_operator"], str) or wpol["sole_operator"] not in principals
+                not isinstance(wpol["sole_operator"], str)
+                or wpol["sole_operator"] not in normalized_principals
             ):
                 raise ValueError(f"trust-dev-init: workflow {wname!r} sole_operator must reference principals")
             if "all_of_groups" in wpol and (
                 not isinstance(wpol["all_of_groups"], list)
-                or not all(isinstance(g, str) and g in owners for g in wpol["all_of_groups"])
+                or not all(isinstance(g, str) and g in normalized_owners for g in wpol["all_of_groups"])
             ):
                 raise ValueError(f"trust-dev-init: workflow {wname!r} invalid all_of_groups")
             if "protected_group" in wpol and (
-                not isinstance(wpol["protected_group"], str) or wpol["protected_group"] not in owners
+                not isinstance(wpol["protected_group"], str)
+                or wpol["protected_group"] not in normalized_owners
             ):
                 raise ValueError(f"trust-dev-init: workflow {wname!r} invalid protected_group")
             if wpol["protected_paths"] and "protected_group" not in wpol:
                 raise ValueError(f"trust-dev-init: workflow {wname!r} protected_paths requires protected_group")
+            normalized_workflows[wname] = {
+                "repositories": sorted(set(wpol["repositories"])),
+                "allowed_ops": sorted(set(wpol["allowed_ops"])),
+                "allow_self_approval": wpol["allow_self_approval"],
+                "sole_operator": wpol.get("sole_operator"),
+                "quorum_group": wpol["quorum_group"],
+                "minimum_quorum": wpol["minimum_quorum"],
+                "required_groups": sorted(set(wpol["required_groups"])),
+                "all_of_groups": sorted(set(wpol.get("all_of_groups", []))),
+                "protected_group": wpol.get("protected_group"),
+                "protected_paths": sorted(set(wpol["protected_paths"])),
+            }
 
         packages = inner["packages"]
         if not isinstance(packages, dict):
             raise ValueError("trust-dev-init: embedded packages must be a table")
+        normalized_packages: dict[str, dict[str, Any]] = {}
         for pkg_name, pkg_pol in packages.items():
             if not isinstance(pkg_name, str) or not pkg_name or not isinstance(pkg_pol, dict):
                 raise ValueError(f"trust-dev-init: invalid package policy entry {pkg_name!r}")
@@ -2001,22 +2240,189 @@ def validate_trust_dev_init_output(
                     f"trust-dev-init: package {pkg_name!r} keys mismatch "
                     f"(missing={pmissing}, extra={pextra})"
                 )
+            p_ops = pkg_pol["allowed_ops"]
+            if not isinstance(p_ops, list) or not all(isinstance(op, str) and bool(op) for op in p_ops):
+                raise ValueError(
+                    f"trust-dev-init: package {pkg_name!r} allowed_ops must be list of non-empty strings"
+                )
+            p_effects = pkg_pol["allowed_effect_classes"]
+            if not isinstance(p_effects, list) or not all(
+                isinstance(ec, str) and ec in EFFECT_CLASS_INDEX for ec in p_effects
+            ):
+                raise ValueError(
+                    f"trust-dev-init: package {pkg_name!r} allowed_effect_classes must be list of "
+                    f"valid EffectClass values {list(EFFECT_CLASS_ORDER)}"
+                )
+            p_paths = pkg_pol.get("protected_paths", [])
+            if not isinstance(p_paths, list):
+                raise ValueError(
+                    f"trust-dev-init: package {pkg_name!r} protected_paths must be list of strings"
+                )
+            for pp in p_paths:
+                _validate_glob_pattern(pp, f"trust-dev-init: package {pkg_name!r} protected_paths")
+            p_max_trust = pkg_pol.get("max_output_trust")
+            if "max_output_trust" in pkg_pol and (
+                not isinstance(p_max_trust, str) or p_max_trust not in TRUST_LEVEL_VALUES
+            ):
+                raise ValueError(
+                    f"trust-dev-init: package {pkg_name!r} max_output_trust must be one of "
+                    f"{sorted(TRUST_LEVEL_VALUES)}, got {p_max_trust!r}"
+                )
+            p_attest = pkg_pol.get("allowed_attestations", [])
+            if not isinstance(p_attest, list) or not all(
+                isinstance(att, str) and bool(att) for att in p_attest
+            ):
+                raise ValueError(
+                    f"trust-dev-init: package {pkg_name!r} allowed_attestations must be list of non-empty strings"
+                )
+            normalized_packages[pkg_name] = {
+                "allowed_ops": sorted(set(p_ops)),
+                "allowed_effect_classes": sorted(
+                    set(p_effects), key=lambda ec: EFFECT_CLASS_INDEX[ec]
+                ),
+                "protected_paths": sorted(set(p_paths)),
+                "max_output_trust": p_max_trust if "max_output_trust" in pkg_pol else None,
+                "allowed_attestations": sorted(set(p_attest)),
+            }
 
-        for opt_map in TRUST_BODY_OPT_KEYS:
-            if opt_map in inner and not isinstance(inner[opt_map], dict):
-                raise ValueError(f"trust-dev-init: embedded {opt_map} must be a table")
+        normalized_identity_dir: dict[str, str] = {}
+        if "identity_directory" in inner:
+            id_dir = inner["identity_directory"]
+            if not isinstance(id_dir, dict):
+                raise ValueError("trust-dev-init: embedded identity_directory must be a table")
+            for alias, princ in id_dir.items():
+                if not isinstance(alias, str) or not alias:
+                    raise ValueError(
+                        f"trust-dev-init: embedded identity_directory key must be non-empty string, got {alias!r}"
+                    )
+                if not isinstance(princ, str) or princ not in normalized_principals:
+                    raise ValueError(
+                        f"trust-dev-init: embedded identity_directory[{alias!r}] must reference a declared principal, got {princ!r}"
+                    )
+                normalized_identity_dir[alias] = princ
 
+        normalized_payee_dir: dict[str, str] = {}
+        if "payee_directory" in inner:
+            payee_dir = inner["payee_directory"]
+            if not isinstance(payee_dir, dict):
+                raise ValueError("trust-dev-init: embedded payee_directory must be a table")
+            for payee, princ in payee_dir.items():
+                if not isinstance(payee, str) or not payee:
+                    raise ValueError(
+                        f"trust-dev-init: embedded payee_directory key must be non-empty string, got {payee!r}"
+                    )
+                if not isinstance(princ, str) or princ not in normalized_principals:
+                    raise ValueError(
+                        f"trust-dev-init: embedded payee_directory[{payee!r}] must reference a declared principal, got {princ!r}"
+                    )
+                normalized_payee_dir[payee] = princ
+
+        normalized_delegates: dict[str, list[str]] = {}
+        if "requester_delegates" in inner:
+            req_del = inner["requester_delegates"]
+            if not isinstance(req_del, dict):
+                raise ValueError("trust-dev-init: embedded requester_delegates must be a table")
+            for req_princ, delegates in req_del.items():
+                if not isinstance(req_princ, str) or req_princ not in normalized_principals:
+                    raise ValueError(
+                        f"trust-dev-init: embedded requester_delegates key {req_princ!r} must reference a declared principal"
+                    )
+                if not isinstance(delegates, list) or not delegates:
+                    raise ValueError(
+                        f"trust-dev-init: embedded requester_delegates[{req_princ!r}] must be non-empty list of principals"
+                    )
+                for dprinc in delegates:
+                    if not isinstance(dprinc, str) or dprinc not in normalized_principals:
+                        raise ValueError(
+                            f"trust-dev-init: embedded requester_delegates[{req_princ!r}] references unknown principal {dprinc!r}"
+                        )
+                normalized_delegates[req_princ] = sorted(set(delegates))
+
+        normalized_grants: dict[str, dict[str, dict[str, Any]]] = {}
+        if "grants" in inner:
+            grants_map = inner["grants"]
+            if not isinstance(grants_map, dict):
+                raise ValueError("trust-dev-init: embedded grants must be a table")
+            for gw_name, wf_grants in grants_map.items():
+                if not isinstance(gw_name, str) or not gw_name or not isinstance(wf_grants, dict):
+                    raise ValueError(
+                        f"trust-dev-init: embedded grants[{gw_name!r}] must be a table of grants"
+                    )
+                norm_wf_grants: dict[str, dict[str, Any]] = {}
+                for g_name, g_entry in wf_grants.items():
+                    if not isinstance(g_name, str) or not g_name or not isinstance(g_entry, dict):
+                        raise ValueError(
+                            f"trust-dev-init: embedded grants[{gw_name!r}][{g_name!r}] must be a table"
+                        )
+                    gkeys = set(g_entry.keys())
+                    gmissing = sorted(TRUST_GRANT_REQ_KEYS - gkeys)
+                    gextra = sorted(gkeys - (TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS))
+                    if gmissing or gextra:
+                        raise ValueError(
+                            f"trust-dev-init: grant {gw_name}.{g_name} keys mismatch "
+                            f"(missing={gmissing}, extra={gextra})"
+                        )
+                    if not isinstance(g_entry["authority_group"], str) or not g_entry["authority_group"]:
+                        raise ValueError(
+                            f"trust-dev-init: grant {gw_name}.{g_name} authority_group must be non-empty string"
+                        )
+                    if not isinstance(g_entry["allowed_ops"], list) or not all(
+                        isinstance(op, str) and bool(op) for op in g_entry["allowed_ops"]
+                    ):
+                        raise ValueError(
+                            f"trust-dev-init: grant {gw_name}.{g_name} allowed_ops must be list of non-empty strings"
+                        )
+                    max_sends = g_entry["max_sends"]
+                    if not _is_strict_int(max_sends) or max_sends < 0 or max_sends > JCS_MAX_SAFE_INT:
+                        raise ValueError(
+                            f"trust-dev-init: grant {gw_name}.{g_name} max_sends must be non-negative integer, got {max_sends!r}"
+                        )
+                    scope_keys = g_entry.get("scope_keys", [])
+                    if not isinstance(scope_keys, list) or not all(
+                        isinstance(sk, str) and bool(sk) for sk in scope_keys
+                    ):
+                        raise ValueError(
+                            f"trust-dev-init: grant {gw_name}.{g_name} scope_keys must be list of non-empty strings"
+                        )
+                    norm_wf_grants[g_name] = {
+                        "authority_group": g_entry["authority_group"],
+                        "allowed_ops": sorted(set(g_entry["allowed_ops"])),
+                        "max_sends": max_sends,
+                        "scope_keys": sorted(set(scope_keys)),
+                    }
+                normalized_grants[gw_name] = norm_wf_grants
+
+        canonical_body: dict[str, Any] = {
+            "schema": inner["schema"],
+            "serial": serial,
+            "expires_at": expires_at,
+            "principals": normalized_principals,
+            "owners": normalized_owners,
+            "workflows": normalized_workflows,
+            "packages": normalized_packages,
+            "identity_directory": normalized_identity_dir,
+            "payee_directory": normalized_payee_dir,
+            "requester_delegates": normalized_delegates,
+        }
+        if normalized_grants:
+            canonical_body["grants"] = normalized_grants
+
+        signing_preimage = _canonical_json_bytes(canonical_body)
         _validate_trust_proofs(
-            inner["root_signatures"], roots_quorum, "trust-dev-init: root_signatures"
+            inner["root_signatures"],
+            roots_quorum,
+            signing_preimage,
+            "trust-dev-init: root_signatures",
         )
         _validate_trust_proofs(
             inner["policy_admin_signatures"],
             admins_quorum,
+            signing_preimage,
             "trust-dev-init: policy_admin_signatures",
         )
-        return True, None, sha256_bytes(trust_bytes)
+        return True, None, sha256_bytes(trust_bytes), sha256_bytes(signing_preimage)
     except (OSError, ValueError) as exc:
-        return False, str(exc), None
+        return False, str(exc), None, None
 
 
 def validate_pkg_lock_output(
@@ -2093,6 +2499,7 @@ def validate_pin_output(
     expected_env_digest: str,
     expected_policy_digest: str,
     expected_trust_document_digest: str | None,
+    expected_trust_digest: str | None,
     expected_closure_digest: str | None,
 ) -> tuple[bool, str | None, str | None]:
     """Validate `af lang pin --json` unsafe-local `afl/pin@1` response and persisted pin state."""
@@ -2100,7 +2507,7 @@ def validate_pin_output(
         detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:300]
         return False, f"pin exited {cmd_res['exit_code']}: {detail}", None
     try:
-        if expected_trust_document_digest is None:
+        if expected_trust_document_digest is None or expected_trust_digest is None:
             raise ValueError("pin: prerequisite trust-dev-init did not produce a valid trust file")
         if expected_closure_digest is None:
             raise ValueError("pin: prerequisite pkg lock did not produce a valid afl.lock")
@@ -2151,6 +2558,7 @@ def validate_pin_output(
             ("source_digest", expected_source_digest),
             ("closure_digest", expected_closure_digest),
             ("environment_digest", expected_env_digest),
+            ("trust_digest", expected_trust_digest),
             ("trust_document_digest", expected_trust_document_digest),
             ("policy_digest", expected_policy_digest),
         ):
@@ -2160,9 +2568,8 @@ def validate_pin_output(
                     f"pin: pin.{digest_field} {val!r} != expected {expected_val!r}"
                 )
 
-        for digest_field in ("ir_digest", "trust_digest"):
-            if not _is_sha256_digest(pin_obj[digest_field]):
-                raise ValueError(f"pin: invalid pin.{digest_field} {pin_obj[digest_field]!r}")
+        if not _is_sha256_digest(pin_obj["ir_digest"]):
+            raise ValueError(f"pin: invalid pin.ir_digest {pin_obj['ir_digest']!r}")
 
         pin_hex = pin_digest.removeprefix("sha256:")
         persisted_path = state_dir / "afl" / f"pin-{pin_hex}"
@@ -2210,11 +2617,14 @@ def run_live_admission_probe(
             work_dir,
             env=probe_env,
         )
-        init_ok, init_err, trust_doc_digest = validate_trust_dev_init_output(init_res, trust_file)
+        init_ok, init_err, trust_doc_digest, trust_digest = validate_trust_dev_init_output(
+            init_res, trust_file
+        )
         report["trust_dev_init"] = {
             "exit_code": init_res["exit_code"],
             "ok": init_ok,
             "trust_document_digest": trust_doc_digest,
+            "trust_digest": trust_digest,
             "error": init_err,
         }
         env_digest = sha256_bytes(_read_regular_bytes(work_dir / "afl.env.toml"))
@@ -2258,6 +2668,7 @@ def run_live_admission_probe(
                 expected_env_digest=env_digest,
                 expected_policy_digest=policy_digest,
                 expected_trust_document_digest=trust_doc_digest,
+                expected_trust_digest=trust_digest,
                 expected_closure_digest=closure_digest,
             )
             report["probes"].append(
