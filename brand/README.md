@@ -22,6 +22,7 @@ brand/
 │   └── wordmark-one-ink.svg   everything one colour, eyes cut out: stamps, etching
 ├── worker/            the three workers, cropped from the wordmark, exact vectors + 202px PNGs
 ├── mark/              the pixel worker on a 16-cell grid: favicons, app icons, avatars
+├── fonts/             pinned Fira Code 6.2 variable font (FiraCode-VF.ttf) + OFL 1.1 licence for rasterisation
 └── banner/            accessible README banners (dark, light), GitHub social preview (SVG + PNG), OG card (SVG + PNG)
 ```
 
@@ -185,6 +186,22 @@ Open Graph card comes from `banner/og.svg` (1200×630 on ink, rasterised to `ban
 All banner and social preview SVGs carry `role="img"`, `aria-labelledby`, `<title>`, and
 `<desc>`, use static markup with no SVG or CSS animation, and reflect the two everyday AFL
 workflows (`Review a PR` and `Issue -> PR`).
+
+### Reproducible asset generation
+
+Regenerate all derived assets with `python3 brand/gen.py` (or `python3 brand/gen.py --banners-only`
+for `banner/*` only). Prerequisites are Python 3 (standard library only, no Pillow) and
+`rsvg-convert` (`librsvg` built with Fontconfig; `brew install librsvg` on macOS,
+`sudo apt install librsvg2-bin` on Debian/Ubuntu).
+
+To prevent system-font drift when rasterising `banner/social-preview.png` and `banner/og.png`,
+`brand/gen.py` verifies `brand/fonts/FiraCode-VF.ttf` (unmodified Fira Code 6.2 variable font,
+SIL Open Font License 1.1 in `brand/fonts/OFL.txt`) against its pinned SHA-256 digest and runs
+`rsvg-convert` at 96 DPI with `PANGOCAIRO_BACKEND=fc`, an isolated ephemeral `FONTCONFIG_FILE`
+containing only `brand/fonts/` (`hinting=false`, `autohint=false`, `antialias=true`,
+`rgba=none`), and isolated `HOME` / `XDG_*` paths. If `fc-match` is installed, `gen.py` asserts
+that Regular, Medium, SemiBold, and `monospace` all resolve strictly to `brand/fonts/FiraCode-VF.ttf`
+before rasterising, failing closed on missing or modified fonts.
 
 ## The TUI
 

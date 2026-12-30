@@ -23,21 +23,30 @@ Derived files:
   banner/og.{svg,png}                   1200x630, website Open Graph card
   ascii.txt                    the ASCII worker and wordmark for terminals
 
-Needs rsvg-convert (brew install librsvg) and Pillow for mark/favicon-180.png.
-Pass `--banners-only` to regenerate only `brand/banner/*` (no Pillow needed).
+Needs `rsvg-convert` (librsvg built with fontconfig) and Python 3 standard
+library only — no Pillow or system-installed fonts are required. Text rasterisation
+uses the pinned `fonts/FiraCode-VF.ttf` (SHA-256 verified) under an isolated
+Fontconfig environment (`PANGOCAIRO_BACKEND=fc`, hinting off, `rgba=none`, 96 DPI).
+Pass `--banners-only` to regenerate only `brand/banner/*`.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).parent
 SRC = HERE / "logo" / "source"
+FONTS = HERE / "fonts"
+PINNED_FONT_NAME = "FiraCode-VF.ttf"
+PINNED_FONT_SHA256 = "04149681350f161aca538858b88d17443c586cacca83c165939a13423fe91a26"
 
 # ---- palette: the seven colours the logo files use ---------------------------
 INK = "#0F0F0F"
@@ -351,8 +360,89 @@ def banners(out: Path, viewbox, letters, bodies, eyes):
         )
 
 
-def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, eyes):
-    """Generate a tailored accessible dark SVG card and rasterize it to PNG."""
+def verify_pinned_font() -> Path:
+    """Verify the vendored Fira Code variable font matches its pinned SHA-256."""
+    font_path = (FONTS / PINNED_FONT_NAME).resolve()
+    if not font_path.is_file():
+        raise RuntimeError(f"missing pinned font: {font_path}")
+    actual = hashlib.sha256(font_path.read_bytes()).hexdigest()
+    if actual != PINNED_FONT_SHA256:
+        raise RuntimeError(
+            f"pinned font digest mismatch for {font_path}: expected {PINNED_FONT_SHA256}, got {actual}"
+        )
+    return font_path
+
+
+def pinned_font_env(tmp_dir: Path) -> dict[str, str]:
+    """Build an isolated Fontconfig environment containing only the pinned Fira Code font."""
+    font_path = verify_pinned_font()
+    ver = subprocess.run(["rsvg-convert", "--version"], check=True, capture_output=True, text=True)
+    if "fontconfig" not in ver.stdout.lower():
+        raise RuntimeError("rsvg-convert must be built with fontconfig for deterministic card rasterisation")
+
+    fc_cache = tmp_dir / "fc-cache"
+    empty_home = tmp_dir / "home"
+    for d in (fc_cache, empty_home, tmp_dir / "config", tmp_dir / "data", tmp_dir / "cache"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    aliases = "\n".join(
+        f"  <alias><family>{fam}</family><prefer><family>Fira Code</family></prefer></alias>"
+        for fam in ("monospace", "ui-monospace", "SFMono-Regular", "Menlo", "Consolas")
+    )
+    fc_conf = tmp_dir / "fonts.conf"
+    fc_conf.write_text(
+        '<?xml version="1.0"?>\n'
+        '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
+        "<fontconfig>\n"
+        f"  <dir>{html.escape(str(font_path.parent))}</dir>\n"
+        f"  <cachedir>{html.escape(str(fc_cache))}</cachedir>\n"
+        '  <match target="font">\n'
+        '    <edit name="hinting" mode="assign"><bool>false</bool></edit>\n'
+        '    <edit name="autohint" mode="assign"><bool>false</bool></edit>\n'
+        '    <edit name="antialias" mode="assign"><bool>true</bool></edit>\n'
+        '    <edit name="rgba" mode="assign"><const>none</const></edit>\n'
+        "  </match>\n"
+        f"{aliases}\n"
+        "</fontconfig>\n"
+    )
+
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "LC_ALL": "C",
+        "HOME": str(empty_home),
+        "XDG_CONFIG_HOME": str(tmp_dir / "config"),
+        "XDG_DATA_HOME": str(tmp_dir / "data"),
+        "XDG_CACHE_HOME": str(tmp_dir / "cache"),
+        "PANGOCAIRO_BACKEND": "fc",
+        "FONTCONFIG_FILE": str(fc_conf),
+        "FONTCONFIG_PATH": str(tmp_dir),
+    }
+
+    if shutil.which("fc-match", path=env["PATH"]):
+        for query in (
+            "Fira Code:weight=regular",
+            "Fira Code:weight=medium",
+            "Fira Code:weight=semibold",
+            "monospace",
+        ):
+            res = subprocess.run(
+                ["fc-match", "--format=%{file}\n", query],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            matched = Path(res.stdout.strip()).resolve()
+            if matched != font_path:
+                raise RuntimeError(
+                    f"isolated fontconfig resolved {query!r} to {matched}, expected {font_path}"
+                )
+
+    return env
+
+
+def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, eyes, font_env: dict[str, str]):
+    """Generate a tailored accessible dark SVG card and rasterize it with the pinned font."""
     vw, _vh = (float(v) for v in viewbox.split()[2:])
     surface = "#181818"
     line = "#2B2A29"
@@ -490,8 +580,8 @@ def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, 
         f"reviewer summaries; read-only with no auto-posted comments) and Issue to PR "
         f"(05-dev-issue-to-pr.afl: bounded revise loop with pre-publication exec.run@1 checks, "
         f"parallel bugs and correctness review plus independent goal evaluation, explicit human "
-        f"approval via decide, and opening a PR via git.open_pr@1 returning candidate SHA and PR URL "
-        f"with no automatic merge)."
+        f"approval via decide, and opening a PR via git.open_pr@1 returning the PR URL while the "
+        f"workflow outputs the candidate SHA from dev_loop.best_sha, with no automatic merge)."
     )
     svg_path = out / f"{stem}.svg"
     png_path = out / f"{stem}.png"
@@ -499,29 +589,48 @@ def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, 
         accessible_svg(W, H, f"0 0 {W} {H}", "\n".join(parts), f"afactory-{stem}", title, desc)
     )
     subprocess.run(
-        ["rsvg-convert", "-w", str(W), "-h", str(H), str(svg_path), "-o", str(png_path)],
+        [
+            "rsvg-convert",
+            "--dpi-x=96",
+            "--dpi-y=96",
+            "-w",
+            str(W),
+            "-h",
+            str(H),
+            str(svg_path),
+            "-o",
+            str(png_path),
+        ],
         check=True,
+        env=font_env,
     )
 
 
 # ---- rasters -----------------------------------------------------------------
 def rasterise(mark_dir: Path, worker_dir: Path):
-    from PIL import Image
-
     src = mark_dir / "mark.svg"
     for size, scale in ((16, 1), (32, 2), (512, 32)):
         subprocess.run(
             ["rsvg-convert", "-w", str(16 * scale), "-h", str(16 * scale), str(src), "-o", str(mark_dir / f"favicon-{size}.png")],
             check=True,
         )
-    # 180: an integer 11x render (176) padded to 180 keeps the pixels square.
-    tmp = mark_dir / ".176.png"
-    subprocess.run(["rsvg-convert", "-w", "176", "-h", "176", str(mark_dir / "mark-tile.svg"), "-o", str(tmp)], check=True)
-    im = Image.open(tmp).convert("RGBA")
-    pad = Image.new("RGBA", (180, 180), INK)
-    pad.paste(im, (2, 2), im)
-    pad.save(mark_dir / "favicon-180.png")
-    tmp.unlink()
+    # 180: an integer 11x render (176) padded to 180 keeps the pixels square without Pillow.
+    tile_body = (
+        f'  <rect width="180" height="180" fill="{INK}"/>\n'
+        f'  <g transform="translate(2 2) scale(11)">\n'
+        f'    <rect x="0" y="0" width="16" height="16" rx="3" fill="{INK}"/>\n'
+        + "\n".join("  " + line for line in rects(MARK_ROWS, {"X": PINK, "E": INK}).splitlines())
+        + "\n  </g>"
+    )
+    tmp_svg = mark_dir / ".favicon-180.svg"
+    tmp_svg.write_text(svg(180, 180, "0 0 180 180", tile_body, "afactory", ' shape-rendering="crispEdges"'))
+    try:
+        subprocess.run(
+            ["rsvg-convert", "-w", "180", "-h", "180", str(tmp_svg), "-o", str(mark_dir / "favicon-180.png")],
+            check=True,
+        )
+    finally:
+        tmp_svg.unlink(missing_ok=True)
     for name in WORKERS:
         subprocess.run(
             ["rsvg-convert", "-w", "202", str(worker_dir / f"worker-{name}.svg"), "-o", str(worker_dir / f"worker-{name}.png")],
@@ -570,24 +679,26 @@ def main():
     logo, worker, mark, banner = (HERE / d for d in ("logo", "worker", "mark", "banner"))
     for d in (logo, worker, mark, banner):
         d.mkdir(parents=True, exist_ok=True)
-    if args.banners_only:
-        viewbox, elements = read_source("afactory_logo_white_color.svg")
-        letters, bodies, eyes = classify(elements)
-        banners(banner, viewbox, letters, bodies, eyes)
-        social_card(banner, "social-preview", 1280, 640, viewbox, letters, bodies, eyes)
-        social_card(banner, "og", 1200, 630, viewbox, letters, bodies, eyes)
-        print("brand banners and social cards regenerated under", banner)
-        return
+    with tempfile.TemporaryDirectory(prefix="afactory-brand-fc-") as tmp_dir:
+        font_env = pinned_font_env(Path(tmp_dir))
+        if args.banners_only:
+            viewbox, elements = read_source("afactory_logo_white_color.svg")
+            letters, bodies, eyes = classify(elements)
+            banners(banner, viewbox, letters, bodies, eyes)
+            social_card(banner, "social-preview", 1280, 640, viewbox, letters, bodies, eyes, font_env)
+            social_card(banner, "og", 1200, 630, viewbox, letters, bodies, eyes, font_env)
+            print("brand banners and social cards regenerated under", banner)
+            return
 
-    viewbox, letters, bodies, eyes = wordmarks(logo)
-    workers(worker, bodies, eyes)
-    marks(mark)
-    banners(banner, viewbox, letters, bodies, eyes)
-    social_card(banner, "social-preview", 1280, 640, viewbox, letters, bodies, eyes)
-    social_card(banner, "og", 1200, 630, viewbox, letters, bodies, eyes)
-    rasterise(mark, worker)
-    (HERE / "ascii.txt").write_text(ASCII)
-    print("brand assets regenerated under", HERE)
+        viewbox, letters, bodies, eyes = wordmarks(logo)
+        workers(worker, bodies, eyes)
+        marks(mark)
+        banners(banner, viewbox, letters, bodies, eyes)
+        social_card(banner, "social-preview", 1280, 640, viewbox, letters, bodies, eyes, font_env)
+        social_card(banner, "og", 1200, 630, viewbox, letters, bodies, eyes, font_env)
+        rasterise(mark, worker)
+        (HERE / "ascii.txt").write_text(ASCII)
+        print("brand assets regenerated under", HERE)
 
 
 if __name__ == "__main__":
