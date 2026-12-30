@@ -39,6 +39,9 @@ from typing import Any
 
 EXPECTED_DIAGNOSTICS_SCHEMA = "afl/diagnostics@1"
 EXPECTED_COMPILATION_SCHEMA = "afl/compilation@6"
+EXPECTED_IR_SCHEMA = "afl/ir@5"
+EXPECTED_IR_AFL_VERSION = 1
+EXPECTED_IR_OPT_MODE = "none"
 EXPECTED_SOURCEMAP_SCHEMA = "afl/sourcemap@1"
 EXPECTED_SUITE_SCHEMA = "afl/sim-suite@2"
 EXPECTED_SIM_REPORT_SCHEMA = "afl/sim-test-report@2"
@@ -59,6 +62,73 @@ COMPILATION_TOP_KEYS = frozenset(
         "package_files",
         "closure",
     }
+)
+IR_TOP_KEYS = frozenset(
+    {
+        "schema",
+        "afl_version",
+        "workflow_id",
+        "ir_digest",
+        "inputs",
+        "outputs",
+        "opcodes",
+        "edges",
+        "opt_mode",
+    }
+)
+IR_INPUT_KEYS = frozenset({"name", "type", "range", "within", "default"})
+IR_OUTPUT_KEYS = frozenset({"name", "value"})
+IR_OPCODE_KEYS = frozenset({"path", "op", "operands"})
+IR_EDGE_KEYS = frozenset({"from", "to"})
+SOURCEMAP_KEYS = frozenset({"schema", "source_digest", "ir_digest", "spans"})
+IDENTITY_OPCODES = frozenset(
+    {
+        "policy",
+        "limits",
+        "memory",
+        "outputs",
+        "context",
+        "monitor",
+        "let",
+        "require",
+        "escalate",
+        "decide",
+        "call",
+        "subflow",
+        "branch",
+        "match",
+        "cleanup",
+        "hook",
+        "parallel",
+        "revise",
+        "for",
+        "for_each",
+        "emit",
+        "yield",
+        "continue",
+        "break",
+        "abort",
+    }
+)
+MONITOR_OPERAND_REQ_KEYS = frozenset(
+    {
+        "name",
+        "mode",
+        "every_ms",
+        "max_events",
+        "max_events_upper",
+        "max_polls",
+        "max_polls_upper",
+        "watch",
+        "event_binding",
+        "handler_path",
+        "until",
+        "until_uses_event",
+        "on_exhaust",
+    }
+)
+MONITOR_GRANT_KEYS = frozenset(
+    {"name", "authority", "scope", "targets", "max_sends", "expires_ms"}
 )
 LOCK_TOP_KEYS = frozenset({"schema", "closure", "closure_digest"})
 LOCK_CLOSURE_KEYS = frozenset({"source_digest", "imports", "packages"})
@@ -541,23 +611,54 @@ def run_cmd(
             cwd=str(cwd),
             env=env,
             capture_output=True,
-            text=True,
+            text=False,
             timeout=timeout,
             check=False,
         )
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        stdout_raw = proc.stdout or b""
+        stderr_raw = proc.stderr or b""
+        decode_errors: list[str] = []
+        try:
+            stdout_text = stdout_raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            decode_errors.append(f"non-UTF-8 stdout ({exc})")
+            stdout_text = stdout_raw.decode("utf-8", errors="replace")
+        try:
+            stderr_text = stderr_raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            decode_errors.append(f"non-UTF-8 stderr ({exc})")
+            stderr_text = stderr_raw.decode("utf-8", errors="replace")
+        if decode_errors:
+            err_msg = "; ".join(decode_errors)
+            combined_stderr = f"{err_msg}: {stderr_text}".strip() if stderr_text else err_msg
+            return {
+                "cmd": cmd,
+                "exit_code": proc.returncode if proc.returncode != 0 else 1,
+                "raw_exit_code": proc.returncode,
+                "decode_error": err_msg,
+                "duration_ms": duration_ms,
+                "stdout": stdout_text,
+                "stderr": combined_stderr,
+            }
         return {
             "cmd": cmd,
             "exit_code": proc.returncode,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
-            "stdout": proc.stdout,
-            "stderr": proc.stderr,
+            "duration_ms": duration_ms,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
         }
     except subprocess.TimeoutExpired as exc:
+        out_raw = (
+            exc.stdout
+            if isinstance(exc.stdout, bytes)
+            else (exc.stdout.encode("utf-8") if isinstance(exc.stdout, str) else b"")
+        )
         return {
             "cmd": cmd,
             "exit_code": 124,
             "duration_ms": int((time.monotonic() - t0) * 1000),
-            "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
+            "stdout": out_raw.decode("utf-8", errors="replace"),
             "stderr": f"timeout after {timeout}s",
         }
 
@@ -630,6 +731,175 @@ def validate_check_output(
     return entry
 
 
+def _validate_monitor_operands(operands: Any, label: str) -> None:
+    if not isinstance(operands, dict):
+        raise ValueError(f"{label}: monitor operands must be an object")
+    keys = set(operands.keys())
+    has_grant = "grant" in operands
+    expected = MONITOR_OPERAND_REQ_KEYS | ({"grant"} if has_grant else set())
+    if keys != expected:
+        raise ValueError(
+            f"{label}: monitor operands keys mismatch "
+            f"(missing={sorted(expected - keys)}, extra={sorted(keys - expected)})"
+        )
+    if operands["mode"] not in ("on_diff", "on_tick"):
+        raise ValueError(f"{label}: invalid monitor mode {operands['mode']!r}")
+    if not _is_strict_int(operands["every_ms"]) or operands["every_ms"] <= 0:
+        raise ValueError(f"{label}: invalid monitor every_ms {operands['every_ms']!r}")
+    if has_grant:
+        grant = operands["grant"]
+        if not isinstance(grant, dict) or set(grant.keys()) != MONITOR_GRANT_KEYS:
+            raise ValueError(f"{label}: invalid monitor grant object")
+        if not isinstance(grant["name"], str) or not isinstance(grant["authority"], str):
+            raise ValueError(f"{label}: invalid monitor grant name/authority")
+        if not isinstance(grant["scope"], dict):
+            raise ValueError(f"{label}: invalid monitor grant scope")
+        targets = grant["targets"]
+        if not isinstance(targets, list) or not targets or not all(isinstance(t, str) for t in targets):
+            raise ValueError(f"{label}: invalid monitor grant targets")
+        if not _is_strict_int(grant["max_sends"]) or grant["max_sends"] <= 0:
+            raise ValueError(f"{label}: invalid monitor grant max_sends")
+        if not _is_strict_int(grant["expires_ms"]) or grant["expires_ms"] <= 0:
+            raise ValueError(f"{label}: invalid monitor grant expires_ms")
+
+
+def _validate_call_operands(operands: Any, label: str) -> None:
+    if not isinstance(operands, dict):
+        raise ValueError(f"{label}: call operands must be an object")
+    if "workspace_access" in operands:
+        if operands.get("operation") != "@std/agent@1.run@1":
+            raise ValueError(f"{label}: workspace_access is only valid on @std/agent@1.run@1")
+        ws = operands["workspace_access"]
+        ro = operands.get("read_only")
+        if ws == "readonly":
+            if ro is not True:
+                raise ValueError(f"{label}: readonly workspace_access requires read_only=true")
+        elif ws == "readwrite":
+            if ro is not False:
+                raise ValueError(f"{label}: readwrite workspace_access requires read_only=false")
+        else:
+            raise ValueError(f"{label}: invalid workspace_access {ws!r}")
+
+
+def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
+    """Validate `afl/ir@5` identity IR matching `crates/afl-ir/src/model.rs::Ir::check_identity`
+    and recompute `ir_digest` with an empty digest slot via `Ir::compute_digest`.
+    """
+    if not isinstance(ir, dict):
+        raise ValueError(f"{label}: missing or non-object ir")
+    ir_keys = set(ir.keys())
+    if ir_keys != IR_TOP_KEYS:
+        raise ValueError(
+            f"{label}: ir keys mismatch "
+            f"(missing={sorted(IR_TOP_KEYS - ir_keys)}, extra={sorted(ir_keys - IR_TOP_KEYS)})"
+        )
+    if (
+        ir["schema"] != EXPECTED_IR_SCHEMA
+        or not _is_strict_int(ir["afl_version"])
+        or ir["afl_version"] != EXPECTED_IR_AFL_VERSION
+        or ir["opt_mode"] != EXPECTED_IR_OPT_MODE
+    ):
+        raise ValueError(
+            f"{label}: expected {EXPECTED_IR_SCHEMA!r} (afl_version=1, opt_mode='none'), "
+            f"got schema={ir['schema']!r}, afl_version={ir['afl_version']!r}, opt_mode={ir['opt_mode']!r}"
+        )
+    workflow_id = ir["workflow_id"]
+    if not isinstance(workflow_id, str) or not IDENTIFIER_RE.fullmatch(workflow_id):
+        raise ValueError(f"{label}: invalid ir.workflow_id {workflow_id!r}")
+    claimed_digest = ir["ir_digest"]
+    if not _is_sha256_digest(claimed_digest):
+        raise ValueError(f"{label}: invalid ir.ir_digest {claimed_digest!r}")
+
+    inputs = ir["inputs"]
+    if not isinstance(inputs, list):
+        raise ValueError(f"{label}: ir.inputs must be a list")
+    for idx, field in enumerate(inputs):
+        if (
+            not isinstance(field, dict)
+            or set(field.keys()) != IR_INPUT_KEYS
+            or not isinstance(field["name"], str)
+            or not isinstance(field["type"], dict)
+            or (field["range"] is not None and not isinstance(field["range"], list))
+            or (field["within"] is not None and not isinstance(field["within"], str))
+            or (field["default"] is not None and not isinstance(field["default"], dict))
+        ):
+            raise ValueError(f"{label}: invalid ir.inputs[{idx}] declaration")
+
+    outputs = ir["outputs"]
+    if not isinstance(outputs, list):
+        raise ValueError(f"{label}: ir.outputs must be a list")
+    for idx, field in enumerate(outputs):
+        if (
+            not isinstance(field, dict)
+            or set(field.keys()) != IR_OUTPUT_KEYS
+            or not isinstance(field["name"], str)
+            or not isinstance(field["value"], dict)
+        ):
+            raise ValueError(f"{label}: invalid ir.outputs[{idx}] declaration")
+
+    opcodes = ir["opcodes"]
+    if not isinstance(opcodes, list):
+        raise ValueError(f"{label}: ir.opcodes must be a list")
+    ordered_opcodes: list[dict[str, Any]] = []
+    for idx, opcode in enumerate(opcodes):
+        if (
+            not isinstance(opcode, dict)
+            or set(opcode.keys()) != IR_OPCODE_KEYS
+            or not isinstance(opcode["path"], str)
+            or not isinstance(opcode["op"], str)
+            or opcode["op"] not in IDENTITY_OPCODES
+            or not isinstance(opcode["operands"], (dict, list))
+        ):
+            raise ValueError(f"{label}: invalid ir.opcodes[{idx}]")
+        if opcode["op"] == "monitor":
+            _validate_monitor_operands(opcode["operands"], f"{label}: ir.opcodes[{idx}]")
+        elif opcode["op"] == "call":
+            _validate_call_operands(opcode["operands"], f"{label}: ir.opcodes[{idx}]")
+        ordered_opcodes.append(
+            {
+                "path": opcode["path"],
+                "op": opcode["op"],
+                "operands": opcode["operands"],
+            }
+        )
+
+    edges = ir["edges"]
+    if not isinstance(edges, list):
+        raise ValueError(f"{label}: ir.edges must be a list")
+    ordered_edges: list[dict[str, str]] = []
+    for idx, edge in enumerate(edges):
+        if (
+            not isinstance(edge, dict)
+            or set(edge.keys()) != IR_EDGE_KEYS
+            or not isinstance(edge["from"], str)
+            or not isinstance(edge["to"], str)
+        ):
+            raise ValueError(f"{label}: invalid ir.edges[{idx}]")
+        ordered_edges.append({"from": edge["from"], "to": edge["to"]})
+
+    # Recompute Ir::compute_digest: serialize in exact Rust struct declaration order with
+    # ir_digest == "" and preserved key order inside serde_json::Value fields (preserve_order).
+    rebuilt_ir = {
+        "schema": ir["schema"],
+        "afl_version": ir["afl_version"],
+        "workflow_id": workflow_id,
+        "ir_digest": "",
+        "inputs": inputs,
+        "outputs": outputs,
+        "opcodes": ordered_opcodes,
+        "edges": ordered_edges,
+        "opt_mode": ir["opt_mode"],
+    }
+    encoded = json.dumps(rebuilt_ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    recomputed = sha256_bytes(encoded)
+    if claimed_digest != recomputed:
+        raise ValueError(
+            f"{label}: ir.ir_digest {claimed_digest!r} does not match "
+            f"recomputed IR digest {recomputed!r}"
+        )
+    return recomputed
+
+
 def validate_compile_output(
     cmd_res: dict[str, Any],
     expected_suite: ExpectedSuite | None,
@@ -672,17 +942,21 @@ def validate_compile_output(
                 f"compile: expected schema {EXPECTED_COMPILATION_SCHEMA!r}, got {schema!r}"
             )
 
-        ir = payload.get("ir")
-        if not isinstance(ir, dict):
-            raise ValueError("compile: missing or non-object ir")
-        ir_digest = ir.get("ir_digest")
-        if not _is_sha256_digest(ir_digest):
-            raise ValueError(f"compile: invalid ir.ir_digest {ir_digest!r}")
+        ir_digest = validate_and_hash_identity_ir(payload.get("ir"), "compile")
         entry["ir_digest"] = ir_digest
 
         source_map = payload.get("source_map")
         if not isinstance(source_map, dict):
             raise ValueError("compile: missing or non-object source_map")
+        sm_keys = set(source_map.keys())
+        if sm_keys != SOURCEMAP_KEYS:
+            raise ValueError(
+                f"compile: source_map keys mismatch "
+                f"(missing={sorted(SOURCEMAP_KEYS - sm_keys)}, "
+                f"extra={sorted(sm_keys - SOURCEMAP_KEYS)})"
+            )
+        if not isinstance(source_map.get("spans"), dict):
+            raise ValueError("compile: source_map.spans must be an object")
         if source_map.get("schema") != EXPECTED_SOURCEMAP_SCHEMA:
             raise ValueError(
                 f"compile: expected source_map.schema {EXPECTED_SOURCEMAP_SCHEMA!r}, "
@@ -1922,32 +2196,61 @@ def _canonical_json_bytes(value: Any) -> bytes:
 
 
 def _validate_glob_pattern(pattern: Any, label: str) -> str:
+    """Validate a protected-path glob matching `globset::GlobBuilder` (`literal_separator(true)`,
+    `backslash_escape(false)`), including character-class ranges, empty/unclosed classes,
+    unbalanced braces, and trailing unescaped backslashes.
+    """
     if not isinstance(pattern, str) or not pattern or "\x00" in pattern:
         raise ValueError(f"{label}: invalid protected path pattern {pattern!r}")
-    in_class = False
+    # Reject trailing unescaped backslash (odd count of trailing '\').
+    trailing_bs = len(pattern) - len(pattern.rstrip("\\"))
+    if trailing_bs % 2 == 1:
+        raise ValueError(f"{label}: trailing unescaped backslash in glob pattern {pattern!r}")
+    n = len(pattern)
     brace_depth = 0
     idx = 0
-    while idx < len(pattern):
+    while idx < n:
         ch = pattern[idx]
-        if in_class:
-            if ch == "]":
-                in_class = False
-        else:
-            if ch == "[":
-                in_class = True
-                if idx + 1 < len(pattern) and pattern[idx + 1] in ("!", "^"):
+        if ch == "[":
+            idx += 1
+            if idx < n and pattern[idx] in ("!", "^"):
+                idx += 1
+            has_item = False
+            closed = False
+            while idx < n:
+                c = pattern[idx]
+                if c == "]" and has_item:
                     idx += 1
-                if idx + 1 < len(pattern) and pattern[idx + 1] == "]":
-                    idx += 1
-            elif ch == "{":
-                brace_depth += 1
-            elif ch == "}":
-                if brace_depth == 0:
-                    raise ValueError(f"{label}: unmatched '}}' in glob pattern {pattern!r}")
-                brace_depth -= 1
+                    closed = True
+                    break
+                c1 = c
+                idx += 1
+                has_item = True
+                if idx < n and pattern[idx] == "-":
+                    if idx + 1 >= n:
+                        raise ValueError(
+                            f"{label}: unclosed character class in glob pattern {pattern!r}"
+                        )
+                    if pattern[idx + 1] != "]":
+                        c2 = pattern[idx + 1]
+                        idx += 2
+                        if ord(c1) > ord(c2):
+                            raise ValueError(
+                                f"{label}: invalid descending character range [{c1}-{c2}] "
+                                f"in glob pattern {pattern!r}"
+                            )
+            if not closed:
+                raise ValueError(f"{label}: unclosed character class in glob pattern {pattern!r}")
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            if brace_depth == 0:
+                raise ValueError(f"{label}: unmatched '}}' in glob pattern {pattern!r}")
+            brace_depth -= 1
         idx += 1
-    if in_class or brace_depth != 0:
-        raise ValueError(f"{label}: unbalanced glob pattern {pattern!r}")
+    if brace_depth != 0:
+        raise ValueError(f"{label}: unclosed brace alternation in glob pattern {pattern!r}")
     return pattern
 
 

@@ -17,6 +17,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -58,8 +59,34 @@ def _copy_writable_tree(src: Path, dst: Path) -> None:
                 os.chmod(p, 0o600)
 
 
+def _make_valid_identity_ir(afl_name: str) -> tuple[dict[str, Any], str]:
+    workflow_id = "golden_" + afl_name.removesuffix(".afl").replace("-", "_")
+    ir: dict[str, Any] = {
+        "schema": "afl/ir@5",
+        "afl_version": 1,
+        "workflow_id": workflow_id,
+        "ir_digest": "",
+        "inputs": [],
+        "outputs": [],
+        "opcodes": [
+            {
+                "path": "outputs",
+                "op": "outputs",
+                "operands": [],
+            }
+        ],
+        "edges": [],
+        "opt_mode": "none",
+    }
+    encoded = json.dumps(ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    digest = HARNESS.sha256_bytes(encoded)
+    ir["ir_digest"] = digest
+    return ir, digest
+
+
 def _fake_ir_digest(name: str) -> str:
-    return HARNESS.sha256_bytes(f"fake-ir:{name}".encode("utf-8"))
+    _, digest = _make_valid_identity_ir(name)
+    return digest
 
 
 FAKE_BUILTIN_SELECTORS: tuple[str, ...] = (
@@ -333,6 +360,23 @@ cwd = Path.cwd()
 def sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
+def make_identity_ir(afl_name: str):
+    workflow_id = "golden_" + afl_name.removesuffix(".afl").replace("-", "_")
+    ir = {{
+        "schema": "afl/ir@5",
+        "afl_version": 1,
+        "workflow_id": workflow_id,
+        "ir_digest": "",
+        "inputs": [],
+        "outputs": [],
+        "opcodes": [{{"path": "outputs", "op": "outputs", "operands": []}}],
+        "edges": [],
+        "opt_mode": "none",
+    }}
+    digest = sha256_bytes(json.dumps(ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    ir["ir_digest"] = digest
+    return ir, digest
+
 if args == ["--version"]:
     print("af 0.16.0-fake")
     sys.exit(0)
@@ -353,7 +397,7 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "compile":
     afl = args[2]
     raw = (cwd / afl).read_bytes()
     src_digest = sha256_bytes(raw)
-    ir_digest = sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8"))
+    ir_obj, ir_digest = make_identity_ir(afl)
     pkgs = [
         {{
             "selector": sel,
@@ -374,11 +418,12 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "compile":
     closure_digest = sha256_bytes(f"afl-lock/1\\n{{closure_encoded}}".encode("utf-8"))
     print(json.dumps({{
         "schema": "afl/compilation@6",
-        "ir": {{"ir_digest": ir_digest}},
+        "ir": ir_obj,
         "source_map": {{
             "schema": "afl/sourcemap@1",
-            "ir_digest": ir_digest,
             "source_digest": src_digest,
+            "ir_digest": ir_digest,
+            "spans": {{}},
         }},
         "source": raw.decode("utf-8"),
         "closure": closure,
@@ -441,7 +486,7 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "pin":
         "trust": str(trust_path),
         "policy": str(policy_path),
         "source_digest": sha256_bytes(src_path.read_bytes()),
-        "ir_digest": sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8")),
+        "ir_digest": make_identity_ir(afl)[1],
         "closure_digest": lock_doc["closure_digest"],
         "environment_digest": sha256_bytes(env_path.read_bytes()),
         "trust_digest": {signed_trust_digest!r},
@@ -458,7 +503,7 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "pin":
 
 if len(args) >= 4 and args[0] == "lang" and args[1] == "test" and "--scaffold-mocks" in args:
     afl = args[2]
-    ir_digest = sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8"))
+    _, ir_digest = make_identity_ir(afl)
     print(json.dumps([{{
         "source": afl,
         "ir_digest": ir_digest,
@@ -470,7 +515,7 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "test":
     sim = args[2]
     fixture = json.loads((cwd / sim).read_text(encoding="utf-8"))
     afl = fixture["scenario"]
-    ir_digest = sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8"))
+    _, ir_digest = make_identity_ir(afl)
     seed_spec = args[args.index("--seed") + 1]
     s_start, s_end = (int(x) for x in seed_spec.split(".."))
     cases = []
@@ -688,17 +733,18 @@ class StepValidatorTests(unittest.TestCase):
                 self.assertIsNotNone(out["error"])
 
     def test_compile_validator_fails_closed_and_enforces_compile_schema(self):
-        ir_digest = _fake_ir_digest(self.sc01.afl)
+        valid_ir, ir_digest = _make_valid_identity_ir(self.sc01.afl)
         valid_closure, valid_closure_digest = _make_valid_lock_closure(
             self.suite01.workflow_sha256
         )
         valid_payload = {
             "schema": "afl/compilation@6",
-            "ir": {"ir_digest": ir_digest},
+            "ir": valid_ir,
             "source_map": {
                 "schema": "afl/sourcemap@1",
-                "ir_digest": ir_digest,
                 "source_digest": self.suite01.workflow_sha256,
+                "ir_digest": ir_digest,
+                "spans": {},
             },
             "source": self.suite01.workflow_source,
             "closure": valid_closure,
@@ -2194,7 +2240,7 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                     '[packages."@af/git"]\nallowed_ops = ["read_files"]\n'
                     'allowed_effect_classes = ["read_only"]\nprotected_paths = ["[unclosed"]\n',
                 ),
-                "unbalanced glob pattern",
+                "unclosed character class",
             ),
             (
                 "pkg_allowed_attestations_non_string",
@@ -2342,13 +2388,16 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
         closure, closure_digest = _make_valid_lock_closure(exp_suite.workflow_sha256)
 
         # 1. Compile output with trailing newline in ir_digest MUST FAIL.
+        valid_ir_nl, _ = _make_valid_identity_ir(sc.afl)
+        valid_ir_nl["ir_digest"] = nl_digest
         comp_payload = {
             "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
-            "ir": {"ir_digest": nl_digest},
+            "ir": valid_ir_nl,
             "source_map": {
                 "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
-                "ir_digest": nl_digest,
                 "source_digest": exp_suite.workflow_sha256,
+                "ir_digest": nl_digest,
+                "spans": {},
             },
             "source": exp_suite.workflow_source,
             "closure": closure,
@@ -2518,6 +2567,387 @@ sys.exit(proc.returncode)
             self.assertFalse(rep["passed"])
             self.assertTrue(all(not s["passed"] for s in rep["scenarios"]))
             self.assertIn("ir_digest", rep["scenarios"][0]["compile"]["error"] or "")
+
+    def test_live_admission_probe_rejects_invalid_glob_ranges_in_signed_trust(self):
+        # Direct unit checks on _validate_glob_pattern matching globset (literal_separator=true, backslash_escape=false).
+        for valid_pat in (
+            ".github/**",
+            "crates/{foo,bar}/[a-z]*.rs",
+            "[]]",
+            "[!]]",
+            "[^]]",
+            "[-a]",
+            "[a-]",
+            "[a-z-0]",
+            "[!a-z]",
+            "[]-a]",
+            "foo\\\\",
+        ):
+            with self.subTest(valid_glob=valid_pat):
+                self.assertEqual(HARNESS._validate_glob_pattern(valid_pat, "test"), valid_pat)
+
+        for bad_pat, needle in (
+            ("[z-a]", "invalid descending character range [z-a]"),
+            ("[9-0]", "invalid descending character range [9-0]"),
+            ("[!z-a]", "invalid descending character range [z-a]"),
+            ("[a--]", "invalid descending character range [a--]"),
+            ("[]-Z]", "invalid descending character range []-Z]"),
+            ("[]", "unclosed character class"),
+            ("[!]", "unclosed character class"),
+            ("[^]", "unclosed character class"),
+            ("[unclosed", "unclosed character class"),
+            ("{[z-a],foo}", "invalid descending character range [z-a]"),
+            ("\\[z-a]", "invalid descending character range [z-a]"),
+            ("{a,b", "unclosed brace alternation"),
+            ("a,b}", "unmatched '}'"),
+            ("foo\\", "trailing unescaped backslash"),
+        ):
+            with self.subTest(invalid_glob=bad_pat):
+                with self.assertRaisesRegex(ValueError, re.escape(needle)):
+                    HARNESS._validate_glob_pattern(bad_pat, "test")
+
+        # Properly Ed25519-signed DevTrust documents containing [z-a] in package.protected_paths
+        # AND in workflow.protected_paths MUST fail both unit validation and live-admission-probe.
+        signed_bad_pkg_toml, _ = _make_valid_dev_trust_toml(
+            omit_empty_packages=True,
+            extra_body={
+                "packages": {
+                    "@af/git": {
+                        "allowed_ops": ["open_pr"],
+                        "allowed_effect_classes": ["reconcilable_mutation"],
+                        "protected_paths": ["[z-a]"],
+                        "max_output_trust": None,
+                        "allowed_attestations": [],
+                    }
+                }
+            },
+            extra_inner_toml=(
+                '\n[packages."@af/git"]\n'
+                'allowed_ops = ["open_pr"]\n'
+                'allowed_effect_classes = ["reconcilable_mutation"]\n'
+                'protected_paths = ["[z-a]"]\n'
+            ),
+        )
+        # Properly Ed25519-signed DevTrust with [z-a] in workflow.protected_paths (with protected_group).
+        pub_bytes, _, _ = _ed25519_pubkey_from_seed(TEST_ED25519_SEED)
+        pub_str = "ed25519:" + pub_bytes.hex()
+        wf_bad_body = {
+            "schema": "afl-trust/1",
+            "serial": 1,
+            "expires_at": "2100-01-01T00:00:00Z",
+            "principals": {"principal:afl-local-dev": {"pubkey": pub_str}},
+            "owners": {"local_dev": ["principal:afl-local-dev"]},
+            "workflows": {
+                "local_dev": {
+                    "repositories": ["local/dev"],
+                    "allowed_ops": ["structural"],
+                    "allow_self_approval": True,
+                    "sole_operator": "principal:afl-local-dev",
+                    "quorum_group": "local_dev",
+                    "minimum_quorum": 1,
+                    "required_groups": [],
+                    "all_of_groups": [],
+                    "protected_group": "local_dev",
+                    "protected_paths": ["[z-a]"],
+                }
+            },
+            "packages": {},
+            "identity_directory": {},
+            "payee_directory": {},
+            "requester_delegates": {},
+        }
+        _, wf_bad_sig = _ed25519_sign(
+            TEST_ED25519_SEED, HARNESS._canonical_json_bytes(wf_bad_body)
+        )
+        wf_bad_inner = (
+            'schema = "afl-trust/1"\n'
+            'serial = 1\n'
+            'expires_at = "2100-01-01T00:00:00Z"\n'
+            'packages = {}\n\n'
+            '[[root_signatures]]\n'
+            'signer = "local-dev"\n'
+            f'signature = "{wf_bad_sig}"\n\n'
+            '[[policy_admin_signatures]]\n'
+            'signer = "local-dev"\n'
+            f'signature = "{wf_bad_sig}"\n\n'
+            '[principals."principal:afl-local-dev"]\n'
+            f'pubkey = "{pub_str}"\n\n'
+            '[owners]\n'
+            'local_dev = ["principal:afl-local-dev"]\n\n'
+            '[workflows.local_dev]\n'
+            'repositories = ["local/dev"]\n'
+            'allowed_ops = ["structural"]\n'
+            'allow_self_approval = true\n'
+            'sole_operator = "principal:afl-local-dev"\n'
+            'quorum_group = "local_dev"\n'
+            'minimum_quorum = 1\n'
+            'required_groups = []\n'
+            'protected_group = "local_dev"\n'
+            'protected_paths = ["[z-a]"]\n'
+        )
+        signed_bad_wf_toml = (
+            'schema = "afl/unsafe-local-trust@1"\n'
+            f"trust = {json.dumps(wf_bad_inner)}\n\n"
+            "[anchor]\nminimum_serial = 1\n\n"
+            "[anchor.roots]\nthreshold = 1\n\n"
+            f'[anchor.roots.keys]\nlocal-dev = "{pub_str}"\n\n'
+            "[anchor.policy_admins]\nthreshold = 1\n\n"
+            f'[anchor.policy_admins.keys]\nlocal-dev = "{pub_str}"\n'
+        )
+
+        for label, signed_toml in (
+            ("signed_package_descending_glob", signed_bad_pkg_toml),
+            ("signed_workflow_descending_glob", signed_bad_wf_toml),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake_af = Path(tmp) / "fake-af"
+                    _write_fake_af_script(fake_af)
+                    bad_glob_af = Path(tmp) / "bad-glob-af"
+                    bad_glob_af.write_text(
+                        f"""#!{sys.executable}
+import json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+if len(args) >= 4 and args[0] == "lang" and args[1] == "trust-dev-init":
+    out_path = Path(args[args.index("--out") + 1])
+    out_path.write_text({signed_toml!r}, encoding="utf-8")
+    print(json.dumps({{"trust": str(out_path)}}))
+    sys.exit(0)
+sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
+""",
+                        encoding="utf-8",
+                    )
+                    bad_glob_af.chmod(0o755)
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(SCRIPT),
+                            "--mode",
+                            "live-admission-probe",
+                            "--af-bin",
+                            str(bad_glob_af),
+                            "--redact",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    rep = json.loads(res.stdout)
+                    self.assertFalse(rep["passed"])
+                    self.assertFalse(rep["trust_dev_init"]["ok"])
+                    self.assertIn(
+                        "invalid descending character range [z-a]",
+                        rep["trust_dev_init"]["error"],
+                    )
+                    self.assertTrue(all(not p["admitted"] for p in rep["probes"]))
+
+    def test_compile_and_offline_run_reject_fabricated_or_abbreviated_ir_digest(self):
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 2)
+        self.assertIsNotNone(exp_suite)
+        closure, closure_digest = _make_valid_lock_closure(exp_suite.workflow_sha256)
+        valid_ir, real_ir_digest = _make_valid_identity_ir(sc.afl)
+        fabricated_digest = "sha256:" + "d" * 64
+        self.assertNotEqual(fabricated_digest, real_ir_digest)
+
+        def _wrap_compile(ir_obj: dict[str, Any], sm_ir_digest: str) -> dict[str, Any]:
+            return {
+                "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
+                "ir": ir_obj,
+                "source_map": {
+                    "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
+                    "source_digest": exp_suite.workflow_sha256,
+                    "ir_digest": sm_ir_digest,
+                    "spans": {},
+                },
+                "source": exp_suite.workflow_source,
+                "closure": closure,
+                "package_files": {},
+                "closure_digest": closure_digest,
+            }
+
+        # 1. Abbreviated IR containing only {"ir_digest": ...} MUST FAIL.
+        abbr_res = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(_wrap_compile({"ir_digest": real_ir_digest}, real_ir_digest))),
+            exp_suite,
+        )
+        self.assertFalse(abbr_res["passed"])
+        self.assertIn("ir keys mismatch", abbr_res["error"] or "")
+
+        # 2. Complete IR envelope with fabricated ir_digest matching source_map MUST FAIL.
+        fab_ir = {**valid_ir, "ir_digest": fabricated_digest}
+        fab_res = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(_wrap_compile(fab_ir, fabricated_digest))),
+            exp_suite,
+        )
+        self.assertFalse(fab_res["passed"])
+        self.assertIn("recomputed IR digest", fab_res["error"] or "")
+
+        # 3. Unknown opcode MUST FAIL even if ir_digest is freshly recomputed over it.
+        bad_op_ir = {
+            **valid_ir,
+            "ir_digest": "",
+            "opcodes": [{"path": "x", "op": "bogus_op", "operands": {}}],
+        }
+        bad_op_ir["ir_digest"] = HARNESS.sha256_bytes(
+            json.dumps(bad_op_ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+        bad_op_res = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(_wrap_compile(bad_op_ir, bad_op_ir["ir_digest"]))),
+            exp_suite,
+        )
+        self.assertFalse(bad_op_res["passed"])
+        self.assertIn("invalid ir.opcodes[0]", bad_op_res["error"] or "")
+
+        # 4. End-to-end subprocess offline check: compile, source_map, scaffold, AND simulation
+        # ALL agree on the same fabricated ir_digest -> MUST FAIL CLOSED.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            fab_af = Path(tmp) / "fab-ir-af"
+            fab_af.write_text(
+                f"""#!{sys.executable}
+import json, subprocess, sys
+args = sys.argv[1:]
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
+fab = {fabricated_digest!r}
+if proc.returncode == 0 and len(args) >= 2 and args[0] == "lang":
+    if args[1] == "compile":
+        d = json.loads(proc.stdout)
+        d["ir"]["ir_digest"] = fab
+        d["source_map"]["ir_digest"] = fab
+        print(json.dumps(d))
+        sys.exit(0)
+    if args[1] == "test" and "--scaffold-mocks" in args:
+        arr = json.loads(proc.stdout)
+        arr[0]["ir_digest"] = fab
+        print(json.dumps(arr))
+        sys.exit(0)
+    if args[1] == "test":
+        d = json.loads(proc.stdout)
+        d["suites"][0]["ir_digest"] = fab
+        print(json.dumps(d))
+        sys.exit(0)
+sys.stdout.write(proc.stdout)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+""",
+                encoding="utf-8",
+            )
+            fab_af.chmod(0o755)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    str(fab_af),
+                    "--seeds",
+                    "2",
+                    "--redact",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1, res.stderr)
+            rep = json.loads(res.stdout)
+            self.assertFalse(rep["passed"])
+            self.assertTrue(all(not s["passed"] for s in rep["scenarios"]))
+            self.assertIn("recomputed IR digest", rep["scenarios"][0]["compile"]["error"] or "")
+
+    def test_non_utf8_subprocess_output_fails_closed_and_writes_out_report(self):
+        # 1. Direct unit check on run_cmd with invalid UTF-8 bytes on stdout and stderr (exit 0).
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_out = Path(tmp) / "bad-stdout"
+            bad_out.write_text(
+                f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'\\xff\\xfe\\xfd')\nsys.exit(0)\n",
+                encoding="utf-8",
+            )
+            bad_out.chmod(0o755)
+            r1 = HARNESS.run_cmd([str(bad_out)], Path(tmp))
+            self.assertEqual(r1["exit_code"], 1)
+            self.assertEqual(r1["raw_exit_code"], 0)
+            self.assertIn("non-UTF-8 stdout", r1["decode_error"])
+            self.assertIn("non-UTF-8 stdout", r1["stderr"])
+
+            bad_err = Path(tmp) / "bad-stderr"
+            bad_err.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "sys.stdout.buffer.write(b'af 0.16.0\\n')\n"
+                "sys.stderr.buffer.write(b'\\xff\\xfe\\xfd')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            bad_err.chmod(0o755)
+            r2 = HARNESS.run_cmd([str(bad_err)], Path(tmp))
+            self.assertEqual(r2["exit_code"], 1)
+            self.assertEqual(r2["raw_exit_code"], 0)
+            self.assertIn("non-UTF-8 stderr", r2["decode_error"])
+
+        # 2. End-to-end subprocess checks with --out: non-UTF-8 on stdout OR stderr exits 1,
+        # never raises an uncaught traceback, and writes a valid JSON --out report.
+        for mode in ("version_bad_stdout", "compile_bad_stdout", "check_bad_stderr"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake_af = Path(tmp) / "fake-af"
+                    _write_fake_af_script(fake_af)
+                    bad_af = Path(tmp) / f"bad-{mode}"
+                    out_file = Path(tmp) / "report.json"
+                    bad_af.write_text(
+                        f"""#!{sys.executable}
+import subprocess, sys
+args = sys.argv[1:]
+mode = {mode!r}
+if mode == "version_bad_stdout" and args == ["--version"]:
+    sys.stdout.buffer.write(b"af 0.16.0 \\xff\\xfe\\xfd\\n")
+    sys.exit(0)
+if mode == "compile_bad_stdout" and len(args) >= 2 and args[:2] == ["lang", "compile"]:
+    sys.stdout.buffer.write(b"\\xff\\xfe\\xfd")
+    sys.exit(0)
+if mode == "check_bad_stderr" and len(args) >= 2 and args[:2] == ["lang", "check"]:
+    proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True)
+    sys.stdout.buffer.write(proc.stdout)
+    sys.stderr.buffer.write(b"\\xff\\xfe\\xfd")
+    sys.exit(0)
+sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
+""",
+                        encoding="utf-8",
+                    )
+                    bad_af.chmod(0o755)
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(SCRIPT),
+                            "--af-bin",
+                            str(bad_af),
+                            "--seeds",
+                            "2",
+                            "--redact",
+                            "--out",
+                            str(out_file),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertTrue(out_file.is_file(), f"--out not written for {mode}")
+                    rep = json.loads(out_file.read_text(encoding="utf-8"))
+                    self.assertFalse(rep["passed"])
+                    raw_rep = json.dumps(rep)
+                    self.assertIn("non-UTF-8", raw_rep)
 
 
 if __name__ == "__main__":
