@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,8 +40,46 @@ EXPECTED_COMPILATION_SCHEMA = "afl/compilation@6"
 EXPECTED_SOURCEMAP_SCHEMA = "afl/sourcemap@1"
 EXPECTED_SUITE_SCHEMA = "afl/sim-suite@2"
 EXPECTED_SIM_REPORT_SCHEMA = "afl/sim-test-report@2"
+EXPECTED_LOCK_SCHEMA = "afl-lock/1"
+EXPECTED_PIN_SCHEMA = "afl/pin@1"
+EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA = "afl/unsafe-local-trust@1"
+EXPECTED_TRUST_SCHEMA = "afl-trust/1"
 EXPECTED_MOCKS_MODE = "strict"
 EXPECTED_COST_MODE = "pinned_ceilings"
+
+COMPILATION_TOP_KEYS = frozenset(
+    {
+        "schema",
+        "ir",
+        "source_map",
+        "source",
+        "closure_digest",
+        "package_files",
+        "closure",
+    }
+)
+LOCK_TOP_KEYS = frozenset({"schema", "closure", "closure_digest"})
+LOCK_CLOSURE_KEYS = frozenset({"source_digest", "imports", "packages"})
+TRUST_INIT_OUT_KEYS = frozenset({"trust"})
+PKG_LOCK_OUT_KEYS = frozenset({"lock", "closure_digest"})
+PIN_OUT_BASE_KEYS = frozenset({"pin_digest", "pin"})
+PIN_OUT_PUBLICATION_KEYS = frozenset({"pin_digest", "pin", "publication_pin"})
+PIN_OBJECT_KEYS = frozenset(
+    {
+        "schema",
+        "source",
+        "env",
+        "trust",
+        "policy",
+        "source_digest",
+        "ir_digest",
+        "closure_digest",
+        "environment_digest",
+        "trust_digest",
+        "trust_document_digest",
+        "policy_digest",
+    }
+)
 
 VALID_STATUSES = frozenset({"succeeded", "cancelled", "escalated", "failed"})
 DENIAL_OR_ESCALATION_STATUSES = frozenset({"cancelled", "escalated", "failed"})
@@ -141,6 +180,7 @@ class ExpectedSuite:
     mocks_mode: str
     fixture_sha256: str
     workflow_sha256: str
+    workflow_source: str
     cases: tuple[ExpectedCase, ...]
 
 
@@ -276,6 +316,7 @@ def load_expected_suite(
     }
     try:
         afl_bytes = _read_regular_bytes(suite_dir / sc.afl)
+        workflow_source = afl_bytes.decode("utf-8")
         sim_bytes = _read_regular_bytes(suite_dir / sc.sim)
         _read_regular_bytes(suite_dir / sc.policy)
         _read_regular_bytes(suite_dir / "afl.env.toml")
@@ -380,6 +421,7 @@ def load_expected_suite(
                 mocks_mode=mocks_mode,
                 fixture_sha256=fixture_sha256,
                 workflow_sha256=workflow_sha256,
+                workflow_source=workflow_source,
                 cases=tuple(expected_cases),
             ),
             summary,
@@ -389,12 +431,18 @@ def load_expected_suite(
         return None, summary
 
 
-def run_cmd(cmd: list[str], cwd: Path, timeout: int = 120) -> dict[str, Any]:
+def run_cmd(
+    cmd: list[str],
+    cwd: Path,
+    timeout: int = 120,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(cwd),
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -499,6 +547,12 @@ def validate_compile_output(
         "closure_digest": None,
         "error": None,
     }
+    if compile_schema != EXPECTED_COMPILATION_SCHEMA:
+        entry["error"] = (
+            f"compile: retired or unsupported compile_schema {compile_schema!r}; "
+            f"only current {EXPECTED_COMPILATION_SCHEMA!r} is permitted"
+        )
+        return entry
     if cmd_res["exit_code"] != 0:
         detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:500]
         entry["error"] = f"compile exited {cmd_res['exit_code']}: {detail}"
@@ -507,10 +561,19 @@ def validate_compile_output(
         payload = parse_json_strict(cmd_res["stdout"], "compile")
         if not isinstance(payload, dict):
             raise ValueError("compile: top-level JSON must be an object")
+        top_keys = set(payload.keys())
+        if top_keys != COMPILATION_TOP_KEYS:
+            raise ValueError(
+                f"compile: top-level keys mismatch "
+                f"(missing={sorted(COMPILATION_TOP_KEYS - top_keys)}, "
+                f"extra={sorted(top_keys - COMPILATION_TOP_KEYS)})"
+            )
         schema = payload.get("schema")
         entry["schema"] = schema
-        if schema != compile_schema:
-            raise ValueError(f"compile: expected schema {compile_schema!r}, got {schema!r}")
+        if schema != EXPECTED_COMPILATION_SCHEMA:
+            raise ValueError(
+                f"compile: expected schema {EXPECTED_COMPILATION_SCHEMA!r}, got {schema!r}"
+            )
 
         ir = payload.get("ir")
         if not isinstance(ir, dict):
@@ -546,8 +609,39 @@ def validate_compile_output(
             raise ValueError(f"compile: invalid closure_digest {closure_digest!r}")
         entry["closure_digest"] = closure_digest
 
-        if not isinstance(payload.get("source"), str) or not payload["source"]:
+        closure = payload.get("closure")
+        if not isinstance(closure, dict) or set(closure.keys()) != LOCK_CLOSURE_KEYS:
+            raise ValueError("compile: closure must be an object with source_digest, imports, packages")
+        if closure.get("source_digest") != sm_source_digest:
+            raise ValueError(
+                f"compile: closure.source_digest {closure.get('source_digest')!r} != "
+                f"source_map.source_digest {sm_source_digest!r}"
+            )
+        if not isinstance(closure.get("imports"), dict) or not isinstance(closure.get("packages"), list):
+            raise ValueError("compile: closure.imports must be an object and closure.packages an array")
+
+        if not isinstance(payload.get("package_files"), dict):
+            raise ValueError("compile: package_files must be an object")
+
+        embedded_source = payload.get("source")
+        if not isinstance(embedded_source, str) or not embedded_source:
             raise ValueError("compile: missing or empty embedded source")
+        embedded_digest = sha256_bytes(embedded_source.encode("utf-8"))
+        if embedded_digest != sm_source_digest:
+            raise ValueError(
+                f"compile: embedded source digest {embedded_digest} does not match "
+                f"source_map.source_digest {sm_source_digest}"
+            )
+        if expected_suite is not None:
+            if embedded_source != expected_suite.workflow_source:
+                raise ValueError(
+                    f"compile: embedded source does not match fixture workflow {expected_suite.afl_file!r}"
+                )
+            if embedded_digest != expected_suite.workflow_sha256:
+                raise ValueError(
+                    f"compile: embedded source digest {embedded_digest} does not match "
+                    f"fixture workflow {expected_suite.workflow_sha256}"
+                )
         entry["passed"] = True
     except ValueError as exc:
         entry["error"] = str(exc)
@@ -1160,13 +1254,22 @@ def _redact_path(path_str: str) -> str:
 
 
 def redact_value(value: Any) -> Any:
-    """Recursively scrub local home directory paths from all strings in a JSON structure."""
+    """Recursively scrub local home directory paths from all strings and JSON object keys."""
     if isinstance(value, str):
         return _redact_text(value)
     if isinstance(value, list):
         return [redact_value(item) for item in value]
     if isinstance(value, dict):
-        return {k: redact_value(v) for k, v in value.items()}
+        redacted: dict[Any, Any] = {}
+        for raw_key, raw_val in value.items():
+            key = _redact_text(raw_key) if isinstance(raw_key, str) else raw_key
+            if key in redacted:
+                suffix = 2
+                while f"{key} ({suffix})" in redacted:
+                    suffix += 1
+                key = f"{key} ({suffix})"
+            redacted[key] = redact_value(raw_val)
+        return redacted
     return value
 
 
@@ -1179,6 +1282,11 @@ def run_offline(
 ) -> dict[str, Any]:
     if not _is_strict_int(seeds) or seeds < 1:
         raise ValueError(f"seeds must be a positive integer, got {seeds!r}")
+    if compile_schema != EXPECTED_COMPILATION_SCHEMA:
+        raise ValueError(
+            f"retired or unsupported compile_schema {compile_schema!r}; "
+            f"only current {EXPECTED_COMPILATION_SCHEMA!r} is permitted"
+        )
 
     version_cmd = run_cmd([af_bin, "--version"], suite_dir)
     version_ok, af_version, version_error = validate_version(version_cmd)
@@ -1304,17 +1412,252 @@ def run_offline(
     return results
 
 
-def _validate_probe_json_step(cmd_res: dict[str, Any], label: str) -> tuple[bool, str | None]:
+def _copy_writable_tree(src: Path, dst: Path) -> None:
+    """Copy a fixture directory into a temp tree with writable modes (safe in read-only sandboxes)."""
+    shutil.copytree(src, dst, copy_function=shutil.copyfile)
+    for root, dirs, files in os.walk(dst, topdown=True):
+        os.chmod(root, 0o700)
+        for d in dirs:
+            p = os.path.join(root, d)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700)
+        for f in files:
+            p = os.path.join(root, f)
+            if not os.path.islink(p):
+                os.chmod(p, 0o600)
+
+
+def _paths_match(actual_raw: str, expected_path: Path, base_dir: Path | None = None) -> bool:
+    actual = Path(actual_raw)
+    if not actual.is_absolute() and base_dir is not None:
+        actual = base_dir / actual
+    return actual.resolve() == expected_path.resolve()
+
+
+def validate_trust_dev_init_output(
+    cmd_res: dict[str, Any], trust_file: Path
+) -> tuple[bool, str | None, str | None]:
+    """Validate `af lang trust-dev-init --json` stdout and on-disk dev trust artifact."""
     if cmd_res["exit_code"] != 0:
         detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:300]
-        return False, f"{label} exited {cmd_res['exit_code']}: {detail}"
+        return False, f"trust-dev-init exited {cmd_res['exit_code']}: {detail}", None
     try:
-        parsed = parse_json_strict(cmd_res["stdout"], label)
-    except ValueError as exc:
-        return False, str(exc)
-    if not isinstance(parsed, dict):
-        return False, f"{label}: expected JSON object"
-    return True, None
+        parsed = parse_json_strict(cmd_res["stdout"], "trust-dev-init")
+        if not isinstance(parsed, dict):
+            raise ValueError("trust-dev-init: expected JSON object")
+        keys = set(parsed.keys())
+        if keys != TRUST_INIT_OUT_KEYS:
+            raise ValueError(
+                f"trust-dev-init: keys mismatch "
+                f"(missing={sorted(TRUST_INIT_OUT_KEYS - keys)}, "
+                f"extra={sorted(keys - TRUST_INIT_OUT_KEYS)})"
+            )
+        trust_out = parsed["trust"]
+        if not isinstance(trust_out, str) or not trust_out:
+            raise ValueError("trust-dev-init: trust path must be a non-empty string")
+        if not _paths_match(trust_out, trust_file):
+            raise ValueError(
+                f"trust-dev-init: trust path {trust_out!r} does not match expected {str(trust_file)!r}"
+            )
+        trust_bytes = _read_regular_bytes(trust_file)
+        if not trust_bytes:
+            raise ValueError("trust-dev-init: generated trust file is empty")
+        try:
+            doc = tomllib.loads(trust_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            raise ValueError(f"trust-dev-init: invalid TOML in trust file: {exc}") from exc
+        if doc.get("schema") != EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA:
+            raise ValueError(
+                f"trust-dev-init: expected trust file schema {EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA!r}, "
+                f"got {doc.get('schema')!r}"
+            )
+        if not isinstance(doc.get("anchor"), dict):
+            raise ValueError("trust-dev-init: trust file missing anchor table")
+        inner_raw = doc.get("trust")
+        if not isinstance(inner_raw, str) or not inner_raw.strip():
+            raise ValueError("trust-dev-init: trust file missing embedded trust document")
+        try:
+            inner = tomllib.loads(inner_raw)
+        except tomllib.TOMLDecodeError as exc:
+            raise ValueError(f"trust-dev-init: invalid embedded trust TOML: {exc}") from exc
+        if inner.get("schema") != EXPECTED_TRUST_SCHEMA:
+            raise ValueError(
+                f"trust-dev-init: expected embedded trust schema {EXPECTED_TRUST_SCHEMA!r}, "
+                f"got {inner.get('schema')!r}"
+            )
+        return True, None, sha256_bytes(trust_bytes)
+    except (OSError, ValueError) as exc:
+        return False, str(exc), None
+
+
+def validate_pkg_lock_output(
+    cmd_res: dict[str, Any], work_dir: Path, expected_source_digest: str
+) -> tuple[bool, str | None, str | None]:
+    """Validate `af lang pkg lock --json` stdout and on-disk `afl-lock/1` artifact."""
+    if cmd_res["exit_code"] != 0:
+        detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:300]
+        return False, f"pkg lock exited {cmd_res['exit_code']}: {detail}", None
+    try:
+        parsed = parse_json_strict(cmd_res["stdout"], "pkg lock")
+        if not isinstance(parsed, dict):
+            raise ValueError("pkg lock: expected JSON object")
+        keys = set(parsed.keys())
+        if keys != PKG_LOCK_OUT_KEYS:
+            raise ValueError(
+                f"pkg lock: keys mismatch "
+                f"(missing={sorted(PKG_LOCK_OUT_KEYS - keys)}, "
+                f"extra={sorted(keys - PKG_LOCK_OUT_KEYS)})"
+            )
+        lock_out = parsed["lock"]
+        closure_digest = parsed["closure_digest"]
+        if not isinstance(lock_out, str) or not lock_out:
+            raise ValueError("pkg lock: lock path must be a non-empty string")
+        expected_lock_path = work_dir / "afl.lock"
+        if not _paths_match(lock_out, expected_lock_path, base_dir=work_dir):
+            raise ValueError(
+                f"pkg lock: lock path {lock_out!r} does not resolve to {str(expected_lock_path)!r}"
+            )
+        if not _is_sha256_digest(closure_digest):
+            raise ValueError(f"pkg lock: invalid closure_digest {closure_digest!r}")
+
+        lock_bytes = _read_regular_bytes(expected_lock_path)
+        lock_doc = parse_json_strict(lock_bytes.decode("utf-8"), "afl.lock")
+        if not isinstance(lock_doc, dict):
+            raise ValueError("pkg lock: afl.lock must be a JSON object")
+        lock_keys = set(lock_doc.keys())
+        if lock_keys != LOCK_TOP_KEYS:
+            raise ValueError(
+                f"pkg lock: afl.lock keys mismatch "
+                f"(missing={sorted(LOCK_TOP_KEYS - lock_keys)}, "
+                f"extra={sorted(lock_keys - LOCK_TOP_KEYS)})"
+            )
+        if lock_doc["schema"] != EXPECTED_LOCK_SCHEMA:
+            raise ValueError(
+                f"pkg lock: expected afl.lock schema {EXPECTED_LOCK_SCHEMA!r}, got {lock_doc['schema']!r}"
+            )
+        if lock_doc["closure_digest"] != closure_digest:
+            raise ValueError(
+                f"pkg lock: afl.lock closure_digest {lock_doc['closure_digest']!r} != "
+                f"stdout closure_digest {closure_digest!r}"
+            )
+        closure = lock_doc["closure"]
+        if not isinstance(closure, dict) or set(closure.keys()) != LOCK_CLOSURE_KEYS:
+            raise ValueError("pkg lock: afl.lock closure must have source_digest, imports, packages")
+        if closure["source_digest"] != expected_source_digest:
+            raise ValueError(
+                f"pkg lock: afl.lock closure.source_digest {closure['source_digest']!r} != "
+                f"workflow digest {expected_source_digest!r}"
+            )
+        if not isinstance(closure["imports"], dict) or not isinstance(closure["packages"], list):
+            raise ValueError("pkg lock: afl.lock closure.imports must be object and packages array")
+        return True, None, closure_digest
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return False, str(exc), None
+
+
+def validate_pin_output(
+    cmd_res: dict[str, Any],
+    sc: GoldenScenario,
+    work_dir: Path,
+    trust_file: Path,
+    state_dir: Path,
+    *,
+    expected_source_digest: str,
+    expected_env_digest: str,
+    expected_policy_digest: str,
+    expected_trust_document_digest: str | None,
+    expected_closure_digest: str | None,
+) -> tuple[bool, str | None, str | None]:
+    """Validate `af lang pin --json` typed `afl/pin@1` response and persisted pin state."""
+    if cmd_res["exit_code"] != 0:
+        detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:300]
+        return False, f"pin exited {cmd_res['exit_code']}: {detail}", None
+    try:
+        if expected_trust_document_digest is None:
+            raise ValueError("pin: prerequisite trust-dev-init did not produce a valid trust file")
+        if expected_closure_digest is None:
+            raise ValueError("pin: prerequisite pkg lock did not produce a valid afl.lock")
+
+        parsed = parse_json_strict(cmd_res["stdout"], "pin")
+        if not isinstance(parsed, dict):
+            raise ValueError("pin: expected JSON object")
+        keys = set(parsed.keys())
+        if keys not in (PIN_OUT_BASE_KEYS, PIN_OUT_PUBLICATION_KEYS):
+            raise ValueError(
+                f"pin: unexpected top-level keys {sorted(keys)}; expected "
+                f"{sorted(PIN_OUT_BASE_KEYS)} or {sorted(PIN_OUT_PUBLICATION_KEYS)}"
+            )
+        pin_digest = parsed["pin_digest"]
+        if not _is_sha256_digest(pin_digest):
+            raise ValueError(f"pin: invalid pin_digest {pin_digest!r}")
+
+        pin_obj = parsed["pin"]
+        if not isinstance(pin_obj, dict):
+            raise ValueError("pin: pin field must be a JSON object")
+        pin_keys = set(pin_obj.keys())
+        if pin_keys != PIN_OBJECT_KEYS:
+            raise ValueError(
+                f"pin: afl/pin@1 keys mismatch "
+                f"(missing={sorted(PIN_OBJECT_KEYS - pin_keys)}, "
+                f"extra={sorted(pin_keys - PIN_OBJECT_KEYS)})"
+            )
+        if pin_obj["schema"] != EXPECTED_PIN_SCHEMA:
+            raise ValueError(
+                f"pin: expected pin.schema {EXPECTED_PIN_SCHEMA!r}, got {pin_obj['schema']!r}"
+            )
+
+        for field_name, expected_path in (
+            ("source", work_dir / sc.afl),
+            ("env", work_dir / "afl.env.toml"),
+            ("trust", trust_file),
+            ("policy", work_dir / sc.policy),
+        ):
+            val = pin_obj[field_name]
+            if not isinstance(val, str) or not val:
+                raise ValueError(f"pin: pin.{field_name} must be a non-empty string")
+            if not _paths_match(val, expected_path, base_dir=work_dir):
+                raise ValueError(
+                    f"pin: pin.{field_name} {val!r} does not match expected {str(expected_path)!r}"
+                )
+
+        for digest_field, expected_val in (
+            ("source_digest", expected_source_digest),
+            ("closure_digest", expected_closure_digest),
+            ("environment_digest", expected_env_digest),
+            ("trust_document_digest", expected_trust_document_digest),
+            ("policy_digest", expected_policy_digest),
+        ):
+            val = pin_obj[digest_field]
+            if val != expected_val:
+                raise ValueError(
+                    f"pin: pin.{digest_field} {val!r} != expected {expected_val!r}"
+                )
+
+        for digest_field in ("ir_digest", "trust_digest"):
+            if not _is_sha256_digest(pin_obj[digest_field]):
+                raise ValueError(f"pin: invalid pin.{digest_field} {pin_obj[digest_field]!r}")
+
+        pin_hex = pin_digest.removeprefix("sha256:")
+        persisted_path = state_dir / "afl" / f"pin-{pin_hex}"
+        persisted_bytes = _read_regular_bytes(persisted_path)
+        actual_persisted_digest = sha256_bytes(persisted_bytes)
+        if actual_persisted_digest != pin_digest:
+            raise ValueError(
+                f"pin: persisted state digest {actual_persisted_digest} != pin_digest {pin_digest}"
+            )
+        persisted_doc = parse_json_strict(persisted_bytes.decode("utf-8"), "persisted pin")
+        if "publication_pin" in parsed:
+            pub_pin = parsed["publication_pin"]
+            if not isinstance(pub_pin, dict):
+                raise ValueError("pin: publication_pin must be an object")
+            if not _strict_json_equal(persisted_doc, pub_pin):
+                raise ValueError("pin: persisted pin object does not match emitted publication_pin")
+        else:
+            if not _strict_json_equal(persisted_doc, pin_obj):
+                raise ValueError("pin: persisted pin object does not match emitted pin")
+        return True, None, pin_digest
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return False, str(exc), None
 
 
 def run_live_admission_probe(
@@ -1337,21 +1680,35 @@ def run_live_admission_probe(
     with tempfile.TemporaryDirectory(prefix="af-golden-probe-") as tmp:
         tmp_path = Path(tmp)
         work_dir = tmp_path / "suite"
-        shutil.copytree(suite_dir, work_dir)
+        _copy_writable_tree(suite_dir, work_dir)
+        state_dir = tmp_path / "state"
+        state_dir.mkdir(mode=0o700)
+        probe_env = dict(os.environ, XDG_STATE_HOME=str(state_dir))
         trust_file = tmp_path / "dev-trust.toml"
         init_res = run_cmd(
             [af_bin, "lang", "trust-dev-init", "--unsafe-local-dev", "--out", str(trust_file), "--json"],
             work_dir,
+            env=probe_env,
         )
-        init_ok, init_err = _validate_probe_json_step(init_res, "trust-dev-init")
+        init_ok, init_err, trust_doc_digest = validate_trust_dev_init_output(init_res, trust_file)
         report["trust_dev_init"] = {
             "exit_code": init_res["exit_code"],
             "ok": init_ok,
+            "trust_document_digest": trust_doc_digest,
             "error": init_err,
         }
+        env_digest = sha256_bytes(_read_regular_bytes(work_dir / "afl.env.toml"))
         for sc in SCENARIOS[:2]:
-            lock_res = run_cmd([af_bin, "lang", "pkg", "lock", sc.afl, "--json"], work_dir)
-            lock_ok, lock_err = _validate_probe_json_step(lock_res, "pkg lock")
+            source_digest = sha256_bytes(_read_regular_bytes(work_dir / sc.afl))
+            policy_digest = sha256_bytes(_read_regular_bytes(work_dir / sc.policy))
+            lock_res = run_cmd(
+                [af_bin, "lang", "pkg", "lock", sc.afl, "--json"],
+                work_dir,
+                env=probe_env,
+            )
+            lock_ok, lock_err, closure_digest = validate_pkg_lock_output(
+                lock_res, work_dir, source_digest
+            )
             pin_res = run_cmd(
                 [
                     af_bin,
@@ -1369,15 +1726,29 @@ def run_live_admission_probe(
                 ],
                 work_dir,
                 timeout=30,
+                env=probe_env,
             )
-            pin_ok, pin_err = _validate_probe_json_step(pin_res, "pin")
+            pin_ok, pin_err, pin_digest = validate_pin_output(
+                pin_res,
+                sc,
+                work_dir,
+                trust_file,
+                state_dir,
+                expected_source_digest=source_digest,
+                expected_env_digest=env_digest,
+                expected_policy_digest=policy_digest,
+                expected_trust_document_digest=trust_doc_digest,
+                expected_closure_digest=closure_digest,
+            )
             report["probes"].append(
                 {
                     "id": sc.id,
                     "lock_ok": lock_ok,
+                    "closure_digest": closure_digest,
                     "lock_error": lock_err,
                     "exit_code": pin_res["exit_code"],
                     "admitted": pin_ok,
+                    "pin_digest": pin_digest,
                     "error": pin_err,
                     "detail": (pin_res["stdout"] or pin_res["stderr"]).strip()[:500],
                 }
@@ -1453,6 +1824,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.seeds < 1:
         parser.error("--seeds must be >= 1")
+    if args.compile_schema != EXPECTED_COMPILATION_SCHEMA:
+        parser.error(
+            f"--compile-schema must be {EXPECTED_COMPILATION_SCHEMA!r}; "
+            f"retired or non-current schemas ({args.compile_schema!r}) are refused"
+        )
 
     af_bin = resolve_af_bin(args.af_bin, redact=args.redact)
     suite_dir = Path(args.suite_dir).resolve()

@@ -217,10 +217,76 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "compile":
             "source_digest": src_digest,
         }},
         "source": raw.decode("utf-8"),
-        "closure": {{}},
+        "closure": {{
+            "source_digest": src_digest,
+            "imports": {{}},
+            "packages": [],
+        }},
         "package_files": {{}},
         "closure_digest": closure_digest,
     }}))
+    sys.exit(0)
+
+if len(args) >= 4 and args[0] == "lang" and args[1] == "trust-dev-init":
+    out_path = Path(args[args.index("--out") + 1])
+    inner_toml = 'schema = "afl-trust/1"\\nserial = 1\\n'
+    out_path.write_text(
+        'schema = "afl/unsafe-local-trust@1"\\n'
+        f'trust = {{json.dumps(inner_toml)}}\\n'
+        '[anchor]\\nminimum_serial = 1\\n',
+        encoding="utf-8",
+    )
+    print(json.dumps({{"trust": str(out_path)}}))
+    sys.exit(0)
+
+if len(args) >= 4 and args[0] == "lang" and args[1] == "pkg" and args[2] == "lock":
+    afl = args[3]
+    src_digest = sha256_bytes((cwd / afl).read_bytes())
+    closure_digest = sha256_bytes(f"fake-closure:{{afl}}".encode("utf-8"))
+    lock_doc = {{
+        "schema": "afl-lock/1",
+        "closure": {{
+            "source_digest": src_digest,
+            "imports": {{}},
+            "packages": [],
+        }},
+        "closure_digest": closure_digest,
+    }}
+    (cwd / "afl.lock").write_text(json.dumps(lock_doc, indent=2) + "\\n", encoding="utf-8")
+    print(json.dumps({{"lock": "./afl.lock", "closure_digest": closure_digest}}))
+    sys.exit(0)
+
+if len(args) >= 3 and args[0] == "lang" and args[1] == "pin":
+    import os
+    afl = args[2]
+    env_arg = args[args.index("--env") + 1]
+    policy_arg = args[args.index("--policy") + 1]
+    trust_arg = args[args.index("--trust") + 1]
+    src_path = (cwd / afl).resolve()
+    env_path = (cwd / env_arg).resolve()
+    policy_path = (cwd / policy_arg).resolve()
+    trust_path = Path(trust_arg).resolve()
+    lock_doc = json.loads((cwd / "afl.lock").read_text(encoding="utf-8"))
+    pin_obj = {{
+        "schema": "afl/pin@1",
+        "source": str(src_path),
+        "env": str(env_path),
+        "trust": str(trust_path),
+        "policy": str(policy_path),
+        "source_digest": sha256_bytes(src_path.read_bytes()),
+        "ir_digest": sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8")),
+        "closure_digest": lock_doc["closure_digest"],
+        "environment_digest": sha256_bytes(env_path.read_bytes()),
+        "trust_digest": sha256_bytes(b"fake-verified-trust"),
+        "trust_document_digest": sha256_bytes(trust_path.read_bytes()),
+        "policy_digest": sha256_bytes(policy_path.read_bytes()),
+    }}
+    encoded = json.dumps(pin_obj, separators=(",", ":")).encode("utf-8")
+    pin_digest = sha256_bytes(encoded)
+    state_root = Path(os.environ["XDG_STATE_HOME"]) / "afl"
+    state_root.mkdir(parents=True, exist_ok=True)
+    (state_root / f"pin-{{pin_digest.removeprefix('sha256:')}}").write_bytes(encoded)
+    print(json.dumps({{"pin_digest": pin_digest, "pin": pin_obj}}))
     sys.exit(0)
 
 if len(args) >= 4 and args[0] == "lang" and args[1] == "test" and "--scaffold-mocks" in args:
@@ -464,8 +530,12 @@ class StepValidatorTests(unittest.TestCase):
                 "ir_digest": ir_digest,
                 "source_digest": self.suite01.workflow_sha256,
             },
-            "source": "afl 1",
-            "closure": {},
+            "source": self.suite01.workflow_source,
+            "closure": {
+                "source_digest": self.suite01.workflow_sha256,
+                "imports": {},
+                "packages": [],
+            },
             "package_files": {},
             "closure_digest": _fake_closure_digest(self.sc01.afl),
         }
@@ -475,25 +545,54 @@ class StepValidatorTests(unittest.TestCase):
         self.assertTrue(res_ok["passed"], res_ok)
         self.assertEqual(res_ok["ir_digest"], ir_digest)
 
-        # Retired compilation@5 fails closed by default, and only passes when explicitly requested.
+        # Retired compilation@5 MUST fail closed unconditionally — even if compile_schema is overridden.
         v5_payload = {**valid_payload, "schema": "afl/compilation@5"}
-        self.assertFalse(
-            HARNESS.validate_compile_output(
-                _make_cmd_result(json.dumps(v5_payload)), self.suite01
-            )["passed"]
+        res_v5_default = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(v5_payload)), self.suite01
         )
-        self.assertTrue(
-            HARNESS.validate_compile_output(
-                _make_cmd_result(json.dumps(v5_payload)),
-                self.suite01,
-                compile_schema="afl/compilation@5",
-            )["passed"]
+        self.assertFalse(res_v5_default["passed"])
+        self.assertIn("afl/compilation@6", res_v5_default["error"])
+
+        res_v5_override = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(v5_payload)),
+            self.suite01,
+            compile_schema="afl/compilation@5",
         )
+        self.assertFalse(res_v5_override["passed"])
+        self.assertIn("retired or unsupported compile_schema", res_v5_override["error"])
+
+        with self.assertRaisesRegex(ValueError, "retired or unsupported compile_schema"):
+            HARNESS.run_offline("/usr/bin/true", GOLDEN_DIR, seeds=1, compile_schema="afl/compilation@5")
 
         for label, res in [
             ("empty", _make_cmd_result("")),
             ("nonzero", _make_cmd_result(json.dumps(valid_payload), "err", 2)),
             ("missing_ir", _make_cmd_result(json.dumps({**valid_payload, "ir": None}))),
+            ("extra_top_key", _make_cmd_result(json.dumps({**valid_payload, "extra": True}))),
+            (
+                "mismatched_short_source_with_real_digest",
+                _make_cmd_result(json.dumps({**valid_payload, "source": "afl 1"})),
+            ),
+            (
+                "tampered_source_with_real_digest",
+                _make_cmd_result(
+                    json.dumps({**valid_payload, "source": self.suite01.workflow_source + "\n// tampered"})
+                ),
+            ),
+            (
+                "closure_source_digest_mismatch",
+                _make_cmd_result(
+                    json.dumps(
+                        {
+                            **valid_payload,
+                            "closure": {
+                                **valid_payload["closure"],
+                                "source_digest": "sha256:" + "0" * 64,
+                            },
+                        }
+                    )
+                ),
+            ),
             (
                 "sourcemap_ir_mismatch",
                 _make_cmd_result(
@@ -512,6 +611,7 @@ class StepValidatorTests(unittest.TestCase):
             with self.subTest(label=label):
                 out = HARNESS.validate_compile_output(res, self.suite01)
                 self.assertFalse(out["passed"], out)
+                self.assertIsNotNone(out["error"])
 
     def test_scaffold_mocks_validator_fails_closed(self):
         ir_digest = _fake_ir_digest(self.sc01.afl)
@@ -1200,11 +1300,15 @@ sys.exit(proc.returncode)
             self.assertIn("suite file identity must be string", sc05["simulation"]["error"])
 
     def test_redact_recursively_scrubs_paths_in_json_errors_and_stderr(self):
-        # Unit check on recursive helper
+        # Unit check on recursive helper: values AND dict keys, including collision preservation
         redacted = HARNESS.redact_value(
             {
                 "err": "failed reading '/Users/alice/secret/a.afl' and /home/bob/private/b.json",
                 "nested": [{"msg": "see /Users/carol/work/dir; also /home/dave"}],
+                "/home/alice/private": 1,
+                "/home/bob/private": 2,
+                "/Users/carol/private": {"/Users/dave/leaf": "/home/erin/val"},
+                "$HOME/private (2)": 99,
             }
         )
         self.assertEqual(
@@ -1215,6 +1319,13 @@ sys.exit(proc.returncode)
             redacted["nested"][0]["msg"],
             "see $HOME/work/dir; also $HOME",
         )
+        self.assertEqual(redacted["$HOME/private"], 1)
+        self.assertEqual(redacted["$HOME/private (2)"], 2)
+        self.assertEqual(redacted["$HOME/private (3)"], {"$HOME/leaf": "$HOME/val"})
+        self.assertEqual(redacted["$HOME/private (2) (2)"], 99)
+        encoded = json.dumps(redacted)
+        for leaked in ("/home/alice", "/home/bob", "/Users/carol", "/Users/dave", "/home/erin"):
+            self.assertNotIn(leaked, encoded)
 
         # End-to-end subprocess check: stderr error strings and JSON report must not leak /Users/ or /home/
         with tempfile.TemporaryDirectory() as tmp:
@@ -1264,6 +1375,166 @@ sys.exit(1)
                 self.assertIn("$HOME/private-repo/secret.afl", text, f"expected redacted path in {stream_name}")
             report = json.loads(raw_out_file)
             self.assertEqual(report["host"], "<redacted>")
+
+    def test_cli_refuses_retired_compile_schema_flag(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(SCRIPT),
+                "--af-bin",
+                "/usr/bin/true",
+                "--compile-schema",
+                "afl/compilation@5",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("afl/compilation@6", proc.stderr)
+        self.assertIn("refused", proc.stderr)
+
+    def test_live_admission_probe_rejects_empty_json_objects_and_missing_artifacts(self):
+        # Fake binary emitting `af 1` for --version and `{}` for every other command MUST FAIL CLOSED.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_af = Path(tmp) / "empty-json-af"
+            stub_af.write_text(
+                f"""#!{sys.executable}
+import sys
+if sys.argv[1:] == ["--version"]:
+    print("af 1")
+else:
+    print("{{}}")
+sys.exit(0)
+""",
+                encoding="utf-8",
+            )
+            stub_af.chmod(0o755)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "live-admission-probe",
+                    "--af-bin",
+                    str(stub_af),
+                    "--redact",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["trust_dev_init"]["ok"])
+            self.assertIn("keys mismatch", report["trust_dev_init"]["error"])
+            self.assertEqual(len(report["probes"]), 2)
+            for probe in report["probes"]:
+                self.assertFalse(probe["lock_ok"])
+                self.assertIn("keys mismatch", probe["lock_error"])
+                self.assertFalse(probe["admitted"])
+                self.assertIn("prerequisite", probe["error"])
+
+    def test_live_admission_probe_passes_with_typed_artifacts_and_fails_on_bad_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "live-admission-probe",
+                    "--af-bin",
+                    str(fake_af),
+                    "--redact",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            report = json.loads(proc.stdout)
+            self.assertTrue(report["passed"], report)
+            self.assertTrue(report["trust_dev_init"]["ok"])
+            self.assertIsNotNone(report["trust_dev_init"]["trust_document_digest"])
+            self.assertEqual(len(report["probes"]), 2)
+            for probe in report["probes"]:
+                self.assertTrue(probe["lock_ok"])
+                self.assertTrue(probe["admitted"])
+                self.assertIsNotNone(probe["closure_digest"])
+                self.assertIsNotNone(probe["pin_digest"])
+
+            # Now mutate fake_af so `pin` prints wrong schema or skips persisting state -> MUST FAIL.
+            for mode, needle in [
+                ("empty_pin", "unexpected top-level keys"),
+                ("wrong_pin_schema", "afl/pin@1"),
+                ("missing_persisted_pin", "expected regular file"),
+                ("tampered_persisted_pin", "persisted state digest"),
+            ]:
+                with self.subTest(mode=mode):
+                    bad_af = Path(tmp) / f"bad-pin-{mode}"
+                    bad_af.write_text(
+                        f"""#!{sys.executable}
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
+if proc.returncode == 0 and args[:2] == ["lang", "pin"]:
+    data = json.loads(proc.stdout)
+    pin_hex = data["pin_digest"].removeprefix("sha256:")
+    pin_file = Path(os.environ["XDG_STATE_HOME"]) / "afl" / f"pin-{{pin_hex}}"
+    if {mode!r} == "empty_pin":
+        print("{{}}")
+        sys.exit(0)
+    if {mode!r} == "wrong_pin_schema":
+        data["pin"]["schema"] = "afl/pin@2"
+        print(json.dumps(data))
+        sys.exit(0)
+    if {mode!r} == "missing_persisted_pin":
+        pin_file.unlink()
+    if {mode!r} == "tampered_persisted_pin":
+        pin_file.write_text("{{\\"tampered\\": true}}", encoding="utf-8")
+sys.stdout.write(proc.stdout)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+""",
+                        encoding="utf-8",
+                    )
+                    bad_af.chmod(0o755)
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(SCRIPT),
+                            "--mode",
+                            "live-admission-probe",
+                            "--af-bin",
+                            str(bad_af),
+                            "--redact",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    rep = json.loads(res.stdout)
+                    self.assertFalse(rep["passed"])
+                    self.assertTrue(rep["trust_dev_init"]["ok"])
+                    self.assertTrue(all(p["lock_ok"] and not p["admitted"] for p in rep["probes"]))
+                    self.assertIn(needle, rep["probes"][0]["error"])
 
 
 if __name__ == "__main__":
