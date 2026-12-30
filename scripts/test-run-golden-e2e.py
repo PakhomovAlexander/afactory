@@ -3389,6 +3389,302 @@ sys.exit(proc.returncode)
                 file_rep["scenarios"][0]["compile"]["error"] or "",
             )
 
+    def test_ascii_io_encoding_handles_non_utf8_subprocess_output_without_unicode_error(self):
+        # Under PYTHONIOENCODING=ascii, non-UTF-8 subprocess output produces U+FFFD in captured
+        # stdout/stderr; main() must emit valid ASCII JSON on stdout & --out and ASCII-safe stderr.
+        for mode in ("bad_stdout", "bad_stderr"):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake_af = Path(tmp) / "fake-af"
+                    _write_fake_af_script(fake_af)
+                    bad_af = Path(tmp) / f"ascii-{mode}"
+                    out_file = Path(tmp) / "report.json"
+                    bad_af.write_text(
+                        f"""#!{sys.executable}
+import subprocess, sys
+args = sys.argv[1:]
+mode = {mode!r}
+if mode == "bad_stdout" and len(args) >= 2 and args[:2] == ["lang", "compile"]:
+    sys.stdout.buffer.write(b"\\xff\\xfe\\xfd")
+    sys.exit(0)
+if mode == "bad_stderr" and len(args) >= 2 and args[:2] == ["lang", "check"]:
+    proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True)
+    sys.stdout.buffer.write(proc.stdout)
+    sys.stderr.buffer.write(b"bad-bytes:\\xff\\xfe\\xfd\\n")
+    sys.exit(0)
+sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
+""",
+                        encoding="utf-8",
+                    )
+                    bad_af.chmod(0o755)
+                    ascii_env = dict(os.environ, PYTHONIOENCODING="ascii", LC_ALL="C")
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(SCRIPT),
+                            "--mode",
+                            "offline",
+                            "--af-bin",
+                            str(bad_af),
+                            "--seeds",
+                            "1",
+                            "--redact",
+                            "--out",
+                            str(out_file),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env=ascii_env,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertNotIn("UnicodeEncodeError", res.stderr)
+                    # Output on both stdout and --out must be pure ASCII and strict RFC 8259 JSON.
+                    res.stdout.encode("ascii")
+                    out_raw = out_file.read_text(encoding="ascii")
+                    stdout_rep = HARNESS.parse_json_strict(res.stdout, "stdout-report")
+                    file_rep = HARNESS.parse_json_strict(out_raw, "file-report")
+                    self.assertEqual(stdout_rep, file_rep)
+                    self.assertFalse(file_rep["passed"])
+                    self.assertIn("non-UTF-8", json.dumps(file_rep))
+
+    def test_overflowing_json_float_1e400_rejected_and_emits_strict_rfc8259_report(self):
+        # 1. parse_json_strict rejects overflowing floats (1e400, -1e400, 1e309) and -0.0,
+        # while allowing normal finite floats.
+        self.assertEqual(HARNESS.parse_json_strict('{"ok": 0.0, "v": -3.25}', "ok"), {"ok": 0.0, "v": -3.25})
+        for bad_json, needle in (
+            ('{"seed_start": 1e400}', "non-finite JSON float literal"),
+            ('{"seed_start": -1e400}', "non-finite JSON float literal"),
+            ('{"seed_start": 1e309}', "non-finite JSON float literal"),
+            ('{"val": -0.0}', "negative-zero JSON float literal"),
+        ):
+            with self.subTest(raw=bad_json):
+                with self.assertRaisesRegex(ValueError, needle):
+                    HARNESS.parse_json_strict(bad_json, "test")
+
+        # 2. _sanitize_report_value guarantees non-finite floats can never emit Infinity/NaN.
+        sanitized = HARNESS._sanitize_report_value(
+            {"a": float("inf"), "b": [float("-inf"), float("nan")]}
+        )
+        dumped = json.dumps(sanitized, ensure_ascii=True, allow_nan=False)
+        self.assertNotIn("Infinity", dumped)
+        self.assertNotIn("NaN", dumped)
+
+        # 3. End-to-end subprocess check: af lang test emits {"seed_start": 1e400, ...} under
+        # PYTHONIOENCODING=ascii -> fails closed and BOTH stdout & --out parse with strict JSON!
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            inf_af = Path(tmp) / "inf-sim-af"
+            out_file = Path(tmp) / "report.json"
+            inf_af.write_text(
+                f"""#!{sys.executable}
+import subprocess, sys
+args = sys.argv[1:]
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
+if proc.returncode == 0 and len(args) >= 3 and args[:2] == ["lang", "test"] and "--scaffold-mocks" not in args:
+    sys.stdout.write(proc.stdout.replace('"seed_start": 1', '"seed_start": 1e400', 1))
+    sys.exit(0)
+sys.stdout.write(proc.stdout)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+""",
+                encoding="utf-8",
+            )
+            inf_af.chmod(0o755)
+            ascii_env = dict(os.environ, PYTHONIOENCODING="ascii", LC_ALL="C")
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "offline",
+                    "--af-bin",
+                    str(inf_af),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                    "--out",
+                    str(out_file),
+                ],
+                capture_output=True,
+                text=True,
+                env=ascii_env,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertTrue(out_file.is_file())
+            out_raw = out_file.read_text(encoding="ascii")
+            self.assertNotIn("Infinity", res.stdout)
+            self.assertNotIn("Infinity", out_raw)
+            stdout_rep = HARNESS.parse_json_strict(res.stdout, "stdout-strict")
+            file_rep = HARNESS.parse_json_strict(out_raw, "file-strict")
+            self.assertEqual(stdout_rep, file_rep)
+            self.assertFalse(file_rep["passed"])
+            self.assertIn(
+                "non-finite JSON float literal",
+                file_rep["scenarios"][0]["simulation"]["error"] or "",
+            )
+
+    def test_rust_u64_and_i64_integer_bounds_on_monitor_ir_and_simulation(self):
+        u64_max = (1 << 64) - 1  # 18446744073709551615
+        u64_over = 1 << 64       # 18446744073709551616
+        i64_max = (1 << 63) - 1
+        i64_min = -(1 << 63)
+
+        def _make_monitor_ir(
+            *,
+            name: Any = "watch_pr",
+            every_ms: Any = 1000,
+            max_sends: Any = 1,
+            expires_ms: Any = 60000,
+        ) -> dict[str, Any]:
+            ir = {
+                "schema": "afl/ir@5",
+                "afl_version": 1,
+                "workflow_id": "golden_monitor_bounds",
+                "ir_digest": "",
+                "inputs": [],
+                "outputs": [],
+                "opcodes": [
+                    {
+                        "path": "watch",
+                        "op": "monitor",
+                        "operands": {
+                            "name": name,
+                            "mode": "on_diff",
+                            "every_ms": every_ms,
+                            "max_events": 10,
+                            "max_events_upper": 10,
+                            "max_polls": 10,
+                            "max_polls_upper": 10,
+                            "watch": {},
+                            "event_binding": "ev",
+                            "handler_path": "handle",
+                            "until": None,
+                            "until_uses_event": False,
+                            "on_exhaust": "done",
+                            "grant": {
+                                "name": "notify",
+                                "authority": "owners",
+                                "scope": {},
+                                "targets": ["chan"],
+                                "max_sends": max_sends,
+                                "expires_ms": expires_ms,
+                            },
+                        },
+                    }
+                ],
+                "edges": [],
+                "opt_mode": "none",
+            }
+            encoded = json.dumps(ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ir["ir_digest"] = HARNESS.sha256_bytes(encoded)
+            return ir
+
+        # 1. Exact u64::MAX (2**64 - 1) on every_ms, grant.max_sends, grant.expires_ms MUST PASS.
+        ok_ir = _make_monitor_ir(every_ms=u64_max, max_sends=u64_max, expires_ms=u64_max)
+        self.assertEqual(
+            HARNESS.validate_and_hash_identity_ir(ok_ir, "compile"),
+            ok_ir["ir_digest"],
+        )
+
+        # 2. u64::MAX + 1 (18446744073709551616) MUST FAIL even with a matching recomputed ir_digest!
+        for label, kwargs, needle in (
+            ("every_ms_u64_overflow", {"every_ms": u64_over}, "invalid monitor every_ms"),
+            ("grant_max_sends_u64_overflow", {"max_sends": u64_over}, "invalid monitor grant max_sends"),
+            ("grant_expires_ms_u64_overflow", {"expires_ms": u64_over}, "invalid monitor grant expires_ms"),
+            ("monitor_name_non_string", {"name": 123}, "monitor name must be a string"),
+        ):
+            with self.subTest(case=label):
+                bad_ir = _make_monitor_ir(**kwargs)
+                with self.assertRaisesRegex(ValueError, needle):
+                    HARNESS.validate_and_hash_identity_ir(bad_ir, "compile")
+
+        # 3. source_map.spans location usize/u64 overflow MUST FAIL in validate_compile_output.
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        closure, closure_digest = _make_valid_lock_closure(exp_suite.workflow_sha256)
+        valid_ir, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+        bad_span_payload = {
+            "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
+            "ir": valid_ir,
+            "source_map": {
+                "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
+                "source_digest": exp_suite.workflow_sha256,
+                "ir_digest": valid_ir_digest,
+                "spans": {
+                    "$0": {
+                        "file": sc.afl,
+                        "line": u64_over,
+                        "col": 1,
+                        "byte_start": 0,
+                        "byte_end": 10,
+                    }
+                },
+            },
+            "source": exp_suite.workflow_source,
+            "closure": closure,
+            "package_files": {},
+            "closure_digest": closure_digest,
+        }
+        span_res = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(bad_span_payload)), exp_suite
+        )
+        self.assertFalse(span_res["passed"])
+        self.assertIn("invalid source_map.spans", span_res["error"] or "")
+
+        # 4. Simulation report u64 (boot_ms, active_ms, counts, event.boot_ms) and i64 (utc_ms) bounds.
+        base_rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        # Valid i64 min/max & u64 max pass.
+        edge_ok = copy.deepcopy(base_rep)
+        edge_ok["suites"][0]["cases"][0]["utc_ms"] = i64_max
+        edge_ok["suites"][0]["cases"][0]["boot_ms"] = u64_max
+        edge_ok["suites"][0]["cases"][0]["active_ms"] = u64_max
+        edge_ok["suites"][0]["cases"][0]["counts"]["effect_calls"] = u64_max
+        res_edge_ok = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(edge_ok)), sc, exp_suite, 1, valid_ir_digest
+        )
+        self.assertTrue(res_edge_ok["passed"], res_edge_ok)
+
+        edge_min = copy.deepcopy(base_rep)
+        edge_min["suites"][0]["cases"][0]["utc_ms"] = i64_min
+        res_edge_min = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(edge_min)), sc, exp_suite, 1, valid_ir_digest
+        )
+        self.assertTrue(res_edge_min["passed"], res_edge_min)
+
+        for label, mutator, needle in (
+            ("boot_ms_u64_overflow", lambda c: c.__setitem__("boot_ms", u64_over), "invalid boot_ms"),
+            ("active_ms_u64_overflow", lambda c: c.__setitem__("active_ms", u64_over), "invalid active_ms"),
+            ("quorum_u64_overflow", lambda c: c.__setitem__("valid_quorum_count", u64_over), "invalid valid_quorum_count"),
+            ("utc_ms_i64_max_overflow", lambda c: c.__setitem__("utc_ms", i64_max + 1), "invalid utc_ms"),
+            ("utc_ms_i64_min_underflow", lambda c: c.__setitem__("utc_ms", i64_min - 1), "invalid utc_ms"),
+            ("counts_u64_overflow", lambda c: c["counts"].__setitem__("effect_calls", u64_over), "invalid counts"),
+            ("event_boot_u64_overflow", lambda c: c["events"][0].__setitem__("boot_ms", u64_over), "boot_ms invalid"),
+        ):
+            with self.subTest(case=label):
+                bad_rep = copy.deepcopy(base_rep)
+                mutator(bad_rep["suites"][0]["cases"][0])
+                out = HARNESS.validate_simulation_report(
+                    _make_cmd_result(json.dumps(bad_rep)), sc, exp_suite, 1, valid_ir_digest
+                )
+                self.assertFalse(out["passed"], out)
+                self.assertIn(needle, out["error"] or "")
+
+        # 5. run_offline refuses seeds > u64::MAX.
+        with self.assertRaisesRegex(ValueError, "u64"):
+            HARNESS.run_offline("/usr/bin/true", GOLDEN_DIR, seeds=u64_over)
+
 
 if __name__ == "__main__":
     unittest.main()

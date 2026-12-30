@@ -22,6 +22,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -81,6 +82,7 @@ IR_OUTPUT_KEYS = frozenset({"name", "value"})
 IR_OPCODE_KEYS = frozenset({"path", "op", "operands"})
 IR_EDGE_KEYS = frozenset({"from", "to"})
 SOURCEMAP_KEYS = frozenset({"schema", "source_digest", "ir_digest", "spans"})
+SOURCEMAP_LOCATION_KEYS = frozenset({"file", "line", "col", "byte_start", "byte_end"})
 IDENTITY_OPCODES = frozenset(
     {
         "policy",
@@ -219,6 +221,9 @@ TRUST_LEVEL_VALUES = frozenset(
     }
 )
 JCS_MAX_SAFE_INT = (1 << 53) - 1
+U64_MAX = (1 << 64) - 1
+I64_MIN = -(1 << 63)
+I64_MAX = (1 << 63) - 1
 
 TRUST_INIT_OUT_KEYS = frozenset({"trust"})
 PKG_LOCK_OUT_KEYS = frozenset({"lock", "closure_digest"})
@@ -408,6 +413,18 @@ def _is_nonneg_int(value: Any) -> bool:
     return type(value) is int and value >= 0
 
 
+def _is_u64(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= U64_MAX
+
+
+def _is_pos_u64(value: Any) -> bool:
+    return type(value) is int and 1 <= value <= U64_MAX
+
+
+def _is_i64(value: Any) -> bool:
+    return type(value) is int and I64_MIN <= value <= I64_MAX
+
+
 def _is_sha256_digest(value: Any) -> bool:
     return isinstance(value, str) and bool(SHA256_RE.fullmatch(value))
 
@@ -442,6 +459,15 @@ def _reject_nonfinite_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant {token!r}")
 
 
+def _parse_finite_float(token: str) -> float:
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float literal {token!r}")
+    if val == 0.0 and math.copysign(1.0, val) < 0:
+        raise ValueError(f"negative-zero JSON float literal {token!r}")
+    return val
+
+
 SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
@@ -468,18 +494,31 @@ def _sanitize_surrogate_str(text: str) -> str:
     return SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", text)
 
 
-def _sanitize_surrogates(value: Any) -> Any:
-    """Escape any unpaired surrogate code points so UTF-8 JSON report output can never fail."""
+def _sanitize_report_value(value: Any) -> Any:
+    """Sanitize unpaired surrogates and any non-finite floats so RFC 8259 ASCII JSON output never fails."""
     if isinstance(value, str):
         return _sanitize_surrogate_str(value)
+    if type(value) is float and not math.isfinite(value):
+        return f"<non-finite-float:{value!r}>"
     if isinstance(value, list):
-        return [_sanitize_surrogates(item) for item in value]
+        return [_sanitize_report_value(item) for item in value]
     if isinstance(value, dict):
         return {
-            (_sanitize_surrogate_str(k) if isinstance(k, str) else k): _sanitize_surrogates(v)
+            (_sanitize_surrogate_str(k) if isinstance(k, str) else k): _sanitize_report_value(v)
             for k, v in value.items()
         }
     return value
+
+
+def _write_stderr_line(message: str) -> None:
+    line = _sanitize_surrogate_str(message) + "\n"
+    enc = getattr(sys.stderr, "encoding", None) or "utf-8"
+    try:
+        line.encode(enc)
+        sys.stderr.write(line)
+    except UnicodeEncodeError:
+        sys.stderr.write(line.encode(enc, errors="backslashreplace").decode(enc))
+    sys.stderr.flush()
 
 
 def parse_json_strict(raw: str, label: str) -> Any:
@@ -490,6 +529,7 @@ def parse_json_strict(raw: str, label: str) -> Any:
             raw,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_nonfinite_constant,
+            parse_float=_parse_finite_float,
         )
     except ValueError as exc:
         raise ValueError(f"{label}: malformed JSON: {exc}") from exc
@@ -784,10 +824,14 @@ def _validate_monitor_operands(operands: Any, label: str) -> None:
             f"{label}: monitor operands keys mismatch "
             f"(missing={sorted(expected - keys)}, extra={sorted(keys - expected)})"
         )
+    if not isinstance(operands["name"], str):
+        raise ValueError(f"{label}: monitor name must be a string")
     if operands["mode"] not in ("on_diff", "on_tick"):
         raise ValueError(f"{label}: invalid monitor mode {operands['mode']!r}")
-    if not _is_strict_int(operands["every_ms"]) or operands["every_ms"] <= 0:
-        raise ValueError(f"{label}: invalid monitor every_ms {operands['every_ms']!r}")
+    if not _is_pos_u64(operands["every_ms"]):
+        raise ValueError(
+            f"{label}: invalid monitor every_ms {operands['every_ms']!r} (must be 1..={U64_MAX})"
+        )
     if has_grant:
         grant = operands["grant"]
         if not isinstance(grant, dict) or set(grant.keys()) != MONITOR_GRANT_KEYS:
@@ -799,10 +843,14 @@ def _validate_monitor_operands(operands: Any, label: str) -> None:
         targets = grant["targets"]
         if not isinstance(targets, list) or not targets or not all(isinstance(t, str) for t in targets):
             raise ValueError(f"{label}: invalid monitor grant targets")
-        if not _is_strict_int(grant["max_sends"]) or grant["max_sends"] <= 0:
-            raise ValueError(f"{label}: invalid monitor grant max_sends")
-        if not _is_strict_int(grant["expires_ms"]) or grant["expires_ms"] <= 0:
-            raise ValueError(f"{label}: invalid monitor grant expires_ms")
+        if not _is_pos_u64(grant["max_sends"]):
+            raise ValueError(
+                f"{label}: invalid monitor grant max_sends {grant['max_sends']!r} (must be 1..={U64_MAX})"
+            )
+        if not _is_pos_u64(grant["expires_ms"]):
+            raise ValueError(
+                f"{label}: invalid monitor grant expires_ms {grant['expires_ms']!r} (must be 1..={U64_MAX})"
+            )
 
 
 def _validate_call_operands(operands: Any, label: str) -> None:
@@ -933,7 +981,9 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
         "opt_mode": ir["opt_mode"],
     }
     try:
-        encoded = json.dumps(rebuilt_ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        encoded = json.dumps(
+            rebuilt_ir, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError(f"{label}: ir contains non-UTF-8-encodable surrogate code point") from exc
     recomputed = sha256_bytes(encoded)
@@ -1000,8 +1050,21 @@ def validate_compile_output(
                 f"(missing={sorted(SOURCEMAP_KEYS - sm_keys)}, "
                 f"extra={sorted(sm_keys - SOURCEMAP_KEYS)})"
             )
-        if not isinstance(source_map.get("spans"), dict):
+        spans = source_map.get("spans")
+        if not isinstance(spans, dict):
             raise ValueError("compile: source_map.spans must be an object")
+        for span_key, loc in spans.items():
+            if (
+                not isinstance(span_key, str)
+                or not isinstance(loc, dict)
+                or set(loc.keys()) != SOURCEMAP_LOCATION_KEYS
+                or not isinstance(loc["file"], str)
+                or not _is_u64(loc["line"])
+                or not _is_u64(loc["col"])
+                or not _is_u64(loc["byte_start"])
+                or not _is_u64(loc["byte_end"])
+            ):
+                raise ValueError(f"compile: invalid source_map.spans[{span_key!r}] location")
         if source_map.get("schema") != EXPECTED_SOURCEMAP_SCHEMA:
             raise ValueError(
                 f"compile: expected source_map.schema {EXPECTED_SOURCEMAP_SCHEMA!r}, "
@@ -1146,10 +1209,10 @@ def _validate_case_events(
         boot = ev["boot_ms"]
         step = ev["step"]
         kind = ev["kind"]
-        if not _is_nonneg_int(seq):
+        if not _is_u64(seq):
             errors.append(f"{ctx}: events[{idx}].sequence invalid: {seq!r}")
             return errors
-        if not _is_nonneg_int(boot):
+        if not _is_u64(boot):
             errors.append(f"{ctx}: events[{idx}].boot_ms invalid: {boot!r}")
             return errors
         if not isinstance(step, str) or not isinstance(kind, str):
@@ -1506,9 +1569,9 @@ def validate_simulation_report(
                     )
 
         for field_name in ("boot_ms", "active_ms", "valid_quorum_count"):
-            if not _is_nonneg_int(case[field_name]):
+            if not _is_u64(case[field_name]):
                 case_errors.append(f"{ctx}: invalid {field_name}={case[field_name]!r}")
-        if not _is_strict_int(case["utc_ms"]):
+        if not _is_i64(case["utc_ms"]):
             case_errors.append(f"{ctx}: invalid utc_ms={case['utc_ms']!r}")
         if not isinstance(case["audited_dropped_signers"], dict) or not all(
             isinstance(k, str)
@@ -1535,7 +1598,7 @@ def validate_simulation_report(
         valid_counts = (
             isinstance(counts, dict)
             and set(counts.keys()) == COUNT_KEYS
-            and all(_is_nonneg_int(counts[k]) for k in COUNT_FIELDS)
+            and all(_is_u64(counts[k]) for k in COUNT_FIELDS)
         )
         if not valid_counts:
             case_errors.append(f"{ctx}: invalid counts object {counts!r}")
@@ -1785,8 +1848,8 @@ def run_offline(
     compile_schema: str = EXPECTED_COMPILATION_SCHEMA,
     redact: bool = False,
 ) -> dict[str, Any]:
-    if not _is_strict_int(seeds) or seeds < 1:
-        raise ValueError(f"seeds must be a positive integer, got {seeds!r}")
+    if not _is_pos_u64(seeds):
+        raise ValueError(f"seeds must be a positive u64 integer (1..={U64_MAX}), got {seeds!r}")
     if compile_schema != EXPECTED_COMPILATION_SCHEMA:
         raise ValueError(
             f"retired or unsupported compile_schema {compile_schema!r}; "
@@ -2233,7 +2296,9 @@ def validate_and_hash_lock_closure(
         "packages": ordered_packages,
     }
     try:
-        encoded = json.dumps(canonical_closure, separators=(",", ":"), ensure_ascii=False)
+        encoded = json.dumps(
+            canonical_closure, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        )
         return sha256_bytes(f"{EXPECTED_LOCK_SCHEMA}\n{encoded}".encode("utf-8"))
     except UnicodeEncodeError as exc:
         raise ValueError(
@@ -3267,6 +3332,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.seeds < 1:
         parser.error("--seeds must be >= 1")
+    if args.seeds > U64_MAX:
+        parser.error(f"--seeds must be <= {U64_MAX}")
     if args.compile_schema != EXPECTED_COMPILATION_SCHEMA:
         parser.error(
             f"--compile-schema must be {EXPECTED_COMPILATION_SCHEMA!r}; "
@@ -3286,8 +3353,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         result = run_live_admission_probe(af_bin, suite_dir, redact=args.redact)
 
-    safe_result = _sanitize_surrogates(result)
-    encoded = json.dumps(safe_result, indent=2, ensure_ascii=False)
+    safe_result = _sanitize_report_value(result)
+    encoded = json.dumps(safe_result, indent=2, ensure_ascii=True, allow_nan=False)
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3329,7 +3396,7 @@ def main(argv: list[str] | None = None) -> int:
         summary_msg = _sanitize_surrogate_str(summary_msg)
         if args.redact:
             summary_msg = _redact_text(summary_msg)
-        print(f"error: golden e2e harness failed: {summary_msg}", file=sys.stderr)
+        _write_stderr_line(f"error: golden e2e harness failed: {summary_msg}")
         return 1
     return 0
 
