@@ -231,7 +231,6 @@ def main():
     script, output = rest
     sharded_scripts = {
         'test-dev-release.py',
-        'test-test-classes.py',
         'test-release-contract.py',
         'test-af-pin.py',
     }
