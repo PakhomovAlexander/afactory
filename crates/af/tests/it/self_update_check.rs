@@ -1707,7 +1707,7 @@ fn a_release_check_stalled_for_over_an_hour_is_reported_and_is_no_check() {
     assert!(out(&status).contains(&expected), "{}", out(&status));
     let json = headless(&sandbox, af_binary(), &home, &["self", "status", "--json"]);
     let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &document);
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &document);
     assert_eq!(document["check_stalled_since"], iso(since));
     // The lock and the command that clears it are fields, the same as the text's fix.
     let canonical = std::fs::canonicalize(&lock_path).unwrap();
@@ -1805,8 +1805,8 @@ fn status_shows_a_failed_attempt_and_schedules_or_refreshes_the_check() {
     let status = headless(&sandbox, af_binary(), &home, &["self", "status", "--json"]);
     assert!(status.status.success(), "{}", err(&status));
     let document: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &document);
-    assert_eq!(document["schema"], "af/self-status@2");
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &document);
+    assert_eq!(document["schema"], "af/self-status@3");
     assert_eq!(scheduled(&sandbox), 1, "a due check is scheduled by status");
     // Offline, neither.
     let offline = sandbox
@@ -1899,7 +1899,7 @@ fn a_failed_explicit_check_is_recorded_as_the_last_attempt() {
     let status = headless(&sandbox, af_binary(), &home, &["self", "status", "--json"]);
     assert!(status.status.success(), "{}", err(&status));
     let document: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &document);
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &document);
     assert!(document["last_attempt"].is_string(), "{document}");
     let cause = document["last_error"].as_str().unwrap_or_default();
     assert!(cause.starts_with("reading "), "{document}");
@@ -2190,10 +2190,11 @@ fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_b
         afl_before
     );
 
-    // Step 4: Rollback invoked AS the newly activated `<newer>` binary restores `VERSION` cleanly
-    // (since both the Task and AFL Stores belong to `VERSION`!), and the original `VERSION` binary
-    // continues and finishes `gc-older` cleanly!
-    let rollback = sandbox
+    // Step 4: Same-schema AFL runs (`afl/store@38`) carry no durable release-writer provenance,
+    // so headless rollback from `<newer>` MUST refuse rather than guessing ownership from
+    // activation history; interactive confirmation (`y`) restores `VERSION` cleanly while keeping
+    // both binaries and Stores untouched, and `VERSION` completes `gc-older` cleanly!
+    let refused_rollback = sandbox
         .command(&real)
         .args(["self", "rollback"])
         .current_dir(&home)
@@ -2201,13 +2202,44 @@ fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_b
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(rollback.status.success(), "{}", err(&rollback));
+    assert_eq!(
+        refused_rollback.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_rollback)
+    );
+    assert!(
+        err(&refused_rollback).contains("refusing rollback")
+            && err(&refused_rollback).contains("interactive-afl-1")
+            && err(&refused_rollback).contains("nothing was changed"),
+        "{}",
+        err(&refused_rollback)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+
+    let rollback_stdout = streams.path().join("rollback-stdout");
+    let mut rb_term = OnTerminal::start(
+        &sandbox,
+        &home,
+        &rollback_stdout,
+        &real,
+        &["self", "rollback"],
+    );
+    let rb_prompt = rb_term.wait_for("[y/N]");
+    assert!(
+        rb_prompt.contains("interactive-afl-1") && rb_prompt.contains("Safe choices:"),
+        "{rb_prompt}"
+    );
+    rb_term.type_line("y");
+    let (rb_code, rb_shown) = rb_term.finish();
+    let rb_written =
+        String::from_utf8_lossy(&std::fs::read(&rollback_stdout).unwrap()).into_owned();
+    assert_eq!(rb_code, 0, "{rb_shown}\n{rb_written}");
     assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
     assert!(
-        out(&rollback).contains(&format!("af {VERSION} is the default again"))
-            && out(&rollback).contains("can now continue its 2 unfinished item(s)"),
-        "{}",
-        out(&rollback)
+        rb_written.contains(&format!("af {VERSION} is the default again"))
+            && rb_written.contains("can now continue its 1 unfinished item(s)"),
+        "{rb_written}"
     );
 
     let finished = sandbox

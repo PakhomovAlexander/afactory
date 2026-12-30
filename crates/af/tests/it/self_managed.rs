@@ -1607,7 +1607,7 @@ fn update_refuses_before_mutation_when_unfinished_work_exists_and_allows_safe_ch
     let afl_before = sha256_path(&afl_db);
     let scenario_before = sha256_path(&scenario_db);
 
-    // `af self status` surfaces active work in human mode and keeps `af/self-status@2` valid in JSON.
+    // `af self status` surfaces active work in human mode and matches `af/self-status@3` in JSON.
     let status_text = sandbox
         .command(&real)
         .args(["self", "status"])
@@ -1631,8 +1631,17 @@ fn update_refuses_before_mutation_when_unfinished_work_exists_and_allows_safe_ch
     assert!(status_json.status.success(), "{}", err(&status_json));
     let status_doc: serde_json::Value = serde_json::from_slice(&status_json.stdout).unwrap();
     crate::schemas::valid(
-        &crate::schemas::validator("self-status-v2.json"),
+        &crate::schemas::validator("self-status-v3.json"),
         &status_doc,
+    );
+    assert_eq!(status_doc["schema"], "af/self-status@3");
+    let json_items = status_doc["active_work"]["items"].as_array().unwrap();
+    assert_eq!(json_items.len(), 3, "{status_doc}");
+    assert!(
+        json_items.iter().any(|item| item["id"] == "gc-older")
+            && json_items.iter().any(|item| item["id"] == "afl-pending-1")
+            && json_items.iter().any(|item| item["id"] == "sc-waiting-1"),
+        "{status_doc}"
     );
 
     // `af self update --check` still reports exit 10 and warns about unfinished work on stderr.
@@ -2287,9 +2296,12 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         std::os::unix::fs::symlink(sb.versions().join(&newer).join("af"), &link).unwrap();
     };
 
-    // Case 2A: Same-schema AFL run (`afl/store@38`) created BEFORE activating `<newer>` MUST
-    // allow `AF_TEST_RUNNING_VERSION=<newer> af self rollback` back to VERSION.
-    let afl_db = make_pending_afl_store(&sandbox, "old-afl-run");
+    // Case 2A: Same-schema AFL runs (`afl/store@38`) have no durable writer-release column, so a
+    // run started via an alongside `AF_VERSION=<other>` binary while `VERSION` was still default
+    // (or started while `<newer>` was default) MUST NOT be guessed from activation history or
+    // mtime: non-interactive rollback MUST refuse, `remove <VERSION>` MUST refuse, and `prune`
+    // MUST conservatively retain `<VERSION>`!
+    let afl_db = make_pending_afl_store(&sandbox, "af-version-selected-afl-run");
     let afl_before = sha256_path(&afl_db);
     std::thread::sleep(std::time::Duration::from_millis(20));
     let now_iso = |offset_secs: i64| -> String {
@@ -2298,7 +2310,6 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
             .unwrap()
             .as_secs() as i64
             + offset_secs;
-        // Format via sqlite so there is zero duplicated calendar math in tests.
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.query_row(
             "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1, 'unixepoch')",
@@ -2307,9 +2318,11 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         )
         .unwrap()
     };
+    // Even though `afl_db` predates `<newer>`'s activation, `AF_VERSION=<newer>` could have
+    // started it before `<newer>` became default: rollback MUST refuse without confirmation!
     switch_default_to_newer(&sandbox, &now_iso(-120), &now_iso(0));
 
-    let rollback_2a = sandbox
+    let refused_2a_pre = sandbox
         .command(&real)
         .args(["self", "rollback"])
         .current_dir(sandbox.path("home"))
@@ -2317,19 +2330,65 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(
-        rollback_2a.status.success(),
-        "rollback over pre-upgrade AFL run failed: {}",
-        err(&rollback_2a)
+    assert_eq!(
+        refused_2a_pre.status.code(),
+        Some(1),
+        "rollback must refuse unproven-writer AFL run (could have been started via AF_VERSION): {}",
+        out(&refused_2a_pre)
     );
-    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(
+        err(&refused_2a_pre).contains("refusing rollback")
+            && err(&refused_2a_pre).contains("af-version-selected-afl-run"),
+        "{}",
+        err(&refused_2a_pre)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
     assert_eq!(sha256_path(&afl_db), afl_before);
 
-    // Negative control for 2A: an AFL run created AFTER activating `<newer>` MUST block rollback.
+    // Likewise, if `AF_VERSION=<VERSION>` starts an AFL run AFTER `<newer>` became default,
+    // `af self remove <VERSION>` and `af self prune` MUST conservatively protect `<VERSION>`!
     switch_default_to_newer(&sandbox, &now_iso(-120), &now_iso(-5));
     std::thread::sleep(std::time::Duration::from_millis(20));
     let _ = std::fs::remove_file(&afl_db);
-    let post_afl_db = make_pending_afl_store(&sandbox, "new-afl-run");
+    let post_afl_db = make_pending_afl_store(&sandbox, "af-version-old-post-switch-run");
+
+    let refused_remove = sandbox
+        .command(&real)
+        .args(["self", "remove", VERSION])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_remove.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_remove)
+    );
+    assert!(
+        err(&refused_remove).contains("unproven writer ownership"),
+        "{}",
+        err(&refused_remove)
+    );
+    assert!(sandbox.versions().join(VERSION).join("af").is_file());
+
+    write(
+        &sandbox.path("config/af/config.toml"),
+        "[self]\nkeep_versions = 1\n",
+    );
+    let prune = sandbox
+        .command(&real)
+        .args(["self", "prune"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .output()
+        .unwrap();
+    assert!(prune.status.success(), "{}", err(&prune));
+    assert!(
+        sandbox.versions().join(VERSION).join("af").is_file(),
+        "prune must conservatively keep {VERSION} while unproven-writer AFL work exists"
+    );
+
     let refused_2a = sandbox
         .command(&real)
         .args(["self", "rollback"])
@@ -2340,7 +2399,8 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         .unwrap();
     assert_eq!(refused_2a.status.code(), Some(1), "{}", out(&refused_2a));
     assert!(
-        err(&refused_2a).contains("refusing rollback") && err(&refused_2a).contains("new-afl-run"),
+        err(&refused_2a).contains("refusing rollback")
+            && err(&refused_2a).contains("af-version-old-post-switch-run"),
         "{}",
         err(&refused_2a)
     );
@@ -2609,16 +2669,27 @@ fn status_text_and_json_next_action_agree_with_current_work_and_ignore_unrelated
     assert!(text_a.status.success(), "{}", err(&text_a));
     assert!(json_a.status.success(), "{}", err(&json_a));
     let doc_a: serde_json::Value = serde_json::from_slice(&json_a.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &doc_a);
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &doc_a);
+    assert_eq!(doc_a["schema"], "af/self-status@3");
     assert_eq!(doc_a["next_action"].as_str(), Some("af self update --rc"));
+    assert_eq!(
+        doc_a["active_work"]["items"].as_array().unwrap().len(),
+        1,
+        "{doc_a}"
+    );
+    assert_eq!(
+        doc_a["active_work"]["items"][0]["writer_release"].as_str(),
+        Some("0.14.0")
+    );
     assert!(
         out(&text_a).contains(&format!("(you run {VERSION}: af self update --rc)")),
         "{}",
         out(&text_a)
     );
 
-    // Case B: Unfinished work owned by the current release exists -> text and JSON BOTH steer
-    // identically to `af self install <pre>`.
+    // Case B: Unfinished work owned by the current release (or unproven-writer AFL run) exists ->
+    // text and JSON BOTH steer identically to `af self install <pre>`, and JSON `active_work`
+    // lists both items with full parity.
     let _afl_db = make_pending_afl_store(&sandbox, "status-parity-run");
     let text_b = sandbox
         .command(&real)
@@ -2637,11 +2708,19 @@ fn status_text_and_json_next_action_agree_with_current_work_and_ignore_unrelated
     assert!(text_b.status.success(), "{}", err(&text_b));
     assert!(json_b.status.success(), "{}", err(&json_b));
     let doc_b: serde_json::Value = serde_json::from_slice(&json_b.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &doc_b);
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &doc_b);
     let expected_action = format!("af self install {pre}");
     assert_eq!(
         doc_b["next_action"].as_str(),
         Some(expected_action.as_str())
+    );
+    let items_b = doc_b["active_work"]["items"].as_array().unwrap();
+    assert_eq!(items_b.len(), 2, "{doc_b}");
+    assert!(
+        items_b
+            .iter()
+            .any(|item| item["id"] == "status-parity-run" && item["writer_release"].is_null()),
+        "{doc_b}"
     );
     assert!(
         out(&text_b).contains(&format!("(you run {VERSION}: {expected_action})")),
@@ -2670,6 +2749,311 @@ fn status_text_and_json_next_action_agree_with_current_work_and_ignore_unrelated
         .unwrap();
     assert!(json_c.status.success(), "{}", err(&json_c));
     let doc_c: serde_json::Value = serde_json::from_slice(&json_c.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &doc_c);
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &doc_c);
     assert!(doc_c["next_action"].is_null(), "{doc_c}");
+}
+
+#[test]
+fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let newer = next_release_version();
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+    sandbox.publish("0.8.1", false);
+    sandbox.sign("0.8.1", &signer, None);
+
+    // Install 0.8.1 first (activation 1), then adopt VERSION (activation 2, active default).
+    let install_old = sandbox
+        .command(common::af_binary())
+        .args(["self", "install", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(install_old.status.success(), "{}", err(&install_old));
+    let real = sandbox.adopt_real_binary();
+    let activate_cur = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate_cur.status.success(), "{}", err(&activate_cur));
+    write(
+        &sandbox.path("config/af/config.toml"),
+        "[self]\nkeep_versions = 1\n",
+    );
+
+    // Case 1: Corrupt Scenario journal DB behind valid `scenario-owner` marker MUST NOT be
+    // treated as empty: `status --json`, `update`, `rollback`, `remove`, `prune`, and
+    // `uninstall --purge` all fail closed and leave the Store untouched.
+    let sc_runs = sandbox.path("state/af/scenarios/runs");
+    std::fs::create_dir_all(&sc_runs).unwrap();
+    std::fs::write(sc_runs.join("scenario-owner"), "af/scenario-store@18\n").unwrap();
+    let sc_db = sc_runs.join("scenarios.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&sc_db).unwrap();
+        conn.execute_batch("CREATE TABLE journal (id INTEGER PRIMARY KEY, broken TEXT);")
+            .unwrap();
+    }
+    let sc_before = sha256_path(&sc_db);
+
+    let status_json = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(status_json.status.success(), "{}", err(&status_json));
+    let doc: serde_json::Value = serde_json::from_slice(&status_json.stdout).unwrap();
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &doc);
+    assert!(
+        doc["active_work"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "scenarios.sqlite"
+                && item["kind"] == "unreadable_store"
+                && item["writer_release"].is_null()),
+        "{doc}"
+    );
+
+    for (args, expected) in [
+        (
+            &["self", "update", "--version", newer.as_str()][..],
+            "refusing update",
+        ),
+        (&["self", "rollback"][..], "refusing rollback"),
+        (
+            &["self", "remove", "0.8.1"][..],
+            "unproven writer ownership",
+        ),
+        (&["self", "uninstall", "--purge"][..], "purge refused:"),
+    ] {
+        let out_res = sandbox
+            .command(&real)
+            .args(args)
+            .current_dir(sandbox.path("home"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_res.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            out(&out_res)
+        );
+        assert!(
+            err(&out_res).contains(expected),
+            "{args:?}: {}",
+            err(&out_res)
+        );
+    }
+    let prune = sandbox
+        .command(&real)
+        .args(["self", "prune"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(prune.status.success(), "{}", err(&prune));
+    assert!(
+        sandbox.versions().join("0.8.1/af").is_file(),
+        "prune must retain 0.8.1 while corrupt Scenario Store exists"
+    );
+    assert_eq!(sha256_path(&sc_db), sc_before);
+    std::fs::remove_dir_all(sandbox.path("state/af/scenarios")).unwrap();
+
+    // Case 2: Corrupt `stores.toml` AND corrupt Project `workspaces.toml` MUST surface as
+    // discovery failures and block `update`, `rollback`, `remove`, `prune`, and `uninstall --purge`.
+    write(
+        &sandbox.path("state/af/stores.toml"),
+        "not valid toml = [[[",
+    );
+    write(
+        &sandbox.path("state/af/project/p-corrupt/workspaces.toml"),
+        "not valid toml = [[[",
+    );
+
+    let status_disc = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(status_disc.status.success(), "{}", err(&status_disc));
+    let disc_doc: serde_json::Value = serde_json::from_slice(&status_disc.stdout).unwrap();
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &disc_doc);
+    let disc_items = disc_doc["active_work"]["items"].as_array().unwrap();
+    assert!(
+        disc_items.iter().any(|item| item["id"] == "stores.toml")
+            && disc_items
+                .iter()
+                .any(|item| item["id"] == "workspaces.toml"),
+        "{disc_doc}"
+    );
+
+    for (args, expected) in [
+        (
+            &["self", "update", "--version", newer.as_str()][..],
+            "stores.toml",
+        ),
+        (&["self", "rollback"][..], "stores.toml"),
+        (
+            &["self", "remove", "0.8.1"][..],
+            "unproven writer ownership",
+        ),
+        (&["self", "uninstall", "--purge"][..], "purge refused:"),
+    ] {
+        let out_res = sandbox
+            .command(&real)
+            .args(args)
+            .current_dir(sandbox.path("home"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            out_res.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            out(&out_res)
+        );
+        assert!(
+            err(&out_res).contains(expected),
+            "{args:?}: {}",
+            err(&out_res)
+        );
+    }
+    let prune_disc = sandbox
+        .command(&real)
+        .args(["self", "prune"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(prune_disc.status.success(), "{}", err(&prune_disc));
+    assert!(
+        sandbox.versions().join("0.8.1/af").is_file(),
+        "prune must retain 0.8.1 while Store discovery fails"
+    );
+}
+
+#[test]
+fn pinned_fallback_resolves_workspace_selector_and_refuses_older_workspace_store() {
+    let sandbox = Sandbox::new();
+    let real = sandbox.adopt_real_binary();
+
+    // Create a real git repository + linked worktree so Project Workspace registration works.
+    let repo = sandbox.path("ws-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let res = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(res.status.success(), "git {args:?}: {}", err(&res));
+    };
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let worktree = sandbox.path("ws-legacy-wt");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "legacy",
+            worktree.to_str().unwrap(),
+        ],
+    );
+
+    // Register Workspace `legacy` pointing to a dedicated Task Store (while the repo's default
+    // Task Store remains completely absent/empty!).
+    let ws_state = sandbox.path("ws-legacy-state");
+    let add_ws = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args([
+            "project",
+            "workspace",
+            "add",
+            worktree.to_str().unwrap(),
+            "--label",
+            "legacy",
+            "--state",
+            ws_state.to_str().unwrap(),
+            "--json",
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(add_ws.status.success(), "{}", err(&add_ws));
+
+    // Populate the Workspace's Task Store as an older `0.8.1` Store, and pin the repo to
+    // uninstalled `0.8.1`.
+    make_foreign_task_store(&ws_state, Some("0.8.1"));
+    let ws_db = ws_state.join("events.sqlite");
+    let ws_before = sha256_path(&ws_db);
+    write(&repo.join(".af/af.lock"), &Sandbox::lock("0.8.1", None));
+
+    // Verify default Task Store is absent while `--workspace legacy` resolves to `ws_state`.
+    assert!(!default_task_store_in(&sandbox, &repo).exists());
+
+    let refused_ws = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--workspace", "legacy"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(refused_ws.status.code(), Some(1), "{}", out(&refused_ws));
+    assert!(
+        err(&refused_ws).contains("was written by af 0.8.1")
+            && err(&refused_ws).contains("No implicit Store migration"),
+        "{}",
+        err(&refused_ws)
+    );
+    assert_eq!(sha256_path(&ws_db), ws_before);
+    assert!(!ws_state.join("events.sqlite-wal").exists());
+    assert!(!ws_state.join("events.sqlite-shm").exists());
+
+    // Unknown `--workspace` under an uninstalled older pin fails closed rather than falling back.
+    let refused_unknown_ws = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--workspace", "no-such-workspace"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_unknown_ws.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_unknown_ws)
+    );
+    assert!(
+        err(&refused_unknown_ws).contains("could not safely determine the target Task Store"),
+        "{}",
+        err(&refused_unknown_ws)
+    );
+
+    // Positive control: explicit fresh `--state` succeeds without touching `ws_state`.
+    let fresh_state = sandbox.path("ws-fresh-state");
+    let ok_fresh = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--state"])
+        .arg(&fresh_state)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(ok_fresh.status.success(), "{}", err(&ok_fresh));
+    assert_eq!(sha256_path(&ws_db), ws_before);
 }

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:self-status:2",
-  "title": "af/self-status@2",
-  "description": "`af self status --json`: the running binary, its receipt, the default and every installed version, the pin that applies in the current directory and the pinned projects this machine has seen, the last release check and the `[self]` policy. `last_check` is when a release check last answered and `last_attempt` when one was last attempted, `last_error` why that attempt failed (null once one succeeds); `latest` is the newest release on the configured channel, on the `nightly` channel the newest nightly's tag (`nightly-YYYY.MM.DD`, ADR-0267), and `latest_prerelease` the newest pre-release, never a nightly, asked for while the running af is a pre-release or the channel is `rc`. A nightly's `receipt` shows the fields every receipt has; its tag follows from its version (`<core>-nightly.<YYYYMMDD>`) and its commit is `commit`. `check_stalled_since` is set when a release check has held the check lock for more than an hour: it is no check, and `rm` of the lock file clears it; `check_lock` is then that file. `next_action` is the one command the text status names: `rm <check_lock>` for a stalled check, else `af self update --rc` while a pre-release newer than the running af is known, else null. Times are UTC, `YYYY-MM-DDTHH:MM:SSZ`. Version 2 adds `check_lock` and `next_action` to version 1, which is neither printed nor read.",
+  "$id": "urn:af:schema:self-status:3",
+  "title": "af/self-status@3",
+  "description": "`af self status --json`: the running binary, its receipt, the default and every installed version, the pin that applies in the current directory and the pinned projects this machine has seen, the last release check, the strictly immutable active-work report across configured Stores, and the `[self]` policy. `last_check` is when a release check last answered and `last_attempt` when one was last attempted, `last_error` why that attempt failed (null once one succeeds); `latest` is the newest release on the configured channel, on the `nightly` channel the newest nightly's tag (`nightly-YYYY.MM.DD`, ADR-0267), and `latest_prerelease` the newest pre-release, never a nightly, asked for while the running af is a pre-release or the channel is `rc`. A nightly's `receipt` shows the fields every receipt has; its tag follows from its version (`<core>-nightly.<YYYYMMDD>`) and its commit is `commit`. `check_stalled_since` is set when a release check has held the check lock for more than an hour: it is no check, and `rm` of the lock file clears it; `check_lock` is then that file. `next_action` is the one command the text status names: `rm <check_lock>` for a stalled check, else `af self update --rc` (or `af self install <pre>` when active work blocks switching to that pre-release) while a pre-release newer than the running af is known, else null. `active_work` lists unfinished Tasks, AFL runs, Scenario runs, live Store locks, incompatible/unreadable Stores, and Store discovery failures matching human `af self status`. Times are UTC, `YYYY-MM-DDTHH:MM:SSZ`. Version 3 adds `active_work` to version 2, which is neither printed nor read.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -26,12 +26,13 @@
     "check_stalled_since",
     "check_lock",
     "next_action",
+    "active_work",
     "policy",
     "paths"
   ],
   "properties": {
     "schema": {
-      "const": "af/self-status@2"
+      "const": "af/self-status@3"
     },
     "version": {
       "type": "string"
@@ -209,7 +210,7 @@
       ]
     },
     "next_action": {
-      "description": "The one command the text status names: `rm <check_lock>` for a stalled check, `af self update --rc` while a pre-release newer than the running af is known; null otherwise.",
+      "description": "The one command the text status names: `rm <check_lock>` for a stalled check, `af self update --rc` (or `af self install <pre>` when active work blocks updating to that pre-release) while a pre-release newer than the running af is known; null otherwise.",
       "oneOf": [
         {
           "type": "null"
@@ -219,6 +220,68 @@
           "minLength": 1
         }
       ]
+    },
+    "active_work": {
+      "description": "Unfinished work, live Store locks, incompatible/unreadable Stores, and Store discovery failures found by a strictly immutable scan across configured Stores.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "items"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "store",
+              "id",
+              "state",
+              "pending_approval",
+              "writer_release"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "task",
+                  "afl_run",
+                  "scenario_run",
+                  "store_lock",
+                  "unreadable_store"
+                ]
+              },
+              "store": {
+                "type": "string",
+                "minLength": 1
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "state": {
+                "type": "string",
+                "minLength": 1
+              },
+              "pending_approval": {
+                "type": "boolean"
+              },
+              "writer_release": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
     },
     "policy": {
       "type": "object",

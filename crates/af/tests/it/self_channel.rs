@@ -126,7 +126,7 @@ fn a_channel_switch_writes_the_user_layer_and_moves_between_nightly_and_stable()
     let status = af_self(&sandbox, &real, key, &["status", "--json"]);
     assert!(status.status.success(), "{}", err(&status));
     let document: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &document);
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &document);
     assert_eq!(document["policy"]["channel"], "nightly");
     assert_eq!(document["latest"], NIGHTLY_TAG);
     let status = af_self(&sandbox, &real, key, &["status"]);

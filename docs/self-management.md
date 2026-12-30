@@ -94,8 +94,9 @@ unfinished work:
 - Active Scenario runs (`$XDG_STATE_HOME/af/scenarios/runs/scenarios.sqlite` or registered Scenario
   Stores) in `ready`, `running`, or `waiting` state, including pending decision approvals.
 - Live Store locks (`*.lock`, plus AFL's `runs.sqlite-afl-subrun` execution lease) held by running
-  `af` processes, uncheckpointed WAL files (`*-wal`) detected without creating `-shm` sidecars, or
-  unreadable Stores belonging to the outgoing release.
+  `af` processes, uncheckpointed WAL files (`*-wal`) detected strictly immutably (`?immutable=1`,
+  never creating `-shm` sidecars even under concurrent WAL writes), unreadable or corrupt Task,
+  Scenario, or AFL Stores, or Store discovery failures (`stores.toml` / Project `workspaces.toml`).
 
 When unfinished work exists for the outgoing release, an upgrade or channel switch does not
 download, install, or retarget the default binary silently:
@@ -123,13 +124,17 @@ download, install, or retarget the default binary silently:
 - **Background `auto_update = "always"`:** records the newest available release in the check cache
   but skips background installation and default retargeting while unfinished work exists.
 - **`af self status`:** shows an `active work:` line in human output when unfinished work is
-  detected. When a newer pre-release is known and unfinished work blocks switching to it, both the
-  human `last check:` line and `af/self-status@2`'s `next_action` (`--json`) steer from
+  detected, and includes the same structured `active_work` report in `af/self-status@3` (`--json`).
+  When a newer pre-release is known and unfinished work blocks switching to it, both the human
+  `last check:` line and `af/self-status@3`'s `next_action` (`--json`) steer from
   `af self update --rc` to safe alongside installation (`af self install <version>`); a stalled
   check lock (`rm <check_lock>`) remains highest priority, and `next_action` stays `null` for
-  plain stable updates (matching `af/self-status@2`).
+  plain stable updates (matching `af/self-status@3`).
 - **`af self remove` and `af self prune`:** refuse to delete an installed release while unfinished
-  work written by that release exists in configured Stores, so the original runtime stays available.
+  work written by that release exists in configured Stores, and conservatively retain all installed
+  releases whenever unfinished work, held Store locks, unreadable Stores, or Store discovery
+  failures exist whose owning release cannot be proven from durable Store metadata (including
+  same-schema AFL runs).
 
 #### Project pin conflicts (`.af/af.lock`)
 
@@ -142,17 +147,20 @@ download, install, or retarget the default binary silently:
   the project continues dispatching to its pin until refreshed, and prints a note naming the lock.
 - During command dispatch, if a repository pins a newer release that is not installed, or pins any
   release whose archive or receipt digest disagrees with `.af/af.lock`, dispatch refuses before
-  execution. If a repository pins an older release that is not installed and its target Store
-  already exists with state written by another release or unfinished work, dispatch also refuses
-  before execution rather than falling back to the newer binary against the older Store.
+  execution. If a repository pins an older release that is not installed, dispatch resolves the
+  selected Task Store using the command's `--repo`, `--state`, and `--workspace` selectors strictly
+  immutably and refuses before execution if that selection cannot be determined safely or the Store
+  already exists with state written by another release or unfinished work.
 
 #### Rollback
 
 `af self rollback` verifies that the previously active version is still installed before changing
-the default symlink. Rolling back *to* the release that owns unfinished work restores that
+the default symlink. Rolling back *to* the release that durably owns unfinished work (Task Stores,
+old-schema Scenario Stores recording `writer_version`, or older-schema AFL Stores) restores that
 original runtime cleanly so its Stores remain usable without migration. Rolling back *away* from
-unfinished work owned by the current release follows the same refusal / interactive confirmation
-guard before mutating the default symlink.
+unfinished work owned by the current release, or work whose owning release cannot be proven from
+durable Store metadata (such as same-schema AFL runs that may have been started via `AF_VERSION`),
+follows the same refusal / interactive confirmation guard before mutating the default symlink.
 
 ## Channels
 
@@ -300,16 +308,19 @@ A release older than the running one is always qualified (`latest stable 0.12.0`
 0.12.1), never shown as simply the latest. The notice after commands names the same command: `af
 0.12.0-rc.5 is available (running 0.12.0-rc.3) — af self update --rc`.
 
-`af self status --json` prints one `af/self-status@2` document
-([schema](../schemas/self-status-v2.json)) with `last_check`, `last_attempt`, `last_error`,
-`latest`, `latest_prerelease`, `check_stalled_since`, `check_lock` and `next_action` beside the
-installation, the pin and the policy. `next_action` is the command the text names: `rm` of the lock file for a check that has held it
-over an hour, else `af self update --rc` while a newer pre-release is known (or
-`af self install <pre>` when unfinished work blocks updating to that pre-release), else `null`. A check that fails, `af self update --check` included, is recorded as the
-last attempt with its cause, and `af doctor` warns about it and about a stalled check with the
-same fix. `latest` always names the newest release of the configured `[self] channel`, a
-nightly's tag on the `nightly` channel, where `policy.channel` is `nightly`: an explicit
-`--check --rc` on the stable channel records what it found as `latest_prerelease` only.
+`af self status --json` prints one `af/self-status@3` document
+([schema](../schemas/self-status-v3.json)) with `last_check`, `last_attempt`, `last_error`,
+`latest`, `latest_prerelease`, `check_stalled_since`, `check_lock`, `next_action`, and
+`active_work` beside the installation, the pin and the policy. `next_action` is the command the
+text names: `rm` of the lock file for a check that has held it over an hour, else
+`af self update --rc` while a newer pre-release is known (or `af self install <pre>` when
+unfinished work blocks updating to that pre-release), else `null`. `active_work` carries the same
+structured unfinished-work report that human `af self status` summarizes. A check that fails,
+`af self update --check` included, is recorded as the last attempt with its cause, and `af doctor`
+warns about it and about a stalled check with the same fix. `latest` always names the newest
+release of the configured `[self] channel`, a nightly's tag on the `nightly` channel, where
+`policy.channel` is `nightly`: an explicit `--check --rc` on the stable channel records what it
+found as `latest_prerelease` only.
 
 ## macOS: Spotlight and Gatekeeper
 

@@ -948,6 +948,67 @@ pub fn select(host: &dyn Host, repo: &Path, label: &str) -> Result<Selected, Str
     })
 }
 
+/// Resolve `--workspace <label>` strictly immutably (no locks, no registry writes, no `-wal`/`-shm`
+/// creation) for pre-dispatch pin-conflict checks. Fails closed if the Project Store has an
+/// uncheckpointed WAL, cannot be read immutably, or has no matching Workspace paths.
+pub fn resolve_workspace_state_immutable(
+    state_home: &Path,
+    project_id: &str,
+    label: &str,
+) -> Result<PathBuf, String> {
+    let directory = store_directory(state_home, project_id);
+    let events_path = directory.join("events.sqlite");
+    let has_wal = || {
+        let mut wal = events_path.as_os_str().to_owned();
+        wal.push("-wal");
+        std::fs::symlink_metadata(&wal)
+            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
+    };
+    if has_wal() {
+        return Err(format!(
+            "the Project Store {} has uncheckpointed WAL frames (events.sqlite-wal)",
+            directory.display()
+        ));
+    }
+    let store = EventStore::open_immutable(&events_path)
+        .map_err(|error| format!("the Project Store {}: {error}", directory.display()))?;
+    let events = store
+        .replay(RUN_ID)
+        .map_err(|error| format!("the Project Store {}: {error}", directory.display()))?;
+    if has_wal() {
+        return Err(format!(
+            "the Project Store {} gained uncheckpointed WAL frames during inspection",
+            directory.display()
+        ));
+    }
+    let log = Log::fold(&events)?;
+    if let Some(project) = &log.project
+        && project.project_id != project_id
+    {
+        return Err(format!(
+            "the Project Store {} records Project {}, not {project_id}",
+            directory.display(),
+            project.project_id,
+        ));
+    }
+    let workspace = log.by_label(label).ok_or_else(|| {
+        format!(
+            "this Project has no Workspace labelled `{label}`; `af project workspaces` lists them"
+        )
+    })?;
+    let ws_file = file::location(&directory);
+    if let Ok(meta) = std::fs::symlink_metadata(&ws_file)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing symlink {}", ws_file.display()));
+    }
+    let paths = file::read(&ws_file)?
+        .into_iter()
+        .find(|entry| entry.id == workspace.workspace_id)
+        .ok_or_else(|| format!("Workspace `{label}` has no paths on this machine"))?;
+    Ok(paths.state)
+}
+
 /// Wall-clock timestamps of Project events, with the same saturating millisecond spelling as
 /// the machine Storage Budget. No state or environment is consulted.
 fn now_unix_ms() -> u64 {

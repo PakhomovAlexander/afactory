@@ -104,7 +104,7 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
-    /// The receipt as `af/self-status@2` shows it: the fields every receipt has. A nightly's tag
+    /// The receipt as `af/self-status@3` shows it: the fields every receipt has. A nightly's tag
     /// follows from its version, and its commit is the status's own `commit`.
     fn status_view(self) -> Receipt {
         Receipt {
@@ -2630,8 +2630,137 @@ fn state_from_argv(argv: &[String]) -> Option<PathBuf> {
     None
 }
 
+struct TaskStoreSelector<'a> {
+    repo: &'a Path,
+    state: Option<&'a Path>,
+    workspace: Option<&'a str>,
+    lazy_register: bool,
+}
+
+fn task_store_selector(command: &crate::cli::TaskCommand) -> Option<TaskStoreSelector<'_>> {
+    use crate::cli::TaskCommand as T;
+    match command {
+        T::Eligibility(_) => None,
+        T::Start {
+            repo,
+            state,
+            workspace,
+            ..
+        }
+        | T::Plan {
+            repo,
+            state,
+            workspace,
+            ..
+        } => Some(TaskStoreSelector {
+            repo: repo.as_path(),
+            state: state.as_deref(),
+            workspace: workspace.as_deref(),
+            lazy_register: true,
+        }),
+        T::Run { inspect, .. }
+        | T::Wake { inspect, .. }
+        | T::Refresh { inspect, .. }
+        | T::DecisionPayload { inspect, .. }
+        | T::Output { inspect, .. }
+        | T::Approve { inspect, .. }
+        | T::Reject { inspect, .. }
+        | T::Explain { inspect, .. }
+        | T::Export { inspect, .. }
+        | T::ObserveAdoption { inspect, .. }
+        | T::List { inspect, .. }
+        | T::Gc { inspect, .. }
+        | T::Show { inspect, .. }
+        | T::Report { inspect, .. }
+        | T::Wait { inspect, .. }
+        | T::Status { inspect, .. }
+        | T::Cancel { inspect, .. }
+        | T::Findings { inspect, .. }
+        | T::Materialize { inspect, .. }
+        | T::Diff { inspect, .. } => Some(TaskStoreSelector {
+            repo: inspect.repo.as_path(),
+            state: inspect.state.as_deref(),
+            workspace: inspect.workspace.as_deref(),
+            lazy_register: false,
+        }),
+        T::Deliver {
+            repo,
+            state,
+            workspace,
+            ..
+        } => Some(TaskStoreSelector {
+            repo: repo.as_path(),
+            state: state.as_deref(),
+            workspace: workspace.as_deref(),
+            lazy_register: false,
+        }),
+        T::Events { store, .. } => Some(TaskStoreSelector {
+            repo: store.repo.as_path(),
+            state: store.state.as_deref(),
+            workspace: store.workspace.as_deref(),
+            lazy_register: false,
+        }),
+    }
+}
+
+fn resolve_workspace_store_for_pin(
+    repo: &Path,
+    workspace: &str,
+    lazy_register: bool,
+    pinned_version: &str,
+) -> Result<PathBuf, String> {
+    let checkout = af_project::require_checkout(repo)?;
+    let xdg = crate::xdg_state_root()?;
+    let project_dir = af_project::store_directory(&xdg, &checkout.project_id);
+    if project_dir.exists() {
+        if let Some(reason) =
+            active_work::inspect_project_store_header(&project_dir, pinned_version)
+        {
+            return Err(reason);
+        }
+        return af_project::resolve_workspace_state_immutable(
+            &xdg,
+            &checkout.project_id,
+            workspace,
+        );
+    }
+    if lazy_register {
+        let auto_label =
+            af_project::label_from_name(checkout.toplevel.file_name().unwrap_or_default());
+        if workspace == auto_label {
+            return crate::task_commands::default_task_state(&xdg, &checkout.toplevel);
+        }
+    }
+    Err(format!(
+        "Workspace `{workspace}` cannot be resolved safely before fallback (no Project Store at {})",
+        project_dir.display()
+    ))
+}
+
+fn resolve_task_store_for_pin(
+    selector: &TaskStoreSelector<'_>,
+    pinned_version: &str,
+) -> Result<PathBuf, String> {
+    if let Some(state) = selector.state {
+        return crate::resolve_filesystem_path(state);
+    }
+    if let Some(workspace) = selector.workspace {
+        return resolve_workspace_store_for_pin(
+            selector.repo,
+            workspace,
+            selector.lazy_register,
+            pinned_version,
+        );
+    }
+    let canonical = std::fs::canonicalize(selector.repo)
+        .map_err(|error| format!("resolving repository {}: {error}", selector.repo.display()))?;
+    let xdg = crate::xdg_state_root()?;
+    crate::task_commands::default_task_state(&xdg, &canonical)
+}
+
 /// Refuse falling back to this newer binary under an uninstalled older project pin when the
-/// target Store already exists and belongs to another release or holds unfinished work.
+/// target Store cannot be determined safely or already exists with state written by another
+/// release or unfinished work.
 fn refuse_if_pin_store_conflicts(
     argv: &[String],
     request: &Request,
@@ -2639,18 +2768,39 @@ fn refuse_if_pin_store_conflicts(
     reason: &str,
     fix: &str,
 ) {
-    let store_dir = state_from_argv(argv).or_else(|| {
-        let lock = request.lock.as_ref()?;
-        let repo = lock.parent()?.parent()?;
-        let canonical = std::fs::canonicalize(repo).ok()?;
-        let xdg = crate::xdg_state_root().ok()?;
-        crate::task_commands::default_task_state(&xdg, &canonical).ok()
-    });
-    let Some(store_dir) = store_dir else {
-        return;
+    use clap::Parser as _;
+
+    let conflict = match crate::cli::Af::try_parse_from(argv) {
+        Ok(parsed) => match parsed.command {
+            Some(crate::cli::Command::Task { command }) => {
+                let Some(selector) = task_store_selector(&command) else {
+                    return;
+                };
+                match resolve_task_store_for_pin(&selector, &request.version) {
+                    Ok(store_dir) => {
+                        active_work::inspect_store_for_pin(&store_dir, &request.version)
+                    }
+                    Err(resolution_error) => Some(format!(
+                        "could not safely determine the target Task Store ({resolution_error})"
+                    )),
+                }
+            }
+            Some(_) => {
+                let store_dir = state_from_argv(argv).or_else(|| {
+                    let lock = request.lock.as_ref()?;
+                    let repo = lock.parent()?.parent()?;
+                    let canonical = std::fs::canonicalize(repo).ok()?;
+                    let xdg = crate::xdg_state_root().ok()?;
+                    crate::task_commands::default_task_state(&xdg, &canonical).ok()
+                });
+                store_dir.and_then(|dir| active_work::inspect_store_for_pin(&dir, &request.version))
+            }
+            None => return,
+        },
+        // Usage errors / `--help` / `--version` exit inside clap without touching any Store.
+        Err(_) => return,
     };
-    let Some(store_reason) = active_work::inspect_store_for_pin(&store_dir, &request.version)
-    else {
+    let Some(store_reason) = conflict else {
         return;
     };
     eprintln!(
@@ -3269,8 +3419,8 @@ fn run_check(paths: &Paths, policy: &SelfPolicy, cache: &mut CheckCache) -> Resu
 // ------------------------------------------------------------------------------------------
 // commands
 
-/// `af self status --json`'s shape (`schemas/self-status-v2.json`).
-const STATUS_SCHEMA: &str = "af/self-status@2";
+/// `af self status --json`'s shape (`schemas/self-status-v3.json`).
+const STATUS_SCHEMA: &str = "af/self-status@3";
 
 #[derive(Serialize)]
 struct StatusView {
@@ -3301,6 +3451,9 @@ struct StatusView {
     /// The one command the text status names: `rm` of a stalled check's lock, or the update to a
     /// newer pre-release.
     next_action: Option<String>,
+    /// Structured unfinished work, held Store locks, incompatible/unreadable Stores, and Store
+    /// discovery failures scanned strictly immutably across configured Stores.
+    active_work: active_work::ActiveWorkReport,
     policy: PolicyView,
     paths: BTreeMap<&'static str, PathBuf>,
 }
@@ -3381,6 +3534,7 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
             cache.latest_prerelease.as_deref(),
             prerelease_blocked,
         ),
+        active_work: active_work.clone(),
         policy: PolicyView {
             update_check: policy.update_check,
             check_every_secs: policy.check_every.as_secs(),
@@ -4231,9 +4385,15 @@ fn remove_version(paths: &Paths, version: &str) -> Result<(), String> {
             "af {version} is pinned by a project this machine has seen (`af self status --json` lists them) — fix: re-pin those projects first"
         ));
     }
-    if active_work::active_writer_versions(paths).contains(version) {
+    let protection = active_work::active_release_protection(paths);
+    if protection.writers.contains(version) {
         return Err(format!(
             "af {version} owns unfinished work in configured Store(s) — fix: finish that work on af {version} first so its Store remains usable by its original runtime"
+        ));
+    }
+    if protection.has_unknown_owner {
+        return Err(format!(
+            "unfinished work, held Store lock(s), or unreadable Store(s) with unproven writer ownership exist in configured Store(s), so af {version} cannot be removed safely — fix: inspect `af self status` and finish or resolve that work first"
         ));
     }
     remove_version_dir(paths, version)
@@ -4267,7 +4427,10 @@ fn prune_versions(paths: &Paths, keep: usize) -> Result<usize, String> {
     let _versions = install_lock(paths)?;
     let default = default_version(paths);
     let pinned = pinned_everywhere_locked(paths);
-    let active_writers = active_work::active_writer_versions(paths);
+    let protection = active_work::active_release_protection(paths);
+    if protection.has_unknown_owner {
+        return Ok(0);
+    }
     let versions = installed_versions(paths);
     let mut removed = 0;
     let total = versions.len();
@@ -4275,7 +4438,7 @@ fn prune_versions(paths: &Paths, keep: usize) -> Result<usize, String> {
         let version = version.to_string();
         let protected = Some(&version) == default.as_ref()
             || pinned.contains(&version)
-            || active_writers.contains(&version);
+            || protection.writers.contains(&version);
         let within_keep = total - index <= keep;
         if protected || within_keep {
             continue;
@@ -5234,7 +5397,7 @@ mod tests {
         assert!(check_due(&policy, &cache, 1_250));
     }
 
-    /// `af self status --json` is `af/self-status@2`, its schema's shape.
+    /// `af self status --json` is `af/self-status@3`, its schema's shape.
     #[test]
     fn the_status_document_matches_its_schema() {
         let view = StatusView {
@@ -5278,6 +5441,26 @@ mod tests {
             check_stalled_since: Some(iso(1_699_000_000)),
             check_lock: Some(PathBuf::from("/c/latest.lock")),
             next_action: Some("rm /c/latest.lock".into()),
+            active_work: active_work::ActiveWorkReport {
+                items: vec![
+                    active_work::ActiveWorkItem {
+                        kind: active_work::ActiveWorkKind::Task,
+                        store: PathBuf::from("/s/task/local/abc"),
+                        id: "t-1".into(),
+                        state: "waiting (plan approval)".into(),
+                        pending_approval: true,
+                        writer_release: Some("0.11.0".into()),
+                    },
+                    active_work::ActiveWorkItem {
+                        kind: active_work::ActiveWorkKind::AflRun,
+                        store: PathBuf::from("/s/afl/runs.sqlite"),
+                        id: "run-1".into(),
+                        state: "in-flight".into(),
+                        pending_approval: false,
+                        writer_release: None,
+                    },
+                ],
+            },
             policy: PolicyView {
                 update_check: true,
                 check_every_secs: 86_400,
@@ -5294,7 +5477,7 @@ mod tests {
                 ("cache", PathBuf::from("/c/latest.toml")),
             ]),
         };
-        let schema = include_str!("../../../schemas/self-status-v2.json");
+        let schema = include_str!("../../../schemas/self-status-v3.json");
         valid(schema, &serde_json::to_value(&view).unwrap());
         let bare = StatusView {
             receipt: None,
@@ -5308,6 +5491,7 @@ mod tests {
             check_stalled_since: None,
             check_lock: None,
             next_action: None,
+            active_work: active_work::ActiveWorkReport::default(),
             ..view
         };
         valid(schema, &serde_json::to_value(&bare).unwrap());
