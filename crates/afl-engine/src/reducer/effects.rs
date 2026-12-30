@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
@@ -167,6 +167,9 @@ fn observe_cutover_publication(
         &arguments,
     )?;
     let observed = exec.with_admission(store, |store, _, remaining| {
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Deadline);
+        }
         exec.authorize(&call)?;
         call.timeout = reconciliation_timeout(&opcode.operands, call.timeout).min(remaining);
         let lookup =
@@ -263,6 +266,9 @@ fn observe_cutover_effect(
         ));
     }
     let observation = exec.with_admission(store, |_, _, remaining| {
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Deadline);
+        }
         exec.authorize(&call)?;
         call.timeout = reconciliation_timeout(step.operands, call.timeout).min(remaining);
         adapter.reconcile(&call, effect)
@@ -1312,9 +1318,13 @@ impl Reducer<'_> {
         } else {
             let arguments = self.values(&binding["args"], state)?;
             let consumer_frame = spec.consumer.frame.clone();
+            let batch_cancel = journal.as_ref().and_then(|j| j.batch_cancel.clone());
+            let call_cancellation = batch_cancel
+                .as_deref()
+                .unwrap_or_else(|| exec.host.cancellation());
             let mut call = make_call(
                 exec.pin,
-                exec.host.cancellation(),
+                call_cancellation,
                 *target,
                 state,
                 &consumer_frame,
@@ -1324,6 +1334,9 @@ impl Reducer<'_> {
             if publication.is_none() {
                 let (_, remaining) = store.with(|store| exec.time(store))?;
                 call.timeout = call.timeout.min(remaining);
+            }
+            if call.cancellation.load(Ordering::Acquire) {
+                return Err(Error::Deadline);
             }
             exec.authorize(&call)?;
             let saved = publication
@@ -1441,6 +1454,86 @@ impl Reducer<'_> {
         })
     }
 
+    /// Side-effect-free preflight checking whether a direct `call` step's required
+    /// adapter/provider is pinned and available on the live host before launching
+    /// sibling concurrent lanes. Skips already-checkpointed steps, builtin/memory/
+    /// subrun operations, inline approvals, publication sinks, and expressions that
+    /// depend on unbound arm-local references.
+    pub(super) fn preflight_call_adapter(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+    ) -> Result<()> {
+        let Some(exec) = journal.execution else {
+            return Ok(());
+        };
+        let frame = state.frame(step.path)?;
+        if journal
+            .store
+            .with(|store| store.checkpoint(journal.run_id, &frame))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let operation = string(&step.operands["operation"])?;
+        if operation.starts_with("@std/memory@1.")
+            || operation == crate::subrun::SUBRUN_OP_ID
+            || builtin_review(operation).is_some()
+            || builtin_bench(operation).is_some()
+            || inline_approval(ops, step).is_some()
+        {
+            return Ok(());
+        }
+        if step.operands["harness"] == "afl-harness@1" {
+            let provider_val =
+                match self.eval(&step.operands["args"]["provider"]["expression"], state) {
+                    Ok(val) => val,
+                    Err(Error::Reference(path)) if path.starts_with("env.") => {
+                        return Err(Error::Reference(path));
+                    }
+                    Err(_) => return Ok(()),
+                };
+            let provider = string(&provider_val)?;
+            if !exec.pin.providers.contains_key(provider) {
+                return Err(Error::AdapterUnavailable(operation.into()));
+            }
+        } else if !exec.pin.operations.contains_key(operation) {
+            return Err(Error::AdapterUnavailable(operation.into()));
+        }
+        if !step.operands["endorse_with"].is_null() {
+            return Ok(());
+        }
+        let mut arguments = match self.values(&step.operands["args"], state) {
+            Ok(args) => args,
+            Err(_) => return Ok(()),
+        };
+        if bind_invocation_filesystem_trust(step, state, &mut arguments).is_err() {
+            return Ok(());
+        }
+        let call_cancellation = journal
+            .call_cancellation()
+            .unwrap_or_else(|| exec.host.cancellation());
+        let call = match make_call(exec.pin, call_cancellation, step, state, &frame, &arguments) {
+            Ok(call) => call,
+            Err(err @ (Error::AdapterUnavailable(_) | Error::HostUnavailable(_))) => {
+                return Err(err);
+            }
+            Err(_) => return Ok(()),
+        };
+        if exec.host.publication(&call).is_some() {
+            return Ok(());
+        }
+        let (_, declaration) = exec.host.adapter(&call)?;
+        if declaration != call.pin {
+            return Err(Error::Invalid(
+                "live adapter differs from pinned declaration",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn effect(
         &self,
         ops: &[Step<'_>],
@@ -1493,15 +1586,23 @@ impl Reducer<'_> {
         journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let operation = string(&step.operands["operation"])?;
-        let (store, exec, in_barrier) = {
+        let (store, exec, in_barrier, batch_cancel) = {
             let Some(entry) = journal.as_ref() else {
                 return Err(Error::AdapterUnavailable(operation.into()));
             };
             let Some(exec) = entry.execution else {
                 return Err(Error::AdapterUnavailable(operation.into()));
             };
-            (entry.store, exec, !entry.barriers.is_empty())
+            (
+                entry.store,
+                exec,
+                !entry.barriers.is_empty(),
+                entry.batch_cancel.clone(),
+            )
         };
+        let call_cancellation = batch_cancel
+            .as_deref()
+            .unwrap_or_else(|| exec.host.cancellation());
         let mut arguments = self.values(&step.operands["args"], &nested)?;
         bind_invocation_filesystem_trust(step, &nested, &mut arguments)?;
         if (operation == super::bench::RUN_PATCH || operation == super::bench::EVALUATE_DELTA)
@@ -1513,7 +1614,7 @@ impl Reducer<'_> {
         }
         let mut call = make_call(
             exec.pin,
-            exec.host.cancellation(),
+            call_cancellation,
             step,
             &nested,
             &frame,
@@ -1542,6 +1643,9 @@ impl Reducer<'_> {
                 let scope = crate::storage::MemoryScopeKey::parse(&binding.scope_key)?;
                 entry.record_barrier_snapshot_read(&scope, &binding.name);
             }
+        }
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Deadline);
         }
         exec.authorize(&call)?;
         let publication = exec.host.publication(&call);
@@ -1792,6 +1896,9 @@ impl Reducer<'_> {
         };
         let store = *store;
         let exec = *exec;
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Deadline);
+        }
         let reserve = store.with(|store| {
             exec.with_admission(store, |store, admission, _| {
                 let Some((key, response)) = &endorsement else {
@@ -1863,6 +1970,9 @@ impl Reducer<'_> {
             }
             Some(adapter)
         };
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Deadline);
+        }
         exec.authorize(&call)?;
         let already_launched = store.with(|store| store.launch_recorded(&effect.key))?;
         let pool_lease = if let Some(placement) = call.placement
@@ -1888,6 +1998,9 @@ impl Reducer<'_> {
         };
         let launch = store.with(|store| {
             exec.with_admission(store, |store, admission, remaining| {
+                if call.cancellation.load(Ordering::Acquire) {
+                    return Err(Error::Deadline);
+                }
                 call.timeout = call.timeout.min(remaining);
                 if store.launch_recorded(&effect.key)? {
                     return Ok(false);
@@ -1928,6 +2041,9 @@ impl Reducer<'_> {
                 if !has_grant {
                     store.with(|store| {
                         exec.with_admission(store, |store, admission, remaining| {
+                            if call.cancellation.load(Ordering::Acquire) {
+                                return Err(Error::Deadline);
+                            }
                             exec.authorize(&call)?;
                             call.timeout = call.timeout.min(remaining);
                             if let Some((key, response)) = &endorsement {
@@ -1955,12 +2071,21 @@ impl Reducer<'_> {
                         })
                     })?;
                 }
+                if call.cancellation.load(Ordering::Acquire) {
+                    return Err(Error::Deadline);
+                }
                 call.local_launch_lock = pool_lease
                     .as_ref()
                     .and_then(|lease| lease.local_launch_lock());
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {
+                        if call.pin.kind == DispatchKind::RemoteMutation
+                            && !matches!(source, Error::NotDispatched(_))
+                            && let Some(entry) = journal.as_mut()
+                        {
+                            entry.uncertain_remote_mutation = true;
+                        }
                         store.with(|store| {
                             if let Some(usage) = observed_failure_usage(&source) {
                                 store.record_provider_failure(&effect.key, usage)
@@ -2035,6 +2160,9 @@ impl Reducer<'_> {
                 if builtin_bench(operation).is_some() {
                     let value = store.with(|store| {
                         exec.with_admission(store, |store, _, _| {
+                            if call.cancellation.load(Ordering::Acquire) {
+                                return Err(Error::Deadline);
+                            }
                             exec.authorize(&call)?;
                             super::bench::dispatch(ops, state, store, exec, &call)
                         })
@@ -2043,6 +2171,9 @@ impl Reducer<'_> {
                 } else {
                     let value = store.with(|store| {
                         let (value, evidence) = exec.with_admission(store, |store, _, _| {
+                            if call.cancellation.load(Ordering::Acquire) {
+                                return Err(Error::Deadline);
+                            }
                             exec.authorize(&call)?;
                             super::review::dispatch(ops, state, store, exec, &call)
                         })?;
@@ -2707,6 +2838,9 @@ fn dispatch_watch_attempts(
     let backoff_ms = timing["retry_backoff_ms"].as_u64().unwrap_or(0);
 
     let arguments = reducer.values(&watch["arguments"], state)?;
+    let call_cancellation = journal
+        .call_cancellation()
+        .unwrap_or_else(|| exec.host.cancellation());
     let mut call = Call {
         frame: &poll_frame,
         operation,
@@ -2714,7 +2848,7 @@ fn dispatch_watch_attempts(
         provider: None,
         pin,
         timeout: Duration::from_millis(timeout_ms),
-        cancellation: exec.host.cancellation(),
+        cancellation: call_cancellation,
         tools: &[],
         memory_bindings: Vec::new(),
         memory_snapshots: Vec::new(),
@@ -2777,6 +2911,9 @@ fn dispatch_watch_attempts(
         }
         let admit = |admission: &approval::Admission<'_>, remaining| -> Result<Duration> {
             check_retention(admission.now_ms, retries - attempt)?;
+            if call.cancellation.load(Ordering::Acquire) {
+                return Err(Error::Deadline);
+            }
             exec.authorize(&call)?;
             Ok(Duration::from_millis(timeout_ms).min(remaining))
         };

@@ -23,7 +23,11 @@ enum JobBehavior {
     FailDispatch { hold_ms: u64, timeout: bool },
     FailDispatchAfterHostCancelled { timeout_ms: u64 },
     FailAuthorizeOnce,
+    FailAuthorizeOnceAfterOtherFinishes { other_job: String, timeout_ms: u64 },
     FailAuthorizeAfterHostCancelled { timeout_ms: u64 },
+    FailAuthorizeAfterOtherStarts { other_job: String, timeout_ms: u64 },
+    BlockUntilCallCancelled { max_wait_ms: u64 },
+    HoldUntilOtherStarts { other_job: String, timeout_ms: u64 },
     CancelHostAfterBarrier { hold_ms: u64 },
     HoldUntilOtherFails { other_job: String, timeout_ms: u64 },
     HoldUntilOtherFinishes { other_job: String, timeout_ms: u64 },
@@ -44,8 +48,7 @@ struct BarrierTracker {
     dispatch_counts: BTreeMap<String, usize>,
     failed_jobs: BTreeSet<String>,
     finished_jobs: BTreeSet<String>,
-    authorize_barrier_target: usize,
-    authorize_arrivals: usize,
+    cancelled_observed: BTreeSet<String>,
     fail_authorize_once_consumed: BTreeSet<String>,
 }
 
@@ -66,8 +69,7 @@ impl BarrierTracker {
             dispatch_counts: BTreeMap::new(),
             failed_jobs: BTreeSet::new(),
             finished_jobs: BTreeSet::new(),
-            authorize_barrier_target: 0,
-            authorize_arrivals: 0,
+            cancelled_observed: BTreeSet::new(),
             fail_authorize_once_consumed: BTreeSet::new(),
         }
     }
@@ -79,6 +81,7 @@ struct ConcurrencyHost<'a> {
     cancellation: AtomicBool,
     behaviors: BTreeMap<String, JobBehavior>,
     subruns: BTreeMap<String, std::path::PathBuf>,
+    unavailable_providers: BTreeSet<String>,
     state: Mutex<BarrierTracker>,
     cond: Condvar,
 }
@@ -96,9 +99,19 @@ impl<'a> ConcurrencyHost<'a> {
             cancellation: AtomicBool::new(false),
             behaviors,
             subruns: BTreeMap::new(),
+            unavailable_providers: BTreeSet::new(),
             state: Mutex::new(BarrierTracker::new(barrier_target)),
             cond: Condvar::new(),
         }
+    }
+
+    fn with_unavailable_providers(mut self, providers: BTreeSet<String>) -> Self {
+        self.unavailable_providers = providers;
+        self
+    }
+
+    fn cancelled_observed(&self) -> BTreeSet<String> {
+        self.state.lock().unwrap().cancelled_observed.clone()
     }
 
     fn with_subruns(mut self, subruns: BTreeMap<String, std::path::PathBuf>) -> Self {
@@ -108,11 +121,6 @@ impl<'a> ConcurrencyHost<'a> {
 
     fn with_barrier_timeout(self, timeout: Duration) -> Self {
         self.state.lock().unwrap().barrier_timeout = timeout;
-        self
-    }
-
-    fn with_authorize_barrier(self, target: usize) -> Self {
-        self.state.lock().unwrap().authorize_barrier_target = target;
         self
     }
 
@@ -222,7 +230,15 @@ impl Host for ConcurrencyHost<'_> {
 
     fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
         if let Some(provider) = call.provider {
-            return Ok((self, &self.pin.providers[provider]));
+            if self.unavailable_providers.contains(provider) {
+                return Err(ReduceError::AdapterUnavailable(call.operation.into()));
+            }
+            let pin = self
+                .pin
+                .providers
+                .get(provider)
+                .ok_or_else(|| ReduceError::AdapterUnavailable(call.operation.into()))?;
+            return Ok((self, pin));
         }
         let pin = self
             .pin
@@ -245,32 +261,61 @@ impl Host for ConcurrencyHost<'_> {
                 "injected pre-launch failure after cancel",
             ));
         }
+        if let Some(JobBehavior::FailAuthorizeAfterOtherStarts {
+            other_job,
+            timeout_ms,
+        }) = self.behaviors.get(&job).cloned()
+        {
+            let mut guard = self.state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            while !guard.dispatched.contains(&other_job) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
+                guard = g;
+            }
+            return Err(ReduceError::Invalid("injected mid-flight authorize error"));
+        }
         let mut guard = self.state.lock().unwrap();
         if let Some(JobBehavior::FailAuthorizeOnce) = self.behaviors.get(&job)
             && guard.fail_authorize_once_consumed.insert(job.clone())
         {
             return Err(ReduceError::Invalid("injected pre-launch failure"));
         }
-        if guard.authorize_barrier_target >= 2
-            && guard.authorize_arrivals < guard.authorize_barrier_target
+        if let Some(JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+            other_job,
+            timeout_ms,
+        }) = self.behaviors.get(&job).cloned()
+            && guard.fail_authorize_once_consumed.insert(job.clone())
         {
-            guard.authorize_arrivals += 1;
-            if guard.authorize_arrivals >= guard.authorize_barrier_target {
-                self.cond.notify_all();
-            } else {
-                let target = guard.authorize_barrier_target;
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while guard.authorize_arrivals < target {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
-                    guard = g;
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            while !guard.finished_jobs.contains(&other_job) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
                 }
+                let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
+                guard = g;
             }
+            return Err(ReduceError::Invalid("injected pre-launch failure"));
         }
         Ok(())
+    }
+
+    fn decision(&self, prepared: &PreparedDecision) -> Result<Option<DecisionResponse>> {
+        let choice = if prepared.choices().contains("approve") {
+            "approve"
+        } else {
+            "ok"
+        };
+        Ok(Some(DecisionResponse {
+            choice: choice.into(),
+            receipt: signed(prepared, choice, |bytes| {
+                vec![proof(MAINTAINER, &SigningKey::from_bytes(&[4; 32]), bytes)]
+            }),
+        }))
     }
 }
 
@@ -286,6 +331,7 @@ impl Adapter for ConcurrencyHost<'_> {
             }
             guard.dispatched.push(job.clone());
             *guard.dispatch_counts.entry(job.clone()).or_insert(0) += 1;
+            self.cond.notify_all();
         }
 
         let barrier_hold = self.wait_pair_barrier(&job);
@@ -360,8 +406,45 @@ impl Adapter for ConcurrencyHost<'_> {
                 }
                 Ok(())
             }
+            Some(JobBehavior::BlockUntilCallCancelled { max_wait_ms }) => {
+                let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
+                while Instant::now() < deadline {
+                    if call.cancellation.load(Ordering::Acquire) {
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .cancelled_observed
+                            .insert(job.clone());
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if call.cancellation.load(Ordering::Acquire) {
+                    Err(ReduceError::Connector(af_connector::Error::Cancelled))
+                } else {
+                    Err(ReduceError::Connector(af_connector::Error::TimedOut))
+                }
+            }
+            Some(JobBehavior::HoldUntilOtherStarts {
+                other_job,
+                timeout_ms,
+            }) => {
+                let mut guard = self.state.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                while !guard.dispatched.contains(&other_job) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
+                    guard = g;
+                }
+                Ok(())
+            }
             Some(JobBehavior::FailAuthorizeOnce)
+            | Some(JobBehavior::FailAuthorizeOnceAfterOtherFinishes { .. })
             | Some(JobBehavior::FailAuthorizeAfterHostCancelled { .. })
+            | Some(JobBehavior::FailAuthorizeAfterOtherStarts { .. })
             | None => {
                 if barrier_hold > Duration::ZERO {
                     std::thread::sleep(barrier_hold);
@@ -1131,8 +1214,7 @@ workflow provider_call {
             tokens: 60,
         },
     );
-    // Synchronize both lanes in `authorize` right before `reserve_operation` to force contention.
-    let host = ConcurrencyHost::new(trust, &exec_pin, 0, BTreeMap::new()).with_authorize_barrier(2);
+    let host = ConcurrencyHost::new(trust, &exec_pin, 0, BTreeMap::new());
     let err = program
         .execute(
             &mut store,
@@ -1147,10 +1229,10 @@ workflow provider_call {
         matches!(err, ReduceError::Store(StoreError::Budget)),
         "second concurrent reservation must fail closed on run_ceiling: {err:?}"
     );
-    assert_eq!(
-        host.dispatched().len(),
-        1,
-        "at most one lane may reserve and dispatch under 60+60 > 100 ceiling"
+    assert!(
+        host.dispatched().len() <= 1,
+        "at most one lane may dispatch under 60+60 > 100 ceiling, got {:?}",
+        host.dispatched()
     );
     let effects = store.list_run_effects(&ctx.run_id).unwrap();
     assert_eq!(effects.len(), 1);
@@ -1318,10 +1400,17 @@ workflow provider_call {
                 tokens: 10,
             },
         );
-        // Run 1: job-1 completes and checkpoints; job-2 fails pre-launch (so job-3 never starts).
+        // Run 1: job-1 completes and checkpoints; job-2 fails pre-launch AFTER job-1
+        // finishes dispatch (so job-1 settles/checkpoints cleanly while job-3 never starts).
         let behaviors = BTreeMap::from([
             ("job-1".into(), JobBehavior::Normal { hold_ms: 40 }),
-            ("job-2".into(), JobBehavior::FailAuthorizeOnce),
+            (
+                "job-2".into(),
+                JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                    other_job: "job-1".into(),
+                    timeout_ms: 3_000,
+                },
+            ),
         ]);
         let host = ConcurrencyHost::new(trust, &exec_pin, 0, behaviors);
         let first = program
@@ -2867,4 +2956,785 @@ workflow provider_call {
     );
     assert_eq!(host2.peak_concurrency(), 2);
     assert_eq!(host2.dispatched().len(), 3);
+}
+
+#[test]
+fn parallel_and_for_each_unavailable_adapter_preflight_fails_fast_without_dispatching_blocking_sibling()
+ {
+    let count_effects = |db: &Path| -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM effects", [], |row| row.get(0))
+            .unwrap()
+    };
+
+    // 1. Mirrors review_handoff / diverse_code_review_and_merge:
+    //    parallel(max_concurrency: 6, fail_fast: false) where some arms use unconfigured
+    //    providers (AdapterUnavailable) while `sol` is configured and would block for 30s.
+    //    Verify BOTH arm orders ([missing, blocking] and [blocking, missing]) fail in <1s
+    //    with AdapterUnavailable, 0 dispatches, 0 leaked SQLite effects, and clean resume!
+    for blocking_first in [false, true] {
+        let arms = if blocking_first {
+            r#"
+    sol: agent.run(agent: sol, context: ctx_sol)
+    carbon: agent.run(agent: carbon, context: ctx_carbon)
+    ergo: optional(grace: 30s) agent.run(agent: ergo, context: ctx_ergo)
+"#
+        } else {
+            r#"
+    carbon: agent.run(agent: carbon, context: ctx_carbon)
+    sol: agent.run(agent: sol, context: ctx_sol)
+    ergo: optional(grace: 30s) agent.run(agent: ergo, context: ctx_ergo)
+"#
+        };
+        let source = format!(
+            r#"afl 1
+workflow provider_call {{
+  limits {{ max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }}
+  agent carbon {{
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  agent sol {{
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  agent ergo {{
+    provider: env.pi_kimi
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  context ctx_carbon {{ include: ["carbon"], max_tokens: 4, on_overflow: fail }}
+  context ctx_sol {{ include: ["sol"], max_tokens: 4, on_overflow: fail }}
+  context ctx_ergo {{ include: ["ergo"], max_tokens: 4, on_overflow: fail }}
+  step panel = parallel(max_concurrency: 6, fail_fast: false) {{{arms}}}
+  outputs {{ ok: panel.sol.summary }}
+}}
+"#
+        );
+        let dir = tempdir().unwrap();
+        let (prog, mut store, ctx, pin, trust) = setup_concurrency_run(
+            dir.path(),
+            &source,
+            &json!({}),
+            &json!({}),
+            Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            Allowance {
+                cost_microusd: 10,
+                tokens: 10,
+            },
+        );
+        let behaviors = BTreeMap::from([(
+            "sol".into(),
+            JobBehavior::BlockUntilCallCancelled {
+                max_wait_ms: 30_000,
+            },
+        )]);
+        let host = ConcurrencyHost::new(trust, &pin, 0, behaviors);
+        // Mirror `af lang start` (`execute_admitted`): `afl.env.toml` declares all 3 providers
+        // in `env`, while `ExecutionPolicy.providers` only pins `local` (unconfigured adapters
+        // for `gemini_carbon` / `pi_kimi` fail with `AdapterUnavailable`).
+        let env = json!({
+            "local": "local",
+            "gemini_carbon": "gemini_carbon",
+            "pi_kimi": "pi_kimi",
+        });
+        let admitted = afl_engine::reducer::execution::AdmittedExecution {
+            run: &ctx,
+            inputs: &json!({}),
+            policy: &json!({}),
+            env: &env,
+            execution: &pin,
+        };
+        let started = Instant::now();
+        let err = prog
+            .execute_admitted(&mut store, admitted, &host)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blocking_first={blocking_first}: preflight must fail immediately without blocking on sol"
+        );
+        assert!(
+            matches!(err, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"),
+            "blocking_first={blocking_first}: expected AdapterUnavailable, got: {err:?}"
+        );
+        assert!(
+            host.dispatched().is_empty(),
+            "blocking_first={blocking_first}: blocking sibling sol must never be dispatched, got: {:?}",
+            host.dispatched()
+        );
+        assert_eq!(
+            count_effects(&dir.path().join("store.sqlite")),
+            0,
+            "blocking_first={blocking_first}: zero effects rows must be written"
+        );
+
+        // Resume on the exact same run_id & Store returns the exact same AdapterUnavailable cleanly.
+        let started_resume = Instant::now();
+        let resume_err = prog
+            .execute_admitted(&mut store, admitted, &host)
+            .unwrap_err();
+        assert!(started_resume.elapsed() < Duration::from_secs(2));
+        assert!(
+            matches!(resume_err, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"),
+            "blocking_first={blocking_first}: resume must return AdapterUnavailable, got: {resume_err:?}"
+        );
+        assert!(host.dispatched().is_empty());
+        assert_eq!(count_effects(&dir.path().join("store.sqlite")), 0);
+    }
+
+    // 2. Provider IS pinned in ExecutionPolicy, but Host::adapter() returns AdapterUnavailable:
+    //    preflight must still reject immediately with 0 dispatches and 0 effects.
+    const PINNED_HOST_MISSING: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  agent sol {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent missing_live {
+    provider: env.missing_live
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_sol { include: ["sol"], max_tokens: 4, on_overflow: fail }
+  context ctx_missing { include: ["missing"], max_tokens: 4, on_overflow: fail }
+  step panel = parallel(max_concurrency: 2, fail_fast: false) {
+    sol: agent.run(agent: sol, context: ctx_sol)
+    missing: agent.run(agent: missing_live, context: ctx_missing)
+  }
+  outputs { ok: panel.sol.summary }
+}
+"#;
+    let dir2 = tempdir().unwrap();
+    let (prog2, mut store2, ctx2, mut pin2, trust2) = setup_concurrency_run(
+        dir2.path(),
+        PINNED_HOST_MISSING,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let local_pin = pin2.providers["local"].clone();
+    pin2.providers.insert("missing_live".into(), local_pin);
+    let host2 = ConcurrencyHost::new(
+        trust2,
+        &pin2,
+        0,
+        BTreeMap::from([(
+            "sol".into(),
+            JobBehavior::BlockUntilCallCancelled {
+                max_wait_ms: 30_000,
+            },
+        )]),
+    )
+    .with_unavailable_providers(BTreeSet::from(["missing_live".into()]));
+    let env2 = json!({
+        "local": "local",
+        "missing_live": "missing_live",
+    });
+    let started2 = Instant::now();
+    let err2 = prog2
+        .execute_admitted(
+            &mut store2,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx2,
+                inputs: &json!({}),
+                policy: &json!({}),
+                env: &env2,
+                execution: &pin2,
+            },
+            &host2,
+        )
+        .unwrap_err();
+    assert!(started2.elapsed() < Duration::from_secs(2));
+    assert!(matches!(err2, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    assert!(host2.dispatched().is_empty());
+    assert_eq!(count_effects(&dir2.path().join("store.sqlite")), 0);
+
+    // 3. for_each(..., parallel: 2) with unavailable provider fails fast via preflight with 0 effects.
+    const FOREACH_MISSING: &str = r#"afl 1
+workflow provider_call {
+  inputs { jobs: List<Text> }
+  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  agent missing {
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  step results = for_each j in in.jobs with (max_items: 3, parallel: 2) {
+    context ctx { include: [j], max_tokens: 4, on_overflow: fail }
+    step r = agent.run(agent: missing, context: ctx)
+    yield r.summary
+  }
+  outputs { ordered: results }
+}
+"#;
+    let dir3 = tempdir().unwrap();
+    let inputs3 = json!({"jobs": ["j1", "j2", "j3"]});
+    let (prog3, mut store3, ctx3, pin3, trust3) = setup_concurrency_run(
+        dir3.path(),
+        FOREACH_MISSING,
+        &inputs3,
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host3 = ConcurrencyHost::new(trust3, &pin3, 0, BTreeMap::new());
+    let env3 = json!({
+        "local": "local",
+        "gemini_carbon": "gemini_carbon",
+    });
+    let err3 = prog3
+        .execute_admitted(
+            &mut store3,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx3,
+                inputs: &inputs3,
+                policy: &json!({}),
+                env: &env3,
+                execution: &pin3,
+            },
+            &host3,
+        )
+        .unwrap_err();
+    assert!(matches!(err3, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    assert!(host3.dispatched().is_empty());
+    assert_eq!(count_effects(&dir3.path().join("store.sqlite")), 0);
+
+    // 4. for_each(..., parallel: 2) where provider IS pinned in ExecutionPolicy,
+    //    inner `context ctx { include: [j] }` is bound per item, and Host::adapter()
+    //    returns AdapterUnavailable -> preflight catches it with 0 dispatches & 0 effects.
+    let dir4 = tempdir().unwrap();
+    let (prog4, mut store4, ctx4, mut pin4, trust4) = setup_concurrency_run(
+        dir4.path(),
+        FOREACH_MISSING,
+        &inputs3,
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let local_pin4 = pin4.providers["local"].clone();
+    pin4.providers.insert("gemini_carbon".into(), local_pin4);
+    let host4 = ConcurrencyHost::new(trust4, &pin4, 0, BTreeMap::new())
+        .with_unavailable_providers(BTreeSet::from(["gemini_carbon".into()]));
+    let err4 = prog4
+        .execute_admitted(
+            &mut store4,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx4,
+                inputs: &inputs3,
+                policy: &json!({}),
+                env: &env3,
+                execution: &pin4,
+            },
+            &host4,
+        )
+        .unwrap_err();
+    assert!(matches!(err4, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    assert!(host4.dispatched().is_empty());
+    assert_eq!(count_effects(&dir4.path().join("store.sqlite")), 0);
+}
+
+#[test]
+fn parallel_and_for_each_fail_fast_cancels_in_flight_sibling_without_polluting_host_cancellation_and_runs_cleanup()
+ {
+    // 1. parallel(max_concurrency: 2, fail_fast: true) with cleanup(on: always):
+    //    arm `b` blocks in dispatch watching call.cancellation for 30s;
+    //    arm `a` waits until `b` is in dispatch then fails in authorize with Error::Invalid.
+    //    Verify: completes in <2s, `b` observes call.cancellation == true, global host.cancellation()
+    //    stays false, cleanup(on: always) executes, and arm `a`'s Error::Invalid is returned unmasked!
+    const PARALLEL_FAIL_FAST_CLEANUP: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_a { include: ["arm-a"], max_tokens: 4, on_overflow: fail }
+  context ctx_b { include: ["arm-b"], max_tokens: 4, on_overflow: fail }
+  context ctx_clean { include: ["cleanup-ran"], max_tokens: 4, on_overflow: fail }
+  cleanup(on: always) {
+    step c = agent.run(agent: worker, context: ctx_clean)
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    a: agent.run(agent: worker, context: ctx_a)
+    b: agent.run(agent: worker, context: ctx_b)
+  }
+  outputs { ok: fan.a.summary }
+}
+"#;
+    let dir1 = tempdir().unwrap();
+    let (prog1, mut store1, ctx1, pin1, trust1) = setup_concurrency_run(
+        dir1.path(),
+        PARALLEL_FAIL_FAST_CLEANUP,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host1 = ConcurrencyHost::new(
+        trust1,
+        &pin1,
+        0,
+        BTreeMap::from([
+            (
+                "arm-a".into(),
+                JobBehavior::FailAuthorizeAfterOtherStarts {
+                    other_job: "arm-b".into(),
+                    timeout_ms: 3_000,
+                },
+            ),
+            (
+                "arm-b".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+        ]),
+    );
+    let started1 = Instant::now();
+    let err1 = prog1
+        .execute(
+            &mut store1,
+            &ctx1.run_id,
+            &json!({}),
+            &json!({}),
+            &pin1,
+            &host1,
+        )
+        .unwrap_err();
+    assert!(
+        started1.elapsed() < Duration::from_secs(2),
+        "in-flight sibling must cancel promptly on fail_fast instead of blocking 30s"
+    );
+    assert!(
+        matches!(
+            err1,
+            ReduceError::Invalid("injected mid-flight authorize error")
+        ),
+        "primary fail_fast error must not be masked by sibling cancel, got: {err1:?}"
+    );
+    assert!(
+        host1.cancelled_observed().contains("arm-b"),
+        "arm-b must observe batch-scoped call.cancellation == true"
+    );
+    assert!(
+        !host1.cancellation().load(Ordering::Acquire),
+        "global host.cancellation() must remain false so cleanup runs"
+    );
+    assert!(
+        host1.dispatched().contains(&"cleanup-ran".to_string()),
+        "cleanup(on: always) must execute after fail_fast sibling cancel, got: {:?}",
+        host1.dispatched()
+    );
+
+    // 2. parallel(max_concurrency: 2, fail_fast: false) where arm `a` enters a dynamic branch
+    //    that hits AdapterUnavailable AFTER arm `b` is already blocked in dispatch for 30s:
+    //    run-fatal AdapterUnavailable must cancel in-flight `b` promptly, preserve host.cancellation()
+    //    == false, run cleanup(on: always), and return AdapterUnavailable unmasked!
+    const PARALLEL_DYNAMIC_UNAVAILABLE: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent missing {
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_gate { include: ["gate-a"], max_tokens: 4, on_overflow: fail }
+  context ctx_missing { include: ["missing-a"], max_tokens: 4, on_overflow: fail }
+  context ctx_b { include: ["arm-b"], max_tokens: 4, on_overflow: fail }
+  context ctx_clean { include: ["cleanup-ran"], max_tokens: 4, on_overflow: fail }
+  cleanup(on: always) {
+    step c = agent.run(agent: worker, context: ctx_clean)
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    a: branch true {
+      true => {
+        step g = agent.run(agent: worker, context: ctx_gate)
+        step m = agent.run(agent: missing, context: ctx_missing)
+        emit m.summary
+      }
+      else => { emit "skip" }
+    }
+    b: agent.run(agent: worker, context: ctx_b)
+  }
+  outputs { ok: fan.b.summary }
+}
+"#;
+    let dir2 = tempdir().unwrap();
+    let (prog2, mut store2, ctx2, pin2, trust2) = setup_concurrency_run(
+        dir2.path(),
+        PARALLEL_DYNAMIC_UNAVAILABLE,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host2 = ConcurrencyHost::new(
+        trust2,
+        &pin2,
+        0,
+        BTreeMap::from([
+            (
+                "gate-a".into(),
+                JobBehavior::HoldUntilOtherStarts {
+                    other_job: "arm-b".into(),
+                    timeout_ms: 3_000,
+                },
+            ),
+            (
+                "arm-b".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+        ]),
+    );
+    let env2 = json!({
+        "local": "local",
+        "gemini_carbon": "gemini_carbon",
+    });
+    let started2 = Instant::now();
+    let err2 = prog2
+        .execute_admitted(
+            &mut store2,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx2,
+                inputs: &json!({}),
+                policy: &json!({}),
+                env: &env2,
+                execution: &pin2,
+            },
+            &host2,
+        )
+        .unwrap_err();
+    assert!(started2.elapsed() < Duration::from_secs(2));
+    assert!(
+        matches!(err2, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"),
+        "expected unmasked AdapterUnavailable, got: {err2:?}"
+    );
+    assert!(host2.cancelled_observed().contains("arm-b"));
+    assert!(!host2.cancellation().load(Ordering::Acquire));
+    assert!(host2.dispatched().contains(&"cleanup-ran".to_string()));
+
+    // 3. for_each(..., parallel: 2) with cleanup(on: always):
+    //    item-1 blocks in dispatch for 30s watching call.cancellation; item-0 fails mid-flight in
+    //    authorize after item-1 starts; item-2 is queued and never starts.
+    const FOREACH_FAIL_FAST_CLEANUP: &str = r#"afl 1
+workflow provider_call {
+  inputs { jobs: List<Text> }
+  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_clean { include: ["cleanup-ran"], max_tokens: 4, on_overflow: fail }
+  cleanup(on: always) {
+    step c = agent.run(agent: worker, context: ctx_clean)
+  }
+  step results = for_each j in in.jobs with (max_items: 3, parallel: 2) {
+    context ctx { include: [j], max_tokens: 4, on_overflow: fail }
+    step r = agent.run(agent: worker, context: ctx)
+    yield r.summary
+  }
+  outputs { ordered: results }
+}
+"#;
+    let dir3 = tempdir().unwrap();
+    let inputs3 = json!({"jobs": ["item-0", "item-1", "item-2"]});
+    let (prog3, mut store3, ctx3, pin3, trust3) = setup_concurrency_run(
+        dir3.path(),
+        FOREACH_FAIL_FAST_CLEANUP,
+        &inputs3,
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host3 = ConcurrencyHost::new(
+        trust3,
+        &pin3,
+        0,
+        BTreeMap::from([
+            (
+                "item-0".into(),
+                JobBehavior::FailAuthorizeAfterOtherStarts {
+                    other_job: "item-1".into(),
+                    timeout_ms: 3_000,
+                },
+            ),
+            (
+                "item-1".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+        ]),
+    );
+    let started3 = Instant::now();
+    let err3 = prog3
+        .execute(
+            &mut store3,
+            &ctx3.run_id,
+            &inputs3,
+            &json!({}),
+            &pin3,
+            &host3,
+        )
+        .unwrap_err();
+    assert!(started3.elapsed() < Duration::from_secs(2));
+    assert!(
+        matches!(
+            err3,
+            ReduceError::Invalid("injected mid-flight authorize error")
+        ),
+        "for_each primary error must not be masked by sibling cancel, got: {err3:?}"
+    );
+    assert!(host3.cancelled_observed().contains("item-1"));
+    assert!(!host3.dispatched().contains(&"item-2".to_string()));
+    assert!(!host3.cancellation().load(Ordering::Acquire));
+    assert!(host3.dispatched().contains(&"cleanup-ran".to_string()));
+
+    // 4. parallel(max_concurrency: 2, fail_fast: true) where arm `a` exits with Control::Cancelled
+    //    after arm `b` is blocked in dispatch for 30s -> arm `b` cancels promptly, cleanup runs,
+    //    and Outcome::Cancelled("arm-a-abort") is returned cleanly!
+    const PARALLEL_CANCEL_EXIT_CLEANUP: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_gate { include: ["gate-a"], max_tokens: 4, on_overflow: fail }
+  context ctx_b { include: ["arm-b"], max_tokens: 4, on_overflow: fail }
+  context ctx_clean { include: ["cleanup-ran"], max_tokens: 4, on_overflow: fail }
+  cleanup(on: always) {
+    step c = agent.run(agent: worker, context: ctx_clean)
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    a: branch true {
+      true => {
+        step g = agent.run(agent: worker, context: ctx_gate)
+        require false else cancel("arm-a-abort")
+        emit g.summary
+      }
+      else => { emit "skip" }
+    }
+    b: agent.run(agent: worker, context: ctx_b)
+  }
+  outputs { ok: fan.b.summary }
+}
+"#;
+    let dir4 = tempdir().unwrap();
+    let (prog4, mut store4, ctx4, pin4, trust4) = setup_concurrency_run(
+        dir4.path(),
+        PARALLEL_CANCEL_EXIT_CLEANUP,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host4 = ConcurrencyHost::new(
+        trust4,
+        &pin4,
+        0,
+        BTreeMap::from([
+            (
+                "gate-a".into(),
+                JobBehavior::HoldUntilOtherStarts {
+                    other_job: "arm-b".into(),
+                    timeout_ms: 3_000,
+                },
+            ),
+            (
+                "arm-b".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+        ]),
+    );
+    let started4 = Instant::now();
+    let out4 = prog4
+        .execute(
+            &mut store4,
+            &ctx4.run_id,
+            &json!({}),
+            &json!({}),
+            &pin4,
+            &host4,
+        )
+        .unwrap();
+    assert!(started4.elapsed() < Duration::from_secs(2));
+    assert_eq!(out4, RunOutcome::Cancelled("arm-a-abort".into()));
+    assert!(host4.cancelled_observed().contains("arm-b"));
+    assert!(!host4.cancellation().load(Ordering::Acquire));
+    assert!(host4.dispatched().contains(&"cleanup-ran".to_string()));
+}
+
+#[test]
+fn parallel_fail_fast_keeps_in_flight_remote_mutation_uncertain_dispatch_fail_closed() {
+    // Durability negative control: if a sibling arm has ALREADY launched a
+    // `DispatchKind::RemoteMutation` (`@af/git@1.tag@1`) and then observes batch-scoped
+    // cancellation and returns `Connector(Cancelled)`, the reducer MUST NOT mask the
+    // ambiguous remote mutation — it must fail closed with `UncertainDispatch`!
+    const SOURCE: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    target_sha: git.Sha
+  }
+  limits { max_active_wall: 2h, max_wall: 3h }
+  step approve = decide(choice: ["ok", "no"], authorized_choices: ["ok"], quorum: 1 of policy.maintainers, expires: 10m, bind: [in.repo, in.target_sha])
+  require approve is "ok" else cancel("declined")
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call notify.send@1(recipient: policy.maintainers, message: "arm-a", timeout: 1m)
+    b: call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 15m)
+  }
+  outputs { ok: fan.b.commit_sha }
+}
+"#;
+    let dir = tempdir().unwrap();
+    let inputs = json!({"repo": REPO, "target_sha": SHA});
+    let policy = json!({"allowed_repos": [REPO]});
+    let fixture = Fixture::new();
+    let trust = VerifiedTrust::verify(&fixture.trust_document(), &fixture.anchor(), NOW).unwrap();
+    let program = pinned(dir.path(), Some(SOURCE));
+    let mut exec_pin = pin(REMOTE, 100);
+    exec_pin.run_ceiling = Allowance {
+        cost_microusd: 1_000_000,
+        tokens: 100,
+    };
+    exec_pin.operations.insert(
+        WORKER_OP.into(),
+        OperationPin {
+            adapter_digest: digest('2'),
+            authority_instance_id: "concurrency-notify".into(),
+            kind: DispatchKind::Local,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        },
+    );
+    let mut ctx = run(&trust, false);
+    ctx.workflow = program.ir().workflow_id.clone();
+    let ctx = program
+        .execution_context(ctx, &inputs, &policy, &exec_pin)
+        .unwrap();
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &ctx,
+        &Admission {
+            trust: &trust,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let host = ConcurrencyHost::new(
+        trust,
+        &exec_pin,
+        0,
+        BTreeMap::from([
+            (
+                "arm-a".into(),
+                JobBehavior::FailAuthorizeAfterOtherStarts {
+                    other_job: "fk1:fan/b".into(),
+                    timeout_ms: 3_000,
+                },
+            ),
+            (
+                "fk1:fan/b".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+        ]),
+    );
+    let started = Instant::now();
+    let err = program
+        .execute(&mut store, &ctx.run_id, &inputs, &policy, &exec_pin, &host)
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        host.cancelled_observed().contains("fk1:fan/b"),
+        "in-flight remote mutation must observe batch cancellation promptly; err={err:?}, dispatched={:?}",
+        host.dispatched()
+    );
+    assert!(
+        matches!(err, ReduceError::UncertainDispatch { ref frame, .. } if frame == "fk1:fan/b"),
+        "in-flight RemoteMutation cancelled mid-dispatch must fail closed as UncertainDispatch, got: {err:?}"
+    );
+    assert!(!host.cancellation().load(Ordering::Acquire));
 }

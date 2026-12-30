@@ -898,3 +898,161 @@ fn codex_home_mode_and_non_canonical_path_diagnostics_are_actionable() {
         "expected canonical path hint: {canon_text}"
     );
 }
+
+#[test]
+fn parallel_unavailable_adapter_fails_fast_without_dispatching_blocking_sibling_and_resumes_cleanly()
+ {
+    // Platform-independent regression test mirroring `review_handoff()` in
+    // `local_git_cases::frozen_issue_opens_one_pr_after_signed_approval`:
+    // `parallel(max_concurrency: 2, fail_fast: false)` has one arm (`sol`) backed
+    // by a configured provider that would block for 60s if dispatched, and a second
+    // arm (`carbon`) whose provider is declared in `env.toml` but unconfigured in
+    // `host.toml`. `af lang start` must fail immediately (exit 1, status=failed,
+    // AdapterUnavailable) without dispatching `sol` or leaking unsettled effects,
+    // and `af lang resume` must return the exact same exit-1 status.
+    let workflow = r#"afl 1
+
+workflow parallel_missing_adapter {
+  limits {
+    max_active_wall: 2h
+    max_wall: 2h
+    max_cost_usd: 1
+  }
+
+  agent sol {
+    provider: env.personal
+    read_only: true
+    timeout: 60s
+    retries: 0
+    result_schema: "@std/agent@1/EvalVerdict"
+  }
+
+  agent carbon {
+    provider: env.unconfigured_peer
+    read_only: true
+    timeout: 60s
+    retries: 0
+    result_schema: "@std/agent@1/EvalVerdict"
+  }
+
+  context review_ctx {
+    include: ["diff"]
+    max_tokens: 1024
+    on_overflow: fail
+  }
+
+  step panel = parallel(max_concurrency: 2, fail_fast: false) {
+    sol: agent.run(agent: sol, context: review_ctx)
+    carbon: agent.run(agent: carbon, context: review_ctx)
+  }
+
+  outputs {
+    ok: panel.sol.accepted
+  }
+}
+"#;
+    let blocking_codex = r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" login status "*)
+        printf 'Logged in using ChatGPT\n'
+        exit 0
+        ;;
+esac
+printf 'dispatched\n' >> "$CODEX_HOME/sol-dispatched"
+sleep 60
+exit 1
+"#;
+    let env_toml = concat!(
+        include_str!("../../../../../../fixtures/afl-approval/codex-subscription.env.toml"),
+        "\n\n[providers.unconfigured_peer]\n",
+        "backend = \"antigravity-main\"\n",
+        "endpoint = \"https://antigravity.googleapis.com/v1\"\n",
+        "model = \"gemini-4-carbon-high\"\n",
+        "reasoning_effort = \"high\"\n",
+        "max_attempt_cost_usd = 1.50\n",
+        "budget_enforcement = \"hard\"\n",
+        "credential_ref = \"keychain://af/antigravity-main\"\n",
+    );
+
+    let f = Fixture::new();
+    let mut trust: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    let scope = toml::from_str(
+        r#"repositories = ["local/example"]
+allowed_ops = ["@std/agent@1.run@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+    )
+    .unwrap();
+    trust["workflows"]
+        .as_table_mut()
+        .unwrap()
+        .insert("parallel_missing_adapter".into(), scope);
+    for key in ["root_signatures", "policy_admin_signatures"] {
+        trust.as_table_mut().unwrap().remove(key);
+    }
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+    f.write("env.toml", env_toml);
+    f.write("inputs.json", "{}");
+    f.write("codex-blocking", blocking_codex);
+    let binary = f.dir.path().join("codex-blocking").canonicalize().unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("codex-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin = f.pin(workflow, false);
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let execution = toml::Value::try_from(json!({
+        "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+        "run_ceiling": {"cost_microusd": 0, "tokens": 52224},
+        "codex_subscriptions": {"personal": {
+            "pin_digest": pin, "repository":"local/example",
+            "authority_instance_id":"fixture-subscription",
+            "executable": binary, "executable_digest": digest(blocking_codex.as_bytes()),
+            "codex_home": home.canonicalize().unwrap(), "credential_ref":"codex-profile:fixture",
+            "model":"gpt-6.2-sol", "effort":"low",
+            "max_attempts": 1, "max_attempt_ms":60000,
+            "max_input_tokens":2048, "max_output_tokens":128,
+            "max_stream_bytes":8192, "max_result_bytes":1024,
+            "result_schema":{
+                "type":"object", "additionalProperties":false,
+                "required":["accepted","reason"],
+                "properties":{"accepted":{"type":"boolean"},"reason":{"type":"string"}}
+            }
+        }}
+    }))
+    .unwrap();
+    host.as_table_mut()
+        .unwrap()
+        .insert("execution".into(), execution);
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+
+    let started = std::time::Instant::now();
+    let (run, status) = signed_start(&f, &pin, 1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "start must fail immediately via adapter preflight rather than blocking 60s on sol"
+    );
+    assert_eq!(status["workflow_id"], "parallel_missing_adapter");
+    assert_eq!(status["status"], "failed");
+    assert_eq!(
+        status["reason"],
+        "required AFL adapter unavailable for @std/agent@1.run@1"
+    );
+    assert_eq!(status["pending_decisions"], json!([]));
+    assert!(
+        !home.join("sol-dispatched").exists(),
+        "blocking sibling sol must never be dispatched"
+    );
+    assert_eq!(f.json(&["status", &run], 0, None), status);
+    let resume_started = std::time::Instant::now();
+    assert_eq!(f.json(&["resume", &run], 1, None), status);
+    assert!(resume_started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(!home.join("sol-dispatched").exists());
+}
