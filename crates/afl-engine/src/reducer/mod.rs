@@ -4099,6 +4099,9 @@ impl Reducer<'_> {
                     }
                 }
                 "subflow" => {
+                    if Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                        continue;
+                    }
                     if !self
                         .preflight_subflow_step(ops, *step, &nested, journal, depth, collector)?
                     {
@@ -4106,13 +4109,29 @@ impl Reducer<'_> {
                     }
                 }
                 "parallel" => {
+                    if Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                        continue;
+                    }
                     if !self.preflight_nested_parallel_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
                         return Ok(false);
                     }
                 }
+                "for_each" => {
+                    if Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                        continue;
+                    }
+                    if !self.preflight_nested_for_each_step(
+                        ops, *step, &nested, journal, depth, collector,
+                    )? {
+                        return Ok(false);
+                    }
+                }
                 "branch" | "match" => {
+                    if Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                        continue;
+                    }
                     if !self.preflight_branch_or_match_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
@@ -4126,18 +4145,7 @@ impl Reducer<'_> {
                     return Ok(true);
                 }
                 _ => {
-                    if let Ok(frame) = nested.frame(step.path)
-                        && let Ok(Some(bytes)) = journal
-                            .store
-                            .with(|store| store.checkpoint(journal.run_id, &frame))
-                        && let Ok(cp) = Checkpoint::decode(&bytes)
-                    {
-                        collector.record_checkpoint(&cp);
-                        if let Control::Bind(val) = cp.control {
-                            nested.values.insert(step.path.into(), val);
-                            let short = step.path.rsplit('/').next().unwrap_or(step.path);
-                            nested.settled.insert(short.to_owned());
-                        }
+                    if Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
                         continue;
                     }
                     return Ok(false);
@@ -4145,6 +4153,29 @@ impl Reducer<'_> {
             }
         }
         Ok(true)
+    }
+
+    fn try_preflight_checkpoint(
+        step: Step<'_>,
+        state: &mut State,
+        journal: &Journal<'_, '_, '_>,
+        collector: &mut PreflightCollector,
+    ) -> bool {
+        if let Ok(frame) = state.frame(step.path)
+            && let Ok(Some(bytes)) = journal
+                .store
+                .with(|store| store.checkpoint(journal.run_id, &frame))
+            && let Ok(cp) = Checkpoint::decode(&bytes)
+        {
+            collector.record_checkpoint(&cp);
+            if let Control::Bind(val) = cp.control {
+                state.values.insert(step.path.into(), val);
+                let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                state.settled.insert(short.to_owned());
+            }
+            return true;
+        }
+        false
     }
 
     fn preflight_subflow_step(
@@ -4263,6 +4294,159 @@ impl Reducer<'_> {
                     lane_regs.push(arm_collector.executed);
                     if !unconditional {
                         all_unconditional = false;
+                    }
+                }
+                Err(mut failure) => {
+                    any_executed |= failure.has_executed_evidence;
+                    if unresolved_remote_launch.is_none() {
+                        unresolved_remote_launch = failure.unresolved_remote_launch.clone();
+                    }
+                    let replace = first_failure.as_ref().is_none_or(|(_, current)| {
+                        error_stop_priority(&failure.error) > error_stop_priority(&current.error)
+                    });
+                    if replace {
+                        if let Some((prev_idx, mut prev_failure)) = first_failure.take() {
+                            lane_regs[prev_idx] =
+                                std::mem::take(&mut prev_failure.executed_registrations);
+                        }
+                        lane_regs.push(PreflightRegistrations::default());
+                        first_failure = Some((idx, failure));
+                    } else {
+                        lane_regs.push(std::mem::take(&mut failure.executed_registrations));
+                    }
+                }
+            }
+        }
+        if let Some((fail_idx, mut failure)) = first_failure {
+            if !failure.error.stops_teardown()
+                && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
+            {
+                failure.error = Error::UncertainDispatch {
+                    frame: unresolved_frame.as_str().into(),
+                    source: Box::new(failure.error),
+                };
+            }
+            let mut merged_executed = PreflightRegistrations::default();
+            let mut merged_all = PreflightRegistrations::default();
+            let mut fail_all = Some(failure.take_all_registrations());
+            for (idx, regs) in lane_regs.into_iter().enumerate() {
+                if idx == fail_idx {
+                    if let Some(all) = fail_all.take() {
+                        merged_all.extend(all);
+                    }
+                } else {
+                    merged_executed.extend(regs);
+                }
+            }
+            failure.executed_registrations = merged_executed;
+            failure.registrations = merged_all;
+            failure.has_executed_evidence |= any_executed;
+            if failure.unresolved_remote_launch.is_none() {
+                failure.unresolved_remote_launch = unresolved_remote_launch;
+            }
+            collector.prepend_to_failure(&mut failure);
+            return Err(failure);
+        }
+        if any_executed {
+            collector.promote_pending();
+            for regs in lane_regs {
+                collector.executed.extend(regs);
+            }
+        }
+        if collector.unresolved_remote_launch.is_none() {
+            collector.unresolved_remote_launch = unresolved_remote_launch;
+        }
+        collector.seen_unexecuted_call |= any_unexecuted;
+        Ok(all_unconditional)
+    }
+
+    fn preflight_nested_for_each_step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<bool, Box<PreflightFailure>> {
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
+        }
+        let Ok(frame) = state.frame(step.path) else {
+            return Ok(false);
+        };
+        if let Ok(Some(bytes)) = journal
+            .store
+            .with(|store| store.checkpoint(journal.run_id, &frame))
+        {
+            if let Ok(cp) = Checkpoint::decode(&bytes) {
+                collector.record_checkpoint(&cp);
+            }
+            return Ok(true);
+        }
+        let args = step.operands;
+        let Ok(items_val) = self.eval(&args["source"]["expression"], state) else {
+            return Ok(false);
+        };
+        let Some(items) = items_val.as_array() else {
+            return Ok(false);
+        };
+        let Ok(max_items_val) = self.eval(&args["max_items"]["expression"], state) else {
+            return Ok(false);
+        };
+        let Some(max_items) = max_items_val.as_u64().filter(|count| {
+            args["upper_bound"]
+                .as_u64()
+                .is_some_and(|max| *count <= max)
+        }) else {
+            return Ok(false);
+        };
+        if (items.len() as u64) > max_items {
+            return Ok(false);
+        }
+        let is_concurrent_inner = args["parallel"].as_u64().unwrap_or(1) > 1;
+        let mut all_unconditional = true;
+        let mut any_unexecuted = collector.seen_unexecuted_call;
+        let mut any_executed = false;
+        let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(items.len());
+        let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
+        let mut unresolved_remote_launch: Option<FrameKey> = None;
+        for (idx, item) in items.iter().enumerate() {
+            let mut nested = state.clone();
+            nested.epochs.push((step.path.into(), idx as u64));
+            nested
+                .values
+                .insert(format!("{}/$item", step.path), item.clone());
+            record_expr_bench_roots(
+                &format!("{}/$item", step.path),
+                &args["source"]["expression"],
+                &state.bench_roots,
+                &mut nested.bench_roots,
+            );
+            let mut iter_collector = PreflightCollector {
+                seen_unexecuted_call: collector.seen_unexecuted_call,
+                ..Default::default()
+            };
+            match self.preflight_unconditional_block(
+                ops,
+                step.path,
+                &nested,
+                journal,
+                depth + 1,
+                &mut iter_collector,
+            ) {
+                Ok(unconditional) => {
+                    any_unexecuted |= iter_collector.seen_unexecuted_call;
+                    any_executed |= iter_collector.has_executed_evidence;
+                    if unresolved_remote_launch.is_none() {
+                        unresolved_remote_launch = iter_collector.unresolved_remote_launch;
+                    }
+                    lane_regs.push(iter_collector.executed);
+                    if !unconditional {
+                        all_unconditional = false;
+                        if !is_concurrent_inner {
+                            break;
+                        }
                     }
                 }
                 Err(mut failure) => {
@@ -4476,6 +4660,9 @@ impl Reducer<'_> {
             "parallel" => {
                 self.preflight_nested_parallel_step(ops, step, state, journal, depth, collector)
             }
+            "for_each" => {
+                self.preflight_nested_for_each_step(ops, step, state, journal, depth, collector)
+            }
             "branch" | "match" => {
                 self.preflight_branch_or_match_step(ops, step, state, journal, depth, collector)
             }
@@ -4497,6 +4684,7 @@ impl Reducer<'_> {
     fn preflight_parallel_arms(
         &self,
         ops: &[Step<'_>],
+        barrier_frame: &FrameKey,
         arms: &[ParallelArmSpec<'_>],
         state: &State,
         journal: &Journal<'_, '_, '_>,
@@ -4504,9 +4692,27 @@ impl Reducer<'_> {
         if journal.saved_body_failure.is_some() {
             return Ok(());
         }
+        let mut unresolved_remote_launch =
+            match effects::preflight_unresolved_remote_launches_under_barrier(
+                journal,
+                barrier_frame,
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    return Err(Box::new(PreflightFailure {
+                        frame: barrier_frame.clone(),
+                        target: String::new(),
+                        state: state.clone(),
+                        executed_registrations: PreflightRegistrations::default(),
+                        registrations: PreflightRegistrations::default(),
+                        has_executed_evidence: false,
+                        unresolved_remote_launch: None,
+                        error,
+                    }));
+                }
+            };
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(arms.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
-        let mut unresolved_remote_launch: Option<FrameKey> = None;
         for (idx, arm) in arms.iter().enumerate() {
             let mut arm_collector = PreflightCollector::default();
             match self.preflight_arm_step(ops, arm.step, state, journal, 0, &mut arm_collector) {
@@ -4566,9 +4772,11 @@ impl Reducer<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preflight_for_each_items(
         &self,
         ops: &[Step<'_>],
+        barrier_frame: &FrameKey,
         path: &str,
         args: &Value,
         items: &[Value],
@@ -4578,9 +4786,27 @@ impl Reducer<'_> {
         if journal.saved_body_failure.is_some() {
             return Ok(());
         }
+        let mut unresolved_remote_launch =
+            match effects::preflight_unresolved_remote_launches_under_barrier(
+                journal,
+                barrier_frame,
+            ) {
+                Ok(found) => found,
+                Err(error) => {
+                    return Err(Box::new(PreflightFailure {
+                        frame: barrier_frame.clone(),
+                        target: String::new(),
+                        state: state.clone(),
+                        executed_registrations: PreflightRegistrations::default(),
+                        registrations: PreflightRegistrations::default(),
+                        has_executed_evidence: false,
+                        unresolved_remote_launch: None,
+                        error,
+                    }));
+                }
+            };
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(items.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
-        let mut unresolved_remote_launch: Option<FrameKey> = None;
         for (idx, item) in items.iter().enumerate() {
             let mut nested = state.clone();
             nested.epochs.push((path.into(), idx as u64));
@@ -4954,9 +5180,10 @@ impl Reducer<'_> {
             }
             entry.replay_body_failure(&barrier_frame)?;
         }
-        let preflight_err = journal
-            .as_ref()
-            .and_then(|entry| self.preflight_parallel_arms(ops, &arms, state, entry).err());
+        let preflight_err = journal.as_ref().and_then(|entry| {
+            self.preflight_parallel_arms(ops, &barrier_frame, &arms, state, entry)
+                .err()
+        });
         if let Some(failure) = preflight_err {
             return self.finish_preflight_failure(ops, barrier_frame, failure, state, journal);
         }
@@ -5685,7 +5912,7 @@ impl Reducer<'_> {
             entry.replay_body_failure(&barrier_frame)?;
         }
         let preflight_err = journal.as_ref().and_then(|entry| {
-            self.preflight_for_each_items(ops, path, args, items, state, entry)
+            self.preflight_for_each_items(ops, &barrier_frame, path, args, items, state, entry)
                 .err()
         });
         if let Some(failure) = preflight_err {

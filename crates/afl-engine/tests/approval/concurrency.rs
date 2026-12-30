@@ -8100,3 +8100,638 @@ scope_keys = ["repo", "sha"]
         }
     }
 }
+
+#[test]
+fn nested_container_unresolved_remote_launch_fails_closed_without_hooks_or_teardown() {
+    // Regression for PR #1548 Round-5 Astra finding (`mod.rs::preflight_arm_step`,
+    // `preflight_nested_for_each_step`, and `effects.rs::preflight_unresolved_remote_launches_under_barrier`):
+    // Across ALL nested container shapes:
+    //   1. `parallel` containing a nested `for_each` arm (both `parallel: 2` and `parallel: 1`),
+    //   2. `for_each` containing a nested `parallel` step,
+    //   3. `for_each` containing a nested `for_each` step,
+    //   4. `parallel` containing a nested `parallel` arm,
+    //   5. `parallel` containing a nested `revise` arm (uncheckpointed loop container),
+    // when an inner iteration/arm has a persisted unresolved `RemoteMutation` launch and on resume:
+    //   - an outer sibling's adapter is unavailable (`sibling_adapter_loss`), OR
+    //   - the remote mutation's own adapter is unavailable (`adapter_loss`), OR
+    //   - the remote mutation's live declaration drifts from `call.pin` (`pin_drift`),
+    // outer preflight MUST detect the unresolved launch, fail closed with `UncertainDispatch`,
+    // dispatch ZERO sibling/preceding calls, fire ZERO `on_error` hooks, and run ZERO teardown!
+    const PARALLEL_NESTED_FOREACH_CONCURRENT: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    roles: List<Text>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step h = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: true) {
+    outer_sib: call notify.send@1(recipient: policy.maintainers, message: "outer-sibling", timeout: 1m)
+    nested_fe: for_each role in policy.roles with (max_items: 2, parallel: 2) {
+      step picked = branch role == "mut" {
+        true => {
+          step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+          emit "mut-done"
+        }
+        else => {
+          step s = call notify.send@1(recipient: policy.maintainers, message: "inner-sibling", timeout: 1m)
+          emit "sib-done"
+        }
+      }
+      yield picked
+    }
+  }
+  outputs { done: true }
+}
+"#;
+
+    const PARALLEL_NESTED_FOREACH_SEQUENTIAL: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    roles: List<Text>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step h = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: true) {
+    outer_sib: call notify.send@1(recipient: policy.maintainers, message: "outer-sibling", timeout: 1m)
+    nested_fe: for_each role in policy.roles with (max_items: 2, parallel: 1) {
+      step picked = branch role == "mut" {
+        true => {
+          step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+          emit "mut-done"
+        }
+        else => {
+          step s = call notify.send@1(recipient: policy.maintainers, message: "inner-sibling", timeout: 1m)
+          emit "sib-done"
+        }
+      }
+      yield picked
+    }
+  }
+  outputs { done: true }
+}
+"#;
+
+    const FOREACH_NESTED_PARALLEL: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    lanes: List<Text>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step h = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step outer = for_each lane in policy.lanes with (max_items: 2, parallel: 2) {
+    step picked = branch lane == "nested" {
+      true => {
+        step inner = parallel(max_concurrency: 2, fail_fast: true) {
+          inner_sib: call notify.send@1(recipient: policy.maintainers, message: "inner-sibling", timeout: 1m)
+          mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        }
+        emit "nested-done"
+      }
+      else => {
+        step s = call notify.send@1(recipient: policy.maintainers, message: "outer-sibling", timeout: 1m)
+        emit "sib-done"
+      }
+    }
+    yield picked
+  }
+  outputs { done: true }
+}
+"#;
+
+    const FOREACH_NESTED_FOREACH: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    lanes: List<Text>
+    roles: List<Text>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step h = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step outer = for_each lane in policy.lanes with (max_items: 2, parallel: 2) {
+    step picked = branch lane == "nested" {
+      true => {
+        step inner = for_each role in policy.roles with (max_items: 2, parallel: 2) {
+          step chosen = branch role == "mut" {
+            true => {
+              step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+              emit "mut-done"
+            }
+            else => {
+              step s = call notify.send@1(recipient: policy.maintainers, message: "inner-sibling", timeout: 1m)
+              emit "sib-done"
+            }
+          }
+          yield chosen
+        }
+        emit "nested-done"
+      }
+      else => {
+        step s = call notify.send@1(recipient: policy.maintainers, message: "outer-sibling", timeout: 1m)
+        emit "sib-done"
+      }
+    }
+    yield picked
+  }
+  outputs { done: true }
+}
+"#;
+
+    const PARALLEL_NESTED_PARALLEL: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step h = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: true) {
+    outer_sib: call notify.send@1(recipient: policy.maintainers, message: "outer-sibling", timeout: 1m)
+    inner_par: parallel(max_concurrency: 2, fail_fast: true) {
+      inner_sib: call notify.send@1(recipient: policy.maintainers, message: "inner-sibling", timeout: 1m)
+      mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    }
+  }
+  outputs { done: true }
+}
+"#;
+
+    const PARALLEL_NESTED_REVISE: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step h = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: true) {
+    outer_sib: call notify.send@1(recipient: policy.maintainers, message: "outer-sibling", timeout: 1m)
+    rev_arm: revise(initial: { done: false }, max_iterations: 1, on_exhaust: emit_state) state {
+      step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+      break { done: true }
+    }
+  }
+  outputs { done: true }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('4'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let mut drifted_remote_pin = remote_pin.clone();
+    drifted_remote_pin.adapter_digest = digest('9');
+
+    let inputs = json!({ "repo": REPO });
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "lanes": ["sib", "nested"],
+        "roles": ["sib", "mut"],
+        "target_sha": SHA,
+    });
+
+    for (shape, source, remote_frame) in [
+        (
+            "parallel_nested_foreach_concurrent",
+            PARALLEL_NESTED_FOREACH_CONCURRENT,
+            "fk1:outer/nested_fe@1/picked/$arm0/t",
+        ),
+        (
+            "parallel_nested_foreach_sequential",
+            PARALLEL_NESTED_FOREACH_SEQUENTIAL,
+            "fk1:outer/nested_fe@1/picked/$arm0/t",
+        ),
+        (
+            "foreach_nested_parallel",
+            FOREACH_NESTED_PARALLEL,
+            "fk1:outer@1/picked/$arm0/inner/mut_arm",
+        ),
+        (
+            "foreach_nested_foreach",
+            FOREACH_NESTED_FOREACH,
+            "fk1:outer@1/picked/$arm0/inner@1/chosen/$arm0/t",
+        ),
+        (
+            "parallel_nested_parallel",
+            PARALLEL_NESTED_PARALLEL,
+            "fk1:outer/inner_par/mut_arm",
+        ),
+        (
+            "parallel_nested_revise",
+            PARALLEL_NESTED_REVISE,
+            "fk1:outer/rev_arm@0/t",
+        ),
+    ] {
+        for resume_fault in ["sibling_adapter_loss", "adapter_loss", "pin_drift"] {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            // Run 1: inner remote mutation launches and times out (`UncertainDispatch`),
+            // while outer sibling blocks until batch-cancelled so it neither checkpoints
+            // nor fires `on_error` / `cleanup` in Run 1.
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([
+                    (
+                        remote_frame.into(),
+                        JobBehavior::FailDispatch {
+                            hold_ms: 0,
+                            timeout: true,
+                        },
+                    ),
+                    (
+                        "outer-sibling".into(),
+                        JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                    ),
+                ]),
+            );
+            let err1 = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                .unwrap_err();
+            assert!(
+                matches!(err1, ReduceError::UncertainDispatch { .. }),
+                "{shape}/{resume_fault}: Run 1 must stop with UncertainDispatch, got: {err1:?}"
+            );
+            assert!(
+                !host1.dispatched().contains(&"cleanup-ran".to_string())
+                    && !host1.dispatched().contains(&"on-error-ran".to_string()),
+                "{shape}/{resume_fault}: Run 1 must not run hooks/cleanup, got: {:?}",
+                host1.dispatched()
+            );
+            drop(store);
+
+            // Run 2 (reopened Store): inject outer sibling adapter loss, remote adapter loss,
+            // or remote pin drift.
+            let mut store2 = Store::open(&db_path).unwrap();
+            let mut host2 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new());
+            match resume_fault {
+                "sibling_adapter_loss" => {
+                    host2 = host2.with_unavailable_operations(BTreeSet::from([WORKER_OP.into()]));
+                }
+                "adapter_loss" => {
+                    host2 = host2.with_unavailable_operations(BTreeSet::from([REMOTE.into()]));
+                }
+                "pin_drift" => {
+                    host2 = host2.with_mismatched_operations(BTreeMap::from([(
+                        REMOTE.into(),
+                        drifted_remote_pin.clone(),
+                    )]));
+                }
+                _ => unreachable!(),
+            }
+            let err2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap_err();
+            match resume_fault {
+                "sibling_adapter_loss" => {
+                    assert!(
+                        matches!(
+                            err2,
+                            ReduceError::UncertainDispatch { ref frame, ref source }
+                                if frame == remote_frame
+                                    && matches!(source.as_ref(), ReduceError::AdapterUnavailable(op) if op == WORKER_OP)
+                        ),
+                        "{shape}/{resume_fault}: expected UncertainDispatch wrapping outer sibling AdapterUnavailable, got: {err2:?}"
+                    );
+                }
+                "adapter_loss" => {
+                    assert!(
+                        matches!(
+                            err2,
+                            ReduceError::UncertainDispatch { ref frame, ref source }
+                                if frame == remote_frame
+                                    && matches!(source.as_ref(), ReduceError::AdapterUnavailable(op) if op == REMOTE)
+                        ),
+                        "{shape}/{resume_fault}: expected UncertainDispatch(AdapterUnavailable), got: {err2:?}"
+                    );
+                }
+                "pin_drift" => {
+                    assert!(
+                        matches!(
+                            err2,
+                            ReduceError::UncertainDispatch { ref frame, ref source }
+                                if frame == remote_frame
+                                    && matches!(
+                                        source.as_ref(),
+                                        ReduceError::Invalid("live adapter differs from pinned declaration")
+                                    )
+                        ),
+                        "{shape}/{resume_fault}: expected UncertainDispatch(pin drift), got: {err2:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                host2.dispatched().is_empty(),
+                "{shape}/{resume_fault}: ZERO calls, ZERO on_error hooks, and ZERO cleanup may dispatch on resume, got: {:?}",
+                host2.dispatched()
+            );
+        }
+    }
+
+    // Fresh-run check: `preflight_arm_step` -> `preflight_nested_for_each_step` recurses into
+    // uncheckpointed `for_each` arms even when the Store has zero prior launches, catching
+    // an unavailable adapter inside an iteration before dispatching any outer or inner sibling
+    // (while still allowing ordinary `on_error` + `cleanup(on: always)` because no remote
+    // launch exists).
+    let fresh_dir = tempdir().unwrap();
+    let fresh_fixture = Fixture::new();
+    let fresh_body = fresh_fixture
+        .trust_body_with_pr_read(false)
+        .replace(
+            r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+            r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+        )
+        + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+    let fresh_trust = VerifiedTrust::verify(
+        &fresh_fixture.sign_trust(&fresh_body),
+        &fresh_fixture.anchor(),
+        NOW,
+    )
+    .unwrap();
+    let fresh_prog = pinned(fresh_dir.path(), Some(PARALLEL_NESTED_FOREACH_CONCURRENT));
+    let fresh_pin = ExecutionPolicy {
+        origin: ClockEvidence {
+            boot_id: "concurrency-boot".into(),
+            boot_ms: 0,
+            utc_lower_ms: NOW,
+            utc_upper_ms: NOW,
+        },
+        max_slew_ppm: 100_500,
+        run_ceiling: Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        operations: BTreeMap::from([
+            (
+                WORKER_OP.into(),
+                OperationPin {
+                    adapter_digest: digest('2'),
+                    authority_instance_id: "concurrency-notify".into(),
+                    kind: DispatchKind::Local,
+                    ceiling: Allowance {
+                        cost_microusd: 0,
+                        tokens: 0,
+                    },
+                },
+            ),
+            (REMOTE.into(), remote_pin),
+        ]),
+        providers: BTreeMap::new(),
+    };
+    let fresh_ctx = fresh_prog
+        .execution_context(
+            {
+                let mut base = run(&fresh_trust, false);
+                base.workflow = fresh_prog.ir().workflow_id.clone();
+                base
+            },
+            &inputs,
+            &policy,
+            &fresh_pin,
+        )
+        .unwrap();
+    let mut fresh_store = Store::create(fresh_dir.path().join("store.sqlite")).unwrap();
+    start(
+        &mut fresh_store,
+        &fresh_fixture,
+        &fresh_ctx,
+        &Admission {
+            trust: &fresh_trust,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let fresh_host = ConcurrencyHost::new(
+        fresh_trust,
+        &fresh_pin,
+        0,
+        BTreeMap::from([
+            (
+                "outer-sibling".into(),
+                JobBehavior::Normal { hold_ms: 30_000 },
+            ),
+            (
+                "inner-sibling".into(),
+                JobBehavior::Normal { hold_ms: 30_000 },
+            ),
+        ]),
+    )
+    .with_unavailable_operations(BTreeSet::from([REMOTE.into()]));
+    let fresh_started = Instant::now();
+    let fresh_err = fresh_prog
+        .execute(
+            &mut fresh_store,
+            &fresh_ctx.run_id,
+            &inputs,
+            &policy,
+            &fresh_pin,
+            &fresh_host,
+        )
+        .unwrap_err();
+    assert!(
+        fresh_started.elapsed() < Duration::from_secs(2),
+        "fresh nested for_each preflight must fail fast, took {:?}",
+        fresh_started.elapsed()
+    );
+    assert!(
+        matches!(fresh_err, ReduceError::AdapterUnavailable(ref op) if op == REMOTE),
+        "fresh nested for_each preflight must return AdapterUnavailable, got: {fresh_err:?}"
+    );
+    assert!(
+        !fresh_host
+            .dispatched()
+            .contains(&"outer-sibling".to_string())
+            && !fresh_host
+                .dispatched()
+                .contains(&"inner-sibling".to_string()),
+        "fresh nested for_each preflight must dispatch zero sibling calls, got: {:?}",
+        fresh_host.dispatched()
+    );
+    assert!(
+        fresh_host
+            .dispatched()
+            .contains(&"on-error-ran".to_string())
+            && fresh_host.dispatched().contains(&"cleanup-ran".to_string()),
+        "fresh run with no unresolved launch should still run ordinary on_error and cleanup, got: {:?}",
+        fresh_host.dispatched()
+    );
+}

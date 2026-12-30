@@ -2893,6 +2893,159 @@ fn check_call_cancellation(
     Err(Error::Deadline)
 }
 
+fn frame_is_under_barrier(frame: &FrameKey, barrier_frame: &FrameKey) -> bool {
+    let f = frame.as_str();
+    let b = barrier_frame.as_str();
+    f.strip_prefix(b)
+        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('@'))
+}
+
+/// Scans the durable `Store` for every unresolved `RemoteMutation` launch whose
+/// frame lives anywhere under `barrier_frame` (covering nested `for_each`,
+/// `parallel`, `for`, `revise`, `branch`, `match`, `subflow`, `monitor`, and
+/// hook bodies at arbitrary nesting depth, even when dynamic expressions cannot
+/// be evaluated statically during preflight).
+///
+/// Validates each unresolved launch's live adapter and pinned declaration outside
+/// the `Store` lock so adapter loss, pin drift, or Store lookup failures fail
+/// closed immediately with `Error::UncertainDispatch` (zero dispatches, zero
+/// error hooks, zero teardown). Returns `Ok(Some(earliest_frame))` if one or
+/// more healthy unresolved launches exist under `barrier_frame`, or `Ok(None)`
+/// only when every pending remote mutation under `barrier_frame` is affirmatively
+/// proven unlaunched.
+pub(super) fn preflight_unresolved_remote_launches_under_barrier(
+    journal: &Journal<'_, '_, '_>,
+    barrier_frame: &FrameKey,
+) -> Result<Option<FrameKey>> {
+    let Some(exec) = journal.execution else {
+        return Ok(None);
+    };
+    let authorities: std::collections::BTreeSet<&str> = exec
+        .pin
+        .operations
+        .iter()
+        .filter(|(op, pin)| {
+            afl_ir::is_remote_mutation(op) || pin.kind == DispatchKind::RemoteMutation
+        })
+        .map(|(_, pin)| pin.authority_instance_id.as_str())
+        .collect();
+    if authorities.is_empty() {
+        return Ok(None);
+    }
+    let mut unresolved: Vec<EffectRequest> = journal.store.with(|store| {
+        let mut found = Vec::new();
+        for authority in authorities {
+            let requests = store
+                .effect_requests(journal.run_id, authority, true)
+                .map_err(|err| Error::UncertainDispatch {
+                    frame: barrier_frame.as_str().into(),
+                    source: Box::new(err.into()),
+                })?;
+            for req in requests {
+                let is_remote = afl_ir::is_remote_mutation(&req.consumer.op_id)
+                    || exec
+                        .pin
+                        .operations
+                        .get(&req.consumer.op_id)
+                        .is_some_and(|pin| pin.kind == DispatchKind::RemoteMutation);
+                if !is_remote || !frame_is_under_barrier(&req.frame, barrier_frame) {
+                    continue;
+                }
+                let Some((_, state)) =
+                    store
+                        .effect(&req.key)
+                        .map_err(|err| Error::UncertainDispatch {
+                            frame: req.frame.as_str().into(),
+                            source: Box::new(err.into()),
+                        })?
+                else {
+                    continue;
+                };
+                if matches!(state, EffectState::Completed(_) | EffectState::Absent) {
+                    continue;
+                }
+                let launched =
+                    store
+                        .launch_recorded(&req.key)
+                        .map_err(|err| Error::UncertainDispatch {
+                            frame: req.frame.as_str().into(),
+                            source: Box::new(err.into()),
+                        })?;
+                if launched || matches!(state, EffectState::Ambiguous) {
+                    found.push(req);
+                }
+            }
+        }
+        Ok::<_, Error>(found)
+    })?;
+    if unresolved.is_empty() {
+        return Ok(None);
+    }
+    unresolved.sort_by(|a, b| {
+        a.frame
+            .as_str()
+            .cmp(b.frame.as_str())
+            .then_with(|| {
+                a.key
+                    .authority_instance_id
+                    .cmp(&b.key.authority_instance_id)
+            })
+            .then_with(|| a.key.effect_id.cmp(&b.key.effect_id))
+    });
+    let call_cancellation = journal
+        .call_cancellation()
+        .unwrap_or_else(|| exec.host.cancellation());
+    let empty_args = json!({});
+    for req in &unresolved {
+        let operation = req.consumer.op_id.as_str();
+        let pin = exec
+            .pin
+            .operations
+            .get(operation)
+            .ok_or_else(|| Error::UncertainDispatch {
+                frame: req.frame.as_str().into(),
+                source: Box::new(Error::AdapterUnavailable(operation.into())),
+            })?;
+        let call = Call {
+            frame: &req.frame,
+            operation,
+            arguments: &empty_args,
+            provider: None,
+            pin,
+            timeout: Duration::from_millis(1),
+            cancellation: call_cancellation,
+            tools: &[],
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            read_only: false,
+            workspace_access: None,
+            result_type: &Value::Null,
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        if exec.host.publication(&call).is_some() {
+            continue;
+        }
+        let (_, declaration) =
+            exec.host
+                .adapter(&call)
+                .map_err(|err| Error::UncertainDispatch {
+                    frame: req.frame.as_str().into(),
+                    source: Box::new(err),
+                })?;
+        if declaration != call.pin {
+            return Err(Error::UncertainDispatch {
+                frame: req.frame.as_str().into(),
+                source: Box::new(Error::Invalid(
+                    "live adapter differs from pinned declaration",
+                )),
+            });
+        }
+    }
+    Ok(Some(unresolved.remove(0).frame))
+}
+
 /// Returns `Ok(true)` if this `RemoteMutation` has a recorded launch whose
 /// outcome is still unresolved (neither `Completed` nor `Absent`), `Ok(false)`
 /// only when the Store affirmatively proves no unresolved launch exists, or
@@ -2912,7 +3065,8 @@ fn remote_mutation_unresolved_launch(
         if matches!(state, EffectState::Completed(_) | EffectState::Absent) {
             return Ok(false);
         }
-        Ok(store.launch_recorded(&key)?)
+        let launched = store.launch_recorded(&key)?;
+        Ok(launched || matches!(state, EffectState::Ambiguous))
     })
 }
 
