@@ -198,6 +198,20 @@ impl Overlay {
         deadline: Instant,
         cancellation: &AtomicBool,
     ) -> Result<(OverlayTree, Vec<u8>), Error> {
+        self.snapshot_diagnosed(pack, parent, patch, deadline, cancellation)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Capture or seal an incremental patch, returning bounded `git apply` stderr diagnostics
+    /// when a model-authored patch cannot be placed on the source tree.
+    pub fn snapshot_diagnosed(
+        &self,
+        pack: Vec<u8>,
+        parent: Option<(&OverlayTree, &[u8])>,
+        patch: Option<&[u8]>,
+        deadline: Instant,
+        cancellation: &AtomicBool,
+    ) -> Result<(OverlayTree, Vec<u8>), PatchApplyError> {
         let run = Run {
             overlay: self,
             deadline,
@@ -208,7 +222,7 @@ impl Overlay {
             repository.restore(tree, diff)?;
         }
         if let Some(patch) = patch {
-            repository.apply(patch)?;
+            repository.apply_diagnosed(patch)?;
         }
         let candidate = repository.seal(parent.is_none() && patch.is_none())?;
         Ok((candidate.tree, candidate.diff))
@@ -620,6 +634,28 @@ impl Repository<'_> {
         Ok(output.stdout)
     }
 
+    fn git_apply_attempt(&self, args: &[&str], input: Vec<u8>) -> Result<(), ApplyAttemptError> {
+        let output = self
+            .git_output(args, Some(input))
+            .map_err(ApplyAttemptError::Other)?;
+        if !output.status.success() {
+            // A process killed by a signal (e.g. SIGKILL/OOM) is an infrastructure
+            // failure, not a clean git-apply patch rejection.
+            if output.status.code().is_none() {
+                return Err(ApplyAttemptError::Other(Error::AgentFailed));
+            }
+            let parsed = parse_apply_diagnostic(
+                output.stderr_diagnostic.as_deref(),
+                &self.run.overlay.scope.changed_paths,
+            );
+            return Err(ApplyAttemptError::Rejected(parsed));
+        }
+        if !output.complete {
+            return Err(ApplyAttemptError::Other(Error::InvalidResult));
+        }
+        Ok(())
+    }
+
     fn apply_strict(&self, patch: &[u8]) -> Result<(), Error> {
         self.git(
             &["apply", "--cached", "--binary", "--whitespace=nowarn", "-"],
@@ -632,12 +668,16 @@ impl Repository<'_> {
     }
 
     fn apply(&self, patch: &[u8]) -> Result<(), Error> {
-        match self.git(
+        self.apply_diagnosed(patch).map_err(|failure| failure.error)
+    }
+
+    fn apply_diagnosed(&self, patch: &[u8]) -> Result<(), PatchApplyError> {
+        match self.git_apply_attempt(
             &["apply", "--cached", "--binary", "--whitespace=nowarn", "-"],
-            Some(patch.to_vec()),
+            patch.to_vec(),
         ) {
-            Ok(_) => {}
-            Err(Error::AgentFailed) if !is_binary_patch(patch) => {
+            Ok(()) => {}
+            Err(ApplyAttemptError::Rejected(strict_diag)) if !is_binary_patch(patch) => {
                 // Model-authored unified diffs frequently have slightly off hunk counts,
                 // outer context lines, or an accidental leading space before a file header;
                 // normalize leading-space diff headers, re-verify the binary guard, and
@@ -645,9 +685,9 @@ impl Repository<'_> {
                 // changed_paths() enforces path-scope confinement below.
                 let normalized = normalize_diff_headers(patch);
                 if is_binary_patch(&normalized) {
-                    return Err(Error::AgentFailed);
+                    return Err(PatchApplyError::rejected(strict_diag.render()));
                 }
-                match self.git(
+                match self.git_apply_attempt(
                     &[
                         "apply",
                         "--cached",
@@ -656,27 +696,36 @@ impl Repository<'_> {
                         "--whitespace=nowarn",
                         "-",
                     ],
-                    Some(normalized.clone()),
+                    normalized.clone(),
                 ) {
-                    Ok(_) => {}
-                    Err(Error::AgentFailed) => {
-                        self.git(
-                            &[
-                                "apply",
-                                "--cached",
-                                "--recount",
-                                "-C0",
-                                "--ignore-space-change",
-                                "--whitespace=nowarn",
-                                "-",
-                            ],
-                            Some(normalized),
-                        )?;
-                    }
-                    Err(error) => return Err(error),
+                    Ok(()) => {}
+                    Err(ApplyAttemptError::Rejected(c1_diag)) => match self.git_apply_attempt(
+                        &[
+                            "apply",
+                            "--cached",
+                            "--recount",
+                            "-C0",
+                            "--ignore-space-change",
+                            "--whitespace=nowarn",
+                            "-",
+                        ],
+                        normalized,
+                    ) {
+                        Ok(()) => {}
+                        Err(ApplyAttemptError::Rejected(c0_diag)) => {
+                            let diagnostic =
+                                select_best_apply_diagnostic([strict_diag, c1_diag, c0_diag]);
+                            return Err(PatchApplyError::rejected(diagnostic));
+                        }
+                        Err(ApplyAttemptError::Other(error)) => return Err(error.into()),
+                    },
+                    Err(ApplyAttemptError::Other(error)) => return Err(error.into()),
                 }
             }
-            Err(error) => return Err(error),
+            Err(ApplyAttemptError::Rejected(strict_diag)) => {
+                return Err(PatchApplyError::rejected(strict_diag.render()));
+            }
+            Err(ApplyAttemptError::Other(error)) => return Err(error.into()),
         }
         // Check the actual index against the pinned base after each apply. Comparing the
         // final cumulative diff alone would miss an out-of-scope change followed by a revert.
@@ -938,4 +987,244 @@ fn normalize_diff_headers(patch: &[u8]) -> Vec<u8> {
         out.extend_from_slice(line);
     }
     out
+}
+
+/// Classification of a failure returned by [`Overlay::snapshot_diagnosed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchApplyErrorKind {
+    /// `git apply` itself rejected the submitted candidate patch (e.g. non-matching hunk,
+    /// corrupt diff syntax, or binary patch refused by recount fallback). Eligible for a
+    /// corrective model retry even when `diagnostic` is `None`.
+    PatchRejected,
+    /// Setup (`unpack`), parent restoration (`restore`), supervision/execution error,
+    /// path-scope refusal (`changed_paths`), or sealing (`seal`) failed. Must propagate
+    /// directly without triggering a corrective model turn.
+    Other,
+}
+
+/// Error returned by [`Overlay::snapshot_diagnosed`], distinguishing genuine `git apply`
+/// rejections from setup, restore, supervision, scope-check, and seal failures while
+/// preserving a safe, path-scoped, screened, bounded diagnostic when available.
+#[derive(Debug)]
+pub struct PatchApplyError {
+    pub error: Error,
+    pub kind: PatchApplyErrorKind,
+    pub diagnostic: Option<String>,
+}
+
+impl PatchApplyError {
+    fn rejected(diagnostic: Option<String>) -> Self {
+        Self {
+            error: Error::AgentFailed,
+            kind: PatchApplyErrorKind::PatchRejected,
+            diagnostic,
+        }
+    }
+
+    pub fn is_patch_rejected(&self) -> bool {
+        self.kind == PatchApplyErrorKind::PatchRejected
+    }
+}
+
+impl From<Error> for PatchApplyError {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            kind: PatchApplyErrorKind::Other,
+            diagnostic: None,
+        }
+    }
+}
+
+enum ApplyAttemptError {
+    Rejected(ParsedApplyDiagnostic),
+    Other(Error),
+}
+
+const MAX_APPLY_DIAGNOSTIC_BYTES: usize = af_extension::MAX_OVERLAY_STDERR_BYTES;
+const TRUNCATION_MARKER: &str = "\n<truncated>";
+
+#[derive(Debug, Clone, Default)]
+struct ParsedApplyDiagnostic {
+    admitted_lines: Vec<String>,
+    has_hunk_location: bool,
+    parser_lines: Vec<String>,
+    truncated: bool,
+}
+
+impl ParsedApplyDiagnostic {
+    fn tier(&self) -> u8 {
+        if self.has_hunk_location {
+            3
+        } else if !self.admitted_lines.is_empty() {
+            2
+        } else if !self.parser_lines.is_empty() {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn render(&self) -> Option<String> {
+        let lines = if !self.admitted_lines.is_empty() {
+            &self.admitted_lines
+        } else if !self.parser_lines.is_empty() {
+            &self.parser_lines
+        } else {
+            return None;
+        };
+        let mut out = String::new();
+        let mut was_truncated = self.truncated;
+        let line_budget = if was_truncated {
+            MAX_APPLY_DIAGNOSTIC_BYTES.saturating_sub(TRUNCATION_MARKER.len())
+        } else {
+            MAX_APPLY_DIAGNOSTIC_BYTES
+        };
+        for line in lines {
+            let needed = if out.is_empty() {
+                line.len()
+            } else {
+                1 + line.len()
+            };
+            if out.len() + needed > line_budget {
+                was_truncated = true;
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+        if out.is_empty() {
+            return af_extension::bound_diagnostic_utf8(&lines[0], MAX_APPLY_DIAGNOSTIC_BYTES);
+        }
+        if was_truncated {
+            let max_prefix = MAX_APPLY_DIAGNOSTIC_BYTES.saturating_sub(TRUNCATION_MARKER.len());
+            if out.len() <= max_prefix {
+                out.push_str(TRUNCATION_MARKER);
+                return Some(out);
+            }
+            return af_extension::bound_diagnostic_utf8(&out, MAX_APPLY_DIAGNOSTIC_BYTES);
+        }
+        Some(out)
+    }
+}
+
+fn select_best_apply_diagnostic(attempts: [ParsedApplyDiagnostic; 3]) -> Option<String> {
+    let mut best: Option<ParsedApplyDiagnostic> = None;
+    for attempt in attempts {
+        if attempt.tier() == 0 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|cur| attempt.tier() > cur.tier()) {
+            best = Some(attempt);
+        }
+    }
+    best.and_then(|diag| diag.render())
+}
+
+fn parse_u64_digits(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse::<u64>().ok())
+        .flatten()
+}
+
+/// Extract only recognized, safely structured `git apply` diagnostics whose paths resolve
+/// strictly within the admitted `changed_paths` set, plus path-independent parser errors.
+/// Out-of-scope paths, index existence hints outside `changed_paths`, and unrecognized
+/// messages are omitted so the caller falls back to generic feedback.
+fn parse_apply_diagnostic(
+    stderr_diagnostic: Option<&str>,
+    changed_paths: &BTreeSet<String>,
+) -> ParsedApplyDiagnostic {
+    let Some(raw) = stderr_diagnostic else {
+        return ParsedApplyDiagnostic::default();
+    };
+    let (body, truncated) = match raw.strip_suffix(TRUNCATION_MARKER) {
+        Some(prefix) => (prefix, true),
+        None => (raw, false),
+    };
+    // If stderr was truncated at the byte cap, discard the trailing line because it may
+    // have been cut mid-path or mid-line-number.
+    let complete_body = if truncated {
+        match body.rsplit_once('\n') {
+            Some((before_last, _)) => before_last,
+            None => "",
+        }
+    } else {
+        body
+    };
+    let mut parsed = ParsedApplyDiagnostic {
+        truncated,
+        ..ParsedApplyDiagnostic::default()
+    };
+    for line in complete_body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("error: patch failed: ") {
+            if let Some((path, line_str)) = rest.rsplit_once(':')
+                && let Some(line_no) = parse_u64_digits(line_str)
+                && changed_paths.contains(path)
+            {
+                parsed.has_hunk_location = true;
+                parsed
+                    .admitted_lines
+                    .push(format!("error: patch failed: {path}:{line_no}"));
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("error: ") {
+            let mut matched_path = false;
+            for suffix in [
+                ": patch does not apply",
+                ": does not exist in index",
+                ": already exists in index",
+            ] {
+                if let Some(path) = rest.strip_suffix(suffix)
+                    && changed_paths.contains(path)
+                {
+                    parsed.admitted_lines.push(format!("error: {path}{suffix}"));
+                    matched_path = true;
+                    break;
+                }
+            }
+            if matched_path {
+                continue;
+            }
+            if let Some(line_str) = rest
+                .strip_prefix("corrupt patch at line ")
+                .or_else(|| rest.strip_prefix("corrupt patch at <stdin>:"))
+                && let Some(line_no) = parse_u64_digits(line_str)
+            {
+                parsed
+                    .parser_lines
+                    .push(format!("error: corrupt patch at line {line_no}"));
+            } else if let Some(after) = rest.strip_prefix("patch fragment without header at line ")
+            {
+                let line_str = after.split(':').next().unwrap_or(after);
+                if let Some(line_no) = parse_u64_digits(line_str) {
+                    parsed.parser_lines.push(format!(
+                        "error: patch fragment without header at line {line_no}"
+                    ));
+                }
+            } else if let Some(line_str) = rest.strip_prefix("patch with only garbage at line ")
+                && let Some(line_no) = parse_u64_digits(line_str)
+            {
+                parsed
+                    .parser_lines
+                    .push(format!("error: patch with only garbage at line {line_no}"));
+            } else if rest.starts_with("No valid patches in input") {
+                parsed
+                    .parser_lines
+                    .push("error: No valid patches in input".to_owned());
+            } else if rest == "unrecognized input" {
+                parsed
+                    .parser_lines
+                    .push("error: unrecognized input".to_owned());
+            }
+        }
+    }
+    parsed
 }

@@ -19,13 +19,11 @@ use super::{ProviderAdapter, digest, refused, with_observed_usage};
 use crate::lang::{
     config::{BudgetEnforcement, Provider},
     lifecycle::{
-        local_git::{APPLY, CHECK, LocalGit, SourceBinding},
+        local_git::{APPLY, CHECK, ImplementerPatchError, LocalGit, SourceBinding},
         open_regular,
     },
 };
 
-const ALIAS: &str = "codex_sol";
-const MODEL: &str = "gpt-6.2-sol";
 const RESULT: &str = "@af/git@1/PatchCandidate";
 // Proposal, at most one corrective proposal after a rejected diff, check, and reply.
 pub(super) const TURNS: u64 = 4;
@@ -36,6 +34,8 @@ const PROFILE: &str = "task";
 #[serde(deny_unknown_fields)]
 pub(in crate::lang::lifecycle) struct Configuration {
     artifact_directory: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check_profile: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -56,19 +56,24 @@ struct Mounts<'a> {
 }
 
 impl Configuration {
+    fn profile(&self) -> &str {
+        self.check_profile.as_deref().unwrap_or(PROFILE)
+    }
+
     pub(super) fn admit(
         &self,
         id: &str,
         settings: &Provider,
         config: &super::Configuration,
     ) -> super::Result<()> {
-        if id != ALIAS
+        if id.is_empty()
             || config.codex.is_none()
-            || settings.model != MODEL
+            || settings.model.is_empty()
             || !matches!(
                 settings.budget_enforcement,
                 BudgetEnforcement::SoftPerAttempt
             )
+            || self.profile().trim().is_empty()
         {
             return Err(refused("invalid AFL Codex implementer declaration"));
         }
@@ -76,14 +81,14 @@ impl Configuration {
     }
 
     pub(super) fn admit_subscription(&self, id: &str, settings: &Provider) -> super::Result<()> {
-        if id.is_empty() || settings.model != MODEL {
+        if id.is_empty() || settings.model.is_empty() || self.profile().trim().is_empty() {
             return Err(refused("invalid AFL Codex implementer declaration"));
         }
         self.admit_directory()
     }
 
     pub(super) fn admit_model(&self, settings: &Provider) -> super::Result<()> {
-        if settings.model.is_empty() {
+        if settings.model.is_empty() || self.profile().trim().is_empty() {
             return Err(refused("invalid AFL implementer declaration"));
         }
         self.admit_directory()
@@ -114,19 +119,15 @@ impl Configuration {
         run: &RunContext,
         call: &Call<'_>,
     ) -> reducer::Result<()> {
-        self.authorize_scope(adapter.local_git, trust, run, call)?;
+        self.authorize_scope_for_model(
+            adapter.local_git,
+            trust,
+            run,
+            call,
+            &adapter.settings.model,
+        )?;
         self.output_tokens(adapter, call)?;
         Ok(())
-    }
-
-    pub(super) fn authorize_scope(
-        &self,
-        local_git: Option<LocalGit<'_>>,
-        trust: &VerifiedTrust,
-        run: &RunContext,
-        call: &Call<'_>,
-    ) -> reducer::Result<()> {
-        self.authorize_scope_for_model(local_git, trust, run, call, MODEL)
     }
 
     pub(super) fn authorize_scope_for_model(
@@ -138,6 +139,7 @@ impl Configuration {
         expected_model: &str,
     ) -> reducer::Result<()> {
         let (input, mounts) = bindings(call)?;
+        let profile = self.profile();
         if call.read_only
             || !call.memory_bindings.is_empty()
             || call.tools.len() != 2
@@ -151,7 +153,7 @@ impl Configuration {
             || call.result_type["kind"] != "schema"
             || call.result_type["value"][0] != RESULT
             || input.base_tree_ref != mounts.source_tree
-            || !local_git.is_some_and(|git| git.admits_task_profile())
+            || !local_git.is_some_and(|git| git.admits_profile(profile))
         {
             return Err(reducer::Error::Invalid("AFL implementer invocation scope"));
         }
@@ -263,17 +265,24 @@ impl Configuration {
             };
             let proposal = turn(arguments.clone(), Some(&action_schema(&["patch"])))?;
             let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;
-            let applied =
-                repository.implementer_patch(input.base_tree_ref, patch.as_bytes(), deadline, call);
+            let applied = repository.implementer_patch_diagnosed(
+                input.base_tree_ref,
+                patch.as_bytes(),
+                deadline,
+                call,
+            );
             let (tree_ref, patch_ref) = match applied {
-                // A model-authored diff that git cannot place is a recoverable model
-                // error. Ask once for a regenerated diff; any other refusal stays final.
-                Err(reducer::Error::Connector(Error::AgentFailed)) => {
+                // Only a genuine git-apply rejection of the submitted patch is a recoverable
+                // model error. Ask once for a regenerated diff, including any safe redacted
+                // git apply diagnostic; setup, parent restore, supervision, scope-check, and
+                // seal failures propagate immediately without burning another model turn.
+                Err(ImplementerPatchError::Rejected { diagnostic, .. }) => {
                     let mut corrective = arguments.clone();
+                    let feedback = format_apply_rejected_feedback(diagnostic.as_deref());
                     corrective["context"]["include"]
                         .as_array_mut()
                         .ok_or(Error::InvalidDeclaration)?
-                        .push(json!(APPLY_REJECTED));
+                        .push(json!(feedback));
                     let proposal = turn(corrective, Some(&action_schema(&["patch"])))?;
                     let patch = proposal["patch"].as_str().ok_or(Error::InvalidResult)?;
                     repository.implementer_patch(
@@ -283,19 +292,24 @@ impl Configuration {
                         call,
                     )?
                 }
-                other => other?,
+                Err(ImplementerPatchError::Other(other)) => return Err(other),
+                Ok(applied) => applied,
             };
 
-            let expected_check = json!({"tree_ref": tree_ref, "profile": PROFILE});
+            let profile = self.profile();
+            let expected_check = json!({"tree_ref": tree_ref, "profile": profile});
             arguments["context"]["include"] = json!([format!(
                 "git.apply_patch returned {}. Call exec.run by returning {expected_check}.",
                 json!({"tree_ref": tree_ref, "patch_ref": patch_ref})
             )]);
-            let check = turn(arguments.clone(), Some(&check_action_schema(&tree_ref)))?;
+            let check = turn(
+                arguments.clone(),
+                Some(&check_action_schema(&tree_ref, profile)),
+            )?;
             if check != expected_check {
                 return Err(Error::PermitDenied.into());
             }
-            let result = repository.check(&tree_ref, PROFILE, deadline, call)?;
+            let result = repository.check(&tree_ref, profile, deadline, call)?;
 
             let candidate = json!({"patch_ref": patch_ref});
             arguments["context"]["include"] = json!([format!(
@@ -349,16 +363,35 @@ fn action_schema(fields: &[&str]) -> Value {
     json!({"type": "object", "required": fields, "additionalProperties": false, "properties": properties})
 }
 
-fn check_action_schema(tree_ref: &str) -> Value {
+fn check_action_schema(tree_ref: &str, profile: &str) -> Value {
     json!({
         "type": "object",
         "required": ["tree_ref", "profile"],
         "additionalProperties": false,
         "properties": {
             "tree_ref": {"type": "string", "enum": [tree_ref]},
-            "profile": {"type": "string", "enum": [PROFILE]},
+            "profile": {"type": "string", "enum": [profile]},
         }
     })
+}
+
+fn format_apply_rejected_feedback(diagnostic: Option<&str>) -> String {
+    let Some(raw) = diagnostic.map(str::trim).filter(|s| !s.is_empty()) else {
+        return APPLY_REJECTED.to_owned();
+    };
+    if af_connector::diagnostic_has_credential_material(raw) {
+        return format!(
+            "{APPLY_REJECTED}\n\n(git apply stderr omitted by auth-material redaction filter)"
+        );
+    }
+    let sanitized = af_connector::sanitize_diagnostic_text(raw);
+    let scrubbed = af_telemetry::redact::Redactor::for_this_process().replace(&sanitized);
+    let Some(bounded) =
+        af_connector::bound_diagnostic_utf8(&scrubbed, af_connector::MAX_APPLY_DIAGNOSTIC_BYTES)
+    else {
+        return APPLY_REJECTED.to_owned();
+    };
+    format!("{APPLY_REJECTED}\n\ngit apply diagnostic:\n{bounded}")
 }
 
 /// Add one turn to what the attempt is known to have used. A later turn without counters leaves
@@ -430,7 +463,7 @@ fn collects_observed_usage_through_a_rejected_later_turn() {
 #[test]
 fn check_action_schema_pins_exact_tree_ref_and_profile() {
     let tree_ref = "artifact:sha256:0123456789abcdef@application/vnd.afl.local-tree+json:617";
-    let schema = check_action_schema(tree_ref);
+    let schema = check_action_schema(tree_ref, "custom-check");
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["required"], json!(["tree_ref", "profile"]));
@@ -440,6 +473,507 @@ fn check_action_schema_pins_exact_tree_ref_and_profile() {
     );
     assert_eq!(
         schema["properties"]["profile"],
-        json!({"type": "string", "enum": [PROFILE]})
+        json!({"type": "string", "enum": ["custom-check"]})
     );
+}
+
+#[cfg(test)]
+#[test]
+fn implementer_admits_non_sol_models_custom_aliases_and_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Configuration {
+        artifact_directory: dir.path().canonicalize().unwrap(),
+        check_profile: Some("design-lint".into()),
+    };
+    let settings = Provider {
+        backend: "codex-subscription".into(),
+        endpoint: String::new(),
+        credential_ref: "local:personal".into(),
+        model: "gpt-6.3-astra".into(),
+        reasoning_effort: "high".into(),
+        max_attempt_cost_usd: toml::Spanned::new(0..0, 0.0),
+        budget_enforcement: BudgetEnforcement::SoftPerAttempt,
+    };
+    cfg.admit_subscription("design_editor", &settings)
+        .expect("non-sol model and custom alias must be admitted");
+    assert_eq!(cfg.profile(), "design-lint");
+
+    let empty_profile = Configuration {
+        artifact_directory: dir.path().canonicalize().unwrap(),
+        check_profile: Some("   ".into()),
+    };
+    assert!(
+        empty_profile
+            .admit_subscription("design_editor", &settings)
+            .is_err()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn format_apply_rejected_feedback_includes_hunk_error_and_redacts_auth_markers() {
+    let diag = "error: patch failed: DESIGN.md:412\nerror: DESIGN.md: patch does not apply";
+    let rendered = format_apply_rejected_feedback(Some(diag));
+    assert!(rendered.contains("git apply diagnostic:"));
+    assert!(rendered.contains("DESIGN.md:412"));
+
+    let secret = format!("error: patch failed near {}", "refresh_token=secret");
+    let redacted = format_apply_rejected_feedback(Some(&secret));
+    assert!(!redacted.contains("refresh_token"));
+    assert!(redacted.contains("omitted by auth-material redaction filter"));
+
+    // ANSI CSI and backspace control bytes splitting markers must still be caught, as must
+    // credentials crossing the 2048-byte truncation boundary (whose 2048-byte prefix is benign).
+    let cross_run = format!("{}{}", "x ".repeat(1016), "Zx7Q".repeat(8));
+    let cross_url = format!("{}https://alice:s3cr3tpass@host/repo", "x ".repeat(1012));
+    assert!(!af_connector::diagnostic_has_credential_material(
+        &cross_run[..af_connector::MAX_APPLY_DIAGNOSTIC_BYTES]
+    ));
+    assert!(!af_connector::diagnostic_has_credential_material(
+        &cross_url[..af_connector::MAX_APPLY_DIAGNOSTIC_BYTES]
+    ));
+    for obfuscated in [
+        "error: patch failed near refresh\x1b[0m_token=secret",
+        "error: patch failed near to\x08ken=secret",
+        cross_run.as_str(),
+        cross_url.as_str(),
+    ] {
+        let out = format_apply_rejected_feedback(Some(obfuscated));
+        assert!(
+            out.contains("omitted by auth-material redaction filter"),
+            "expected credential redaction for {obfuscated:?}, got {out}"
+        );
+    }
+
+    // Benign ANSI escapes and control bytes are stripped before surfacing.
+    let ansi = "\x1b[31merror:\x1b[0m patch failed: DESIGN.md:412\x07";
+    let cleaned = format_apply_rejected_feedback(Some(ansi));
+    assert!(cleaned.contains("error: patch failed: DESIGN.md:412"));
+    assert!(!cleaned.contains('\x1b'));
+    assert!(!cleaned.contains('\x07'));
+
+    // Host $HOME prefix is scrubbed when HOME is set to a usable absolute path (or withheld
+    // fail-closed when a sandboxed HOME contains a high-entropy token segment).
+    if let Some(home) = std::env::var_os("HOME")
+        && let Some(home_str) = home.to_str()
+        && home_str.starts_with('/')
+        && home_str.trim_end_matches('/').len() > 1
+    {
+        let trimmed_home = home_str.trim_end_matches('/');
+        let with_home = format!("error: failed in {trimmed_home}/work/repo");
+        let scrubbed = format_apply_rejected_feedback(Some(&with_home));
+        assert!(!scrubbed.contains(trimmed_home), "{scrubbed}");
+        if af_connector::diagnostic_has_credential_material(trimmed_home) {
+            assert!(
+                scrubbed.contains("omitted by auth-material redaction filter"),
+                "{scrubbed}"
+            );
+        } else {
+            assert!(scrubbed.contains("~/work/repo"), "{scrubbed}");
+        }
+    }
+
+    // Both ASCII (>2048 bytes) and multibyte (>2048 bytes, <2048 chars) are strictly bounded to <= 2048 UTF-8 bytes.
+    for long in ["x".repeat(2049), "é".repeat(1025)] {
+        let rendered = format_apply_rejected_feedback(Some(&long));
+        let (_, payload) = rendered
+            .split_once("\n\ngit apply diagnostic:\n")
+            .expect("diagnostic header");
+        assert!(
+            payload.len() <= af_connector::MAX_APPLY_DIAGNOSTIC_BYTES,
+            "diagnostic payload {} bytes exceeded {}",
+            payload.len(),
+            af_connector::MAX_APPLY_DIAGNOSTIC_BYTES
+        );
+        assert!(payload.ends_with("\n<truncated>"));
+    }
+
+    assert_eq!(format_apply_rejected_feedback(None), APPLY_REJECTED);
+}
+
+#[cfg(test)]
+#[test]
+fn dispatch_turns_does_not_retry_non_apply_failures_and_retries_only_patch_rejections() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use afl_engine::{
+        reducer::execution::{DispatchKind, OperationPin},
+        storage::FrameKey,
+    };
+
+    #[cfg(target_os = "macos")]
+    let git: PathBuf = [
+        "/Library/Developer/CommandLineTools/usr/bin/git",
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_file())
+    .expect("native git");
+    #[cfg(not(target_os = "macos"))]
+    let git = PathBuf::from("/usr/bin/git");
+
+    let root = tempfile::tempdir().unwrap();
+    let repo_dir = root.path().join("repo");
+    let state_dir = root.path().join("state");
+    let artifacts_dir = root.path().join("artifacts");
+    for dir in [&repo_dir, &state_dir, &artifacts_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let run_git = |args: &[&str]| -> Vec<u8> {
+        let out = std::process::Command::new(&git)
+            .current_dir(&repo_dir)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    run_git(&["init", "--quiet", "--template="]);
+    std::fs::write(repo_dir.join("answer"), b"before\n").unwrap();
+    std::fs::write(repo_dir.join("other"), b"keep\n").unwrap();
+    run_git(&["add", "answer", "other"]);
+    run_git(&["commit", "--quiet", "-m", "base"]);
+    let base_sha = String::from_utf8(run_git(&["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let git_tree_sha = String::from_utf8(run_git(&["rev-parse", "HEAD^{tree}"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let pack = {
+        use std::io::Write;
+        let mut child = std::process::Command::new(&git)
+            .current_dir(&repo_dir)
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.as_mut().unwrap(), "{base_sha}").unwrap();
+        child.wait_with_output().unwrap().stdout
+    };
+
+    let req_bytes = b"Update answer to after.";
+    let req_digest = digest(req_bytes);
+    std::fs::write(
+        artifacts_dir.join(req_digest.strip_prefix("sha256:").unwrap()),
+        req_bytes,
+    )
+    .unwrap();
+    let req_ref = format!("artifact:{req_digest}@text/plain:{}", req_bytes.len());
+
+    let check_program = std::fs::canonicalize(if cfg!(target_os = "macos") {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    })
+    .unwrap();
+    let local_cfg: crate::lang::lifecycle::local_git::Configuration =
+        serde_json::from_value(json!({
+            "repository": repo_dir.canonicalize().unwrap(),
+            "git": git,
+            "branches": ["main"],
+            "changed_paths": ["answer"],
+            "patch_directory": null,
+            "profiles": {
+                "task": {
+                    "program": check_program,
+                    "arguments": ["-c", "true"],
+                    "vendor_cargo_home": null
+                }
+            }
+        }))
+        .unwrap();
+    let state = crate::lang::lifecycle::State(state_dir.canonicalize().unwrap());
+    let local_git = LocalGit {
+        config: &local_cfg,
+        repository: "owner/repo",
+        state: &state,
+        run: "run-dispatch-turns",
+    };
+
+    // Seed base tree and empty diff in run-owned local git artifacts.
+    let run_hash = digest("run-dispatch-turns".as_bytes());
+    let run_hex = run_hash.strip_prefix("sha256:").unwrap();
+    let write_obj = |kind: &str, bytes: &[u8]| -> String {
+        let id = digest(bytes);
+        let obj_path = state
+            .object(&format!("local-{kind}-{run_hex}"), &id)
+            .unwrap();
+        std::fs::create_dir_all(obj_path.parent().unwrap()).unwrap();
+        std::fs::write(&obj_path, bytes).unwrap();
+        id
+    };
+    let pack_id = write_obj("pack", &pack);
+    let empty_diff_id = write_obj("diff", b"");
+    let tree = af_connector::OverlayTree {
+        schema: "afl/repo-tree@2".into(),
+        base_tree_ref: pack_id,
+        base_sha: base_sha.clone(),
+        commit_sha: base_sha.clone(),
+        git_tree_sha,
+        diff_ref: empty_diff_id.clone(),
+        changed_paths: Vec::new(),
+        history_mode: "full".into(),
+        shallow_roots: Vec::new(),
+        repo_slug: Some("owner/repo".into()),
+        origin_issuer: Some("local-git:owner/repo".into()),
+    };
+    let tree_bytes = serde_json::to_vec(&tree).unwrap();
+    let tree_id = write_obj("tree", &tree_bytes);
+    let tree_ref = format!(
+        "artifact:{tree_id}@application/vnd.afl.local-tree+json:{}",
+        tree_bytes.len()
+    );
+    let diff_ref = format!("artifact:{empty_diff_id}@text/x-patch:0");
+
+    let cfg = Configuration {
+        artifact_directory: artifacts_dir.canonicalize().unwrap(),
+        check_profile: None,
+    };
+    let args = json!({
+        "role": "implementer",
+        "model": "gpt-6.3-astra",
+        "input": {
+            "round": 0,
+            "base_sha": base_sha,
+            "base_tree_ref": tree_ref,
+            "prior_sha": base_sha,
+        },
+        "context": {
+            "include": [],
+            "mounts": {
+                "requirements": req_ref,
+                "source_tree": tree_ref,
+                "prior_diff": diff_ref,
+            }
+        }
+    });
+    let frame = FrameKey::new("fk1:impl").unwrap();
+    let pin = OperationPin {
+        adapter_digest: digest(b"pin"),
+        authority_instance_id: "fixture".into(),
+        kind: DispatchKind::Local,
+        ceiling: Allowance {
+            cost_microusd: 10_000,
+            tokens: 10_000,
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let tools = vec![json!(APPLY), json!(CHECK)];
+    let result_type = json!({"kind": "schema", "value": [RESULT]});
+    let call = Call {
+        frame: &frame,
+        operation: "@std/agent@1.run@1",
+        provider: Some("codex_personal"),
+        arguments: &args,
+        result_type: &result_type,
+        pin: &pin,
+        read_only: false,
+        tools: &tools,
+        workspace_access: None,
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+        timeout: Duration::from_secs(30),
+        cancellation: &cancel,
+    };
+    let valid_patch =
+        "diff --git a/answer b/answer\n--- a/answer\n+++ b/answer\n@@ -1 +1 @@\n-before\n+after\n";
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    // Case 1: Non-apply failure (scratch dir becomes unwritable right before unpack ->
+    // Error::AgentFailed with PatchApplyErrorKind::Other) MUST NOT trigger a corrective turn.
+    let turns = AtomicUsize::new(0);
+    let state_path = state.0.clone();
+    let res = cfg.dispatch_turns(local_git, &call, args.clone(), deadline, 65_536, |_, _| {
+        let n = turns.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        Ok((
+            json!({"patch": valid_patch}),
+            Some(Allowance {
+                cost_microusd: 1,
+                tokens: 10,
+            }),
+        ))
+    });
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = match res {
+        Err(reducer::Error::ObservedProviderUsage { source, .. }) => *source,
+        Err(other) => other,
+        Ok(val) => panic!("expected unpack failure, got Ok({val:?})"),
+    };
+    if matches!(
+        err,
+        reducer::Error::Connector(Error::ConfinementUnavailable)
+    ) {
+        eprintln!(
+            "nested overlay confinement unavailable on this host; skipping live dispatch_turns cases"
+        );
+    } else {
+        eprintln!(
+            "verified dispatch_turns non-apply and patch-rejection cases with real overlay confinement"
+        );
+        assert_eq!(
+            turns.load(Ordering::SeqCst),
+            1,
+            "non-apply unpack failure must NOT trigger a corrective provider turn"
+        );
+        assert!(
+            matches!(err, reducer::Error::Connector(Error::AgentFailed)),
+            "original infrastructure failure must propagate directly, got {err:?}"
+        );
+
+        // Case 2: Genuine git-apply rejection with NO safe diagnostic (out-of-scope failing hunk)
+        // MUST trigger exactly one corrective turn using generic feedback (no path leak).
+        let turns_2 = AtomicUsize::new(0);
+        let saw_generic_retry = std::sync::Mutex::new(false);
+        let res_2 = cfg.dispatch_turns(
+            local_git,
+            &call,
+            args.clone(),
+            deadline,
+            65_536,
+            |turn_args, _| {
+                let n = turns_2.fetch_add(1, Ordering::SeqCst);
+                let usage = Some(Allowance {
+                    cost_microusd: 1,
+                    tokens: 10,
+                });
+                match n {
+                    0 => Ok((
+                        json!({
+                            "patch": "diff --git a/other b/other\n--- a/other\n+++ b/other\n@@ -1 +1 @@\n-missing\n+changed\n"
+                        }),
+                        usage,
+                    )),
+                    1 => {
+                        let includes = turn_args["context"]["include"].to_string();
+                        assert!(includes.contains("git.apply_patch rejected the previous patch"));
+                        assert!(
+                            !includes.contains("other"),
+                            "out-of-scope path must not leak into corrective feedback: {includes}"
+                        );
+                        assert!(
+                            !includes.contains("git apply diagnostic:"),
+                            "out-of-scope rejection should use generic feedback: {includes}"
+                        );
+                        *saw_generic_retry.lock().unwrap() = true;
+                        Ok((json!({"patch": valid_patch}), usage))
+                    }
+                    2 => {
+                        let content = turn_args["context"]["include"][0].as_str().unwrap();
+                        let (handles, _) = content
+                            .strip_prefix("git.apply_patch returned ")
+                            .unwrap()
+                            .split_once(". Call exec.run")
+                            .unwrap();
+                        let handles: Value = serde_json::from_str(handles).unwrap();
+                        Ok((
+                            json!({"tree_ref": handles["tree_ref"], "profile": "task"}),
+                            usage,
+                        ))
+                    }
+                    3 => {
+                        let content = turn_args["context"]["include"][0].as_str().unwrap();
+                        let (_, rest) = content.split_once("Return the PatchCandidate ").unwrap();
+                        let candidate: Value =
+                            serde_json::from_str(rest.trim_end_matches('.')).unwrap();
+                        Ok((candidate, usage))
+                    }
+                    _ => panic!("unexpected extra turn {n}"),
+                }
+            },
+        );
+        assert!(res_2.is_ok(), "corrective retry should recover: {res_2:?}");
+        assert!(*saw_generic_retry.lock().unwrap());
+        assert_eq!(turns_2.load(Ordering::SeqCst), 4);
+
+        // Case 3: Genuine git-apply rejection on an admitted path with wrong hunk count + bad
+        // context surfaces the recounted hunk location diagnostic on the corrective turn.
+        let turns_3 = AtomicUsize::new(0);
+        let saw_hunk_diag = std::sync::Mutex::new(false);
+        let res_3 = cfg.dispatch_turns(
+            local_git,
+            &call,
+            args.clone(),
+            deadline,
+            65_536,
+            |turn_args, _| {
+                let n = turns_3.fetch_add(1, Ordering::SeqCst);
+                let usage = Some(Allowance {
+                    cost_microusd: 1,
+                    tokens: 10,
+                });
+                match n {
+                    0 => Ok((
+                        json!({
+                            "patch": "diff --git a/answer b/answer\n--- a/answer\n+++ b/answer\n@@ -1,99 +1,99 @@\n-nope\n+after\n"
+                        }),
+                        usage,
+                    )),
+                    1 => {
+                        let includes = turn_args["context"]["include"].to_string();
+                        assert!(
+                            includes.contains("error: patch failed: answer:1"),
+                            "expected recounted hunk diagnostic on corrective turn: {includes}"
+                        );
+                        assert!(
+                            !includes.contains("corrupt patch"),
+                            "parser error must not hide hunk location: {includes}"
+                        );
+                        *saw_hunk_diag.lock().unwrap() = true;
+                        Ok((json!({"patch": valid_patch}), usage))
+                    }
+                    2 => {
+                        let content = turn_args["context"]["include"][0].as_str().unwrap();
+                        let (handles, _) = content
+                            .strip_prefix("git.apply_patch returned ")
+                            .unwrap()
+                            .split_once(". Call exec.run")
+                            .unwrap();
+                        let handles: Value = serde_json::from_str(handles).unwrap();
+                        Ok((
+                            json!({"tree_ref": handles["tree_ref"], "profile": "task"}),
+                            usage,
+                        ))
+                    }
+                    3 => {
+                        let content = turn_args["context"]["include"][0].as_str().unwrap();
+                        let (_, rest) = content.split_once("Return the PatchCandidate ").unwrap();
+                        let candidate: Value =
+                            serde_json::from_str(rest.trim_end_matches('.')).unwrap();
+                        Ok((candidate, usage))
+                    }
+                    _ => panic!("unexpected extra turn {n}"),
+                }
+            },
+        );
+        assert!(
+            res_3.is_ok(),
+            "corrective retry with hunk diag should recover: {res_3:?}"
+        );
+        assert!(*saw_hunk_diag.lock().unwrap());
+        assert_eq!(turns_3.load(Ordering::SeqCst), 4);
+    }
 }
