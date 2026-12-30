@@ -2606,6 +2606,10 @@ sys.exit(proc.returncode)
         # Direct unit checks on _validate_glob_pattern faithfully mirroring globset 0.4.18
         # (GlobBuilder::new(pat).literal_separator(true).backslash_escape(false).build()).
         for valid_pat in (
+            "",
+            "[a\u0000]",
+            "foo\u0000bar",
+            "[\u0000-a]",
             ".github/**",
             "crates/{foo,bar}/[a-z]*.rs",
             "[]]",
@@ -2639,6 +2643,8 @@ sys.exit(proc.returncode)
             ("[!z-a]", "invalid descending character range [z-a]"),
             ("[a--]", "invalid descending character range [a--]"),
             ("[]-Z]", "invalid descending character range []-Z]"),
+            ("[a-\u0000]", "invalid descending character range [a-\x00]"),
+            ("\ud800", "invalid protected path pattern"),
             ("[]", "unclosed character class"),
             ("[!]", "unclosed character class"),
             ("[^]", "unclosed character class"),
@@ -2652,6 +2658,37 @@ sys.exit(proc.returncode)
             with self.subTest(invalid_glob=bad_pat):
                 with self.assertRaisesRegex(ValueError, re.escape(needle)):
                     HARNESS._validate_glob_pattern(bad_pat, "test")
+
+        # Properly Ed25519-signed DevTrust with valid globset 0.4.18 patterns "" and "[a\u0000]"
+        # MUST be accepted (matching crates/afl-ir/src/trust.rs::path_glob).
+        signed_empty_and_nul_toml, expected_en_digest = _make_valid_dev_trust_toml(
+            omit_empty_packages=True,
+            extra_body={
+                "packages": {
+                    "@af/git": {
+                        "allowed_ops": ["open_pr"],
+                        "allowed_effect_classes": ["reconcilable_mutation"],
+                        "protected_paths": ["", "[a\u0000]"],
+                        "max_output_trust": None,
+                        "allowed_attestations": [],
+                    }
+                }
+            },
+            extra_inner_toml=(
+                '\n[packages."@af/git"]\n'
+                'allowed_ops = ["open_pr"]\n'
+                'allowed_effect_classes = ["reconcilable_mutation"]\n'
+                'protected_paths = ["", "[a\\u0000]"]\n'
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tf = Path(tmp) / "dev-trust-empty-nul.toml"
+            tf.write_text(signed_empty_and_nul_toml, encoding="utf-8")
+            ok_en, err_en, _, trust_d_en = HARNESS.validate_trust_dev_init_output(
+                _make_cmd_result(json.dumps({"trust": str(tf)})), tf
+            )
+            self.assertTrue(ok_en, err_en)
+            self.assertEqual(trust_d_en, expected_en_digest)
 
         # Properly Ed25519-signed DevTrust documents containing [z-a] AND [a-z-0] in
         # package.protected_paths and workflow.protected_paths MUST fail closed.
@@ -3272,6 +3309,85 @@ sys.exit(proc.returncode)
                     self.assertFalse(sc05["recovery_seed_8_probe"]["passed"])
                     combined = json.dumps(rep)
                     self.assertIn(needle, combined)
+
+    def test_escaped_surrogate_in_compiler_json_fails_closed_and_writes_out_report(self):
+        # 1. parse_json_strict rejects unpaired UTF-16 surrogates in values & keys,
+        # while accepting valid UTF-16 surrogate pairs (e.g., U+1F600 emoji).
+        self.assertEqual(
+            HARNESS.parse_json_strict('{"emoji": "\\ud83d\\ude00"}', "valid-pair"),
+            {"emoji": "\U0001f600"},
+        )
+        with self.assertRaisesRegex(ValueError, "unpaired UTF-16 surrogate"):
+            HARNESS.parse_json_strict('{"bad": "\\ud800"}', "bad-val")
+        with self.assertRaisesRegex(ValueError, "unpaired UTF-16 surrogate"):
+            HARNESS.parse_json_strict('{"\\udfff": 1}', "bad-key")
+
+        # 2. Direct call to validate_and_hash_identity_ir with raw lone surrogate raises ValueError (not UnicodeEncodeError).
+        ir_obj, _ = _make_valid_identity_ir(HARNESS.SCENARIOS[0].afl)
+        ir_obj["opcodes"] = [{"path": "outputs", "op": "outputs", "operands": {"bad": "\ud800"}}]
+        with self.assertRaisesRegex(ValueError, "surrogate"):
+            HARNESS.validate_and_hash_identity_ir(ir_obj, "compile")
+
+        # 3. End-to-end subprocess negative control: fake af returns valid ASCII JSON on wire
+        # containing escaped unpaired surrogate \ud800 inside an IR operand (exit 0).
+        # Must exit 1, emit valid failure JSON on stdout AND write --out with zero traceback!
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            surrogate_af = Path(tmp) / "surrogate-compile-af"
+            out_file = Path(tmp) / "report.json"
+            surrogate_af.write_text(
+                f"""#!{sys.executable}
+import json, subprocess, sys
+args = sys.argv[1:]
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
+if proc.returncode == 0 and len(args) >= 2 and args[:2] == ["lang", "compile"]:
+    d = json.loads(proc.stdout)
+    d["ir"]["opcodes"] = [{{"path": "outputs", "op": "outputs", "operands": {{"bad": "__SURROGATE__"}}}}]
+    raw = json.dumps(d).replace("__SURROGATE__", "\\\\ud800")
+    sys.stdout.write(raw + "\\n")
+    sys.exit(0)
+sys.stdout.write(proc.stdout)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+""",
+                encoding="utf-8",
+            )
+            surrogate_af.chmod(0o755)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "offline",
+                    "--af-bin",
+                    str(surrogate_af),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                    "--out",
+                    str(out_file),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+            self.assertNotIn("UnicodeEncodeError", res.stderr)
+            self.assertTrue(out_file.is_file(), "--out report was not written")
+            stdout_rep = json.loads(res.stdout)
+            file_rep = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(stdout_rep, file_rep)
+            self.assertFalse(file_rep["passed"])
+            self.assertTrue(all(not s["compile"]["passed"] for s in file_rep["scenarios"]))
+            self.assertIn(
+                "unpaired UTF-16 surrogate",
+                file_rep["scenarios"][0]["compile"]["error"] or "",
+            )
 
 
 if __name__ == "__main__":

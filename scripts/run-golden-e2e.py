@@ -442,17 +442,59 @@ def _reject_nonfinite_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant {token!r}")
 
 
+SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _reject_surrogates(value: Any, label: str) -> None:
+    """Reject unpaired UTF-16 surrogate code points (U+D800..U+DFFF) across parsed JSON."""
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            if SURROGATE_RE.search(item):
+                raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON string")
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                if isinstance(k, str) and SURROGATE_RE.search(k):
+                    raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON key")
+                stack.append(v)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _sanitize_surrogate_str(text: str) -> str:
+    if not SURROGATE_RE.search(text):
+        return text
+    return SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", text)
+
+
+def _sanitize_surrogates(value: Any) -> Any:
+    """Escape any unpaired surrogate code points so UTF-8 JSON report output can never fail."""
+    if isinstance(value, str):
+        return _sanitize_surrogate_str(value)
+    if isinstance(value, list):
+        return [_sanitize_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            (_sanitize_surrogate_str(k) if isinstance(k, str) else k): _sanitize_surrogates(v)
+            for k, v in value.items()
+        }
+    return value
+
+
 def parse_json_strict(raw: str, label: str) -> Any:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"{label}: empty JSON output")
     try:
-        return json.loads(
+        parsed = json.loads(
             raw,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_nonfinite_constant,
         )
     except ValueError as exc:
         raise ValueError(f"{label}: malformed JSON: {exc}") from exc
+    _reject_surrogates(parsed, label)
+    return parsed
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -890,7 +932,10 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
         "edges": ordered_edges,
         "opt_mode": ir["opt_mode"],
     }
-    encoded = json.dumps(rebuilt_ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    try:
+        encoded = json.dumps(rebuilt_ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{label}: ir contains non-UTF-8-encodable surrogate code point") from exc
     recomputed = sha256_bytes(encoded)
     if claimed_digest != recomputed:
         raise ValueError(
@@ -2187,8 +2232,13 @@ def validate_and_hash_lock_closure(
         "imports": ordered_imports,
         "packages": ordered_packages,
     }
-    encoded = json.dumps(canonical_closure, separators=(",", ":"), ensure_ascii=False)
-    return sha256_bytes(f"{EXPECTED_LOCK_SCHEMA}\n{encoded}".encode("utf-8"))
+    try:
+        encoded = json.dumps(canonical_closure, separators=(",", ":"), ensure_ascii=False)
+        return sha256_bytes(f"{EXPECTED_LOCK_SCHEMA}\n{encoded}".encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"{label}: closure contains non-UTF-8-encodable surrogate code point"
+        ) from exc
 
 
 _ED_P = (1 << 255) - 19
@@ -2325,10 +2375,15 @@ def _canonical_json_bytes(value: Any) -> bytes:
             raise ValueError(f"canonical JSON integer exceeds interoperable range: {value}")
         return str(value).encode("ascii")
     if isinstance(value, str):
+        if SURROGATE_RE.search(value):
+            raise ValueError("canonical JSON string contains unpaired UTF-16 surrogate")
         return json.dumps(value, ensure_ascii=False).encode("utf-8")
     if isinstance(value, list):
         return b"[" + b",".join(_canonical_json_bytes(item) for item in value) + b"]"
     if isinstance(value, dict):
+        for k in value:
+            if not isinstance(k, str) or SURROGATE_RE.search(k):
+                raise ValueError("canonical JSON key contains invalid or surrogate character")
         items = sorted(value.items(), key=lambda kv: kv[0].encode("utf-16-be"))
         parts = [
             json.dumps(k, ensure_ascii=False).encode("utf-8") + b":" + _canonical_json_bytes(v)
@@ -2342,7 +2397,7 @@ def _validate_glob_pattern(pattern: Any, label: str) -> str:
     """Validate a protected-path glob faithfully mirroring `globset 0.4.18`
     (`GlobBuilder::new(pat).literal_separator(true).backslash_escape(false).build()`).
     """
-    if not isinstance(pattern, str) or not pattern or "\x00" in pattern:
+    if not isinstance(pattern, str) or SURROGATE_RE.search(pattern):
         raise ValueError(f"{label}: invalid protected path pattern {pattern!r}")
     n = len(pattern)
     brace_depth = 0
@@ -3231,7 +3286,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         result = run_live_admission_probe(af_bin, suite_dir, redact=args.redact)
 
-    encoded = json.dumps(result, indent=2, ensure_ascii=False)
+    safe_result = _sanitize_surrogates(result)
+    encoded = json.dumps(safe_result, indent=2, ensure_ascii=False)
     if args.out:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3270,6 +3326,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{probe['id']}.pin: {probe.get('error') or 'failed'}"
                 )
         summary_msg = "; ".join(failure_reasons[:6]) or "golden suite validation failed"
+        summary_msg = _sanitize_surrogate_str(summary_msg)
         if args.redact:
             summary_msg = _redact_text(summary_msg)
         print(f"error: golden e2e harness failed: {summary_msg}", file=sys.stderr)
