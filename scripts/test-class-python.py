@@ -229,8 +229,14 @@ def main():
     if len(rest) != 2:
         raise SystemExit(f'usage: {sys.argv[0]} [--tests-file PATH | --test NAME ...] SCRIPT OUTPUT')
     script, output = rest
-    if args.tests_file is None and args.test is None and Path(script).name == 'test-dev-release.py':
-        workers = min(6, os.cpu_count() or 1)
+    sharded_scripts = {
+        'test-dev-release.py',
+        'test-test-classes.py',
+        'test-release-contract.py',
+        'test-af-pin.py',
+    }
+    if args.tests_file is None and args.test is None and Path(script).name in sharded_scripts:
+        workers = min(4, os.cpu_count() or 1)
         if workers > 1:
             run_sharded(script, output, workers)
             return

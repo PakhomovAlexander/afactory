@@ -2385,7 +2385,7 @@ def default_shard_count(context, platform, kind):
     if kind == 'functional':
         return 3
     if kind == 'e2e':
-        return 4 if context in ('release', 'tagged_release') else 2
+        return 4 if context in ('release_pr', 'release', 'tagged_release') else 2
     if kind == 'perf':
         return 2 if context in ('release', 'tagged_release') else 1
     return 1
