@@ -59,8 +59,80 @@ def _fake_ir_digest(name: str) -> str:
     return HARNESS.sha256_bytes(f"fake-ir:{name}".encode("utf-8"))
 
 
-def _fake_closure_digest(name: str) -> str:
-    return HARNESS.sha256_bytes(f"fake-closure:{name}".encode("utf-8"))
+FAKE_BUILTIN_SELECTORS: tuple[str, ...] = (
+    "@af/git@1",
+    "@af/review@1",
+    "@std/agent@1",
+    "@std/control@1",
+    "@std/exec@1",
+    "@std/memory@1",
+    "@std/notify@1",
+)
+FAKE_PUBKEY = "ed25519:" + "a1" * 32
+FAKE_SIG = "ed25519:" + "A" * 86
+
+
+def _make_valid_lock_closure(source_digest: str) -> tuple[dict[str, Any], str]:
+    packages = [
+        {
+            "selector": sel,
+            "path": None,
+            "source_digest": HARNESS.sha256_bytes(f"builtin:{sel}".encode("utf-8")),
+            "dependencies": [],
+            "artifacts": [],
+            "targets": [],
+        }
+        for sel in FAKE_BUILTIN_SELECTORS
+    ]
+    closure = {
+        "source_digest": source_digest,
+        "imports": {},
+        "packages": packages,
+    }
+    digest = HARNESS.validate_and_hash_lock_closure(closure, source_digest, "test-fixture")
+    return closure, digest
+
+
+def _make_valid_dev_trust_toml() -> str:
+    inner = (
+        'schema = "afl-trust/1"\n'
+        'serial = 1\n'
+        'expires_at = "2100-01-01T00:00:00Z"\n'
+        'packages = {}\n\n'
+        '[[root_signatures]]\n'
+        'signer = "local-dev"\n'
+        f'signature = "{FAKE_SIG}"\n\n'
+        '[[policy_admin_signatures]]\n'
+        'signer = "local-dev"\n'
+        f'signature = "{FAKE_SIG}"\n\n'
+        '[principals."principal:afl-local-dev"]\n'
+        f'pubkey = "{FAKE_PUBKEY}"\n\n'
+        '[owners]\n'
+        'local_dev = ["principal:afl-local-dev"]\n\n'
+        '[workflows.local_dev]\n'
+        'repositories = ["local/dev"]\n'
+        'allowed_ops = ["structural"]\n'
+        'allow_self_approval = true\n'
+        'sole_operator = "principal:afl-local-dev"\n'
+        'quorum_group = "local_dev"\n'
+        'minimum_quorum = 1\n'
+        'required_groups = []\n'
+        'protected_paths = []\n'
+    )
+    return (
+        'schema = "afl/unsafe-local-trust@1"\n'
+        f'trust = {json.dumps(inner)}\n\n'
+        '[anchor]\n'
+        'minimum_serial = 1\n\n'
+        '[anchor.roots]\n'
+        'threshold = 1\n\n'
+        '[anchor.roots.keys]\n'
+        f'local-dev = "{FAKE_PUBKEY}"\n\n'
+        '[anchor.policy_admins]\n'
+        'threshold = 1\n\n'
+        '[anchor.policy_admins.keys]\n'
+        f'local-dev = "{FAKE_PUBKEY}"\n'
+    )
 
 
 def _make_case_report(
@@ -207,7 +279,24 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "compile":
     raw = (cwd / afl).read_bytes()
     src_digest = sha256_bytes(raw)
     ir_digest = sha256_bytes(f"fake-ir:{{afl}}".encode("utf-8"))
-    closure_digest = sha256_bytes(f"fake-closure:{{afl}}".encode("utf-8"))
+    pkgs = [
+        {{
+            "selector": sel,
+            "path": None,
+            "source_digest": sha256_bytes(f"builtin:{{sel}}".encode("utf-8")),
+            "dependencies": [],
+            "artifacts": [],
+            "targets": [],
+        }}
+        for sel in {list(FAKE_BUILTIN_SELECTORS)!r}
+    ]
+    closure = {{
+        "source_digest": src_digest,
+        "imports": {{}},
+        "packages": pkgs,
+    }}
+    closure_encoded = json.dumps(closure, separators=(",", ":"), ensure_ascii=False)
+    closure_digest = sha256_bytes(f"afl-lock/1\\n{{closure_encoded}}".encode("utf-8"))
     print(json.dumps({{
         "schema": "afl/compilation@6",
         "ir": {{"ir_digest": ir_digest}},
@@ -217,11 +306,7 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "compile":
             "source_digest": src_digest,
         }},
         "source": raw.decode("utf-8"),
-        "closure": {{
-            "source_digest": src_digest,
-            "imports": {{}},
-            "packages": [],
-        }},
+        "closure": closure,
         "package_files": {{}},
         "closure_digest": closure_digest,
     }}))
@@ -229,27 +314,34 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "compile":
 
 if len(args) >= 4 and args[0] == "lang" and args[1] == "trust-dev-init":
     out_path = Path(args[args.index("--out") + 1])
-    inner_toml = 'schema = "afl-trust/1"\\nserial = 1\\n'
-    out_path.write_text(
-        'schema = "afl/unsafe-local-trust@1"\\n'
-        f'trust = {{json.dumps(inner_toml)}}\\n'
-        '[anchor]\\nminimum_serial = 1\\n',
-        encoding="utf-8",
-    )
+    out_path.write_text({_make_valid_dev_trust_toml()!r}, encoding="utf-8")
     print(json.dumps({{"trust": str(out_path)}}))
     sys.exit(0)
 
 if len(args) >= 4 and args[0] == "lang" and args[1] == "pkg" and args[2] == "lock":
     afl = args[3]
     src_digest = sha256_bytes((cwd / afl).read_bytes())
-    closure_digest = sha256_bytes(f"fake-closure:{{afl}}".encode("utf-8"))
+    pkgs = [
+        {{
+            "selector": sel,
+            "path": None,
+            "source_digest": sha256_bytes(f"builtin:{{sel}}".encode("utf-8")),
+            "dependencies": [],
+            "artifacts": [],
+            "targets": [],
+        }}
+        for sel in {list(FAKE_BUILTIN_SELECTORS)!r}
+    ]
+    closure = {{
+        "source_digest": src_digest,
+        "imports": {{}},
+        "packages": pkgs,
+    }}
+    closure_encoded = json.dumps(closure, separators=(",", ":"), ensure_ascii=False)
+    closure_digest = sha256_bytes(f"afl-lock/1\\n{{closure_encoded}}".encode("utf-8"))
     lock_doc = {{
         "schema": "afl-lock/1",
-        "closure": {{
-            "source_digest": src_digest,
-            "imports": {{}},
-            "packages": [],
-        }},
+        "closure": closure,
         "closure_digest": closure_digest,
     }}
     (cwd / "afl.lock").write_text(json.dumps(lock_doc, indent=2) + "\\n", encoding="utf-8")
@@ -522,6 +614,9 @@ class StepValidatorTests(unittest.TestCase):
 
     def test_compile_validator_fails_closed_and_enforces_compile_schema(self):
         ir_digest = _fake_ir_digest(self.sc01.afl)
+        valid_closure, valid_closure_digest = _make_valid_lock_closure(
+            self.suite01.workflow_sha256
+        )
         valid_payload = {
             "schema": "afl/compilation@6",
             "ir": {"ir_digest": ir_digest},
@@ -531,19 +626,25 @@ class StepValidatorTests(unittest.TestCase):
                 "source_digest": self.suite01.workflow_sha256,
             },
             "source": self.suite01.workflow_source,
-            "closure": {
-                "source_digest": self.suite01.workflow_sha256,
-                "imports": {},
-                "packages": [],
-            },
+            "closure": valid_closure,
             "package_files": {},
-            "closure_digest": _fake_closure_digest(self.sc01.afl),
+            "closure_digest": valid_closure_digest,
         }
         res_ok = HARNESS.validate_compile_output(
             _make_cmd_result(json.dumps(valid_payload)), self.suite01
         )
         self.assertTrue(res_ok["passed"], res_ok)
         self.assertEqual(res_ok["ir_digest"], ir_digest)
+
+        # Fabricated closure_digest that does not match canonical closure hash must FAIL.
+        bad_cd = HARNESS.validate_compile_output(
+            _make_cmd_result(
+                json.dumps({**valid_payload, "closure_digest": "sha256:" + "9" * 64})
+            ),
+            self.suite01,
+        )
+        self.assertFalse(bad_cd["passed"])
+        self.assertIn("recomputed closure digest", bad_cd["error"])
 
         # Retired compilation@5 MUST fail closed unconditionally — even if compile_schema is overridden.
         v5_payload = {**valid_payload, "schema": "afl/compilation@5"}
@@ -1475,18 +1576,19 @@ sys.exit(0)
                 self.assertIsNotNone(probe["closure_digest"])
                 self.assertIsNotNone(probe["pin_digest"])
 
-            # Now mutate fake_af so `pin` prints wrong schema or skips persisting state -> MUST FAIL.
+            # Now mutate fake_af so `pin` prints wrong schema, publication_pin, or bad state -> MUST FAIL.
             for mode, needle in [
                 ("empty_pin", "unexpected top-level keys"),
                 ("wrong_pin_schema", "afl/pin@1"),
                 ("missing_persisted_pin", "expected regular file"),
                 ("tampered_persisted_pin", "persisted state digest"),
+                ("empty_publication_pin", "publication_pin is invalid for unsafe-local probe"),
             ]:
                 with self.subTest(mode=mode):
                     bad_af = Path(tmp) / f"bad-pin-{mode}"
                     bad_af.write_text(
                         f"""#!{sys.executable}
-import json, os, subprocess, sys
+import hashlib, json, os, subprocess, sys
 from pathlib import Path
 args = sys.argv[1:]
 proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
@@ -1505,6 +1607,15 @@ if proc.returncode == 0 and args[:2] == ["lang", "pin"]:
         pin_file.unlink()
     if {mode!r} == "tampered_persisted_pin":
         pin_file.write_text("{{\\"tampered\\": true}}", encoding="utf-8")
+    if {mode!r} == "empty_publication_pin":
+        empty_bytes = b"{{}}"
+        empty_digest = "sha256:" + hashlib.sha256(empty_bytes).hexdigest()
+        empty_file = Path(os.environ["XDG_STATE_HOME"]) / "afl" / f"pin-{{empty_digest.removeprefix('sha256:')}}"
+        empty_file.write_bytes(empty_bytes)
+        data["pin_digest"] = empty_digest
+        data["publication_pin"] = {{}}
+        print(json.dumps(data))
+        sys.exit(0)
 sys.stdout.write(proc.stdout)
 sys.stderr.write(proc.stderr)
 sys.exit(proc.returncode)
@@ -1535,6 +1646,208 @@ sys.exit(proc.returncode)
                     self.assertTrue(rep["trust_dev_init"]["ok"])
                     self.assertTrue(all(p["lock_ok"] and not p["admitted"] for p in rep["probes"]))
                     self.assertIn(needle, rep["probes"][0]["error"])
+
+    def test_live_admission_probe_rejects_incomplete_trust_artifacts(self):
+        # Unit negative controls for validate_trust_dev_init_output:
+        # empty [anchor], anchor missing quorums, schema-only embedded afl-trust/1,
+        # and unknown signer in signatures.
+        full_valid = _make_valid_dev_trust_toml()
+        cases = [
+            (
+                "empty_anchor",
+                'schema = "afl/unsafe-local-trust@1"\n'
+                'trust = ' + json.dumps('schema = "afl-trust/1"\n') + '\n'
+                '[anchor]\n',
+                "anchor keys mismatch",
+            ),
+            (
+                "anchor_missing_quorums",
+                'schema = "afl/unsafe-local-trust@1"\n'
+                'trust = ' + json.dumps('schema = "afl-trust/1"\nserial = 1\n') + '\n'
+                '[anchor]\nminimum_serial = 1\n',
+                "anchor keys mismatch",
+            ),
+            (
+                "schema_only_embedded_trust",
+                full_valid.split("trust = ", 1)[0]
+                + 'trust = '
+                + json.dumps('schema = "afl-trust/1"\n')
+                + '\n\n[anchor]'
+                + full_valid.split("\n[anchor]", 1)[1],
+                "embedded afl-trust/1 keys mismatch",
+            ),
+            (
+                "unknown_signature_signer",
+                full_valid.replace(
+                    'signer = \\"local-dev\\"',
+                    'signer = \\"rogue-signer\\"',
+                    1,
+                ),
+                "not in anchor quorum keys",
+            ),
+        ]
+        for label, body, needle in cases:
+            with self.subTest(case=label):
+                self.assertNotEqual(body, full_valid, f"{label} mutation was a no-op")
+                with tempfile.TemporaryDirectory() as tmp:
+                    tf = Path(tmp) / "dev-trust.toml"
+                    tf.write_text(body, encoding="utf-8")
+                    ok, err, digest = HARNESS.validate_trust_dev_init_output(
+                        _make_cmd_result(json.dumps({"trust": str(tf)})), tf
+                    )
+                    self.assertFalse(ok, f"{label} should have failed")
+                    self.assertIsNone(digest)
+                    self.assertIn(needle, err or "")
+
+        # Subprocess end-to-end check: empty anchor + schema-only trust fails whole live probe.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            bad_trust_af = Path(tmp) / "bad-trust-af"
+            bad_trust_af.write_text(
+                f"""#!{sys.executable}
+import json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+if len(args) >= 4 and args[0] == "lang" and args[1] == "trust-dev-init":
+    out_path = Path(args[args.index("--out") + 1])
+    out_path.write_text(
+        'schema = "afl/unsafe-local-trust@1"\\n'
+        'trust = "schema = \\\\\\"afl-trust/1\\\\\\"\\\\n"\\n'
+        '[anchor]\\n',
+        encoding="utf-8",
+    )
+    print(json.dumps({{"trust": str(out_path)}}))
+    sys.exit(0)
+sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
+""",
+                encoding="utf-8",
+            )
+            bad_trust_af.chmod(0o755)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "live-admission-probe",
+                    "--af-bin",
+                    str(bad_trust_af),
+                    "--redact",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1, res.stderr)
+            rep = json.loads(res.stdout)
+            self.assertFalse(rep["passed"])
+            self.assertFalse(rep["trust_dev_init"]["ok"])
+            self.assertIn("anchor keys mismatch", rep["trust_dev_init"]["error"])
+            self.assertTrue(all(not p["admitted"] for p in rep["probes"]))
+
+    def test_live_admission_probe_rejects_fabricated_or_invalid_lock_closure_digest(self):
+        # Both stdout and afl.lock agree on an arbitrary SHA-256 digest that is NOT the closure digest -> MUST FAIL.
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "work"
+            work_dir.mkdir()
+            src_digest = HARNESS.sha256_bytes(b"afl 1\n")
+            closure, _ = _make_valid_lock_closure(src_digest)
+            fabricated = "sha256:" + "b" * 64
+            (work_dir / "afl.lock").write_text(
+                json.dumps(
+                    {
+                        "schema": "afl-lock/1",
+                        "closure": closure,
+                        "closure_digest": fabricated,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            ok, err, digest = HARNESS.validate_pkg_lock_output(
+                _make_cmd_result(json.dumps({"lock": "./afl.lock", "closure_digest": fabricated})),
+                work_dir,
+                src_digest,
+            )
+            self.assertFalse(ok)
+            self.assertIsNone(digest)
+            self.assertIn("recomputed closure digest", err or "")
+
+            # Also reject closure with fewer than 7 packages even if closure_digest matches its hash.
+            short_closure = {**closure, "packages": closure["packages"][:2]}
+            short_encoded = json.dumps(short_closure, separators=(",", ":"), ensure_ascii=False)
+            short_digest = HARNESS.sha256_bytes(f"afl-lock/1\n{short_encoded}".encode("utf-8"))
+            (work_dir / "afl.lock").write_text(
+                json.dumps(
+                    {
+                        "schema": "afl-lock/1",
+                        "closure": short_closure,
+                        "closure_digest": short_digest,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            ok2, err2, _ = HARNESS.validate_pkg_lock_output(
+                _make_cmd_result(json.dumps({"lock": "./afl.lock", "closure_digest": short_digest})),
+                work_dir,
+                src_digest,
+            )
+            self.assertFalse(ok2)
+            self.assertIn("at least 7 entries", err2 or "")
+
+        # Subprocess end-to-end check: pkg lock and pin both repeat the same fabricated closure_digest -> MUST FAIL.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            bad_lock_af = Path(tmp) / "bad-lock-af"
+            bad_lock_af.write_text(
+                f"""#!{sys.executable}
+import json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
+if proc.returncode == 0 and args[:3] == ["lang", "pkg", "lock"]:
+    fake_digest = "sha256:" + "c" * 64
+    lock_path = Path.cwd() / "afl.lock"
+    doc = json.loads(lock_path.read_text(encoding="utf-8"))
+    doc["closure_digest"] = fake_digest
+    lock_path.write_text(json.dumps(doc, indent=2) + "\\n", encoding="utf-8")
+    print(json.dumps({{"lock": "./afl.lock", "closure_digest": fake_digest}}))
+    sys.exit(0)
+sys.stdout.write(proc.stdout)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+""",
+                encoding="utf-8",
+            )
+            bad_lock_af.chmod(0o755)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "live-admission-probe",
+                    "--af-bin",
+                    str(bad_lock_af),
+                    "--redact",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 1, res.stderr)
+            rep = json.loads(res.stdout)
+            self.assertFalse(rep["passed"])
+            self.assertTrue(rep["trust_dev_init"]["ok"])
+            self.assertTrue(all(not p["lock_ok"] and not p["admitted"] for p in rep["probes"]))
+            self.assertIn("recomputed closure digest", rep["probes"][0]["lock_error"])
 
 
 if __name__ == "__main__":

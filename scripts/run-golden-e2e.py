@@ -31,6 +31,7 @@ import tempfile
 import time
 import tomllib
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -60,10 +61,75 @@ COMPILATION_TOP_KEYS = frozenset(
 )
 LOCK_TOP_KEYS = frozenset({"schema", "closure", "closure_digest"})
 LOCK_CLOSURE_KEYS = frozenset({"source_digest", "imports", "packages"})
+LOCK_PACKAGE_KEYS = frozenset(
+    {"selector", "path", "source_digest", "dependencies", "artifacts", "targets"}
+)
+LOCK_ARTIFACT_KEYS = frozenset({"path", "digest"})
+TARGET_PYTHON_REQ_KEYS = frozenset(
+    {
+        "kind",
+        "os",
+        "arch",
+        "python_abi",
+        "python_runtime_cas_sha256",
+        "stdlib_cas_sha256",
+        "wheel_tags",
+        "wheel_cas_digests",
+        "native_deps_cas",
+        "uv_lock_sha256",
+    }
+)
+TARGET_RUST_REQ_KEYS = frozenset(
+    {"kind", "os", "arch", "bin_cas_sha256", "native_deps_cas"}
+)
+TARGET_WASM_KEYS = frozenset(
+    {"kind", "os", "target", "wit_world_digest", "wasm_cas_sha256"}
+)
+LOCK_MIN_PACKAGES = 7
+
+DEV_TRUST_TOP_KEYS = frozenset({"schema", "anchor", "trust"})
+TRUST_ANCHOR_KEYS = frozenset({"minimum_serial", "roots", "policy_admins"})
+KEY_QUORUM_KEYS = frozenset({"threshold", "keys"})
+TRUST_PROOF_KEYS = frozenset({"signer", "signature"})
+TRUST_BODY_REQ_KEYS = frozenset(
+    {
+        "schema",
+        "serial",
+        "expires_at",
+        "principals",
+        "owners",
+        "workflows",
+        "packages",
+        "root_signatures",
+        "policy_admin_signatures",
+    }
+)
+TRUST_BODY_OPT_KEYS = frozenset(
+    {"identity_directory", "payee_directory", "requester_delegates", "grants"}
+)
+TRUST_PRINCIPAL_KEYS = frozenset({"pubkey"})
+TRUST_WORKFLOW_REQ_KEYS = frozenset(
+    {
+        "repositories",
+        "allowed_ops",
+        "allow_self_approval",
+        "quorum_group",
+        "minimum_quorum",
+        "required_groups",
+        "protected_paths",
+    }
+)
+TRUST_WORKFLOW_OPT_KEYS = frozenset(
+    {"sole_operator", "all_of_groups", "protected_group"}
+)
+TRUST_PACKAGE_REQ_KEYS = frozenset({"allowed_ops", "allowed_effect_classes"})
+TRUST_PACKAGE_OPT_KEYS = frozenset(
+    {"protected_paths", "max_output_trust", "allowed_attestations"}
+)
+
 TRUST_INIT_OUT_KEYS = frozenset({"trust"})
 PKG_LOCK_OUT_KEYS = frozenset({"lock", "closure_digest"})
-PIN_OUT_BASE_KEYS = frozenset({"pin_digest", "pin"})
-PIN_OUT_PUBLICATION_KEYS = frozenset({"pin_digest", "pin", "publication_pin"})
+PIN_OUT_KEYS = frozenset({"pin_digest", "pin"})
 PIN_OBJECT_KEYS = frozenset(
     {
         "schema",
@@ -145,6 +211,11 @@ EVENT_KEYS = frozenset({"sequence", "boot_ms", "step", "kind"})
 SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 DECIMAL_USD_RE = re.compile(r"^(0|[1-9][0-9]*)(\.[0-9]{0,17}[1-9])?$")
 AF_VERSION_RE = re.compile(r"^af\s+\S+")
+PACKAGE_SELECTOR_RE = re.compile(r"^@(?:std|af|ext)/[a-z][a-z0-9_-]*@[1-9][0-9]*$")
+ED25519_PUBKEY_RE = re.compile(r"^ed25519:[0-9a-f]{64}$")
+ED25519_SIG_RE = re.compile(r"^ed25519:[A-Za-z0-9_-]{86}$")
+PRINCIPAL_RE = re.compile(r"^principal:[A-Za-z0-9._@:/-]+$")
+IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 
 RECOVERY_SCENARIO_ID = "05-dev-issue-to-pr"
 RECOVERY_CASE_NAME = "repairs_once_passes_antigravity_eval_and_opens_pr"
@@ -609,16 +680,14 @@ def validate_compile_output(
             raise ValueError(f"compile: invalid closure_digest {closure_digest!r}")
         entry["closure_digest"] = closure_digest
 
-        closure = payload.get("closure")
-        if not isinstance(closure, dict) or set(closure.keys()) != LOCK_CLOSURE_KEYS:
-            raise ValueError("compile: closure must be an object with source_digest, imports, packages")
-        if closure.get("source_digest") != sm_source_digest:
+        recomputed_closure_digest = validate_and_hash_lock_closure(
+            payload.get("closure"), sm_source_digest, "compile"
+        )
+        if closure_digest != recomputed_closure_digest:
             raise ValueError(
-                f"compile: closure.source_digest {closure.get('source_digest')!r} != "
-                f"source_map.source_digest {sm_source_digest!r}"
+                f"compile: closure_digest {closure_digest!r} does not match "
+                f"recomputed closure digest {recomputed_closure_digest!r}"
             )
-        if not isinstance(closure.get("imports"), dict) or not isinstance(closure.get("packages"), list):
-            raise ValueError("compile: closure.imports must be an object and closure.packages an array")
 
         if not isinstance(payload.get("package_files"), dict):
             raise ValueError("compile: package_files must be an object")
@@ -1434,10 +1503,306 @@ def _paths_match(actual_raw: str, expected_path: Path, base_dir: Path | None = N
     return actual.resolve() == expected_path.resolve()
 
 
+def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
+    """Validate an afl-package/1 target entry and normalize it into Rust serde field order."""
+    if not isinstance(target, dict):
+        raise ValueError(f"{label}: target entry must be an object")
+    kind = target.get("kind")
+    keys = set(target.keys())
+    if kind == "python":
+        opt = {"libc"}
+        missing = sorted(TARGET_PYTHON_REQ_KEYS - keys)
+        extra = sorted(keys - (TARGET_PYTHON_REQ_KEYS | opt))
+        if missing or extra:
+            raise ValueError(
+                f"{label}: python target keys mismatch (missing={missing}, extra={extra})"
+            )
+        os_name = target["os"]
+        if os_name not in ("linux", "macos", "windows"):
+            raise ValueError(f"{label}: invalid python target os {os_name!r}")
+        if not isinstance(target["arch"], str) or not target["arch"]:
+            raise ValueError(f"{label}: invalid python target arch")
+        libc = target.get("libc")
+        if os_name == "linux" and (not isinstance(libc, str) or not libc):
+            raise ValueError(f"{label}: linux python target requires non-empty libc")
+        if libc is not None and (not isinstance(libc, str) or not libc):
+            raise ValueError(f"{label}: invalid python target libc {libc!r}")
+        if not isinstance(target["python_abi"], str) or not target["python_abi"]:
+            raise ValueError(f"{label}: invalid python_abi")
+        for df in ("python_runtime_cas_sha256", "stdlib_cas_sha256", "uv_lock_sha256"):
+            if not _is_sha256_digest(target[df]):
+                raise ValueError(f"{label}: invalid python target {df}")
+        if not isinstance(target["wheel_tags"], list) or not all(
+            isinstance(t, str) and bool(t) for t in target["wheel_tags"]
+        ):
+            raise ValueError(f"{label}: invalid python target wheel_tags")
+        for dlf in ("wheel_cas_digests", "native_deps_cas"):
+            if not isinstance(target[dlf], list) or not all(
+                _is_sha256_digest(d) for d in target[dlf]
+            ):
+                raise ValueError(f"{label}: invalid python target {dlf}")
+        ordered: dict[str, Any] = {
+            "kind": "python",
+            "os": os_name,
+            "arch": target["arch"],
+        }
+        if libc is not None:
+            ordered["libc"] = libc
+        ordered.update(
+            {
+                "python_abi": target["python_abi"],
+                "python_runtime_cas_sha256": target["python_runtime_cas_sha256"],
+                "stdlib_cas_sha256": target["stdlib_cas_sha256"],
+                "wheel_tags": list(target["wheel_tags"]),
+                "wheel_cas_digests": list(target["wheel_cas_digests"]),
+                "native_deps_cas": list(target["native_deps_cas"]),
+                "uv_lock_sha256": target["uv_lock_sha256"],
+            }
+        )
+        return ordered
+    if kind == "rust":
+        opt = {"libc"}
+        missing = sorted(TARGET_RUST_REQ_KEYS - keys)
+        extra = sorted(keys - (TARGET_RUST_REQ_KEYS | opt))
+        if missing or extra:
+            raise ValueError(
+                f"{label}: rust target keys mismatch (missing={missing}, extra={extra})"
+            )
+        os_name = target["os"]
+        if os_name not in ("linux", "macos", "windows"):
+            raise ValueError(f"{label}: invalid rust target os {os_name!r}")
+        if not isinstance(target["arch"], str) or not target["arch"]:
+            raise ValueError(f"{label}: invalid rust target arch")
+        libc = target.get("libc")
+        if os_name == "linux" and (not isinstance(libc, str) or not libc):
+            raise ValueError(f"{label}: linux rust target requires non-empty libc")
+        if libc is not None and (not isinstance(libc, str) or not libc):
+            raise ValueError(f"{label}: invalid rust target libc {libc!r}")
+        if not _is_sha256_digest(target["bin_cas_sha256"]):
+            raise ValueError(f"{label}: invalid rust target bin_cas_sha256")
+        if not isinstance(target["native_deps_cas"], list) or not all(
+            _is_sha256_digest(d) for d in target["native_deps_cas"]
+        ):
+            raise ValueError(f"{label}: invalid rust target native_deps_cas")
+        ordered = {
+            "kind": "rust",
+            "os": os_name,
+            "arch": target["arch"],
+        }
+        if libc is not None:
+            ordered["libc"] = libc
+        ordered.update(
+            {
+                "bin_cas_sha256": target["bin_cas_sha256"],
+                "native_deps_cas": list(target["native_deps_cas"]),
+            }
+        )
+        return ordered
+    if kind == "wasm":
+        if keys != TARGET_WASM_KEYS:
+            raise ValueError(
+                f"{label}: wasm target keys mismatch "
+                f"(missing={sorted(TARGET_WASM_KEYS - keys)}, extra={sorted(keys - TARGET_WASM_KEYS)})"
+            )
+        if target["os"] != "wasi" or target["target"] != "wasm32-wasip2":
+            raise ValueError(f"{label}: invalid wasm target os/target")
+        if not _is_sha256_digest(target["wit_world_digest"]) or not _is_sha256_digest(
+            target["wasm_cas_sha256"]
+        ):
+            raise ValueError(f"{label}: invalid wasm target digest")
+        return {
+            "kind": "wasm",
+            "os": "wasi",
+            "target": "wasm32-wasip2",
+            "wit_world_digest": target["wit_world_digest"],
+            "wasm_cas_sha256": target["wasm_cas_sha256"],
+        }
+    raise ValueError(f"{label}: unknown target kind {kind!r}")
+
+
+def validate_and_hash_lock_closure(
+    closure: Any, expected_source_digest: str, label: str
+) -> str:
+    """Validate `afl-lock/1` closure structure and recompute canonical Rust closure_digest.
+
+    Matches `crates/afl-ir/src/package.rs::Lock::new`:
+    `sha256("afl-lock/1\\n" + serde_json::to_string(&closure))`.
+    """
+    if not isinstance(closure, dict):
+        raise ValueError(f"{label}: closure must be an object")
+    closure_keys = set(closure.keys())
+    if closure_keys != LOCK_CLOSURE_KEYS:
+        raise ValueError(
+            f"{label}: closure keys mismatch "
+            f"(missing={sorted(LOCK_CLOSURE_KEYS - closure_keys)}, "
+            f"extra={sorted(closure_keys - LOCK_CLOSURE_KEYS)})"
+        )
+    source_digest = closure["source_digest"]
+    if not _is_sha256_digest(source_digest):
+        raise ValueError(f"{label}: invalid closure.source_digest {source_digest!r}")
+    if source_digest != expected_source_digest:
+        raise ValueError(
+            f"{label}: closure.source_digest {source_digest!r} != "
+            f"expected source digest {expected_source_digest!r}"
+        )
+
+    imports = closure["imports"]
+    if not isinstance(imports, dict):
+        raise ValueError(f"{label}: closure.imports must be an object")
+    ordered_imports: dict[str, str] = {}
+    for imp_key in sorted(imports.keys()):
+        imp_val = imports[imp_key]
+        if not isinstance(imp_key, str) or not imp_key:
+            raise ValueError(f"{label}: closure.imports key must be non-empty string")
+        if not isinstance(imp_val, str) or not PACKAGE_SELECTOR_RE.match(imp_val):
+            raise ValueError(
+                f"{label}: closure.imports[{imp_key!r}] invalid selector {imp_val!r}"
+            )
+        ordered_imports[imp_key] = imp_val
+
+    packages = closure["packages"]
+    if not isinstance(packages, list) or len(packages) < LOCK_MIN_PACKAGES:
+        raise ValueError(
+            f"{label}: closure.packages must be an array with at least {LOCK_MIN_PACKAGES} entries, "
+            f"got {len(packages) if isinstance(packages, list) else type(packages).__name__}"
+        )
+    ordered_packages: list[dict[str, Any]] = []
+    seen_selectors: set[str] = set()
+    for idx, pkg in enumerate(packages):
+        pkg_ctx = f"{label}: closure.packages[{idx}]"
+        if not isinstance(pkg, dict):
+            raise ValueError(f"{pkg_ctx} must be an object")
+        pkg_keys = set(pkg.keys())
+        if pkg_keys != LOCK_PACKAGE_KEYS:
+            raise ValueError(
+                f"{pkg_ctx} keys mismatch "
+                f"(missing={sorted(LOCK_PACKAGE_KEYS - pkg_keys)}, "
+                f"extra={sorted(pkg_keys - LOCK_PACKAGE_KEYS)})"
+            )
+        selector = pkg["selector"]
+        if not isinstance(selector, str) or not PACKAGE_SELECTOR_RE.match(selector):
+            raise ValueError(f"{pkg_ctx}.selector invalid: {selector!r}")
+        if selector in seen_selectors:
+            raise ValueError(f"{pkg_ctx}.selector duplicate: {selector!r}")
+        seen_selectors.add(selector)
+
+        pkg_path = pkg["path"]
+        if pkg_path is not None and (not isinstance(pkg_path, str) or not pkg_path):
+            raise ValueError(f"{pkg_ctx}.path must be null or non-empty string")
+        pkg_src_digest = pkg["source_digest"]
+        if not _is_sha256_digest(pkg_src_digest):
+            raise ValueError(f"{pkg_ctx}.source_digest invalid: {pkg_src_digest!r}")
+
+        deps = pkg["dependencies"]
+        if not isinstance(deps, list):
+            raise ValueError(f"{pkg_ctx}.dependencies must be an array")
+        seen_deps: set[str] = set()
+        for dep in deps:
+            if not isinstance(dep, str) or not PACKAGE_SELECTOR_RE.match(dep):
+                raise ValueError(f"{pkg_ctx}.dependencies invalid selector: {dep!r}")
+            if dep in seen_deps:
+                raise ValueError(f"{pkg_ctx}.dependencies duplicate selector: {dep!r}")
+            seen_deps.add(dep)
+        sorted_deps = sorted(seen_deps)
+        if deps != sorted_deps:
+            raise ValueError(f"{pkg_ctx}.dependencies must be canonically sorted")
+
+        artifacts = pkg["artifacts"]
+        if not isinstance(artifacts, list):
+            raise ValueError(f"{pkg_ctx}.artifacts must be an array")
+        ordered_artifacts: list[dict[str, str]] = []
+        for aidx, art in enumerate(artifacts):
+            if not isinstance(art, dict) or set(art.keys()) != LOCK_ARTIFACT_KEYS:
+                raise ValueError(f"{pkg_ctx}.artifacts[{aidx}] must have path and digest")
+            if not isinstance(art["path"], str) or not art["path"]:
+                raise ValueError(f"{pkg_ctx}.artifacts[{aidx}].path invalid")
+            if not _is_sha256_digest(art["digest"]):
+                raise ValueError(f"{pkg_ctx}.artifacts[{aidx}].digest invalid")
+            ordered_artifacts.append({"path": art["path"], "digest": art["digest"]})
+
+        targets = pkg["targets"]
+        if not isinstance(targets, list):
+            raise ValueError(f"{pkg_ctx}.targets must be an array")
+        ordered_targets = [
+            _validate_target_entry(t, f"{pkg_ctx}.targets[{tidx}]")
+            for tidx, t in enumerate(targets)
+        ]
+
+        ordered_packages.append(
+            {
+                "selector": selector,
+                "path": pkg_path,
+                "source_digest": pkg_src_digest,
+                "dependencies": sorted(seen_deps),
+                "artifacts": ordered_artifacts,
+                "targets": ordered_targets,
+            }
+        )
+
+    canonical_closure = {
+        "source_digest": source_digest,
+        "imports": ordered_imports,
+        "packages": ordered_packages,
+    }
+    encoded = json.dumps(canonical_closure, separators=(",", ":"), ensure_ascii=False)
+    return sha256_bytes(f"{EXPECTED_LOCK_SCHEMA}\n{encoded}".encode("utf-8"))
+
+
+def _validate_key_quorum(quorum: Any, label: str) -> dict[str, Any]:
+    if not isinstance(quorum, dict):
+        raise ValueError(f"{label}: expected quorum table")
+    keys = set(quorum.keys())
+    if keys != KEY_QUORUM_KEYS:
+        raise ValueError(
+            f"{label}: quorum keys mismatch "
+            f"(missing={sorted(KEY_QUORUM_KEYS - keys)}, extra={sorted(keys - KEY_QUORUM_KEYS)})"
+        )
+    threshold = quorum["threshold"]
+    if not _is_strict_int(threshold) or threshold < 1:
+        raise ValueError(f"{label}: threshold must be positive integer, got {threshold!r}")
+    key_map = quorum["keys"]
+    if not isinstance(key_map, dict) or not key_map:
+        raise ValueError(f"{label}: keys must be a non-empty table")
+    for signer, pubkey in key_map.items():
+        if not isinstance(signer, str) or not signer:
+            raise ValueError(f"{label}: signer key must be non-empty string")
+        if not isinstance(pubkey, str) or not ED25519_PUBKEY_RE.match(pubkey):
+            raise ValueError(f"{label}: invalid ed25519 pubkey for {signer!r}: {pubkey!r}")
+    if threshold > len(key_map):
+        raise ValueError(
+            f"{label}: threshold {threshold} exceeds available keys ({len(key_map)})"
+        )
+    return quorum
+
+
+def _validate_trust_proofs(
+    proofs: Any, quorum: dict[str, Any], label: str
+) -> None:
+    if not isinstance(proofs, list) or not proofs:
+        raise ValueError(f"{label}: expected non-empty signature list")
+    valid_signers: set[str] = set()
+    for idx, proof in enumerate(proofs):
+        if not isinstance(proof, dict) or set(proof.keys()) != TRUST_PROOF_KEYS:
+            raise ValueError(f"{label}[{idx}]: proof must have signer and signature")
+        signer = proof["signer"]
+        sig = proof["signature"]
+        if not isinstance(signer, str) or signer not in quorum["keys"]:
+            raise ValueError(f"{label}[{idx}]: signer {signer!r} not in anchor quorum keys")
+        if signer in valid_signers:
+            raise ValueError(f"{label}[{idx}]: duplicate signature for signer {signer!r}")
+        if not isinstance(sig, str) or not ED25519_SIG_RE.match(sig):
+            raise ValueError(f"{label}[{idx}]: invalid ed25519 signature format")
+        valid_signers.add(signer)
+    if len(valid_signers) < quorum["threshold"]:
+        raise ValueError(
+            f"{label}: valid signer count {len(valid_signers)} < quorum threshold {quorum['threshold']}"
+        )
+
+
 def validate_trust_dev_init_output(
     cmd_res: dict[str, Any], trust_file: Path
 ) -> tuple[bool, str | None, str | None]:
-    """Validate `af lang trust-dev-init --json` stdout and on-disk dev trust artifact."""
+    """Validate `af lang trust-dev-init --json` stdout and complete `DevTrust` + `afl-trust/1` artifact."""
     if cmd_res["exit_code"] != 0:
         detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:300]
         return False, f"trust-dev-init exited {cmd_res['exit_code']}: {detail}", None
@@ -1466,25 +1831,189 @@ def validate_trust_dev_init_output(
             doc = tomllib.loads(trust_bytes.decode("utf-8"))
         except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
             raise ValueError(f"trust-dev-init: invalid TOML in trust file: {exc}") from exc
-        if doc.get("schema") != EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA:
+
+        doc_keys = set(doc.keys())
+        if doc_keys != DEV_TRUST_TOP_KEYS:
+            raise ValueError(
+                f"trust-dev-init: DevTrust keys mismatch "
+                f"(missing={sorted(DEV_TRUST_TOP_KEYS - doc_keys)}, "
+                f"extra={sorted(doc_keys - DEV_TRUST_TOP_KEYS)})"
+            )
+        if doc["schema"] != EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA:
             raise ValueError(
                 f"trust-dev-init: expected trust file schema {EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA!r}, "
-                f"got {doc.get('schema')!r}"
+                f"got {doc['schema']!r}"
             )
-        if not isinstance(doc.get("anchor"), dict):
+
+        anchor = doc["anchor"]
+        if not isinstance(anchor, dict):
             raise ValueError("trust-dev-init: trust file missing anchor table")
-        inner_raw = doc.get("trust")
+        anchor_keys = set(anchor.keys())
+        if anchor_keys != TRUST_ANCHOR_KEYS:
+            raise ValueError(
+                f"trust-dev-init: anchor keys mismatch "
+                f"(missing={sorted(TRUST_ANCHOR_KEYS - anchor_keys)}, "
+                f"extra={sorted(anchor_keys - TRUST_ANCHOR_KEYS)})"
+            )
+        min_serial = anchor["minimum_serial"]
+        if not _is_strict_int(min_serial) or min_serial < 1:
+            raise ValueError(
+                f"trust-dev-init: anchor.minimum_serial must be >= 1, got {min_serial!r}"
+            )
+        roots_quorum = _validate_key_quorum(anchor["roots"], "trust-dev-init: anchor.roots")
+        admins_quorum = _validate_key_quorum(
+            anchor["policy_admins"], "trust-dev-init: anchor.policy_admins"
+        )
+
+        inner_raw = doc["trust"]
         if not isinstance(inner_raw, str) or not inner_raw.strip():
             raise ValueError("trust-dev-init: trust file missing embedded trust document")
         try:
             inner = tomllib.loads(inner_raw)
         except tomllib.TOMLDecodeError as exc:
             raise ValueError(f"trust-dev-init: invalid embedded trust TOML: {exc}") from exc
-        if inner.get("schema") != EXPECTED_TRUST_SCHEMA:
+
+        inner_keys = set(inner.keys())
+        missing_inner = sorted(TRUST_BODY_REQ_KEYS - inner_keys)
+        extra_inner = sorted(inner_keys - (TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS))
+        if missing_inner or extra_inner:
+            raise ValueError(
+                f"trust-dev-init: embedded afl-trust/1 keys mismatch "
+                f"(missing={missing_inner}, extra={extra_inner})"
+            )
+        if inner["schema"] != EXPECTED_TRUST_SCHEMA:
             raise ValueError(
                 f"trust-dev-init: expected embedded trust schema {EXPECTED_TRUST_SCHEMA!r}, "
-                f"got {inner.get('schema')!r}"
+                f"got {inner['schema']!r}"
             )
+        serial = inner["serial"]
+        if not _is_strict_int(serial) or serial < 1 or serial < min_serial:
+            raise ValueError(
+                f"trust-dev-init: embedded serial {serial!r} must be >= {min_serial}"
+            )
+        expires_at = inner["expires_at"]
+        if not isinstance(expires_at, str) or not expires_at:
+            raise ValueError("trust-dev-init: embedded expires_at must be non-empty RFC 3339 string")
+        try:
+            parsed_expiry = datetime.fromisoformat(expires_at)
+        except ValueError as exc:
+            raise ValueError(
+                f"trust-dev-init: embedded expires_at invalid RFC 3339 timestamp: {exc}"
+            ) from exc
+        if parsed_expiry.tzinfo is None:
+            raise ValueError("trust-dev-init: embedded expires_at must include timezone offset")
+
+        principals = inner["principals"]
+        if not isinstance(principals, dict) or not principals:
+            raise ValueError("trust-dev-init: embedded principals must be a non-empty table")
+        seen_pubkeys: set[str] = set()
+        for pname, pentry in principals.items():
+            if not isinstance(pname, str) or not PRINCIPAL_RE.match(pname):
+                raise ValueError(f"trust-dev-init: invalid principal name {pname!r}")
+            if not isinstance(pentry, dict) or set(pentry.keys()) != TRUST_PRINCIPAL_KEYS:
+                raise ValueError(f"trust-dev-init: principal {pname!r} must declare only pubkey")
+            pk = pentry["pubkey"]
+            if not isinstance(pk, str) or not ED25519_PUBKEY_RE.match(pk):
+                raise ValueError(f"trust-dev-init: principal {pname!r} invalid pubkey {pk!r}")
+            if pk in seen_pubkeys:
+                raise ValueError(f"trust-dev-init: duplicate principal pubkey on {pname!r}")
+            seen_pubkeys.add(pk)
+
+        owners = inner["owners"]
+        if not isinstance(owners, dict) or not owners:
+            raise ValueError("trust-dev-init: embedded owners must be a non-empty table")
+        for gname, members in owners.items():
+            if not isinstance(gname, str) or not IDENTIFIER_RE.match(gname):
+                raise ValueError(f"trust-dev-init: invalid owner group {gname!r}")
+            if not isinstance(members, list) or not members:
+                raise ValueError(f"trust-dev-init: owner group {gname!r} must be non-empty list")
+            for member in members:
+                if not isinstance(member, str) or member not in principals:
+                    raise ValueError(
+                        f"trust-dev-init: owner group {gname!r} references unknown principal {member!r}"
+                    )
+
+        workflows = inner["workflows"]
+        if not isinstance(workflows, dict) or not workflows:
+            raise ValueError("trust-dev-init: embedded workflows must be a non-empty table")
+        for wname, wpol in workflows.items():
+            if not isinstance(wname, str) or not IDENTIFIER_RE.match(wname):
+                raise ValueError(f"trust-dev-init: invalid workflow identifier {wname!r}")
+            if not isinstance(wpol, dict):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} must be a table")
+            wkeys = set(wpol.keys())
+            wmissing = sorted(TRUST_WORKFLOW_REQ_KEYS - wkeys)
+            wextra = sorted(wkeys - (TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS))
+            if wmissing or wextra:
+                raise ValueError(
+                    f"trust-dev-init: workflow {wname!r} keys mismatch "
+                    f"(missing={wmissing}, extra={wextra})"
+                )
+            if not isinstance(wpol["repositories"], list) or not wpol["repositories"] or not all(
+                isinstance(r, str) and bool(r) for r in wpol["repositories"]
+            ):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} repositories must be non-empty string list")
+            if not isinstance(wpol["allowed_ops"], list) or not wpol["allowed_ops"] or not all(
+                isinstance(op, str) and bool(op) for op in wpol["allowed_ops"]
+            ):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} allowed_ops must be non-empty string list")
+            if type(wpol["allow_self_approval"]) is not bool:
+                raise ValueError(f"trust-dev-init: workflow {wname!r} allow_self_approval must be bool")
+            if not isinstance(wpol["quorum_group"], str) or wpol["quorum_group"] not in owners:
+                raise ValueError(f"trust-dev-init: workflow {wname!r} quorum_group must reference owners")
+            if not _is_strict_int(wpol["minimum_quorum"]) or wpol["minimum_quorum"] < 1:
+                raise ValueError(f"trust-dev-init: workflow {wname!r} minimum_quorum must be >= 1")
+            if not isinstance(wpol["required_groups"], list) or not all(
+                isinstance(g, str) and g in owners for g in wpol["required_groups"]
+            ):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} invalid required_groups")
+            if not isinstance(wpol["protected_paths"], list) or not all(
+                isinstance(p, str) and bool(p) for p in wpol["protected_paths"]
+            ):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} invalid protected_paths")
+            if "sole_operator" in wpol and (
+                not isinstance(wpol["sole_operator"], str) or wpol["sole_operator"] not in principals
+            ):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} sole_operator must reference principals")
+            if "all_of_groups" in wpol and (
+                not isinstance(wpol["all_of_groups"], list)
+                or not all(isinstance(g, str) and g in owners for g in wpol["all_of_groups"])
+            ):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} invalid all_of_groups")
+            if "protected_group" in wpol and (
+                not isinstance(wpol["protected_group"], str) or wpol["protected_group"] not in owners
+            ):
+                raise ValueError(f"trust-dev-init: workflow {wname!r} invalid protected_group")
+            if wpol["protected_paths"] and "protected_group" not in wpol:
+                raise ValueError(f"trust-dev-init: workflow {wname!r} protected_paths requires protected_group")
+
+        packages = inner["packages"]
+        if not isinstance(packages, dict):
+            raise ValueError("trust-dev-init: embedded packages must be a table")
+        for pkg_name, pkg_pol in packages.items():
+            if not isinstance(pkg_name, str) or not pkg_name or not isinstance(pkg_pol, dict):
+                raise ValueError(f"trust-dev-init: invalid package policy entry {pkg_name!r}")
+            pkeys = set(pkg_pol.keys())
+            pmissing = sorted(TRUST_PACKAGE_REQ_KEYS - pkeys)
+            pextra = sorted(pkeys - (TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS))
+            if pmissing or pextra:
+                raise ValueError(
+                    f"trust-dev-init: package {pkg_name!r} keys mismatch "
+                    f"(missing={pmissing}, extra={pextra})"
+                )
+
+        for opt_map in TRUST_BODY_OPT_KEYS:
+            if opt_map in inner and not isinstance(inner[opt_map], dict):
+                raise ValueError(f"trust-dev-init: embedded {opt_map} must be a table")
+
+        _validate_trust_proofs(
+            inner["root_signatures"], roots_quorum, "trust-dev-init: root_signatures"
+        )
+        _validate_trust_proofs(
+            inner["policy_admin_signatures"],
+            admins_quorum,
+            "trust-dev-init: policy_admin_signatures",
+        )
         return True, None, sha256_bytes(trust_bytes)
     except (OSError, ValueError) as exc:
         return False, str(exc), None
@@ -1493,7 +2022,7 @@ def validate_trust_dev_init_output(
 def validate_pkg_lock_output(
     cmd_res: dict[str, Any], work_dir: Path, expected_source_digest: str
 ) -> tuple[bool, str | None, str | None]:
-    """Validate `af lang pkg lock --json` stdout and on-disk `afl-lock/1` artifact."""
+    """Validate `af lang pkg lock --json` stdout, `afl-lock/1` closure, and canonical closure_digest."""
     if cmd_res["exit_code"] != 0:
         detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:300]
         return False, f"pkg lock exited {cmd_res['exit_code']}: {detail}", None
@@ -1535,22 +2064,20 @@ def validate_pkg_lock_output(
             raise ValueError(
                 f"pkg lock: expected afl.lock schema {EXPECTED_LOCK_SCHEMA!r}, got {lock_doc['schema']!r}"
             )
-        if lock_doc["closure_digest"] != closure_digest:
+        recomputed_digest = validate_and_hash_lock_closure(
+            lock_doc["closure"], expected_source_digest, "pkg lock: afl.lock"
+        )
+        if lock_doc["closure_digest"] != recomputed_digest:
             raise ValueError(
                 f"pkg lock: afl.lock closure_digest {lock_doc['closure_digest']!r} != "
-                f"stdout closure_digest {closure_digest!r}"
+                f"recomputed closure digest {recomputed_digest!r}"
             )
-        closure = lock_doc["closure"]
-        if not isinstance(closure, dict) or set(closure.keys()) != LOCK_CLOSURE_KEYS:
-            raise ValueError("pkg lock: afl.lock closure must have source_digest, imports, packages")
-        if closure["source_digest"] != expected_source_digest:
+        if closure_digest != recomputed_digest:
             raise ValueError(
-                f"pkg lock: afl.lock closure.source_digest {closure['source_digest']!r} != "
-                f"workflow digest {expected_source_digest!r}"
+                f"pkg lock: stdout closure_digest {closure_digest!r} != "
+                f"recomputed closure digest {recomputed_digest!r}"
             )
-        if not isinstance(closure["imports"], dict) or not isinstance(closure["packages"], list):
-            raise ValueError("pkg lock: afl.lock closure.imports must be object and packages array")
-        return True, None, closure_digest
+        return True, None, recomputed_digest
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return False, str(exc), None
 
@@ -1568,7 +2095,7 @@ def validate_pin_output(
     expected_trust_document_digest: str | None,
     expected_closure_digest: str | None,
 ) -> tuple[bool, str | None, str | None]:
-    """Validate `af lang pin --json` typed `afl/pin@1` response and persisted pin state."""
+    """Validate `af lang pin --json` unsafe-local `afl/pin@1` response and persisted pin state."""
     if cmd_res["exit_code"] != 0:
         detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:300]
         return False, f"pin exited {cmd_res['exit_code']}: {detail}", None
@@ -1582,10 +2109,10 @@ def validate_pin_output(
         if not isinstance(parsed, dict):
             raise ValueError("pin: expected JSON object")
         keys = set(parsed.keys())
-        if keys not in (PIN_OUT_BASE_KEYS, PIN_OUT_PUBLICATION_KEYS):
+        if keys != PIN_OUT_KEYS:
             raise ValueError(
-                f"pin: unexpected top-level keys {sorted(keys)}; expected "
-                f"{sorted(PIN_OUT_BASE_KEYS)} or {sorted(PIN_OUT_PUBLICATION_KEYS)}"
+                f"pin: unexpected top-level keys {sorted(keys)}; expected exact "
+                f"{sorted(PIN_OUT_KEYS)} (publication_pin is invalid for unsafe-local probe)"
             )
         pin_digest = parsed["pin_digest"]
         if not _is_sha256_digest(pin_digest):
@@ -1646,15 +2173,8 @@ def validate_pin_output(
                 f"pin: persisted state digest {actual_persisted_digest} != pin_digest {pin_digest}"
             )
         persisted_doc = parse_json_strict(persisted_bytes.decode("utf-8"), "persisted pin")
-        if "publication_pin" in parsed:
-            pub_pin = parsed["publication_pin"]
-            if not isinstance(pub_pin, dict):
-                raise ValueError("pin: publication_pin must be an object")
-            if not _strict_json_equal(persisted_doc, pub_pin):
-                raise ValueError("pin: persisted pin object does not match emitted publication_pin")
-        else:
-            if not _strict_json_equal(persisted_doc, pin_obj):
-                raise ValueError("pin: persisted pin object does not match emitted pin")
+        if not _strict_json_equal(persisted_doc, pin_obj):
+            raise ValueError("pin: persisted pin object does not match emitted pin")
         return True, None, pin_digest
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return False, str(exc), None
