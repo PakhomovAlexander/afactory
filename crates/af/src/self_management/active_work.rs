@@ -243,11 +243,10 @@ pub(crate) fn evaluate_preflight(
     if let Some(default) = super::default_version(paths) {
         outgoing.insert(default);
     }
-    let is_rollback = kind == TransitionKind::Rollback;
-    if is_rollback {
+    if kind == TransitionKind::Rollback {
         outgoing.remove(target);
     }
-    let report = scan_active_work_with_outgoing(paths, &outgoing, false, is_rollback);
+    let report = scan_active_work_with_outgoing(paths, &outgoing, false);
     let blocked = !report.blocking_for_target(target).is_empty();
     UpgradePreflight {
         current_version: current.to_string(),
@@ -276,7 +275,7 @@ pub(crate) fn scan_active_work(paths: &Paths, include_all_foreign: bool) -> Acti
     if let Some(default) = super::default_version(paths) {
         outgoing.insert(default);
     }
-    scan_active_work_with_outgoing(paths, &outgoing, include_all_foreign, false)
+    scan_active_work_with_outgoing(paths, &outgoing, include_all_foreign)
 }
 
 /// Active-work protection summary for release removal and pruning.
@@ -329,7 +328,6 @@ fn scan_active_work_with_outgoing(
     paths: &Paths,
     outgoing_versions: &BTreeSet<String>,
     include_all_foreign: bool,
-    is_rollback: bool,
 ) -> ActiveWorkReport {
     let Some((state_home, af_state)) = state_roots_from_paths(paths) else {
         return ActiveWorkReport::default();
@@ -352,12 +350,11 @@ fn scan_active_work_with_outgoing(
             scenario_dir,
             outgoing_versions,
             include_all_foreign,
-            is_rollback,
             &mut report.items,
         );
     }
     for afl_dir in &stores.afl_dirs {
-        inspect_afl_dir(afl_dir, include_all_foreign, is_rollback, &mut report.items);
+        inspect_afl_dir(afl_dir, &mut report.items);
     }
 
     report.items.sort_by(|left, right| {
@@ -871,27 +868,49 @@ fn is_regular_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
 }
 
-/// Read a Project Store's `workspaces.toml` read-only (bounded 1 MiB, refusing symlinks) to find
-/// Workspace Task Store paths. Returns `Ok(Vec::new())` only when `workspaces.toml` is absent;
-/// any symlink, read, or parse failure is surfaced so callers fail closed.
+/// Read and strictly validate a Project Store's `workspaces.toml` read-only (bounded 1 MiB,
+/// refusing symlinks) to find Workspace Task Store paths.
+///
+/// Enforces `af_project`'s canonical `workspaces.toml` contract (`version = 1`,
+/// `deny_unknown_fields`, absolute paths on every field) AND requires an explicit `workspaces`
+/// array so a truncated `version = 1` file never silently clears discovered Workspace Stores.
+/// Returns `Ok(Vec::new())` only when `workspaces.toml` is absent; any symlink, read, parse,
+/// version, missing-field, or relative-path failure is surfaced so callers fail closed.
 fn workspace_states_of(project_dir: &Path) -> Result<Vec<PathBuf>, String> {
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct WorkspacesFile {
-        #[serde(default)]
-        workspaces: Vec<WorkspaceEntry>,
+        version: u32,
+        workspaces: Vec<af_project::WorkspacePaths>,
     }
-    #[derive(serde::Deserialize)]
-    struct WorkspaceEntry {
-        state: PathBuf,
-    }
+    const EXPECTED_VERSION: u32 = 1;
     let path = project_dir.join("workspaces.toml");
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.to_string()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!("refusing symlink {}", path.display()));
+        }
         Ok(_) => {}
     }
     let text = config::read_authority(&path)?;
     let parsed: WorkspacesFile = toml::from_str(&text).map_err(|error| error.to_string())?;
+    if parsed.version != EXPECTED_VERSION {
+        return Err(format!(
+            "version {} is not {EXPECTED_VERSION}",
+            parsed.version
+        ));
+    }
+    for entry in &parsed.workspaces {
+        let relative = [Some(&entry.path), Some(&entry.state)]
+            .into_iter()
+            .chain([entry.bindings.as_ref(), entry.tasks.as_ref()])
+            .flatten()
+            .any(|p| !p.is_absolute());
+        if relative {
+            return Err(format!("Workspace {} names a relative path", entry.id));
+        }
+    }
     Ok(parsed
         .workspaces
         .into_iter()
@@ -1047,6 +1066,25 @@ fn read_task_store_header(events_db: &Path) -> Result<(Vec<String>, bool, bool),
     Ok((writers, has_events, wal_non_empty))
 }
 
+/// Return the unique durable owner of a Store only when checkpointed (no non-empty WAL) and
+/// exactly one distinct release has ever written to it.
+///
+/// `store_writers` records each release once on its first append, not per-Task ownership. When
+/// multiple distinct releases have written to the Store or an uncheckpointed WAL exists, per-item
+/// ownership is unproven (`None`), so removal, pruning, and rollback conservatively protect all
+/// installed releases.
+fn sole_durable_writer(writers: &[String], wal_non_empty: bool) -> Option<String> {
+    if wal_non_empty {
+        return None;
+    }
+    let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
+    if distinct.len() == 1 {
+        distinct.into_iter().next().map(str::to_string)
+    } else {
+        None
+    }
+}
+
 fn inspect_task_store(
     store_dir: &Path,
     outgoing_versions: &BTreeSet<String>,
@@ -1060,10 +1098,6 @@ fn inspect_task_store(
     } else {
         None
     };
-    let latest_writer = header
-        .as_ref()
-        .and_then(|res| res.as_ref().ok())
-        .and_then(|(writers, _, _)| writers.last().cloned());
 
     if let Some(lock_name) = held_lock_in(store_dir) {
         out.push(ActiveWorkItem {
@@ -1072,7 +1106,7 @@ fn inspect_task_store(
             id: lock_name,
             state: "live Store lock held by a running process".to_string(),
             pending_approval: false,
-            writer_release: latest_writer.clone(),
+            writer_release: None,
         });
     }
 
@@ -1097,50 +1131,70 @@ fn inspect_task_store(
         return;
     }
 
+    // Never drop `?immutable=1` when `-wal` is non-empty; report the uncheckpointed WAL directly
+    // from immutable metadata inspection with zero `-shm` sidecar creation and conservative
+    // unknown ownership (`writer_release: None`), because the WAL may have been written by a
+    // release not yet checkpointed into `store_writers`.
+    if wal_non_empty {
+        let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
+        let writer_note = if distinct.is_empty() {
+            String::new()
+        } else {
+            let list = distinct
+                .into_iter()
+                .map(|w| format!("af {w}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(" (checkpointed writer(s): {list})")
+        };
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: store_dir.to_path_buf(),
+            id: "uncheckpointed-wal".to_string(),
+            state: format!(
+                "Store has uncheckpointed WAL frames (events.sqlite-wal){writer_note}; finish or checkpoint active work before changing versions"
+            ),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    }
+
+    let unique_writer = sole_durable_writer(&writers, false);
     let written_by_this = writers.iter().any(|writer| writer == VERSION);
-    // Never open an old-version Store with a newer binary for event replay (ADR-0145), and never
-    // open a WAL-present Store without `?immutable=1` (which would create `-shm`).
+    // Never open an old-version Store with a newer binary for event replay (ADR-0145).
     if !writers.is_empty() && !written_by_this {
-        let writer = writers.last().cloned().unwrap_or_default();
-        if wal_non_empty {
+        if let Some(writer) = unique_writer {
             if include_all_foreign || outgoing_versions.contains(&writer) {
                 out.push(ActiveWorkItem {
                     kind: ActiveWorkKind::UnreadableStore,
                     store: store_dir.to_path_buf(),
-                    id: "uncheckpointed-wal".to_string(),
+                    id: "foreign-store".to_string(),
                     state: format!(
-                        "uncheckpointed Store written by af {writer}; finish under af {writer} (no implicit migration)"
+                        "Store written by af {writer} (not opened by af {VERSION}; finish under af {writer} or retain untouched)"
                     ),
                     pending_approval: false,
                     writer_release: Some(writer),
                 });
             }
-        } else if include_all_foreign || outgoing_versions.contains(&writer) {
+        } else {
+            let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
+            let list = distinct
+                .into_iter()
+                .map(|w| format!("af {w}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             out.push(ActiveWorkItem {
                 kind: ActiveWorkKind::UnreadableStore,
                 store: store_dir.to_path_buf(),
                 id: "foreign-store".to_string(),
                 state: format!(
-                    "Store written by af {writer} (not opened by af {VERSION}; finish under af {writer} or retain untouched)"
+                    "Store written by multiple releases ({list}; not opened by af {VERSION}; owner of unfinished work is unproven)"
                 ),
                 pending_approval: false,
-                writer_release: Some(writer),
+                writer_release: None,
             });
         }
-        return;
-    }
-
-    // Never drop `?immutable=1` when `-wal` is non-empty; report the uncheckpointed WAL directly
-    // from immutable metadata inspection with zero `-shm` sidecar creation.
-    if wal_non_empty {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::UnreadableStore,
-            store: store_dir.to_path_buf(),
-            id: "uncheckpointed-wal".to_string(),
-            state: "Store has uncheckpointed WAL frames (events.sqlite-wal); finish or checkpoint active work before changing versions".to_string(),
-            pending_approval: false,
-            writer_release: latest_writer,
-        });
         return;
     }
 
@@ -1155,7 +1209,7 @@ fn inspect_task_store(
                 id: "events.sqlite".to_string(),
                 state: format!("Store cannot be read by af {VERSION}: {error}"),
                 pending_approval: false,
-                writer_release: latest_writer,
+                writer_release: unique_writer,
             });
             return;
         }
@@ -1170,7 +1224,7 @@ fn inspect_task_store(
                     "Store contains event type `{kind}` from another release (no implicit migration)"
                 ),
                 pending_approval: false,
-                writer_release: latest_writer,
+                writer_release: None,
             });
             return;
         }
@@ -1182,7 +1236,7 @@ fn inspect_task_store(
                 id: "events.sqlite".to_string(),
                 state: format!("Store cannot be inspected by af {VERSION}: {error}"),
                 pending_approval: false,
-                writer_release: latest_writer,
+                writer_release: None,
             });
             return;
         }
@@ -1198,7 +1252,7 @@ fn inspect_task_store(
                 id: "cas".to_string(),
                 state: format!("Store CAS cannot be opened read-only: {error}"),
                 pending_approval: false,
-                writer_release: latest_writer,
+                writer_release: unique_writer,
             });
             return;
         }
@@ -1215,7 +1269,7 @@ fn inspect_task_store(
                 id: "tasks".to_string(),
                 state: format!("Store replay refused by af {VERSION}: {error}"),
                 pending_approval: false,
-                writer_release: latest_writer,
+                writer_release: None,
             });
             return;
         }
@@ -1228,11 +1282,11 @@ fn inspect_task_store(
             id: "uncheckpointed-wal".to_string(),
             state: "Store gained uncheckpointed WAL frames (events.sqlite-wal) during inspection; finish or checkpoint active work before changing versions".to_string(),
             pending_approval: false,
-            writer_release: latest_writer,
+            writer_release: None,
         });
         return;
     }
-    let writer_label = latest_writer;
+    let writer_label = unique_writer;
     for (task_id, phase, lease_held) in tasks {
         match phase {
             TaskPhaseV1::Submitted {} => out.push(ActiveWorkItem {
@@ -1294,12 +1348,7 @@ fn inspect_task_store(
 const AFL_TERMINAL_FRAME: &str = "fk1:$cli_terminal";
 const AFL_LOCAL_SUBRUN_AUTHORITY: &str = "afl.local.subrun";
 
-fn inspect_afl_dir(
-    afl_dir: &Path,
-    include_all_foreign: bool,
-    is_rollback: bool,
-    out: &mut Vec<ActiveWorkItem>,
-) {
+fn inspect_afl_dir(afl_dir: &Path, out: &mut Vec<ActiveWorkItem>) {
     if let Some(lock_name) = held_afl_lock_in(afl_dir) {
         out.push(ActiveWorkItem {
             kind: ActiveWorkKind::StoreLock,
@@ -1312,14 +1361,15 @@ fn inspect_afl_dir(
     }
     let db_path = afl_dir.join("runs.sqlite");
     if is_regular_file(&db_path) {
-        inspect_afl_store(&db_path, include_all_foreign, is_rollback, out);
+        inspect_afl_store(&db_path, out);
     }
 }
 
-/// Read durable `store_writers` provenance from an AFL SQLite database when present.
+/// Read unique durable `store_writers` provenance from an AFL SQLite database when present.
 ///
-/// `afl/store@38` does not currently carry a `store_writers` table; when absent, returns `None`
-/// (unknown writer ownership) rather than guessing from activation history or file mtimes.
+/// `afl/store@38` does not currently carry a `store_writers` table; when absent or when more than
+/// one distinct release has written to the Store, returns `None` (unknown writer ownership) rather
+/// than guessing from activation history, file mtimes, or format string alone.
 fn durable_afl_writer(conn: &Connection) -> Result<Option<String>, rusqlite::Error> {
     let has_writers_table: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'store_writers')",
@@ -1329,20 +1379,14 @@ fn durable_afl_writer(conn: &Connection) -> Result<Option<String>, rusqlite::Err
     if !has_writers_table {
         return Ok(None);
     }
-    conn.query_row(
-        "SELECT af_version FROM store_writers ORDER BY rowid DESC LIMIT 1",
-        [],
-        |row| row.get(0),
-    )
-    .optional()
+    let mut stmt = conn.prepare("SELECT af_version FROM store_writers ORDER BY rowid ASC")?;
+    let writers: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(sole_durable_writer(&writers, false))
 }
 
-fn inspect_afl_store(
-    db_path: &Path,
-    include_all_foreign: bool,
-    is_rollback: bool,
-    out: &mut Vec<ActiveWorkItem>,
-) {
+fn inspect_afl_store(db_path: &Path, out: &mut Vec<ActiveWorkItem>) {
     let wal_non_empty = has_non_empty_wal(db_path);
     let conn = match open_sqlite_immutable(db_path) {
         Ok(conn) => conn,
@@ -1366,8 +1410,6 @@ fn inspect_afl_store(
     {
         Ok(format) => format,
         Err(error) => {
-            // Corrupt or unreadable `store_identity` table must always fail closed, including on
-            // rollback and purge.
             out.push(ActiveWorkItem {
                 kind: ActiveWorkKind::UnreadableStore,
                 store: db_path.to_path_buf(),
@@ -1393,30 +1435,30 @@ fn inspect_afl_store(
             return;
         }
     };
+    // An uncheckpointed WAL invalidates single-writer provenance because WAL frames may come from
+    // another release not yet checkpointed into `store_writers`.
+    let effective_writer = if wal_non_empty { None } else { durable_writer };
     if format.as_deref() != Some(afl_engine::storage::STORE_ID) {
-        // An AFL Store whose verified format differs from this release was written by another
-        // release: surface it in status, remove/prune, purge, and forward updates, while allowing
-        // rollback away from this release when the database itself is readable with a known
-        // non-matching format.
-        if include_all_foreign || !is_rollback || format.is_none() {
-            let found = format.as_deref().unwrap_or("unknown");
-            let wal_note = if wal_non_empty {
-                " (uncheckpointed WAL present)"
-            } else {
-                ""
-            };
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::UnreadableStore,
-                store: db_path.to_path_buf(),
-                id: "afl-store".to_string(),
-                state: format!(
-                    "AFL Store format `{found}` differs from this release (`{}`; no implicit migration){wal_note}",
-                    afl_engine::storage::STORE_ID
-                ),
-                pending_approval: false,
-                writer_release: durable_writer,
-            });
-        }
+        // Always emit non-matching AFL Stores with durable provenance (or `None` when unproven):
+        // format alone never identifies the exact rollback target, so rollback is allowed only
+        // when `effective_writer` durably matches the rollback target (`blocking_for_target`).
+        let found = format.as_deref().unwrap_or("unknown");
+        let wal_note = if wal_non_empty {
+            " (uncheckpointed WAL present)"
+        } else {
+            ""
+        };
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: db_path.to_path_buf(),
+            id: "afl-store".to_string(),
+            state: format!(
+                "AFL Store format `{found}` differs from this release (`{}`; no implicit migration){wal_note}",
+                afl_engine::storage::STORE_ID
+            ),
+            pending_approval: false,
+            writer_release: effective_writer,
+        });
         return;
     }
 
@@ -1427,7 +1469,7 @@ fn inspect_afl_store(
             id: "uncheckpointed-wal".to_string(),
             state: "AFL Store has uncheckpointed WAL frames (runs.sqlite-wal); finish or checkpoint active runs before changing versions".to_string(),
             pending_approval: false,
-            writer_release: durable_writer,
+            writer_release: None,
         });
         return;
     }
@@ -1446,7 +1488,7 @@ fn inspect_afl_store(
                 id: "afl-runs".to_string(),
                 state: format!("cannot inspect AFL runs: {error}"),
                 pending_approval: false,
-                writer_release: durable_writer,
+                writer_release: None,
             });
             return;
         }
@@ -1461,7 +1503,7 @@ fn inspect_afl_store(
                 id: "afl-runs".to_string(),
                 state: format!("cannot inspect AFL {what}: {error}"),
                 pending_approval: false,
-                writer_release: durable_writer.clone(),
+                writer_release: None,
             });
         };
         let has_terminal: bool = match conn.query_row(
@@ -1589,7 +1631,7 @@ fn inspect_afl_store(
             id: run_id,
             state,
             pending_approval: pending_decisions > 0,
-            writer_release: durable_writer.clone(),
+            writer_release: effective_writer.clone(),
         });
     }
     if has_non_empty_wal(db_path) {
@@ -1599,7 +1641,7 @@ fn inspect_afl_store(
             id: "uncheckpointed-wal".to_string(),
             state: "AFL Store gained uncheckpointed WAL frames (runs.sqlite-wal) during inspection; finish or checkpoint active runs before changing versions".to_string(),
             pending_approval: false,
-            writer_release: durable_writer,
+            writer_release: None,
         });
         return;
     }
@@ -1607,42 +1649,46 @@ fn inspect_afl_store(
 }
 
 // ------------------------------------------------------------------------------------------
-// Scenario Store inspection (strictly immutable)
+// Scenario Store inspection (strictly immutable; mirrors `af-scenario`'s journal validation)
 
 const SCENARIO_STORE_SCHEMA: &str = "af/scenario-store@18";
 
-/// Best-effort immutable read of `(schema, writer_version, has_runs)` from a Scenario journal
-/// without validating or replaying old schemas and without creating `-wal`/`-shm` sidecars.
-fn read_scenario_journal_meta(db: &Path) -> Option<(Option<String>, Option<String>, bool)> {
-    let conn = open_sqlite_immutable(db).ok()?;
-    let document: String = conn
-        .query_row("SELECT document FROM journal WHERE id = 1", [], |row| {
-            row.get(0)
-        })
+/// Strictly immutable read and canonical validation (`journal` table, row 1 presence, byte limit,
+/// SHA-256 digest, and JSON parsing) of a Scenario Store journal, without creating `-wal`/`-shm`
+/// sidecars.
+fn read_verified_scenario_journal(db: &Path) -> Result<serde_json::Value, String> {
+    let conn = open_sqlite_immutable(db)?;
+    let has_journal_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'journal')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("unreadable Scenario Store schema: {error}"))?;
+    if !has_journal_table {
+        return Err("corrupt Scenario Store: missing `journal` table".to_string());
+    }
+    let (document, expected_digest): (String, String) = conn
+        .query_row(
+            "SELECT document, digest FROM journal WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .optional()
-        .ok()
-        .flatten()?;
-    let parsed: serde_json::Value = serde_json::from_str(&document).ok()?;
-    let schema = parsed
-        .get("schema")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    let writer_version = parsed
-        .get("writer_version")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    let has_runs = parsed
-        .get("runs")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(|runs| !runs.is_empty());
-    Some((schema, writer_version, has_runs))
+        .map_err(|error| format!("unreadable Scenario journal: {error}"))?
+        .ok_or_else(|| "corrupt Scenario Store: missing journal record (id = 1)".to_string())?;
+    if (document.len() as u64) > af_scenario::contract::MAX_BYTES
+        || af_scenario::contract::digest(document.as_bytes()) != expected_digest
+    {
+        return Err("corrupt Scenario journal: checksum or size mismatch".to_string());
+    }
+    serde_json::from_str(&document).map_err(|error| format!("corrupt Scenario journal: {error}"))
 }
 
 fn inspect_scenario_store(
     store_dir: &Path,
     outgoing_versions: &BTreeSet<String>,
     include_all_foreign: bool,
-    is_rollback: bool,
     out: &mut Vec<ActiveWorkItem>,
 ) {
     let runs_dir = store_dir.join("runs");
@@ -1660,109 +1706,31 @@ fn inspect_scenario_store(
     if !is_regular_file(&db) {
         return;
     }
-    let wal_non_empty = has_non_empty_wal(&db);
-    let marker_path = runs_dir.join("scenario-owner");
-    let expected_marker = format!("{SCENARIO_STORE_SCHEMA}\n");
-    let marker = std::fs::read_to_string(&marker_path).ok();
-    if marker.as_deref() != Some(expected_marker.as_str()) {
-        // Best-effort immutable metadata read so foreign Scenario Stores report their true
-        // `writer_version` and never block rolling back to that release.
-        let (schema, writer_version, _) = read_scenario_journal_meta(&db).unwrap_or_default();
-        let belongs_to_outgoing = writer_version
-            .as_deref()
-            .is_some_and(|writer| outgoing_versions.contains(writer));
-        if include_all_foreign || belongs_to_outgoing || (writer_version.is_none() && !is_rollback)
-        {
-            let schema_desc = schema
-                .as_deref()
-                .or_else(|| marker.as_deref().map(str::trim))
-                .unwrap_or("unknown");
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::UnreadableStore,
-                store: store_dir.to_path_buf(),
-                id: "scenarios.sqlite".to_string(),
-                state: format!(
-                    "Scenario Store written by another release (`{schema_desc}`; no implicit migration)"
-                ),
-                pending_approval: false,
-                writer_release: writer_version,
-            });
-        }
-        return;
-    }
-    if wal_non_empty {
-        let (_, writer_version, _) = read_scenario_journal_meta(&db).unwrap_or_default();
-        let belongs_to_outgoing = writer_version
-            .as_deref()
-            .is_some_and(|writer| outgoing_versions.contains(writer));
-        if include_all_foreign || belongs_to_outgoing || writer_version.is_none() || !is_rollback {
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::UnreadableStore,
-                store: store_dir.to_path_buf(),
-                id: "uncheckpointed-wal".to_string(),
-                state: "Scenario Store has uncheckpointed WAL frames (scenarios.sqlite-wal); finish or checkpoint active runs before changing versions".to_string(),
-                pending_approval: false,
-                writer_release: writer_version,
-            });
-        }
-        return;
-    }
-    let conn = match open_sqlite_immutable(&db) {
-        Ok(conn) => conn,
-        Err(error) => {
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::UnreadableStore,
-                store: store_dir.to_path_buf(),
-                id: "scenarios.sqlite".to_string(),
-                state: format!("unreadable Scenario Store: {error}"),
-                pending_approval: false,
-                writer_release: None,
-            });
-            return;
-        }
-    };
-    let has_journal_table: bool = match conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'journal')",
-        [],
-        |row| row.get(0),
-    ) {
-        Ok(exists) => exists,
-        Err(error) => {
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::UnreadableStore,
-                store: store_dir.to_path_buf(),
-                id: "scenarios.sqlite".to_string(),
-                state: format!("unreadable Scenario Store schema: {error}"),
-                pending_approval: false,
-                writer_release: None,
-            });
-            return;
-        }
-    };
-    if !has_journal_table {
+    if has_non_empty_wal(&db) {
         out.push(ActiveWorkItem {
             kind: ActiveWorkKind::UnreadableStore,
             store: store_dir.to_path_buf(),
-            id: "scenarios.sqlite".to_string(),
-            state: "corrupt Scenario Store: missing `journal` table".to_string(),
+            id: "uncheckpointed-wal".to_string(),
+            state: "Scenario Store has uncheckpointed WAL frames (scenarios.sqlite-wal); finish or checkpoint active runs before changing versions".to_string(),
             pending_approval: false,
             writer_release: None,
         });
         return;
     }
-    let document: Option<String> = match conn
-        .query_row("SELECT document FROM journal WHERE id = 1", [], |row| {
-            row.get(0)
-        })
-        .optional()
-    {
-        Ok(document) => document,
+    let marker_path = runs_dir.join("scenario-owner");
+    let expected_marker = format!("{SCENARIO_STORE_SCHEMA}\n");
+    let marker = std::fs::read_to_string(&marker_path).ok();
+    let parsed = match read_verified_scenario_journal(&db) {
+        Ok(value) => value,
         Err(error) => {
+            // Corrupt, missing-row, tampered-checksum, or unreadable Scenario journals ALWAYS
+            // emit an unknown-owner blocker across every transition (including rollback and purge),
+            // regardless of `scenario-owner` marker state.
             out.push(ActiveWorkItem {
                 kind: ActiveWorkKind::UnreadableStore,
                 store: store_dir.to_path_buf(),
                 id: "scenarios.sqlite".to_string(),
-                state: format!("unreadable Scenario journal: {error}"),
+                state: error,
                 pending_approval: false,
                 writer_release: None,
             });
@@ -1780,54 +1748,80 @@ fn inspect_scenario_store(
         });
         return;
     }
-    let Some(document) = document else {
-        return;
-    };
-    let parsed: serde_json::Value = match serde_json::from_str(&document) {
-        Ok(value) => value,
-        Err(error) => {
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::UnreadableStore,
-                store: store_dir.to_path_buf(),
-                id: "scenarios.sqlite".to_string(),
-                state: format!("corrupt Scenario journal: {error}"),
-                pending_approval: false,
-                writer_release: None,
-            });
-            return;
-        }
-    };
     let schema = parsed.get("schema").and_then(serde_json::Value::as_str);
     let writer_version = parsed
         .get("writer_version")
-        .and_then(serde_json::Value::as_str);
-    if schema != Some(SCENARIO_STORE_SCHEMA) {
-        let belongs_to_outgoing =
-            writer_version.is_some_and(|writer| outgoing_versions.contains(writer));
-        if include_all_foreign || belongs_to_outgoing || (writer_version.is_none() && !is_rollback)
-        {
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::UnreadableStore,
-                store: store_dir.to_path_buf(),
-                id: "scenarios.sqlite".to_string(),
-                state: format!(
-                    "Scenario Store schema `{}` differs from this release (`{SCENARIO_STORE_SCHEMA}`; no implicit migration)",
-                    schema.unwrap_or("unknown")
-                ),
-                pending_approval: false,
-                writer_release: writer_version.map(str::to_string),
-            });
+        .and_then(serde_json::Value::as_str)
+        .filter(|version| !version.is_empty());
+
+    if marker.as_deref() != Some(expected_marker.as_str()) {
+        // Checksum-verified readable foreign Scenario Store: only a verified explicit
+        // `writer_version` proves which release owns it; if `writer_version` is absent, emit an
+        // unknown-owner blocker on every transition (including rollback).
+        let schema_desc = schema
+            .or_else(|| marker.as_deref().map(str::trim).filter(|m| !m.is_empty()))
+            .unwrap_or("unknown");
+        match writer_version {
+            Some(writer) => {
+                if include_all_foreign || outgoing_versions.contains(writer) {
+                    out.push(ActiveWorkItem {
+                        kind: ActiveWorkKind::UnreadableStore,
+                        store: store_dir.to_path_buf(),
+                        id: "scenarios.sqlite".to_string(),
+                        state: format!(
+                            "Scenario Store written by another release (`{schema_desc}`; no implicit migration)"
+                        ),
+                        pending_approval: false,
+                        writer_release: Some(writer.to_string()),
+                    });
+                }
+            }
+            None => {
+                out.push(ActiveWorkItem {
+                    kind: ActiveWorkKind::UnreadableStore,
+                    store: store_dir.to_path_buf(),
+                    id: "scenarios.sqlite".to_string(),
+                    state: format!(
+                        "Scenario Store written by an unknown release (`{schema_desc}`; no implicit migration)"
+                    ),
+                    pending_approval: false,
+                    writer_release: None,
+                });
+            }
         }
         return;
     }
+    if schema != Some(SCENARIO_STORE_SCHEMA) {
+        // Marker claimed current schema, but the journal's `schema` disagrees: fail closed as
+        // corrupt/inconsistent with unknown ownership on every transition.
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: store_dir.to_path_buf(),
+            id: "scenarios.sqlite".to_string(),
+            state: format!(
+                "corrupt Scenario Store: marker is `{SCENARIO_STORE_SCHEMA}` but journal schema is `{}`",
+                schema.unwrap_or("unknown")
+            ),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    }
+    let Some(runs) = parsed.get("runs").and_then(serde_json::Value::as_object) else {
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: store_dir.to_path_buf(),
+            id: "scenarios.sqlite".to_string(),
+            state: "corrupt Scenario journal: missing or non-object `runs` field".to_string(),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    };
     if let Some(writer) = writer_version
         && writer != VERSION
     {
-        let has_runs = parsed
-            .get("runs")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|runs| !runs.is_empty());
-        if has_runs && (include_all_foreign || outgoing_versions.contains(writer)) {
+        if !runs.is_empty() && (include_all_foreign || outgoing_versions.contains(writer)) {
             out.push(ActiveWorkItem {
                 kind: ActiveWorkKind::UnreadableStore,
                 store: store_dir.to_path_buf(),
@@ -1841,53 +1835,85 @@ fn inspect_scenario_store(
         }
         return;
     }
-    let Some(runs_val) = parsed.get("runs") else {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::UnreadableStore,
-            store: store_dir.to_path_buf(),
-            id: "scenarios.sqlite".to_string(),
-            state: "corrupt Scenario journal: missing `runs` object".to_string(),
-            pending_approval: false,
-            writer_release: writer_version.map(str::to_string),
-        });
-        return;
-    };
-    let Some(runs) = runs_val.as_object() else {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::UnreadableStore,
-            store: store_dir.to_path_buf(),
-            id: "scenarios.sqlite".to_string(),
-            state: "corrupt Scenario journal: `runs` is not an object".to_string(),
-            pending_approval: false,
-            writer_release: writer_version.map(str::to_string),
-        });
-        return;
-    };
     for (run_id, run) in runs {
-        let status = run
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        if !matches!(status, "ready" | "running" | "waiting") {
+        let Some(run_obj) = run.as_object() else {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: run_id.clone(),
+                state: format!("corrupt Scenario run `{run_id}`: entry is not a JSON object"),
+                pending_approval: false,
+                writer_release: None,
+            });
             continue;
-        }
-        let waiting_kind = run
-            .get("waiting")
-            .and_then(|waiting| waiting.get("kind"))
-            .and_then(serde_json::Value::as_str);
-        let (state, pending_approval) = match waiting_kind {
-            Some("decision") => ("waiting (decision approval)".to_string(), true),
-            Some(other) => (format!("waiting ({other})"), false),
-            None => (status.to_string(), false),
         };
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::ScenarioRun,
-            store: store_dir.to_path_buf(),
-            id: run_id.clone(),
-            state,
-            pending_approval,
-            writer_release: writer_version.map(str::to_string),
-        });
+        let status = run_obj.get("status").and_then(serde_json::Value::as_str);
+        match status {
+            Some("succeeded" | "failed" | "cancelled") => {}
+            Some("ready" | "running" | "waiting") => {
+                let status = status.unwrap_or_default();
+                let waiting_kind = match run_obj.get("waiting") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::Object(waiting)) => {
+                        match waiting.get("kind").and_then(serde_json::Value::as_str) {
+                            Some(kind) if !kind.is_empty() => Some(kind),
+                            _ => {
+                                out.push(ActiveWorkItem {
+                                    kind: ActiveWorkKind::UnreadableStore,
+                                    store: store_dir.to_path_buf(),
+                                    id: run_id.clone(),
+                                    state: format!(
+                                        "corrupt Scenario run `{run_id}`: malformed `waiting` payload"
+                                    ),
+                                    pending_approval: false,
+                                    writer_release: None,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    Some(_) => {
+                        out.push(ActiveWorkItem {
+                            kind: ActiveWorkKind::UnreadableStore,
+                            store: store_dir.to_path_buf(),
+                            id: run_id.clone(),
+                            state: format!(
+                                "corrupt Scenario run `{run_id}`: `waiting` is not an object or null"
+                            ),
+                            pending_approval: false,
+                            writer_release: None,
+                        });
+                        continue;
+                    }
+                };
+                let (state, pending_approval) = match waiting_kind {
+                    Some("decision") => ("waiting (decision approval)".to_string(), true),
+                    Some(other) => (format!("waiting ({other})"), false),
+                    None => (status.to_string(), false),
+                };
+                out.push(ActiveWorkItem {
+                    kind: ActiveWorkKind::ScenarioRun,
+                    store: store_dir.to_path_buf(),
+                    id: run_id.clone(),
+                    state,
+                    pending_approval,
+                    writer_release: writer_version.map(str::to_string),
+                });
+            }
+            other => {
+                out.push(ActiveWorkItem {
+                    kind: ActiveWorkKind::UnreadableStore,
+                    store: store_dir.to_path_buf(),
+                    id: run_id.clone(),
+                    state: format!(
+                        "corrupt Scenario run `{run_id}`: unrecognized status `{}`",
+                        other.unwrap_or("<missing>")
+                    ),
+                    pending_approval: false,
+                    writer_release: None,
+                });
+            }
+        }
     }
 }
 
@@ -2023,7 +2049,7 @@ mod tests {
         let before = sha256(&db_path);
 
         let mut items = Vec::new();
-        inspect_afl_store(&db_path, false, false, &mut items);
+        inspect_afl_store(&db_path, &mut items);
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].kind, ActiveWorkKind::AflRun, "{items:?}");
         assert_eq!(items[0].id, "run-pending");
@@ -2037,8 +2063,8 @@ mod tests {
         assert!(!root.path().join("runs.sqlite-wal").exists());
         assert!(!root.path().join("runs.sqlite-shm").exists());
 
-        // Incompatible older AFL Store format fails closed on forward updates without modifying
-        // bytes, while allowing rollback away from the newer release.
+        // Incompatible older AFL Store format without durable writer provenance fails closed
+        // across ALL transitions (including rollback) without modifying bytes.
         let old_db = root.path().join("old-runs.sqlite");
         {
             let conn = Connection::open(&old_db).unwrap();
@@ -2050,18 +2076,11 @@ mod tests {
         }
         let old_before = sha256(&old_db);
         let mut old_items = Vec::new();
-        inspect_afl_store(&old_db, false, false, &mut old_items);
+        inspect_afl_store(&old_db, &mut old_items);
         assert_eq!(old_items.len(), 1, "{old_items:?}");
         assert_eq!(old_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(old_items[0].writer_release, None);
         assert!(old_items[0].state.contains("afl/store@24"));
-        assert_eq!(sha256(&old_db), old_before);
-
-        let mut rollback_items = Vec::new();
-        inspect_afl_store(&old_db, false, true, &mut rollback_items);
-        assert!(
-            rollback_items.is_empty(),
-            "old-schema AFL Store must not block rollback: {rollback_items:?}"
-        );
         assert_eq!(sha256(&old_db), old_before);
     }
 
@@ -2095,17 +2114,19 @@ mod tests {
                         "status": "succeeded"
                     }
                 }
-            });
+            })
+            .to_string();
+            let expected = af_scenario::contract::digest(doc.as_bytes());
             conn.execute(
-                "INSERT INTO journal VALUES (1, ?1, 'digest')",
-                [doc.to_string()],
+                "INSERT INTO journal VALUES (1, ?1, ?2)",
+                rusqlite::params![doc, expected],
             )
             .unwrap();
         }
         let before = sha256(&db);
         let outgoing = BTreeSet::from([VERSION.to_string()]);
         let mut items = Vec::new();
-        inspect_scenario_store(&store_dir, &outgoing, false, false, &mut items);
+        inspect_scenario_store(&store_dir, &outgoing, false, &mut items);
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].kind, ActiveWorkKind::ScenarioRun, "{items:?}");
         assert_eq!(items[0].id, "sc-waiting");
@@ -2158,7 +2179,15 @@ mod tests {
 
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].id, "uncheckpointed-wal");
-        assert_eq!(items[0].writer_release.as_deref(), Some("0.15.0"));
+        assert_eq!(
+            items[0].writer_release, None,
+            "non-empty WAL leaves true writer unproven so all releases stay protected"
+        );
+        assert!(
+            items[0].state.contains("af 0.15.0"),
+            "immutable header provenance must still survive 0500 read: {:?}",
+            items[0]
+        );
         assert!(
             pin_reason
                 .as_deref()
@@ -2191,8 +2220,9 @@ mod tests {
         let afl_wal_before = sha256(&afl_wal);
 
         let mut afl_items = Vec::new();
-        inspect_afl_store(&afl_db, true, false, &mut afl_items);
+        inspect_afl_store(&afl_db, &mut afl_items);
         assert_eq!(afl_items.len(), 1, "{afl_items:?}");
+        assert_eq!(afl_items[0].writer_release, None);
         assert!(afl_items[0].state.contains("afl/store@24"));
         assert!(afl_items[0].state.contains("uncheckpointed WAL"));
         assert!(!afl_shm.exists(), "runs.sqlite-shm must NEVER be created");
@@ -2207,8 +2237,129 @@ mod tests {
         let paths = test_paths(root.path());
         std::fs::create_dir_all(paths.state_file.parent().unwrap()).unwrap();
 
-        // 1. Corrupt Scenario DB with expected `scenario-owner` but wrong/missing `journal` schema
-        //    must be reported as an UnreadableStore blocker (never treated as empty!).
+        let outgoing_017 = BTreeSet::from(["0.17.0".to_string()]);
+
+        // 1a. Missing row 1 in Scenario `journal` table MUST fail closed (never empty).
+        let missing_row_dir = root.path().join("sc-missing-row");
+        let missing_runs = missing_row_dir.join("runs");
+        std::fs::create_dir_all(&missing_runs).unwrap();
+        std::fs::write(
+            missing_runs.join("scenario-owner"),
+            format!("{SCENARIO_STORE_SCHEMA}\n"),
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(missing_runs.join("scenarios.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+        let mut missing_items = Vec::new();
+        inspect_scenario_store(&missing_row_dir, &outgoing_017, false, &mut missing_items);
+        assert_eq!(missing_items.len(), 1, "{missing_items:?}");
+        assert_eq!(missing_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(missing_items[0].writer_release, None);
+        assert!(missing_items[0].state.contains("missing journal record"));
+
+        // 1b. Tampered Scenario document (altered to `succeeded` with stale digest) MUST fail closed.
+        let tampered_dir = root.path().join("sc-tampered");
+        let tampered_runs = tampered_dir.join("runs");
+        std::fs::create_dir_all(&tampered_runs).unwrap();
+        std::fs::write(
+            tampered_runs.join("scenario-owner"),
+            format!("{SCENARIO_STORE_SCHEMA}\n"),
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(tampered_runs.join("scenarios.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
+            )
+            .unwrap();
+            let orig = serde_json::json!({
+                "schema": SCENARIO_STORE_SCHEMA,
+                "writer_version": VERSION,
+                "runs": { "sc-1": { "status": "running" } }
+            })
+            .to_string();
+            let stale_digest = af_scenario::contract::digest(orig.as_bytes());
+            let altered = serde_json::json!({
+                "schema": SCENARIO_STORE_SCHEMA,
+                "writer_version": VERSION,
+                "runs": { "sc-1": { "status": "succeeded" } }
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO journal VALUES (1, ?1, ?2)",
+                rusqlite::params![altered, stale_digest],
+            )
+            .unwrap();
+        }
+        let mut tampered_items = Vec::new();
+        inspect_scenario_store(&tampered_dir, &outgoing_017, false, &mut tampered_items);
+        assert_eq!(tampered_items.len(), 1, "{tampered_items:?}");
+        assert_eq!(tampered_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(tampered_items[0].writer_release, None);
+        assert!(
+            tampered_items[0]
+                .state
+                .contains("checksum or size mismatch")
+        );
+
+        // 1c. Unrecognized run status (e.g. `paused`) MUST fail closed as UnreadableStore.
+        let bad_status_dir = root.path().join("sc-bad-status");
+        let bad_status_runs = bad_status_dir.join("runs");
+        std::fs::create_dir_all(&bad_status_runs).unwrap();
+        std::fs::write(
+            bad_status_runs.join("scenario-owner"),
+            format!("{SCENARIO_STORE_SCHEMA}\n"),
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(bad_status_runs.join("scenarios.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
+            )
+            .unwrap();
+            let doc = serde_json::json!({
+                "schema": SCENARIO_STORE_SCHEMA,
+                "writer_version": VERSION,
+                "runs": { "sc-weird": { "status": "paused" } }
+            })
+            .to_string();
+            let digest = af_scenario::contract::digest(doc.as_bytes());
+            conn.execute(
+                "INSERT INTO journal VALUES (1, ?1, ?2)",
+                rusqlite::params![doc, digest],
+            )
+            .unwrap();
+        }
+        let mut bad_status_items = Vec::new();
+        inspect_scenario_store(&bad_status_dir, &outgoing_017, false, &mut bad_status_items);
+        assert_eq!(bad_status_items.len(), 1, "{bad_status_items:?}");
+        assert_eq!(bad_status_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(bad_status_items[0].writer_release, None);
+        assert!(bad_status_items[0].state.contains("unrecognized status"));
+
+        // 1d. Missing/foreign `scenario-owner` combined with a corrupt Scenario journal MUST NOT
+        //     be suppressed during rollback!
+        let foreign_corrupt_dir = root.path().join("sc-foreign-corrupt");
+        let fc_runs = foreign_corrupt_dir.join("runs");
+        std::fs::create_dir_all(&fc_runs).unwrap();
+        // No `scenario-owner` marker at all + corrupt journal table.
+        {
+            let conn = Connection::open(fc_runs.join("scenarios.sqlite")).unwrap();
+            conn.execute_batch("CREATE TABLE journal (id INTEGER PRIMARY KEY, broken TEXT);")
+                .unwrap();
+        }
+        let mut fc_items = Vec::new();
+        inspect_scenario_store(&foreign_corrupt_dir, &outgoing_017, false, &mut fc_items);
+        assert_eq!(fc_items.len(), 1, "{fc_items:?}");
+        assert_eq!(fc_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(fc_items[0].writer_release, None);
+
+        // 1e. Corrupt Scenario DB under default state root blocks full scan too.
         let scenario_dir = root.path().join("state/af/scenarios");
         let runs_dir = scenario_dir.join("runs");
         std::fs::create_dir_all(&runs_dir).unwrap();
@@ -2219,22 +2370,20 @@ mod tests {
         .unwrap();
         let sc_db = runs_dir.join("scenarios.sqlite");
         {
-            // Table exists with wrong column name so `SELECT document FROM journal WHERE id = 1`
-            // fails with a SQLite error.
             let conn = Connection::open(&sc_db).unwrap();
             conn.execute_batch("CREATE TABLE journal (id INTEGER PRIMARY KEY, broken TEXT);")
                 .unwrap();
         }
-        let outgoing_017 = BTreeSet::from(["0.17.0".to_string()]);
         let mut sc_items = Vec::new();
-        inspect_scenario_store(&scenario_dir, &outgoing_017, false, true, &mut sc_items);
+        inspect_scenario_store(&scenario_dir, &outgoing_017, false, &mut sc_items);
         assert_eq!(sc_items.len(), 1, "{sc_items:?}");
         assert_eq!(sc_items[0].kind, ActiveWorkKind::UnreadableStore);
         assert_eq!(sc_items[0].writer_release, None);
         assert!(sc_items[0].state.contains("unreadable Scenario journal"));
 
-        // 2. Old-schema Scenario Store (af/scenario-store@15, writer_version = 0.16.0) still
-        //    reports writer_release = Some("0.16.0") and allows rollback 0.17.0 -> 0.16.0.
+        // 2. Valid checksum-verified old-schema Scenario Store (af/scenario-store@15,
+        //    writer_version = 0.16.0) reports writer_release = Some("0.16.0") and allows rollback
+        //    0.17.0 -> 0.16.0.
         let old_sc_dir = root.path().join("old-scenarios");
         let old_runs = old_sc_dir.join("runs");
         std::fs::create_dir_all(&old_runs).unwrap();
@@ -2249,32 +2398,58 @@ mod tests {
                 "schema": "af/scenario-store@15",
                 "writer_version": "0.16.0",
                 "runs": { "sc-old": { "status": "waiting" } }
-            });
+            })
+            .to_string();
+            let expected = af_scenario::contract::digest(doc.as_bytes());
             conn.execute(
-                "INSERT INTO journal VALUES (1, ?1, 'digest')",
-                [doc.to_string()],
+                "INSERT INTO journal VALUES (1, ?1, ?2)",
+                rusqlite::params![doc, expected],
             )
             .unwrap();
         }
         let mut rollback_items = Vec::new();
-        inspect_scenario_store(&old_sc_dir, &outgoing_017, false, true, &mut rollback_items);
+        inspect_scenario_store(&old_sc_dir, &outgoing_017, false, &mut rollback_items);
         assert!(
             rollback_items.is_empty(),
-            "prior-release Scenario Store must not block rollback: {rollback_items:?}"
+            "verified prior-release Scenario Store must not block rollback: {rollback_items:?}"
         );
         let mut status_items = Vec::new();
-        inspect_scenario_store(&old_sc_dir, &outgoing_017, true, false, &mut status_items);
+        inspect_scenario_store(&old_sc_dir, &outgoing_017, true, &mut status_items);
         assert_eq!(status_items.len(), 1, "{status_items:?}");
         assert_eq!(status_items[0].writer_release.as_deref(), Some("0.16.0"));
 
-        // 3. Corrupt `stores.toml` and corrupt Project `workspaces.toml` must surface as
-        //    UnreadableStore blockers and set `has_unknown_owner = true`.
+        // 3. Strict `workspaces.toml` validation: `version = 2`, truncated `version = 1` (missing
+        //    `workspaces` key), unknown fields, and relative paths MUST all fail closed.
         let af_state = paths.state_file.parent().unwrap();
-        std::fs::write(af_state.join("stores.toml"), "not valid toml = [[[").unwrap();
-        let proj_dir = af_state.join("project/p-corrupt");
-        std::fs::create_dir_all(&proj_dir).unwrap();
-        std::fs::write(proj_dir.join("workspaces.toml"), "not valid toml = [[[").unwrap();
+        for (name, content) in [
+            ("p-v2", "version = 2\nworkspaces = []\n"),
+            ("p-v2-only", "version = 2\n"),
+            ("p-truncated", "version = 1\n"),
+            ("p-extra", "version = 1\nworkspaces = []\nextra = true\n"),
+            (
+                "p-relative",
+                "version = 1\n[[workspaces]]\nid = \"w-1\"\nlabel = \"a\"\npath = \"rel/a\"\nstate = \"/abs/state\"\n",
+            ),
+        ] {
+            let dir = af_state.join("project").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("workspaces.toml"), content).unwrap();
+            assert!(
+                workspace_states_of(&dir).is_err(),
+                "{name} must be rejected: {content:?}"
+            );
+        }
+        // Valid empty `workspaces.toml` with explicit `workspaces = []` succeeds cleanly.
+        let ok_proj = af_state.join("project/p-ok");
+        std::fs::create_dir_all(&ok_proj).unwrap();
+        std::fs::write(
+            ok_proj.join("workspaces.toml"),
+            "version = 1\nworkspaces = []\n",
+        )
+        .unwrap();
+        assert!(workspace_states_of(&ok_proj).unwrap().is_empty());
 
+        std::fs::write(af_state.join("stores.toml"), "not valid toml = [[[").unwrap();
         let report = scan_active_work(&paths, true);
         assert!(
             report.items.iter().any(|item| item.id == "stores.toml"),
@@ -2299,6 +2474,38 @@ mod tests {
     }
 
     #[test]
+    fn multi_writer_task_store_reports_unknown_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = root.path().join("multi-writer");
+        make_foreign_task_store(&store_dir, Some("0.14.0"));
+        {
+            let conn = Connection::open(store_dir.join("events.sqlite")).unwrap();
+            conn.execute(
+                "INSERT INTO store_writers (af_version, record) VALUES (?1, '{}')",
+                ["0.15.0"],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(store_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(store_dir.join("events.sqlite-shm"));
+
+        let outgoing = BTreeSet::from(["0.16.0".to_string()]);
+        let mut items = Vec::new();
+        inspect_task_store(&store_dir, &outgoing, false, unix_now_ms(), &mut items);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(
+            items[0].writer_release, None,
+            "multi-writer Store must not assign ownership to only the last recorded writer"
+        );
+        assert!(
+            items[0].state.contains("af 0.14.0") && items[0].state.contains("af 0.15.0"),
+            "{items:?}"
+        );
+    }
+
+    #[test]
     fn inspect_afl_dir_detects_live_subrun_and_dot_lock_files() {
         let root = tempfile::tempdir().unwrap();
         let afl_dir = root.path().join("state/afl");
@@ -2315,7 +2522,7 @@ mod tests {
             .expect("acquire subrun lock");
 
         let mut items = Vec::new();
-        inspect_afl_dir(&afl_dir, true, false, &mut items);
+        inspect_afl_dir(&afl_dir, &mut items);
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].kind, ActiveWorkKind::StoreLock);
         assert_eq!(items[0].id, "runs.sqlite-afl-subrun");
@@ -2323,7 +2530,7 @@ mod tests {
 
         drop(guard);
         let mut after = Vec::new();
-        inspect_afl_dir(&afl_dir, true, false, &mut after);
+        inspect_afl_dir(&afl_dir, &mut after);
         assert!(after.is_empty(), "{after:?}");
     }
 

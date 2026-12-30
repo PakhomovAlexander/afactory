@@ -1529,10 +1529,12 @@ fn make_waiting_scenario_store(sandbox: &Sandbox, run_id: &str) -> std::path::Pa
                 "waiting": { "kind": "decision", "step": "approve-release" }
             }
         }
-    });
+    })
+    .to_string();
+    let expected = af_scenario::contract::digest(doc.as_bytes());
     conn.execute(
-        "INSERT INTO journal VALUES (1, ?1, 'fixture')",
-        [doc.to_string()],
+        "INSERT INTO journal VALUES (1, ?1, ?2)",
+        rusqlite::params![doc, expected],
     )
     .unwrap();
     db
@@ -1546,10 +1548,12 @@ fn complete_scenario_run(db: &Path, run_id: &str) {
         "runs": {
             run_id: { "status": "succeeded" }
         }
-    });
+    })
+    .to_string();
+    let expected = af_scenario::contract::digest(doc.as_bytes());
     conn.execute(
-        "UPDATE journal SET document = ?1 WHERE id = 1",
-        [doc.to_string()],
+        "UPDATE journal SET document = ?1, digest = ?2 WHERE id = 1",
+        rusqlite::params![doc, expected],
     )
     .unwrap();
 }
@@ -2226,6 +2230,19 @@ fn wal_present_foreign_stores_never_create_shm_on_status_or_update() {
     assert!(status.status.success(), "{}", err(&status));
     assert!(out(&status).contains("active work:"), "{}", out(&status));
     assert!(status_json.status.success(), "{}", err(&status_json));
+    let status_doc: serde_json::Value = serde_json::from_slice(&status_json.stdout).unwrap();
+    assert!(
+        status_doc["active_work"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "uncheckpointed-wal"
+                && item["writer_release"].is_null()
+                && item["state"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("af 0.14.0"))),
+        "0.14.0 checkpointed header must survive 0500 immutable scan with conservative null owner: {status_doc}"
+    );
     assert_eq!(
         refused_update.status.code(),
         Some(1),
@@ -2233,8 +2250,9 @@ fn wal_present_foreign_stores_never_create_shm_on_status_or_update() {
         out(&refused_update)
     );
     assert!(
-        !refused_remove.status.success() && err(&refused_remove).contains("owns unfinished work"),
-        "0.14.0 provenance must survive 0500 immutable scan: {}",
+        !refused_remove.status.success()
+            && err(&refused_remove).contains("unproven writer ownership"),
+        "0.14.0 must remain protected while WAL-bearing Store exists: {}",
         err(&refused_remove)
     );
 
@@ -2407,7 +2425,9 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
     assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
     let _ = std::fs::remove_file(&post_afl_db);
 
-    // Case 2B: Old-schema AFL Store (`afl/store@24`) MUST NOT block rollback `<newer> -> VERSION`.
+    // Case 2B: Old-schema AFL Store (`afl/store@24`) without durable writer provenance MUST
+    // conservatively block non-interactive rollback `<newer> -> VERSION`, `remove`, and `prune`
+    // because the format string alone does not prove ownership by the exact rollback target!
     {
         let conn = rusqlite::Connection::open(&afl_db).unwrap();
         conn.execute_batch(
@@ -2418,7 +2438,7 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
     }
     let old_afl_before = sha256_path(&afl_db);
     switch_default_to_newer(&sandbox, "2026-12-28T00:00:00Z", "2026-12-29T00:00:00Z");
-    let rollback_2b = sandbox
+    let refused_2b = sandbox
         .command(&real)
         .args(["self", "rollback"])
         .current_dir(sandbox.path("home"))
@@ -2426,17 +2446,24 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(
-        rollback_2b.status.success(),
-        "rollback over old-schema AFL Store failed: {}",
-        err(&rollback_2b)
+    assert_eq!(
+        refused_2b.status.code(),
+        Some(1),
+        "old-schema AFL Store with unknown writer must block non-interactive rollback: {}",
+        out(&refused_2b)
     );
-    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(
+        err(&refused_2b).contains("refusing rollback") && err(&refused_2b).contains("afl/store@24"),
+        "{}",
+        err(&refused_2b)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
     assert_eq!(sha256_path(&afl_db), old_afl_before);
     let _ = std::fs::remove_file(&afl_db);
 
-    // Case 2C: Old-schema Scenario Store (`af/scenario-store@15`, `writer_version = VERSION`)
-    // MUST NOT block rollback `<newer> -> VERSION` and reports restoration for VERSION.
+    // Case 2C: Checksum-verified old-schema Scenario Store (`af/scenario-store@15`,
+    // `writer_version = VERSION`) proves ownership by VERSION, MUST NOT block rollback
+    // `<newer> -> VERSION`, and reports restoration for VERSION.
     let runs_dir = sandbox.path("state/af/scenarios/runs");
     std::fs::create_dir_all(&runs_dir).unwrap();
     std::fs::write(runs_dir.join("scenario-owner"), "af/scenario-store@15\n").unwrap();
@@ -2451,10 +2478,12 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
             "schema": "af/scenario-store@15",
             "writer_version": VERSION,
             "runs": { "sc-old": { "status": "waiting" } }
-        });
+        })
+        .to_string();
+        let expected = af_scenario::contract::digest(doc.as_bytes());
         conn.execute(
-            "INSERT INTO journal VALUES (1, ?1, 'digest')",
-            [doc.to_string()],
+            "INSERT INTO journal VALUES (1, ?1, ?2)",
+            rusqlite::params![doc, expected],
         )
         .unwrap();
     }
@@ -2470,7 +2499,7 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         .unwrap();
     assert!(
         rollback_2c.status.success(),
-        "rollback over old-schema Scenario Store failed: {}",
+        "rollback over verified old-schema Scenario Store failed: {}",
         err(&rollback_2c)
     );
     assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
@@ -2480,6 +2509,38 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         out(&rollback_2c)
     );
     assert_eq!(sha256_path(&sc_db), sc_before);
+
+    // Case 2D: Missing/foreign `scenario-owner` combined with a corrupt Scenario journal MUST
+    // NOT be suppressed during rollback!
+    let _ = std::fs::remove_file(runs_dir.join("scenario-owner"));
+    let _ = std::fs::remove_file(&sc_db);
+    {
+        let conn = rusqlite::Connection::open(&sc_db).unwrap();
+        conn.execute_batch("CREATE TABLE journal (id INTEGER PRIMARY KEY, broken TEXT);")
+            .unwrap();
+    }
+    switch_default_to_newer(&sandbox, "2026-12-28T00:00:00Z", "2026-12-29T00:00:00Z");
+    let refused_2d = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_2d.status.code(),
+        Some(1),
+        "corrupt Scenario journal with missing marker must block rollback: {}",
+        out(&refused_2d)
+    );
+    assert!(
+        err(&refused_2d).contains("refusing rollback")
+            && err(&refused_2d).contains("scenarios.sqlite"),
+        "{}",
+        err(&refused_2d)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
 }
 
 #[test]
@@ -2863,9 +2924,175 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
         "prune must retain 0.8.1 while corrupt Scenario Store exists"
     );
     assert_eq!(sha256_path(&sc_db), sc_before);
+
+    // Case 1b/1c/1d: Missing row 1, tampered checksum (altered to `succeeded` with stale digest),
+    // and unrecognized run status (`paused`) MUST each block `update`, `remove`, `prune`, and
+    // `uninstall --purge`!
+    for (case_name, setup_sql) in [
+        ("missing-row-1", None),
+        (
+            "tampered-checksum",
+            Some((
+                serde_json::json!({
+                    "schema": "af/scenario-store@18",
+                    "writer_version": VERSION,
+                    "runs": { "sc-tampered": { "status": "succeeded" } }
+                })
+                .to_string(),
+                af_scenario::contract::digest(b"stale-original-document"),
+            )),
+        ),
+        (
+            "unrecognized-status",
+            Some({
+                let doc = serde_json::json!({
+                    "schema": "af/scenario-store@18",
+                    "writer_version": VERSION,
+                    "runs": { "sc-weird": { "status": "paused" } }
+                })
+                .to_string();
+                let digest = af_scenario::contract::digest(doc.as_bytes());
+                (doc, digest)
+            }),
+        ),
+    ] {
+        let _ = std::fs::remove_file(&sc_db);
+        {
+            let conn = rusqlite::Connection::open(&sc_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
+            )
+            .unwrap();
+            if let Some((doc, digest)) = setup_sql {
+                conn.execute(
+                    "INSERT INTO journal VALUES (1, ?1, ?2)",
+                    rusqlite::params![doc, digest],
+                )
+                .unwrap();
+            }
+        }
+        for (args, expected) in [
+            (
+                &["self", "update", "--version", newer.as_str()][..],
+                "refusing update",
+            ),
+            (
+                &["self", "remove", "0.8.1"][..],
+                "unproven writer ownership",
+            ),
+            (&["self", "uninstall", "--purge"][..], "purge refused:"),
+        ] {
+            let res = sandbox
+                .command(&real)
+                .args(args)
+                .current_dir(sandbox.path("home"))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{case_name} {args:?}: {}",
+                out(&res)
+            );
+            assert!(
+                err(&res).contains(expected),
+                "{case_name} {args:?}: {}",
+                err(&res)
+            );
+        }
+    }
     std::fs::remove_dir_all(sandbox.path("state/af/scenarios")).unwrap();
 
-    // Case 2: Corrupt `stores.toml` AND corrupt Project `workspaces.toml` MUST surface as
+    // Case 2: Invalid `workspaces.toml` (`version = 2` AND truncated `version = 1` without
+    // `workspaces`) MUST fail closed across `update`, `remove`, `prune`, and `uninstall --purge`.
+    for (case_name, ws_body) in [
+        ("v2-workspaces", "version = 2\nworkspaces = []\n"),
+        ("truncated-v1", "version = 1\n"),
+    ] {
+        let ws_file = sandbox.path("state/af/project/p-strict/workspaces.toml");
+        write(&ws_file, ws_body);
+        for (args, expected) in [
+            (
+                &["self", "update", "--version", newer.as_str()][..],
+                "workspaces.toml",
+            ),
+            (
+                &["self", "remove", "0.8.1"][..],
+                "unproven writer ownership",
+            ),
+            (&["self", "uninstall", "--purge"][..], "purge refused:"),
+        ] {
+            let res = sandbox
+                .command(&real)
+                .args(args)
+                .current_dir(sandbox.path("home"))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{case_name} {args:?}: {}",
+                out(&res)
+            );
+            assert!(
+                err(&res).contains(expected),
+                "{case_name} {args:?}: {}",
+                err(&res)
+            );
+        }
+        std::fs::remove_dir_all(sandbox.path("state/af/project/p-strict")).unwrap();
+    }
+
+    // Case 3: Multi-writer Task Store (written by BOTH `0.8.1` and `VERSION`) MUST NOT assign
+    // ownership solely to the last recorded writer (`VERSION`), so `remove 0.8.1` and `prune`
+    // MUST protect `0.8.1`!
+    let multi_dir = sandbox.path("state/af/task/local/multiwriter00001");
+    make_foreign_task_store(&multi_dir, Some("0.8.1"));
+    {
+        let conn = rusqlite::Connection::open(multi_dir.join("events.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO store_writers (af_version, record) VALUES (?1, '{}')",
+            [VERSION],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(multi_dir.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(multi_dir.join("events.sqlite-shm"));
+    let refused_multi_remove = sandbox
+        .command(&real)
+        .args(["self", "remove", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_multi_remove.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_multi_remove)
+    );
+    assert!(
+        err(&refused_multi_remove).contains("unproven writer ownership"),
+        "{}",
+        err(&refused_multi_remove)
+    );
+    let prune_multi = sandbox
+        .command(&real)
+        .args(["self", "prune"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(prune_multi.status.success(), "{}", err(&prune_multi));
+    assert!(
+        sandbox.versions().join("0.8.1/af").is_file(),
+        "prune must protect earlier writer 0.8.1 of a multi-writer Store"
+    );
+    std::fs::remove_dir_all(&multi_dir).unwrap();
+
+    // Case 4: Corrupt `stores.toml` AND corrupt Project `workspaces.toml` MUST surface as
     // discovery failures and block `update`, `rollback`, `remove`, `prune`, and `uninstall --purge`.
     write(
         &sandbox.path("state/af/stores.toml"),

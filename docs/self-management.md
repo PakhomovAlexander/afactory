@@ -155,12 +155,13 @@ download, install, or retarget the default binary silently:
 #### Rollback
 
 `af self rollback` verifies that the previously active version is still installed before changing
-the default symlink. Rolling back *to* the release that durably owns unfinished work (Task Stores,
-old-schema Scenario Stores recording `writer_version`, or older-schema AFL Stores) restores that
-original runtime cleanly so its Stores remain usable without migration. Rolling back *away* from
-unfinished work owned by the current release, or work whose owning release cannot be proven from
-durable Store metadata (such as same-schema AFL runs that may have been started via `AF_VERSION`),
-follows the same refusal / interactive confirmation guard before mutating the default symlink.
+the default symlink. Rolling back *to* the release that durably owns unfinished work (a
+single-writer checkpointed Task Store or a checksum-verified old-schema Scenario Store recording
+`writer_version`) restores that original runtime cleanly so its Stores remain usable without
+migration. Rolling back *away* from unfinished work owned by the current release, or work whose
+owning release cannot be proven from durable Store metadata (such as AFL Stores without unique
+durable writer provenance, multi-writer Stores, or uncheckpointed WALs), follows the same refusal
+/ interactive confirmation guard before mutating the default symlink.
 
 ## Channels
 
