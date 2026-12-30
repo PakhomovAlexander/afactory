@@ -1508,54 +1508,218 @@ fn complete_afl_run(db: &Path, run_id: &str) {
     let _ = std::fs::remove_file(db.with_file_name("runs.sqlite-shm"));
 }
 
-/// Create a purpose-built Scenario Store fixture with one run waiting on a human decision.
-fn make_waiting_scenario_store(sandbox: &Sandbox, run_id: &str) -> std::path::PathBuf {
-    let store_dir = sandbox.path("state/af/scenarios");
-    let runs_dir = store_dir.join("runs");
-    std::fs::create_dir_all(&runs_dir).unwrap();
-    write(&runs_dir.join("scenario-owner"), "af/scenario-store@18\n");
-    let db = runs_dir.join("scenarios.sqlite");
-    let conn = rusqlite::Connection::open(&db).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
-    )
-    .unwrap();
-    let doc = serde_json::json!({
-        "schema": "af/scenario-store@18",
-        "writer_version": VERSION,
-        "runs": {
-            run_id: {
-                "status": "waiting",
-                "waiting": { "kind": "decision", "step": "approve-release" }
-            }
-        }
-    })
-    .to_string();
-    let expected = af_scenario::contract::digest(doc.as_bytes());
-    conn.execute(
-        "INSERT INTO journal VALUES (1, ?1, ?2)",
-        rusqlite::params![doc, expected],
-    )
-    .unwrap();
-    db
+/// Real canonical `af/scenario-store@18` fixture driven through `af scenario validate|start|decide|resume`.
+struct ScenarioFixture {
+    key: minisign::KeyPair,
+    dir: std::path::PathBuf,
+    db: std::path::PathBuf,
 }
 
-fn complete_scenario_run(db: &Path, run_id: &str) {
-    let conn = rusqlite::Connection::open(db).unwrap();
-    let doc = serde_json::json!({
-        "schema": "af/scenario-store@18",
-        "writer_version": VERSION,
-        "runs": {
-            run_id: { "status": "succeeded" }
-        }
-    })
-    .to_string();
-    let expected = af_scenario::contract::digest(doc.as_bytes());
-    conn.execute(
-        "UPDATE journal SET document = ?1, digest = ?2 WHERE id = 1",
-        rusqlite::params![doc, expected],
-    )
-    .unwrap();
+impl ScenarioFixture {
+    fn start_waiting(sandbox: &Sandbox, real: &Path, run_id: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = sandbox.path(&format!("scenario-fixture-{run_id}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state_root = sandbox.path("state");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let key = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let policy = dir.join("policy.json");
+        let bundle = dir.join("bundle.json");
+        let inputs = dir.join("inputs.json");
+        write(
+            &policy,
+            &serde_json::json!({
+                "schema": "af/scenario-policy@8",
+                "adapters": {},
+                "task_plans": [],
+                "task_templates": [],
+                "file_roots": [],
+                "decision_keys": { "owner": key.pk.to_box().unwrap().into_string() }
+            })
+            .to_string(),
+        );
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write(&inputs, "{}");
+        write(
+            &bundle,
+            &serde_json::json!({
+                "schema": "af/scenario-bundle@12",
+                "root": "main",
+                "definitions": {
+                    "main": {
+                        "schema": "af/scenario@12",
+                        "inputs": {},
+                        "outputs": { "ok": "boolean" },
+                        "steps": [{
+                            "id": "approve-release",
+                            "operation": { "kind": "decision", "owner": "owner" },
+                            "inputs": {
+                                "subject": { "source": "literal", "value": { "type": "text", "value": "release-1" } },
+                                "revision": { "source": "literal", "value": { "type": "text", "value": "head-1" } }
+                            },
+                            "outputs": { "result": "decision" },
+                            "when": null,
+                            "max_attempts": 1,
+                            "timeout_ms": 120000,
+                            "on_timeout": "fail"
+                        }],
+                        "result": {
+                            "ok": { "source": "literal", "value": { "type": "boolean", "value": true } }
+                        },
+                        "completion": [
+                            { "source": "literal", "value": { "type": "boolean", "value": true } }
+                        ],
+                        "authority": {
+                            "task_plans": [],
+                            "task_templates": [],
+                            "grants": [],
+                            "decision_owners": ["owner"]
+                        },
+                        "limits": {
+                            "max_tokens": 2000,
+                            "max_wall_ms": 604800000,
+                            "max_dispatches": 64
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+
+        let pinned = sandbox
+            .command(real)
+            .current_dir(&dir)
+            .args([
+                "scenario",
+                "validate",
+                "--file",
+                bundle.to_str().unwrap(),
+                "--authority",
+                policy.to_str().unwrap(),
+                "--json",
+            ])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            pinned.status.success(),
+            "scenario validate failed: {}",
+            err(&pinned)
+        );
+        let pinned_doc: serde_json::Value = serde_json::from_slice(&pinned.stdout).unwrap();
+        let revision = pinned_doc["revision"].as_str().unwrap();
+
+        let started = sandbox
+            .command(real)
+            .current_dir(&dir)
+            .args([
+                "scenario",
+                "start",
+                run_id,
+                "--file",
+                bundle.to_str().unwrap(),
+                "--authority",
+                policy.to_str().unwrap(),
+                "--inputs",
+                inputs.to_str().unwrap(),
+                "--confirm-pin",
+                revision,
+                "--execute",
+                "--json",
+            ])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            started.status.success(),
+            "scenario start failed: {}",
+            err(&started)
+        );
+        let started_doc: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+        assert_eq!(started_doc["status"], "waiting", "{started_doc}");
+
+        let db = sandbox.path("state/af/scenarios/runs/scenarios.sqlite");
+        assert!(
+            db.is_file(),
+            "expected canonical scenarios.sqlite at {db:?}"
+        );
+        Self { key, dir, db }
+    }
+
+    fn complete(&self, sandbox: &Sandbox, real: &Path, run_id: &str) {
+        let payload = self.dir.join(format!("{run_id}-payload.bin"));
+        let req_out = sandbox
+            .command(real)
+            .current_dir(&self.dir)
+            .args([
+                "scenario",
+                "decision-payload",
+                run_id,
+                "--out",
+                payload.to_str().unwrap(),
+                "--json",
+            ])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            req_out.status.success(),
+            "decision-payload failed: {}",
+            err(&req_out)
+        );
+        let request: serde_json::Value = serde_json::from_slice(&req_out.stdout).unwrap();
+        let bytes = std::fs::read(&payload).unwrap();
+        let signature = minisign::sign(
+            Some(&self.key.pk),
+            &self.key.sk,
+            bytes.as_slice(),
+            None,
+            None,
+        )
+        .unwrap()
+        .into_string();
+        let signed = self.dir.join(format!("{run_id}-signed.json"));
+        write(
+            &signed,
+            &serde_json::json!({
+                "schema": "af/scenario-signed-decision@1",
+                "request": request,
+                "signature": signature
+            })
+            .to_string(),
+        );
+
+        let decided = sandbox
+            .command(real)
+            .current_dir(&self.dir)
+            .args([
+                "scenario",
+                "decide",
+                run_id,
+                "--file",
+                signed.to_str().unwrap(),
+                "--json",
+            ])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(decided.status.success(), "decide failed: {}", err(&decided));
+
+        let resumed = sandbox
+            .command(real)
+            .current_dir(&self.dir)
+            .args(["scenario", "resume", run_id, "--json"])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(resumed.status.success(), "resume failed: {}", err(&resumed));
+        let resumed_doc: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+        assert_eq!(resumed_doc["status"], "succeeded", "{resumed_doc}");
+    }
 }
 
 /// Compute the default local Task Store path under `sandbox.path("state")` for `repo`.
@@ -1601,9 +1765,11 @@ fn update_refuses_before_mutation_when_unfinished_work_exists_and_allows_safe_ch
     let opened_doc: serde_json::Value = serde_json::from_slice(&opened.stdout).unwrap();
     let plan_id = opened_doc["plan_id"].as_str().unwrap().to_string();
 
-    // 2. Purpose-built unfinished AFL run (pending decision approval) + waiting Scenario run.
+    // 2. Purpose-built unfinished AFL run (pending decision approval) + genuine canonical waiting
+    //    Scenario run created through `af scenario start`.
     let afl_db = make_pending_afl_store(&sandbox, "afl-pending-1");
-    let scenario_db = make_waiting_scenario_store(&sandbox, "sc-waiting-1");
+    let scenario = ScenarioFixture::start_waiting(&sandbox, &real, "sc-waiting-1");
+    let scenario_db = scenario.db.clone();
 
     // Snapshot Store digests before attempting any self-management operations.
     let task_db = task_state.join("events.sqlite");
@@ -1752,7 +1918,7 @@ fn update_refuses_before_mutation_when_unfinished_work_exists_and_allows_safe_ch
     let finished_doc: serde_json::Value = serde_json::from_slice(&finished.stdout).unwrap();
     assert_eq!(finished_doc["result"]["acceptance"], "satisfied");
     complete_afl_run(&afl_db, "afl-pending-1");
-    complete_scenario_run(&scenario_db, "sc-waiting-1");
+    scenario.complete(&sandbox, &real, "sc-waiting-1");
 
     // Once all unfinished work is terminal, `af self update` succeeds cleanly.
     let updated = sandbox
@@ -2461,33 +2627,11 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
     assert_eq!(sha256_path(&afl_db), old_afl_before);
     let _ = std::fs::remove_file(&afl_db);
 
-    // Case 2C: Checksum-verified old-schema Scenario Store (`af/scenario-store@15`,
-    // `writer_version = VERSION`) proves ownership by VERSION, MUST NOT block rollback
-    // `<newer> -> VERSION`, and reports restoration for VERSION.
-    let runs_dir = sandbox.path("state/af/scenarios/runs");
-    std::fs::create_dir_all(&runs_dir).unwrap();
-    std::fs::write(runs_dir.join("scenario-owner"), "af/scenario-store@15\n").unwrap();
-    let sc_db = runs_dir.join("scenarios.sqlite");
-    {
-        let conn = rusqlite::Connection::open(&sc_db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
-        )
-        .unwrap();
-        let doc = serde_json::json!({
-            "schema": "af/scenario-store@15",
-            "writer_version": VERSION,
-            "runs": { "sc-old": { "status": "waiting" } }
-        })
-        .to_string();
-        let expected = af_scenario::contract::digest(doc.as_bytes());
-        conn.execute(
-            "INSERT INTO journal VALUES (1, ?1, ?2)",
-            rusqlite::params![doc, expected],
-        )
-        .unwrap();
-    }
-    let sc_before = sha256_path(&sc_db);
+    // Case 2C: Genuine canonically validated Scenario Store (`af/scenario-store@18`, created by
+    // VERSION) proves ownership by VERSION, MUST NOT block rollback `<newer> -> VERSION`, and
+    // reports restoration for VERSION.
+    let scenario_2c = ScenarioFixture::start_waiting(&sandbox, &real, "sc-canonical-rollback");
+    let sc_before = sha256_path(&scenario_2c.db);
     switch_default_to_newer(&sandbox, "2026-12-28T00:00:00Z", "2026-12-29T00:00:00Z");
     let rollback_2c = sandbox
         .command(&real)
@@ -2499,7 +2643,7 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         .unwrap();
     assert!(
         rollback_2c.status.success(),
-        "rollback over verified old-schema Scenario Store failed: {}",
+        "rollback over canonical VERSION Scenario Store failed: {}",
         err(&rollback_2c)
     );
     assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
@@ -2508,9 +2652,120 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         "{}",
         out(&rollback_2c)
     );
-    assert_eq!(sha256_path(&sc_db), sc_before);
+    assert_eq!(sha256_path(&scenario_2c.db), sc_before);
 
-    // Case 2D: Missing/foreign `scenario-owner` combined with a corrupt Scenario journal MUST
+    // Case 2D: Foreign/missing `scenario-owner` with a document claiming `writer_version = VERSION`
+    // (unvalidated format!) MUST NOT be treated as proven ownership: rollback, `remove`, and
+    // `prune` MUST all conservatively block with unknown ownership!
+    let runs_dir = sandbox.path("state/af/scenarios/runs");
+    let sc_db = runs_dir.join("scenarios.sqlite");
+    for (case_name, marker, body) in [
+        (
+            "foreign-marker-claims-rollback-target",
+            Some("af/scenario-store@15\n"),
+            serde_json::json!({
+                "schema": "af/scenario-store@15",
+                "writer_version": VERSION,
+                "runs": { "sc-old": { "status": "waiting" } }
+            })
+            .to_string(),
+        ),
+        (
+            "missing-marker-claims-rollback-target",
+            None,
+            serde_json::json!({ "writer_version": VERSION }).to_string(),
+        ),
+        (
+            "current-marker-foreign-writer-paused",
+            Some("af/scenario-store@18\n"),
+            serde_json::json!({
+                "schema": "af/scenario-store@18",
+                "writer_version": VERSION,
+                "runs": { "sc-paused": { "status": "paused" } },
+                "drivers": {},
+                "run_capacity": {},
+                "ants": {},
+                "roadmaps": {}
+            })
+            .to_string(),
+        ),
+    ] {
+        let _ = std::fs::remove_file(runs_dir.join("scenario-owner"));
+        if let Some(m) = marker {
+            std::fs::write(runs_dir.join("scenario-owner"), m).unwrap();
+        }
+        let _ = std::fs::remove_file(&sc_db);
+        {
+            let conn = rusqlite::Connection::open(&sc_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE journal (id INTEGER PRIMARY KEY CHECK(id=1), document TEXT NOT NULL, digest TEXT NOT NULL);",
+            )
+            .unwrap();
+            let digest = af_scenario::contract::digest(body.as_bytes());
+            conn.execute(
+                "INSERT INTO journal VALUES (1, ?1, ?2)",
+                rusqlite::params![body, digest],
+            )
+            .unwrap();
+        }
+        switch_default_to_newer(&sandbox, "2026-12-28T00:00:00Z", "2026-12-29T00:00:00Z");
+
+        let refused_rb = sandbox
+            .command(&real)
+            .args(["self", "rollback"])
+            .current_dir(sandbox.path("home"))
+            .env("AF_TEST_RUNNING_VERSION", &newer)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused_rb.status.code(),
+            Some(1),
+            "{case_name} must block rollback: {}",
+            out(&refused_rb)
+        );
+        assert!(
+            err(&refused_rb).contains("refusing rollback")
+                && err(&refused_rb).contains("scenarios.sqlite"),
+            "{case_name}: {}",
+            err(&refused_rb)
+        );
+        assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+
+        let refused_rm = sandbox
+            .command(&real)
+            .args(["self", "remove", VERSION])
+            .current_dir(sandbox.path("home"))
+            .env("AF_TEST_RUNNING_VERSION", &newer)
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused_rm.status.code(),
+            Some(1),
+            "{case_name} must block remove: {}",
+            out(&refused_rm)
+        );
+        assert!(
+            err(&refused_rm).contains("unproven writer ownership"),
+            "{case_name}: {}",
+            err(&refused_rm)
+        );
+
+        let prune_res = sandbox
+            .command(&real)
+            .args(["self", "prune"])
+            .current_dir(sandbox.path("home"))
+            .env("AF_TEST_RUNNING_VERSION", &newer)
+            .output()
+            .unwrap();
+        assert!(prune_res.status.success(), "{}", err(&prune_res));
+        assert!(
+            sandbox.versions().join(VERSION).join("af").is_file(),
+            "{case_name}: prune must retain {VERSION}"
+        );
+    }
+
+    // Case 2E: Missing/foreign `scenario-owner` combined with a corrupt Scenario journal MUST
     // NOT be suppressed during rollback!
     let _ = std::fs::remove_file(runs_dir.join("scenario-owner"));
     let _ = std::fs::remove_file(&sc_db);
@@ -2520,7 +2775,7 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
             .unwrap();
     }
     switch_default_to_newer(&sandbox, "2026-12-28T00:00:00Z", "2026-12-29T00:00:00Z");
-    let refused_2d = sandbox
+    let refused_2e = sandbox
         .command(&real)
         .args(["self", "rollback"])
         .current_dir(sandbox.path("home"))
@@ -2529,16 +2784,16 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         .output()
         .unwrap();
     assert_eq!(
-        refused_2d.status.code(),
+        refused_2e.status.code(),
         Some(1),
         "corrupt Scenario journal with missing marker must block rollback: {}",
-        out(&refused_2d)
+        out(&refused_2e)
     );
     assert!(
-        err(&refused_2d).contains("refusing rollback")
-            && err(&refused_2d).contains("scenarios.sqlite"),
+        err(&refused_2e).contains("refusing rollback")
+            && err(&refused_2e).contains("scenarios.sqlite"),
         "{}",
-        err(&refused_2d)
+        err(&refused_2e)
     );
     assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
 }
@@ -2851,6 +3106,7 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
     // `uninstall --purge` all fail closed and leave the Store untouched.
     let sc_runs = sandbox.path("state/af/scenarios/runs");
     std::fs::create_dir_all(&sc_runs).unwrap();
+    af_store::EventStore::open(sandbox.path("state/af/scenarios/events.sqlite")).unwrap();
     std::fs::write(sc_runs.join("scenario-owner"), "af/scenario-store@18\n").unwrap();
     let sc_db = sc_runs.join("scenarios.sqlite");
     {
@@ -2925,9 +3181,10 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
     );
     assert_eq!(sha256_path(&sc_db), sc_before);
 
-    // Case 1b/1c/1d: Missing row 1, tampered checksum (altered to `succeeded` with stale digest),
-    // and unrecognized run status (`paused`) MUST each block `update`, `remove`, `prune`, and
-    // `uninstall --purge`!
+    // Case 1b-1f: Missing row 1, tampered checksum, shallow non-canonical `{"status":"succeeded"}`,
+    // unrecognized status (`paused`) on VERSION, and foreign-`writer_version` (`0.8.1`) with
+    // `"paused"` MUST each fail closed across `status --json`, `update`, `rollback`, `remove`,
+    // `prune`, and `uninstall --purge`!
     for (case_name, setup_sql) in [
         ("missing-row-1", None),
         (
@@ -2943,12 +3200,50 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
             )),
         ),
         (
+            "shallow-terminal-run",
+            Some({
+                let doc = serde_json::json!({
+                    "schema": "af/scenario-store@18",
+                    "writer_version": VERSION,
+                    "runs": { "sc-shallow": { "status": "succeeded" } },
+                    "drivers": {},
+                    "run_capacity": {},
+                    "ants": {},
+                    "roadmaps": {}
+                })
+                .to_string();
+                let digest = af_scenario::contract::digest(doc.as_bytes());
+                (doc, digest)
+            }),
+        ),
+        (
             "unrecognized-status",
             Some({
                 let doc = serde_json::json!({
                     "schema": "af/scenario-store@18",
                     "writer_version": VERSION,
-                    "runs": { "sc-weird": { "status": "paused" } }
+                    "runs": { "sc-weird": { "status": "paused" } },
+                    "drivers": {},
+                    "run_capacity": {},
+                    "ants": {},
+                    "roadmaps": {}
+                })
+                .to_string();
+                let digest = af_scenario::contract::digest(doc.as_bytes());
+                (doc, digest)
+            }),
+        ),
+        (
+            "foreign-writer-paused",
+            Some({
+                let doc = serde_json::json!({
+                    "schema": "af/scenario-store@18",
+                    "writer_version": "0.8.1",
+                    "runs": { "sc-foreign-paused": { "status": "paused" } },
+                    "drivers": {},
+                    "run_capacity": {},
+                    "ants": {},
+                    "roadmaps": {}
                 })
                 .to_string();
                 let digest = af_scenario::contract::digest(doc.as_bytes());
@@ -2971,11 +3266,32 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
                 .unwrap();
             }
         }
+        let st = sandbox
+            .command(&real)
+            .args(["self", "status", "--json"])
+            .current_dir(sandbox.path("home"))
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{case_name}: {}", err(&st));
+        let st_doc: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        assert!(
+            st_doc["active_work"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == "scenarios.sqlite"
+                    && item["kind"] == "unreadable_store"
+                    && item["writer_release"].is_null()),
+            "{case_name}: {st_doc}"
+        );
+
         for (args, expected) in [
             (
                 &["self", "update", "--version", newer.as_str()][..],
                 "refusing update",
             ),
+            (&["self", "rollback"][..], "refusing rollback"),
             (
                 &["self", "remove", "0.8.1"][..],
                 "unproven writer ownership",
@@ -3001,6 +3317,79 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
                 err(&res)
             );
         }
+        let prune_res = sandbox
+            .command(&real)
+            .args(["self", "prune"])
+            .current_dir(sandbox.path("home"))
+            .output()
+            .unwrap();
+        assert!(
+            prune_res.status.success(),
+            "{case_name}: {}",
+            err(&prune_res)
+        );
+        assert!(
+            sandbox.versions().join("0.8.1/af").is_file(),
+            "{case_name}: prune must retain 0.8.1"
+        );
+    }
+
+    // Case 1g/1h/1i: Symlinked `runs/scenarios.sqlite`, directory `runs/scenarios.sqlite`, and
+    // partially-initialized Store (`scenario-owner` + `runs/` present, `scenarios.sqlite` missing)
+    // MUST each block `remove`, `prune`, and `uninstall --purge`!
+    let dummy_target = sandbox.path("dummy-target.sqlite");
+    std::fs::write(&dummy_target, b"").unwrap();
+    for case_name in ["symlink-db", "dir-db", "missing-db-with-owner"] {
+        let _ = std::fs::remove_dir_all(sandbox.path("state/af/scenarios"));
+        std::fs::create_dir_all(&sc_runs).unwrap();
+        std::fs::write(sc_runs.join("scenario-owner"), "af/scenario-store@18\n").unwrap();
+        match case_name {
+            "symlink-db" => std::os::unix::fs::symlink(&dummy_target, &sc_db).unwrap(),
+            "dir-db" => std::fs::create_dir_all(&sc_db).unwrap(),
+            "missing-db-with-owner" => {}
+            _ => unreachable!(),
+        }
+        for (args, expected) in [
+            (
+                &["self", "remove", "0.8.1"][..],
+                "unproven writer ownership",
+            ),
+            (&["self", "uninstall", "--purge"][..], "purge refused:"),
+        ] {
+            let res = sandbox
+                .command(&real)
+                .args(args)
+                .current_dir(sandbox.path("home"))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{case_name} {args:?}: {}",
+                out(&res)
+            );
+            assert!(
+                err(&res).contains(expected),
+                "{case_name} {args:?}: {}",
+                err(&res)
+            );
+        }
+        let prune_res = sandbox
+            .command(&real)
+            .args(["self", "prune"])
+            .current_dir(sandbox.path("home"))
+            .output()
+            .unwrap();
+        assert!(
+            prune_res.status.success(),
+            "{case_name}: {}",
+            err(&prune_res)
+        );
+        assert!(
+            sandbox.versions().join("0.8.1/af").is_file(),
+            "{case_name}: prune must retain 0.8.1"
+        );
     }
     std::fs::remove_dir_all(sandbox.path("state/af/scenarios")).unwrap();
 
@@ -3283,4 +3672,121 @@ fn pinned_fallback_resolves_workspace_selector_and_refuses_older_workspace_store
         .unwrap();
     assert!(ok_fresh.status.success(), "{}", err(&ok_fresh));
     assert_eq!(sha256_path(&ws_db), ws_before);
+
+    // Mixed-release Task Store (written by both `0.8.1` and `VERSION`, with ONLY a completed
+    // terminal Task — zero unfinished Tasks!) MUST still fail closed under pinned fallback!
+    let mixed_fixture_root = sandbox.path("mixed-task-fixture");
+    std::fs::create_dir_all(&mixed_fixture_root).unwrap();
+    let (mixed_repo, mixed_state) = crate::task_gc::fixture(&mixed_fixture_root);
+    let started = sandbox
+        .command(&real)
+        .current_dir(&mixed_repo)
+        .args(["task", "start", "--file", "gc-older.json", "--state"])
+        .arg(&mixed_state)
+        .arg("--json")
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{}", err(&started));
+    let started_doc: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    let plan_id = started_doc["plan_id"].as_str().unwrap();
+    let ran = sandbox
+        .command(&real)
+        .current_dir(&mixed_repo)
+        .args([
+            "task",
+            "run",
+            "gc-older",
+            "--confirm-plan",
+            plan_id,
+            "--state",
+        ])
+        .arg(&mixed_state)
+        .arg("--json")
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{}", err(&ran));
+    {
+        let conn = rusqlite::Connection::open(mixed_state.join("events.sqlite")).unwrap();
+        conn.execute(
+            "INSERT INTO store_writers (af_version, record) VALUES ('0.8.1', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(mixed_state.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(mixed_state.join("events.sqlite-shm"));
+    let mixed_before = sha256_path(&mixed_state.join("events.sqlite"));
+
+    let refused_mixed_task = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--state"])
+        .arg(&mixed_state)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_mixed_task.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_mixed_task)
+    );
+    assert!(
+        err(&refused_mixed_task).contains("multiple releases")
+            && err(&refused_mixed_task).contains("0.8.1"),
+        "{}",
+        err(&refused_mixed_task)
+    );
+    assert_eq!(
+        sha256_path(&mixed_state.join("events.sqlite")),
+        mixed_before
+    );
+    assert!(!mixed_state.join("events.sqlite-wal").exists());
+    assert!(!mixed_state.join("events.sqlite-shm").exists());
+
+    // Mixed-release Project Store (recording both `0.8.1` and `VERSION`) MUST fail closed
+    // BEFORE replaying workspace selection under an uninstalled older pin!
+    let checkout = af_project::require_checkout(&repo).unwrap();
+    let project_dir = af_project::store_directory(&sandbox.path("state"), &checkout.project_id);
+    let project_db = project_dir.join("events.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&project_db).unwrap();
+        conn.execute(
+            "INSERT INTO store_writers (af_version, record) VALUES ('0.8.1', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(project_dir.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(project_dir.join("events.sqlite-shm"));
+    let project_before = sha256_path(&project_db);
+
+    let refused_mixed_project = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--workspace", "legacy"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_mixed_project.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_mixed_project)
+    );
+    assert!(
+        err(&refused_mixed_project).contains("multiple releases")
+            && err(&refused_mixed_project).contains("0.8.1"),
+        "{}",
+        err(&refused_mixed_project)
+    );
+    assert_eq!(sha256_path(&project_db), project_before);
+    assert!(!project_dir.join("events.sqlite-wal").exists());
+    assert!(!project_dir.join("events.sqlite-shm").exists());
 }

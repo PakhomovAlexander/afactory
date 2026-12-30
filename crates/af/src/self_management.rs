@@ -2712,17 +2712,27 @@ fn resolve_workspace_store_for_pin(
     let checkout = af_project::require_checkout(repo)?;
     let xdg = crate::xdg_state_root()?;
     let project_dir = af_project::store_directory(&xdg, &checkout.project_id);
-    if project_dir.exists() {
-        if let Some(reason) =
-            active_work::inspect_project_store_header(&project_dir, pinned_version)
-        {
-            return Err(reason);
+    match std::fs::symlink_metadata(&project_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            if let Some(reason) =
+                active_work::inspect_project_store_header(&project_dir, pinned_version)
+            {
+                return Err(reason);
+            }
+            let resolved = af_project::resolve_workspace_state_immutable(
+                &xdg,
+                &checkout.project_id,
+                workspace,
+            )?;
+            if active_work::has_non_empty_wal(&project_dir.join("events.sqlite")) {
+                return Err(format!(
+                    "Project Store {} gained uncheckpointed WAL frames during inspection",
+                    project_dir.display()
+                ));
+            }
+            return Ok(resolved);
         }
-        return af_project::resolve_workspace_state_immutable(
-            &xdg,
-            &checkout.project_id,
-            workspace,
-        );
     }
     if lazy_register {
         let auto_label =
