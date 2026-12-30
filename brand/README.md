@@ -184,7 +184,7 @@ Favicons come from `mark/` (16 and 32 transparent, 180 and 512 on the ink tile),
 Open Graph card comes from `banner/og.svg` (1200×630 on ink, rasterised to `banner/og.png`).
 All banner and social preview SVGs carry `role="img"`, `aria-labelledby`, `<title>`, and
 `<desc>`, use static markup with no SVG or CSS animation, and reflect the two everyday AFL
-workflows (`Review a PR` and `Issue -> green PR`).
+workflows (`Review a PR` and `Issue -> PR`).
 
 ## The TUI
 

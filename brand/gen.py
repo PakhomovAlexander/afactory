@@ -319,31 +319,32 @@ def banners(out: Path, viewbox, letters, bodies, eyes):
         )
         parts.append(
             f'  <text x="92" y="324" font-family="{MONO}" font-size="15" font-weight="500" '
-            f'fill="{text_col}">{html.escape("pinned diff -> parallel review -> verdict")}</text>'
+            f'fill="{text_col}">{html.escape("pinned diff -> parallel review -> summary")}</text>'
         )
 
-        # Right workflow card: Fix a GitHub issue -> green PR
+        # Right workflow card: Fix a GitHub issue -> PR
         parts.append(
             f'  <rect x="612" y="248" width="516" height="96" rx="8" fill="{surface}" '
             f'stroke="{border}" stroke-width="1"/>'
         )
-        parts += chip(632, 266, 168, 26, GREEN, "ISSUE -> GREEN PR")
-        parts += chip(810, 266, 96, 26, PINK, "APPROVAL")
+        parts += chip(632, 266, 122, 26, GREEN, "ISSUE -> PR")
+        parts += chip(764, 266, 96, 26, PINK, "APPROVAL")
         parts.append(
             f'  <text x="1108" y="284" text-anchor="end" font-family="{MONO}" '
-            f'font-size="13" fill="{muted_col}">checked head</text>'
+            f'font-size="13" fill="{muted_col}">pre-PR checks · no merge</text>'
         )
         parts.append(
             f'  <text x="632" y="324" font-family="{MONO}" font-size="15" font-weight="500" '
-            f'fill="{text_col}">{html.escape("patch -> tests & review -> approve -> checks")}</text>'
+            f'fill="{text_col}">{html.escape("patch -> checks & review -> decide -> open PR")}</text>'
         )
 
         title = f"AFactory and AFL — {TAGLINE}"
         desc = (
             f"AFactory wordmark with three pixel workers (pink, green, and blue) on a {theme_label} "
             f"background, paired with AFL positioning and two everyday developer workflows: "
-            f"Review a PR (pinned diff, parallel review, verdict; read-only and no auto-post by default) "
-            f"and Issue to green PR (patch, tests and review, explicit human approval, required checks on head)."
+            f"Review a PR (pinned diff, parallel review, structured blocker count and summary; "
+            f"read-only and no auto-post by default) and Issue to PR (patch, pre-publication checks "
+            f"and review, explicit human approval, and opening a PR with no automatic merge)."
         )
         (out / f"banner-{theme}.svg").write_text(
             accessible_svg(W, H, f"0 0 {W} {H}", "\n".join(parts), f"afactory-banner-{theme}", title, desc)
@@ -406,7 +407,7 @@ def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, 
     left_rows = (
         ("01", BLUE, "Pin PR diff", "git.fetch_pr@1"),
         ("02", BLUE, "Parallel review", "correctness + security"),
-        ("03", BLUE, "Gate verdict", "file & line -> clean head"),
+        ("03", BLUE, "Review summary", "blocker count + summaries"),
     )
     for idx, (step_num, num_col, label, detail) in enumerate(left_rows):
         ry = card_y + 94 + idx * 34
@@ -428,16 +429,16 @@ def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, 
     )
     parts.append(
         f'  <text x="{num(left_x + 20)}" y="{card_y + 210}" font-family="{MONO}" font-size="13" '
-        f'fill="{muted}">read-only by default · no auto-posted comments</text>'
+        f'fill="{muted}">read-only · no auto-posted comments</text>'
     )
 
-    # Right card: Issue -> Green PR
+    # Right card: Issue -> PR
     parts.append(
         f'  <rect x="{num(right_x)}" y="{card_y}" width="{num(card_w)}" height="{card_h}" '
         f'rx="8" fill="{surface}" stroke="{border}" stroke-width="1"/>'
     )
-    parts += chip(right_x + 20, card_y + 18, 172, 28, GREEN, "ISSUE -> GREEN PR")
-    parts += chip(right_x + 202, card_y + 18, 96, 28, PINK, "APPROVAL")
+    parts += chip(right_x + 20, card_y + 18, 124, 28, GREEN, "ISSUE -> PR")
+    parts += chip(right_x + 154, card_y + 18, 96, 28, PINK, "APPROVAL")
     parts.append(
         f'  <text x="{num(right_x + card_w - 20)}" y="{card_y + 37}" text-anchor="end" '
         f'font-family="{MONO}" font-size="13" fill="{muted}">05-dev-issue-to-pr.afl</text>'
@@ -447,9 +448,9 @@ def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, 
         f'y2="{card_y + 62}" stroke="{line}" stroke-width="1"/>'
     )
     right_rows = (
-        ("01", GREEN, "Patch & test", "revise -> exec.run@1"),
-        ("02", GREEN, "Review & verify", "bugs + correctness + eval"),
-        ("03", PINK, "Approve & check", "decide -> open_pr -> checks"),
+        ("01", GREEN, "Patch & checks", "revise -> exec.run@1"),
+        ("02", GREEN, "Review & eval", "bugs + correctness + eval"),
+        ("03", PINK, "Approve & open", "decide -> git.open_pr@1"),
     )
     for idx, (step_num, num_col, label, detail) in enumerate(right_rows):
         ry = card_y + 94 + idx * 34
@@ -471,7 +472,7 @@ def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, 
     )
     parts.append(
         f'  <text x="{num(right_x + 20)}" y="{card_y + 210}" font-family="{MONO}" font-size="13" '
-        f'fill="{muted}">human approval before PR · green only on checked head</text>'
+        f'fill="{muted}">pre-PR checks &amp; human approval · no automatic merge</text>'
     )
 
     # Bottom meta bar
@@ -484,10 +485,13 @@ def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, 
     desc = (
         f"AFactory wordmark with three pixel workers (pink, green, and blue) on an ink background. "
         f"{LEAD_LINE_1} {LEAD_LINE_2} {LEAD_LINE_3} "
-        f"Shows two everyday AFL workflows: Review a PR (04-pr-review-gate.afl: pinned diff, parallel "
-        f"correctness and security review, gate verdict, read-only by default) and Issue to green PR "
-        f"(05-dev-issue-to-pr.afl: patch and tests, independent review and evaluation, explicit human "
-        f"approval before PR creation, green only when required hosted checks pass on the current head)."
+        f"Shows two everyday AFL workflows: Review a PR (04-pr-review-gate.afl: pinned diff via "
+        f"git.fetch_pr@1, parallel correctness and security review, structured blocker count and "
+        f"reviewer summaries; read-only with no auto-posted comments) and Issue to PR "
+        f"(05-dev-issue-to-pr.afl: bounded revise loop with pre-publication exec.run@1 checks, "
+        f"parallel bugs and correctness review plus independent goal evaluation, explicit human "
+        f"approval via decide, and opening a PR via git.open_pr@1 returning candidate SHA and PR URL "
+        f"with no automatic merge)."
     )
     svg_path = out / f"{stem}.svg"
     png_path = out / f"{stem}.png"
