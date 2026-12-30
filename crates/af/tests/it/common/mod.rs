@@ -33,7 +33,21 @@ pub mod recorded;
 /// could meet a missing file; the link is the same inode, whatever replaces the path.
 pub fn af_binary() -> &'static Path {
     static HELD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HELD.get_or_init(|| executables::held_or_verified_override(Path::new(env!("CARGO_BIN_EXE_af"))))
+    HELD.get_or_init(|| {
+        let fallback = std::env::var_os("CARGO_BIN_EXE_af")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                let bin = exe
+                    .parent()?
+                    .parent()?
+                    .join(format!("af{}", std::env::consts::EXE_SUFFIX));
+                bin.is_file().then_some(bin)
+            })
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_af")));
+        executables::held_or_verified_override(&fallback)
+    })
 }
 
 /// Verified lowercase hex SHA-256 digest of the active [`af_binary`] executable.
