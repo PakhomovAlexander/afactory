@@ -118,14 +118,22 @@ a shared account or untrusted processes under either UID is ineligible.
   data-dependent requests cannot be admitted through a wildcard.
 - The runner owns the private `afl/` directory containing the Pin and Store.
   It spends the job ID and challenge together in a single durable insert in
-  `records/.claims.sqlite`. Each column is unique. The runner initializes
-  this private index in an empty records directory. Preserve it and its
-  journal across restarts. Only after the insert commits does the runner
+  `records/.claims.sqlite`. Each column is unique. During initial enrollment
+  the supervisor provisions this runner-owned file with mode 0600 using the
+  [bundled schema](../crates/af/src/lang/managed/claims.sql). It creates the
+  file exclusively, applies the schema verbatim and durably syncs the file
+  and directory before publishing the first grant. This is automatic and
+  happens once per host, independently of any job request.
+  Preserve the database and its journal across restarts. Missing or invalid
+  replay state blocks every new claim, even when the directory is empty.
+  Never bootstrap it from a request, restart or missing file. Recovery
+  requires the authoritative, rollback-protected state. A stale copy can
+  have a valid schema. Only after the insert commits does the runner
   create the job directory and persist the claim before staging inputs.
   Interruption after the insert leaves both identifiers spent. The runner
   checks authorization at dispatch and completion. It records only
-  successful native output and a completion
-  manifest derived from a consistent Store snapshot. Missing checkpoints,
+  successful native output and a completion manifest derived from a
+  consistent Store snapshot. Missing checkpoints,
   unmetered provider calls and partial attempts cannot yield usable evidence.
   An explicit report of zero tokens is valid usage evidence. A missing
   report still prevents issuance.

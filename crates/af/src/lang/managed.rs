@@ -386,28 +386,14 @@ impl Access {
     }
 }
 
-/// One atomic insert spends both identifiers. Never derive whether either is
-/// free from the presence of a job directory or a later completion record.
+pub(super) const CLAIM_SCHEMA: &str = include_str!("managed/claims.sql");
+
+/// Only enrollment may create this database. A lost index after a crash can
+/// leave a completely empty records directory with both identifiers spent.
 fn consume_admission(records: &Path, job: &str, challenge: &str) -> Result<()> {
-    use rusqlite::{Connection, OpenFlags};
+    use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
     let path = records.join(".claims.sqlite");
-    // Serialize first use. A missing or empty index among existing records
-    // must never be mistaken for a fresh installation.
-    let directory = File::open(records).map_err(|_| UNAVAILABLE)?;
-    fs2::FileExt::lock_exclusive(&directory).map_err(|_| UNAVAILABLE)?;
-    let fresh = fs::read_dir(records)
-        .map_err(|_| UNAVAILABLE)?
-        .next()
-        .is_none();
-    if fresh {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|_| UNAVAILABLE)?;
-    }
     let meta = fs::symlink_metadata(&path).map_err(|_| UNAVAILABLE)?;
     if !meta.is_file()
         || meta.nlink() != 1
@@ -416,26 +402,36 @@ fn consume_admission(records: &Path, job: &str, challenge: &str) -> Result<()> {
     {
         return Err(UNAVAILABLE);
     }
-    let db = Connection::open_with_flags(
+    let mut db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| UNAVAILABLE)?;
     db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;")
         .map_err(|_| UNAVAILABLE)?;
-    if fresh {
-        db.execute_batch(
-            "CREATE TABLE spent (job TEXT PRIMARY KEY, challenge TEXT NOT NULL UNIQUE) STRICT;",
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| UNAVAILABLE)?;
+    // Both unique constraints must be present. Only SQLite's implicit indexes
+    // have null SQL. No extra triggers or other schema objects are allowed.
+    let valid = tx
+        .query_row(
+            "SELECT count(*) = 1 AND min(sql) = ?1 FROM sqlite_schema WHERE sql IS NOT NULL",
+            [CLAIM_SCHEMA.trim().trim_end_matches(';')],
+            |row| row.get::<_, bool>(0),
         )
         .map_err(|_| UNAVAILABLE)?;
-        directory.sync_all().map_err(|_| UNAVAILABLE)?;
+    if !valid {
+        return Err(UNAVAILABLE);
     }
-    drop(directory);
-    match db.execute(
+    match tx.execute(
         "INSERT INTO spent(job, challenge) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
         (job, challenge),
     ) {
-        Ok(1) => sync_directory(records),
+        Ok(1) => {
+            tx.commit().map_err(|_| UNAVAILABLE)?;
+            sync_directory(records)
+        }
         Ok(0) => Err("E_ADMISSION_USED"),
         _ => Err(UNAVAILABLE),
     }

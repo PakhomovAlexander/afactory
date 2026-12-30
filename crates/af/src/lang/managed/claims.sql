@@ -1,0 +1,4 @@
+CREATE TABLE spent (
+    job TEXT PRIMARY KEY,
+    challenge TEXT NOT NULL UNIQUE
+) STRICT;

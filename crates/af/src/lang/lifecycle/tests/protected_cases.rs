@@ -1,6 +1,6 @@
 //! Synthetic end-to-end execution with the real CLI, reducer and Store.
 use super::*;
-use crate::lang::managed::canonical_digest;
+use crate::lang::managed::{CLAIM_SCHEMA, canonical_digest};
 use std::os::unix::fs::PermissionsExt;
 
 const RUN: &[&str] = &["run", "pipeline.afl", "--inputs", "inputs.json"];
@@ -22,6 +22,19 @@ impl Fixture {
     }
     fn activate(&self, doc: &Value) {
         self.write("control/active.json", &doc.to_string());
+    }
+    fn assert_unclaimed(&self) {
+        let records = self.dir.path().join("control/records");
+        assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
+        let db = rusqlite::Connection::open_with_flags(
+            records.join(".claims.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let spent: i64 = db
+            .query_row("SELECT count(*) FROM spent", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(spent, 0);
     }
 }
 
@@ -74,6 +87,14 @@ credential_ref = "fixture://afl"
         .recursive(true)
         .mode(0o700)
         .create(root.join("records"))
+        .unwrap();
+    // Service enrollment precedes the first grant. Never repeat on activation.
+    let index = root.join("records/.claims.sqlite");
+    fs::File::create_new(&index).unwrap();
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
+    rusqlite::Connection::open(&index)
+        .unwrap()
+        .execute_batch(CLAIM_SCHEMA)
         .unwrap();
     fs::rename(state.0, root.join("afl")).unwrap();
     fs::DirBuilder::new()
@@ -137,7 +158,7 @@ fn managed_run_and_start_authenticate_exact_inputs_without_user_signing() {
             assert_eq!(f.checked(&signed, 3)["publish"], false);
         }
         let root = f.dir.path().join("control");
-        assert_eq!(fs::read_dir(root.join("records")).unwrap().count(), 0);
+        f.assert_unclaimed();
         assert!(!root.join("afl/runs.sqlite").exists());
 
         let completed = f.checked(args, 0);
@@ -203,7 +224,7 @@ fn unavailable_issuer_blocks_before_any_claim_or_input_release() {
         f.checked(RUN, 3)["code"],
         "E_EXECUTION_AUTHORITY_UNAVAILABLE"
     );
-    assert_eq!(fs::read_dir(root.join("records")).unwrap().count(), 0);
+    f.assert_unclaimed();
     assert!(!root.join("afl/runs.sqlite").exists());
     assert!(
         !root
@@ -232,12 +253,7 @@ fn no_admission_no_launch_or_output_even_with_local_approval() {
     doc["job"]["expires_at_ms"] = json!(123);
     f.activate(&doc);
     assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_EXPIRED");
-    assert_eq!(
-        fs::read_dir(f.dir.path().join("control/records"))
-            .unwrap()
-            .count(),
-        0
-    );
+    f.assert_unclaimed();
 }
 
 #[test]
@@ -329,12 +345,7 @@ fn mismatched_subject_or_policy_never_consumes_admission() {
     assert_eq!(f.checked(RUN, 1)["code"], "E_SUBJECT_MISMATCH");
     f.activate(&doc);
     assert_eq!(f.checked(VERIFY, 3)["code"], "E_PROOF_PENDING");
-    assert_eq!(
-        fs::read_dir(f.dir.path().join("control/records"))
-            .unwrap()
-            .count(),
-        0
-    );
+    f.assert_unclaimed();
 }
 
 #[test]
@@ -404,6 +415,89 @@ fn interrupted_claim_spends_both_identifiers_before_staging_inputs() {
         f.activate(&doc);
         assert_eq!(f.checked(RUN, 0)["execution_verified"], true);
     }
+}
+
+#[test]
+fn lost_index_after_reservation_never_reinitializes_spent_identifiers() {
+    let (f, mut doc) = prepared();
+    f.activate(&doc);
+    let interrupted = f
+        .protected(RUN)
+        .env("AF_TEST_AFL_INTERRUPT_CLAIM", "reserved")
+        .output()
+        .unwrap();
+    assert_eq!(interrupted.status.code(), Some(86));
+    let root = f.dir.path().join("control");
+    let records = root.join("records");
+    let index = records.join(".claims.sqlite");
+    fs::rename(&index, root.join("unavailable")).unwrap();
+    assert_eq!(fs::read_dir(&records).unwrap().count(), 0);
+    let original = doc["job"]["challenge"].clone();
+    for (job, challenge) in [
+        ("job-2", original),
+        ("job-1", json!(digest(b"fresh"))),
+        ("job-2", json!(digest(b"fresh"))),
+    ] {
+        doc["job"]["job_id"] = json!(job);
+        doc["job"]["challenge"] = challenge;
+        f.activate(&doc);
+        assert_eq!(
+            f.checked(RUN, 3)["code"],
+            "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+        );
+        assert_eq!(fs::read_dir(&records).unwrap().count(), 0);
+        assert!(!root.join("afl/runs.sqlite").exists());
+        assert!(
+            !root
+                .join("afl")
+                .join(format!(
+                    "inputs-{}",
+                    digest_name(&digest(INPUT.as_bytes())).unwrap()
+                ))
+                .exists()
+        );
+    }
+    // Recovery with the original state preserves the spent pair.
+    fs::rename(root.join("unavailable"), &index).unwrap();
+    doc["job"]["job_id"] = json!("job-1");
+    f.activate(&doc);
+    assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+}
+
+#[test]
+fn missing_or_invalid_replay_schema_blocks_even_the_first_claim() {
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let root = f.dir.path().join("control");
+    let index = root.join("records/.claims.sqlite");
+    fs::rename(&index, root.join("original")).unwrap();
+    assert_eq!(
+        f.checked(RUN, 3)["code"],
+        "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+    );
+    assert!(!index.exists());
+    fs::File::create_new(&index).unwrap();
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
+    rusqlite::Connection::open(&index)
+        .unwrap()
+        .execute_batch("CREATE TABLE spent(job TEXT PRIMARY KEY, challenge TEXT) STRICT;")
+        .unwrap();
+    assert_eq!(
+        f.checked(RUN, 3)["code"],
+        "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+    );
+    f.assert_unclaimed();
+    fs::rename(root.join("original"), &index).unwrap();
+    rusqlite::Connection::open(&index)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER erase AFTER INSERT ON spent BEGIN DELETE FROM spent; END;")
+        .unwrap();
+    assert_eq!(
+        f.checked(RUN, 3)["code"],
+        "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+    );
+    f.assert_unclaimed();
+    assert!(!root.join("afl/runs.sqlite").exists());
 }
 
 #[test]
