@@ -967,20 +967,26 @@ class Staged(unittest.TestCase):
             binary = target / 'debug' / 'af'
             binary.parent.mkdir(parents=True)
             binary.touch()
-            with mock.patch.dict(os.environ, CARGO_TARGET_DIR=str(target)):
+            env = {k: v for k, v in os.environ.items() if k not in ('AF_TEST_BIN', 'AF_TEST_BIN_SHA256')}
+            env['CARGO_TARGET_DIR'] = str(target)
+            with mock.patch.dict(os.environ, env, clear=True):
                 self.assertEqual(candidate_af(), binary)
 
     def test_missing_candidate_binary_fails_without_an_installed_binary_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             metadata = subprocess.CompletedProcess([], 0, json.dumps({'target_directory': tmp}), '')
-            with mock.patch.object(subprocess, 'run', return_value=metadata), \
+            env = {k: v for k, v in os.environ.items() if k not in ('AF_TEST_BIN', 'AF_TEST_BIN_SHA256')}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(subprocess, 'run', return_value=metadata), \
                     mock.patch.object(shutil, 'which') as installed:
                 with self.assertRaisesRegex(FileNotFoundError, 'build the candidate first'):
                     candidate_af()
                 installed.assert_not_called()
 
     def test_candidate_metadata_failure_is_not_replaced_by_an_installed_binary(self):
-        with mock.patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(101, 'cargo')), \
+        env = {k: v for k, v in os.environ.items() if k not in ('AF_TEST_BIN', 'AF_TEST_BIN_SHA256')}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(101, 'cargo')), \
                 mock.patch.object(shutil, 'which') as installed:
             with self.assertRaises(subprocess.CalledProcessError):
                 candidate_af()

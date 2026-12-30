@@ -39,7 +39,10 @@ pub fn af_binary() -> &'static Path {
             .filter(|p| p.is_file())
             .or_else(|| {
                 let exe = std::env::current_exe().ok()?;
-                let bin = exe.parent()?.parent()?.join(format!("af{}", std::env::consts::EXE_SUFFIX));
+                let bin = exe
+                    .parent()?
+                    .parent()?
+                    .join(format!("af{}", std::env::consts::EXE_SUFFIX));
                 bin.is_file().then_some(bin)
             })
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_af")));
