@@ -2794,32 +2794,35 @@ enum LaneStop {
     Exit(Control),
 }
 
+fn error_stop_priority(error: &Error) -> u8 {
+    match error {
+        Error::UnknownOutcome(_) | Error::UncertainDispatch { .. } => 5,
+        Error::Store(
+            crate::storage::Error::Budget
+            | crate::storage::Error::BudgetExceeded
+            | crate::storage::Error::PaidKeyDoubleSpend
+            | crate::storage::Error::RunFenced
+            | crate::storage::Error::JournalFence,
+        )
+        | Error::Deadline
+        | Error::Approval(_)
+        | Error::PinMismatch => 4,
+        Error::Store(_)
+        | Error::Json(_)
+        | Error::Subrun(_)
+        | Error::SubrunCapacity
+        | Error::DecisionRequired(_)
+        | Error::ObligationUnsettled(_) => 3,
+        Error::Waiting(_) | Error::WaitingMonitor(_) | Error::Suspended(_) => 1,
+        error if error.stops_teardown() => 3,
+        _ => 2,
+    }
+}
+
 fn lane_stop_priority(stop: &LaneStop) -> u8 {
     match stop {
-        LaneStop::Err(Error::UnknownOutcome(_) | Error::UncertainDispatch { .. }) => 5,
-        LaneStop::Err(
-            Error::Store(
-                crate::storage::Error::Budget
-                | crate::storage::Error::BudgetExceeded
-                | crate::storage::Error::PaidKeyDoubleSpend
-                | crate::storage::Error::RunFenced
-                | crate::storage::Error::JournalFence,
-            )
-            | Error::Deadline
-            | Error::Approval(_)
-            | Error::PinMismatch,
-        ) => 4,
-        LaneStop::Err(
-            Error::Store(_)
-            | Error::Json(_)
-            | Error::Subrun(_)
-            | Error::SubrunCapacity
-            | Error::DecisionRequired(_)
-            | Error::ObligationUnsettled(_),
-        ) => 3,
-        LaneStop::Err(Error::Waiting(_) | Error::WaitingMonitor(_) | Error::Suspended(_)) => 1,
-        LaneStop::Err(error) if error.stops_teardown() => 3,
-        LaneStop::Err(_) | LaneStop::Exit(_) => 2,
+        LaneStop::Err(error) => error_stop_priority(error),
+        LaneStop::Exit(_) => 2,
     }
 }
 
@@ -2844,15 +2847,12 @@ fn is_run_fatal_stop(stop: &LaneStop) -> bool {
 }
 
 /// Adapter-returned error variants that explicitly report observing
-/// `call.cancellation` (never `Error::Deadline` or `Connector::TimedOut`,
-/// which can arise from an adapter's own internal deadline independently of
-/// sibling batch cancellation).
+/// `call.cancellation` (never `Error::Deadline`, `Connector::TimedOut`, or
+/// free-form `AgentDiagnostic` prose).
 pub(super) fn is_adapter_cancel_error(err: &Error) -> bool {
     match err {
-        Error::Connector(af_connector::Error::Cancelled) => true,
-        Error::Connector(af_connector::Error::AgentDiagnostic(msg)) => {
-            msg.to_ascii_lowercase().contains("cancel")
-        }
+        Error::Connector(af_connector::Error::Cancelled)
+        | Error::Pool(crate::pool::PoolError::Cancelled { .. }) => true,
         Error::NotDispatched(inner)
         | Error::UncertainDispatch { source: inner, .. }
         | Error::ObservedProviderUsage { source: inner, .. } => is_adapter_cancel_error(inner),
@@ -2917,6 +2917,7 @@ struct PreflightCollector {
     pending: PreflightRegistrations,
     has_executed_evidence: bool,
     seen_unexecuted_call: bool,
+    unresolved_remote_launch: Option<FrameKey>,
 }
 
 impl PreflightCollector {
@@ -2942,6 +2943,9 @@ impl PreflightCollector {
         }
         self.pending.extend(child.pending);
         self.seen_unexecuted_call |= child.seen_unexecuted_call;
+        if self.unresolved_remote_launch.is_none() {
+            self.unresolved_remote_launch = child.unresolved_remote_launch;
+        }
     }
 
     fn prepend_to_failure(&mut self, failure: &mut PreflightFailure) {
@@ -2959,6 +2963,9 @@ impl PreflightCollector {
         failure.has_executed_evidence |= self.has_executed_evidence;
         failure.executed_registrations = combined_executed;
         failure.registrations = combined_all;
+        if failure.unresolved_remote_launch.is_none() {
+            failure.unresolved_remote_launch = self.unresolved_remote_launch.take();
+        }
     }
 }
 
@@ -2972,6 +2979,7 @@ struct PreflightFailure {
     /// Additional registrations preceding the failing call in this lane.
     registrations: PreflightRegistrations,
     has_executed_evidence: bool,
+    unresolved_remote_launch: Option<FrameKey>,
     error: Error,
 }
 
@@ -4060,7 +4068,13 @@ impl Reducer<'_> {
                         }
                         continue;
                     }
-                    match self.preflight_call_adapter(ops, *step, &nested, journal) {
+                    match self.preflight_call_adapter(
+                        ops,
+                        *step,
+                        &nested,
+                        journal,
+                        &mut collector.unresolved_remote_launch,
+                    ) {
                         Ok(true) => {
                             collector.seen_unexecuted_call = true;
                         }
@@ -4078,6 +4092,7 @@ impl Reducer<'_> {
                                 executed_registrations: std::mem::take(&mut collector.executed),
                                 registrations: std::mem::take(&mut collector.pending),
                                 has_executed_evidence: collector.has_executed_evidence,
+                                unresolved_remote_launch: collector.unresolved_remote_launch.take(),
                                 error,
                             }));
                         }
@@ -4219,6 +4234,7 @@ impl Reducer<'_> {
         let mut any_executed = false;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(raw_arms.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
+        let mut unresolved_remote_launch: Option<FrameKey> = None;
         for (idx, arm) in raw_arms.iter().enumerate() {
             let Ok(arm_path) = string(&arm["path"]) else {
                 return Ok(false);
@@ -4241,6 +4257,9 @@ impl Reducer<'_> {
                 Ok(unconditional) => {
                     any_unexecuted |= arm_collector.seen_unexecuted_call;
                     any_executed |= arm_collector.has_executed_evidence;
+                    if unresolved_remote_launch.is_none() {
+                        unresolved_remote_launch = arm_collector.unresolved_remote_launch;
+                    }
                     lane_regs.push(arm_collector.executed);
                     if !unconditional {
                         all_unconditional = false;
@@ -4248,7 +4267,17 @@ impl Reducer<'_> {
                 }
                 Err(mut failure) => {
                     any_executed |= failure.has_executed_evidence;
-                    if first_failure.is_none() {
+                    if unresolved_remote_launch.is_none() {
+                        unresolved_remote_launch = failure.unresolved_remote_launch.clone();
+                    }
+                    let replace = first_failure.as_ref().is_none_or(|(_, current)| {
+                        error_stop_priority(&failure.error) > error_stop_priority(&current.error)
+                    });
+                    if replace {
+                        if let Some((prev_idx, mut prev_failure)) = first_failure.take() {
+                            lane_regs[prev_idx] =
+                                std::mem::take(&mut prev_failure.executed_registrations);
+                        }
                         lane_regs.push(PreflightRegistrations::default());
                         first_failure = Some((idx, failure));
                     } else {
@@ -4258,6 +4287,14 @@ impl Reducer<'_> {
             }
         }
         if let Some((fail_idx, mut failure)) = first_failure {
+            if !failure.error.stops_teardown()
+                && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
+            {
+                failure.error = Error::UncertainDispatch {
+                    frame: unresolved_frame.as_str().into(),
+                    source: Box::new(failure.error),
+                };
+            }
             let mut merged_executed = PreflightRegistrations::default();
             let mut merged_all = PreflightRegistrations::default();
             let mut fail_all = Some(failure.take_all_registrations());
@@ -4273,6 +4310,9 @@ impl Reducer<'_> {
             failure.executed_registrations = merged_executed;
             failure.registrations = merged_all;
             failure.has_executed_evidence |= any_executed;
+            if failure.unresolved_remote_launch.is_none() {
+                failure.unresolved_remote_launch = unresolved_remote_launch;
+            }
             collector.prepend_to_failure(&mut failure);
             return Err(failure);
         }
@@ -4281,6 +4321,9 @@ impl Reducer<'_> {
             for regs in lane_regs {
                 collector.executed.extend(regs);
             }
+        }
+        if collector.unresolved_remote_launch.is_none() {
+            collector.unresolved_remote_launch = unresolved_remote_launch;
         }
         collector.seen_unexecuted_call |= any_unexecuted;
         Ok(all_unconditional)
@@ -4399,7 +4442,13 @@ impl Reducer<'_> {
                     }
                     return Ok(true);
                 }
-                match self.preflight_call_adapter(ops, step, state, journal) {
+                match self.preflight_call_adapter(
+                    ops,
+                    step,
+                    state,
+                    journal,
+                    &mut collector.unresolved_remote_launch,
+                ) {
                     Ok(true) => {
                         collector.seen_unexecuted_call = true;
                         Ok(true)
@@ -4417,6 +4466,7 @@ impl Reducer<'_> {
                             executed_registrations: std::mem::take(&mut collector.executed),
                             registrations: std::mem::take(&mut collector.pending),
                             has_executed_evidence: collector.has_executed_evidence,
+                            unresolved_remote_launch: collector.unresolved_remote_launch.take(),
                             error,
                         }))
                     }
@@ -4456,12 +4506,28 @@ impl Reducer<'_> {
         }
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(arms.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
+        let mut unresolved_remote_launch: Option<FrameKey> = None;
         for (idx, arm) in arms.iter().enumerate() {
             let mut arm_collector = PreflightCollector::default();
             match self.preflight_arm_step(ops, arm.step, state, journal, 0, &mut arm_collector) {
-                Ok(_) => lane_regs.push(arm_collector.executed),
+                Ok(_) => {
+                    if unresolved_remote_launch.is_none() {
+                        unresolved_remote_launch = arm_collector.unresolved_remote_launch;
+                    }
+                    lane_regs.push(arm_collector.executed);
+                }
                 Err(mut failure) => {
-                    if first_failure.is_none() {
+                    if unresolved_remote_launch.is_none() {
+                        unresolved_remote_launch = failure.unresolved_remote_launch.clone();
+                    }
+                    let replace = first_failure.as_ref().is_none_or(|(_, current)| {
+                        error_stop_priority(&failure.error) > error_stop_priority(&current.error)
+                    });
+                    if replace {
+                        if let Some((prev_idx, mut prev_failure)) = first_failure.take() {
+                            lane_regs[prev_idx] =
+                                std::mem::take(&mut prev_failure.executed_registrations);
+                        }
                         lane_regs.push(PreflightRegistrations::default());
                         first_failure = Some((idx, failure));
                     } else {
@@ -4471,6 +4537,14 @@ impl Reducer<'_> {
             }
         }
         if let Some((fail_idx, mut failure)) = first_failure {
+            if !failure.error.stops_teardown()
+                && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
+            {
+                failure.error = Error::UncertainDispatch {
+                    frame: unresolved_frame.as_str().into(),
+                    source: Box::new(failure.error),
+                };
+            }
             let mut combined = PreflightRegistrations::default();
             let mut fail_all = Some(failure.take_all_registrations());
             for (idx, regs) in lane_regs.into_iter().enumerate() {
@@ -4484,6 +4558,9 @@ impl Reducer<'_> {
             }
             failure.executed_registrations = PreflightRegistrations::default();
             failure.registrations = combined;
+            if failure.unresolved_remote_launch.is_none() {
+                failure.unresolved_remote_launch = unresolved_remote_launch;
+            }
             return Err(failure);
         }
         Ok(())
@@ -4503,6 +4580,7 @@ impl Reducer<'_> {
         }
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(items.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
+        let mut unresolved_remote_launch: Option<FrameKey> = None;
         for (idx, item) in items.iter().enumerate() {
             let mut nested = state.clone();
             nested.epochs.push((path.into(), idx as u64));
@@ -4522,9 +4600,24 @@ impl Reducer<'_> {
                 0,
                 &mut iter_collector,
             ) {
-                Ok(_) => lane_regs.push(iter_collector.executed),
+                Ok(_) => {
+                    if unresolved_remote_launch.is_none() {
+                        unresolved_remote_launch = iter_collector.unresolved_remote_launch;
+                    }
+                    lane_regs.push(iter_collector.executed);
+                }
                 Err(mut failure) => {
-                    if first_failure.is_none() {
+                    if unresolved_remote_launch.is_none() {
+                        unresolved_remote_launch = failure.unresolved_remote_launch.clone();
+                    }
+                    let replace = first_failure.as_ref().is_none_or(|(_, current)| {
+                        error_stop_priority(&failure.error) > error_stop_priority(&current.error)
+                    });
+                    if replace {
+                        if let Some((prev_idx, mut prev_failure)) = first_failure.take() {
+                            lane_regs[prev_idx] =
+                                std::mem::take(&mut prev_failure.executed_registrations);
+                        }
                         lane_regs.push(PreflightRegistrations::default());
                         first_failure = Some((idx, failure));
                     } else {
@@ -4534,6 +4627,14 @@ impl Reducer<'_> {
             }
         }
         if let Some((fail_idx, mut failure)) = first_failure {
+            if !failure.error.stops_teardown()
+                && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
+            {
+                failure.error = Error::UncertainDispatch {
+                    frame: unresolved_frame.as_str().into(),
+                    source: Box::new(failure.error),
+                };
+            }
             let mut combined = PreflightRegistrations::default();
             let mut fail_all = Some(failure.take_all_registrations());
             for (idx, regs) in lane_regs.into_iter().enumerate() {
@@ -4547,6 +4648,9 @@ impl Reducer<'_> {
             }
             failure.executed_registrations = PreflightRegistrations::default();
             failure.registrations = combined;
+            if failure.unresolved_remote_launch.is_none() {
+                failure.unresolved_remote_launch = unresolved_remote_launch;
+            }
             return Err(failure);
         }
         Ok(())
@@ -4598,8 +4702,20 @@ impl Reducer<'_> {
             mut executed_registrations,
             registrations,
             has_executed_evidence: _,
+            unresolved_remote_launch: _,
             error,
         } = *failure;
+        if error.stops_teardown() {
+            if let Some(entry) = journal.as_mut()
+                && matches!(
+                    error,
+                    Error::UncertainDispatch { .. } | Error::UnknownOutcome(_)
+                )
+            {
+                entry.uncertain_remote_mutation = true;
+            }
+            return Err(error);
+        }
         executed_registrations.extend(registrations);
         let reg_start = journal
             .as_ref()
@@ -4914,7 +5030,7 @@ impl Reducer<'_> {
                             Err(err) => Err(LaneStop::Err(err)),
                         };
                         let consequential_cancel = lj.batch_cancel_triggered
-                            && !shared.parent_cancelled()
+                            && !shared.host_cancelled()
                             && !shared.run_deadline_expired()
                             && !lj.uncertain_remote_mutation
                             && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));
@@ -5655,7 +5771,7 @@ impl Reducer<'_> {
                             Err(err) => Err(LaneStop::Err(err)),
                         };
                         let consequential_cancel = lj.batch_cancel_triggered
-                            && !shared.parent_cancelled()
+                            && !shared.host_cancelled()
                             && !shared.run_deadline_expired()
                             && !lj.uncertain_remote_mutation
                             && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));

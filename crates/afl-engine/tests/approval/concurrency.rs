@@ -19,25 +19,78 @@ struct Interval {
 
 #[derive(Clone, Debug)]
 enum JobBehavior {
-    Normal { hold_ms: u64 },
-    FailDispatch { hold_ms: u64, timeout: bool },
-    FailDispatchAfterHostCancelled { timeout_ms: u64 },
+    Normal {
+        hold_ms: u64,
+    },
+    FailDispatch {
+        hold_ms: u64,
+        timeout: bool,
+    },
+    FailDispatchAfterHostCancelled {
+        timeout_ms: u64,
+    },
     FailAuthorizeOnce,
-    HoldMsThenFailAuthorizeOnce { hold_ms: u64 },
-    FailAuthorizeOnceAfterOtherFinishes { other_job: String, timeout_ms: u64 },
-    FailAuthorizeAfterHostCancelled { timeout_ms: u64 },
-    FailAuthorizeAfterOtherStarts { other_job: String, timeout_ms: u64 },
-    AdvanceClockPastDeadlineAfterCallCancelled { advance_ms: i64, timeout_ms: u64 },
-    FailWithTimedOutAfterCallCancelled { timeout_ms: u64 },
-    FailWithIndependentDeadlineAfterCallCancelled { timeout_ms: u64 },
-    CancelHostInAuthorizeAfterOtherFinishes { other_job: String, timeout_ms: u64 },
-    FailAuthorizeAfterOtherReconciles { other_job: String, timeout_ms: u64 },
-    WaitCallCancelledInAuthorize { timeout_ms: u64 },
-    BlockUntilCallCancelled { max_wait_ms: u64 },
-    HoldUntilOtherStarts { other_job: String, timeout_ms: u64 },
-    CancelHostAfterBarrier { hold_ms: u64 },
-    HoldUntilOtherFails { other_job: String, timeout_ms: u64 },
-    HoldUntilOtherFinishes { other_job: String, timeout_ms: u64 },
+    HoldMsThenFailAuthorizeOnce {
+        hold_ms: u64,
+    },
+    FailAuthorizeOnceAfterOtherFinishes {
+        other_job: String,
+        timeout_ms: u64,
+    },
+    FailAuthorizeAfterHostCancelled {
+        timeout_ms: u64,
+    },
+    FailAuthorizeAfterOtherStarts {
+        other_job: String,
+        timeout_ms: u64,
+    },
+    AdvanceClockPastDeadlineAfterCallCancelled {
+        advance_ms: i64,
+        timeout_ms: u64,
+    },
+    FailWithTimedOutAfterCallCancelled {
+        timeout_ms: u64,
+    },
+    FailWithIndependentDeadlineAfterCallCancelled {
+        timeout_ms: u64,
+    },
+    FailWithAgentDiagnosticAfterCallCancelled {
+        message: String,
+        not_dispatched: bool,
+        timeout_ms: u64,
+    },
+    FailAuthorizeAfterWatchPrepared {
+        timeout_ms: u64,
+    },
+    CancelHostInAuthorizeAfterOtherFinishes {
+        other_job: String,
+        timeout_ms: u64,
+    },
+    FailAuthorizeAfterOtherReconciles {
+        other_job: String,
+        timeout_ms: u64,
+    },
+    WaitCallCancelledInAuthorize {
+        timeout_ms: u64,
+    },
+    BlockUntilCallCancelled {
+        max_wait_ms: u64,
+    },
+    HoldUntilOtherStarts {
+        other_job: String,
+        timeout_ms: u64,
+    },
+    CancelHostAfterBarrier {
+        hold_ms: u64,
+    },
+    HoldUntilOtherFails {
+        other_job: String,
+        timeout_ms: u64,
+    },
+    HoldUntilOtherFinishes {
+        other_job: String,
+        timeout_ms: u64,
+    },
 }
 
 struct BarrierTracker {
@@ -53,6 +106,7 @@ struct BarrierTracker {
     intervals: Vec<Interval>,
     dispatched: Vec<String>,
     reconciled: Vec<String>,
+    watch_prepared_count: usize,
     dispatch_counts: BTreeMap<String, usize>,
     failed_jobs: BTreeSet<String>,
     finished_jobs: BTreeSet<String>,
@@ -75,6 +129,7 @@ impl BarrierTracker {
             intervals: Vec::new(),
             dispatched: Vec::new(),
             reconciled: Vec::new(),
+            watch_prepared_count: 0,
             dispatch_counts: BTreeMap::new(),
             failed_jobs: BTreeSet::new(),
             finished_jobs: BTreeSet::new(),
@@ -130,6 +185,7 @@ struct ConcurrencyHost<'a> {
     mismatched_operations: BTreeMap<String, OperationPin>,
     publication_operations: BTreeSet<String>,
     publication_sink: DummyPublicationSink,
+    watch_prepared_wait_job: Option<String>,
     state: Mutex<BarrierTracker>,
     cond: Condvar,
 }
@@ -153,6 +209,7 @@ impl<'a> ConcurrencyHost<'a> {
             mismatched_operations: BTreeMap::new(),
             publication_operations: BTreeSet::new(),
             publication_sink: DummyPublicationSink,
+            watch_prepared_wait_job: None,
             state: Mutex::new(BarrierTracker::new(barrier_target)),
             cond: Condvar::new(),
         }
@@ -178,8 +235,17 @@ impl<'a> ConcurrencyHost<'a> {
         self
     }
 
+    fn with_watch_prepared_wait_job(mut self, job: impl Into<String>) -> Self {
+        self.watch_prepared_wait_job = Some(job.into());
+        self
+    }
+
     fn cancelled_observed(&self) -> BTreeSet<String> {
         self.state.lock().unwrap().cancelled_observed.clone()
+    }
+
+    fn watch_prepared_count(&self) -> usize {
+        self.state.lock().unwrap().watch_prepared_count
     }
 
     fn with_subruns(mut self, subruns: BTreeMap<String, std::path::PathBuf>) -> Self {
@@ -337,8 +403,41 @@ impl Host for ConcurrencyHost<'_> {
         Ok((self, pin))
     }
 
+    fn clock_contract(&self, operation: &str) -> Option<afl_engine::reducer::clock::ClockContract> {
+        if operation == ISSUE_READ {
+            Some(afl_engine::reducer::clock::ClockContract {
+                max_clock_rate_error_ppm: 50_000,
+                max_skew_ms: 500,
+                worst_accept_delay_ms: 250,
+                timestamp_granularity_ms: 250,
+                min_retention_ms: 86_400_000,
+            })
+        } else {
+            None
+        }
+    }
+
     fn authorize(&self, _run: &RunContext, call: &Call<'_>) -> Result<()> {
         let job = job_label(call);
+        if let Some(JobBehavior::FailAuthorizeAfterWatchPrepared { timeout_ms }) =
+            self.behaviors.get(&job).cloned()
+        {
+            let mut guard = self.state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            while guard.watch_prepared_count == 0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
+                guard = g;
+            }
+            guard.failed_jobs.insert(job.clone());
+            self.cond.notify_all();
+            return Err(ReduceError::Invalid(
+                "outer sibling failed after inner watch prepared",
+            ));
+        }
         if let Some(JobBehavior::CancelHostInAuthorizeAfterOtherFinishes {
             other_job,
             timeout_ms,
@@ -616,11 +715,28 @@ impl Adapter for ConcurrencyHost<'_> {
                 }
                 Err(ReduceError::Deadline)
             }
+            Some(JobBehavior::FailWithAgentDiagnosticAfterCallCancelled {
+                message,
+                not_dispatched,
+                timeout_ms,
+            }) => {
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                while !call.cancellation.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let diag = ReduceError::Connector(af_connector::Error::AgentDiagnostic(message));
+                if not_dispatched {
+                    Err(ReduceError::NotDispatched(Box::new(diag)))
+                } else {
+                    Err(diag)
+                }
+            }
             Some(JobBehavior::FailAuthorizeOnce)
             | Some(JobBehavior::HoldMsThenFailAuthorizeOnce { .. })
             | Some(JobBehavior::FailAuthorizeOnceAfterOtherFinishes { .. })
             | Some(JobBehavior::FailAuthorizeAfterHostCancelled { .. })
             | Some(JobBehavior::FailAuthorizeAfterOtherStarts { .. })
+            | Some(JobBehavior::FailAuthorizeAfterWatchPrepared { .. })
             | Some(JobBehavior::AdvanceClockPastDeadlineAfterCallCancelled { .. })
             | Some(JobBehavior::CancelHostInAuthorizeAfterOtherFinishes { .. })
             | Some(JobBehavior::FailAuthorizeAfterOtherReconciles { .. })
@@ -663,6 +779,28 @@ impl Adapter for ConcurrencyHost<'_> {
             Ok(json!({ "commit_sha": SHA }))
         } else {
             Ok(json!({}))
+        }
+    }
+
+    fn watch_prepared(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.watch_prepared_count += 1;
+        self.cond.notify_all();
+        if let Some(wait_job) = &self.watch_prepared_wait_job {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !guard.failed_jobs.contains(wait_job) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
+                guard = g;
+            }
+            drop(guard);
+            // Allow the outer worker to store its error + set outer batch_cancel
+            // and the inner 5ms watcher loop to propagate it into inner batch_cancel
+            // BEFORE claim_watch_dispatch's admission check executes.
+            std::thread::sleep(Duration::from_millis(45));
         }
     }
 
@@ -6698,8 +6836,12 @@ scope_keys = {scope_keys}
                 .unwrap_err();
             if pre_reconcile_cancel {
                 assert!(
-                    matches!(err2, ReduceError::Deadline),
-                    "{mode}: pre-reconcile cancelled unresolved RemoteMutation must fail closed with Deadline (not sibling Invalid), got: {err2:?}"
+                    matches!(
+                        err2,
+                        ReduceError::UncertainDispatch { ref source, .. }
+                            if matches!(source.as_ref(), ReduceError::Deadline)
+                    ),
+                    "{mode}: pre-reconcile cancelled unresolved RemoteMutation must fail closed with UncertainDispatch(Deadline), got: {err2:?}"
                 );
             } else {
                 assert!(
@@ -6714,6 +6856,1245 @@ scope_keys = {scope_keys}
             assert!(
                 !host2.dispatched().contains(&"cleanup-ran".to_string()),
                 "{mode} pre={pre_reconcile_cancel}: teardown cleanup MUST NOT run while RemoteMutation remains unresolved, got: {:?}",
+                host2.dispatched()
+            );
+        }
+    }
+}
+
+#[test]
+fn launch_record_lookup_failure_on_cancelled_remote_mutation_fails_closed() {
+    // Regression for PR #1548 Round-4 Finding 1 (`effects.rs::check_call_cancellation_for_call`
+    // and `preflight_call_adapter`):
+    // When a `RemoteMutation` has a persisted unresolved effect (`ambiguous`/`reserved`) and
+    // reading `operation_attempts` via `store.launch_recorded(&key)` fails (simulated by removing
+    // the `operation_attempts` row while the `effects` row remains `ambiguous`), neither
+    // `check_call_cancellation_for_call` nor `preflight_call_adapter` may treat the lookup error
+    // as proof that no launch was recorded. Even when a sibling sets `batch_cancel` and the clock
+    // read succeeds, the lane MUST fail closed with `UncertainDispatch(Store(...))` and MUST NOT
+    // discard its stop as consequential sibling cancellation or run teardown cleanup.
+    const PARALLEL_DIRECT: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sib_arm: call notify.send@1(recipient: policy.maintainers, message: "sibling-job", timeout: 1m)
+  }
+  outputs { done: true }
+}
+"#;
+
+    const PARALLEL_REVISE: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    mut_arm: revise(initial: { done: false }, max_iterations: 1, on_exhaust: emit_state) state {
+      step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+      break { done: true }
+    }
+    sib_arm: call notify.send@1(recipient: policy.maintainers, message: "sibling-job", timeout: 1m)
+  }
+  outputs { done: true }
+}
+"#;
+
+    const FOREACH_DIRECT: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    roles: List<Text>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step results = for_each role in policy.roles with (max_items: 2, parallel: 2) {
+    step picked = branch role == "mut" {
+      true => {
+        step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step s = call notify.send@1(recipient: policy.maintainers, message: "sibling-job", timeout: 1m)
+        emit "sib-done"
+      }
+    }
+    yield picked
+  }
+  outputs { done: true }
+}
+"#;
+
+    const FOREACH_REVISE: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    roles: List<Text>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step results = for_each role in policy.roles with (max_items: 2, parallel: 2) {
+    step picked = branch role == "mut" {
+      true => {
+        step loop_t = revise(initial: { done: false }, max_iterations: 1, on_exhaust: emit_state) state {
+          step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+          break { done: true }
+        }
+        emit "mut-done"
+      }
+      else => {
+        step s = call notify.send@1(recipient: policy.maintainers, message: "sibling-job", timeout: 1m)
+        emit "sib-done"
+      }
+    }
+    yield picked
+  }
+  outputs { done: true }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('4'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let inputs = json!({ "repo": REPO });
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "roles": ["mut", "sib"],
+        "target_sha": SHA,
+    });
+
+    for (label, source, remote_frame, via_revise) in [
+        ("parallel_direct", PARALLEL_DIRECT, "fk1:fan/mut_arm", false),
+        (
+            "parallel_revise_check_cancel",
+            PARALLEL_REVISE,
+            "fk1:fan/mut_arm@0/t",
+            true,
+        ),
+        (
+            "for_each_direct",
+            FOREACH_DIRECT,
+            "fk1:results@0/picked/$arm0/t",
+            false,
+        ),
+        (
+            "for_each_revise_check_cancel",
+            FOREACH_REVISE,
+            "fk1:results@0/picked/$arm0/loop_t@0/t",
+            true,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let fixture = Fixture::new();
+        let body = fixture
+            .trust_body_with_pr_read(false)
+            .replace(
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+            )
+            + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+        let trust =
+            VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+        let prog = pinned(dir.path(), Some(source));
+        let pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "concurrency-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::from([
+                (
+                    WORKER_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('2'),
+                        authority_instance_id: "concurrency-notify".into(),
+                        kind: DispatchKind::Local,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (REMOTE.into(), remote_pin.clone()),
+            ]),
+            providers: BTreeMap::new(),
+        };
+        let ctx = prog
+            .execution_context(
+                {
+                    let mut base = run(&trust, false);
+                    base.workflow = prog.ir().workflow_id.clone();
+                    base
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&db_path).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+
+        // Run 1: RemoteMutation claims launch and times out -> UncertainDispatch.
+        let host1 = ConcurrencyHost::new(
+            trust.clone(),
+            &pin,
+            0,
+            BTreeMap::from([
+                (
+                    remote_frame.into(),
+                    JobBehavior::FailDispatch {
+                        hold_ms: 0,
+                        timeout: true,
+                    },
+                ),
+                (
+                    "sibling-job".into(),
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: remote_frame.into(),
+                        timeout_ms: 3_000,
+                    },
+                ),
+            ]),
+        );
+        let err1 = prog
+            .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+            .unwrap_err();
+        assert!(
+            matches!(err1, ReduceError::UncertainDispatch { .. }),
+            "{label}: Run 1 must stop with UncertainDispatch, got: {err1:?}"
+        );
+        drop(store);
+
+        // Corrupt the launch-record lookup by removing the `operation_attempts` row
+        // while keeping the `effects` row in `ambiguous` state so `store.launch_recorded(&key)`
+        // returns `Err(Sqlite(QueryReturnedNoRows))`.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let deleted = conn
+                .execute(
+                    "DELETE FROM operation_attempts WHERE authority_id = ?1",
+                    ["concurrency-git"],
+                )
+                .unwrap();
+            assert_eq!(
+                deleted, 1,
+                "{label}: expected 1 recorded launch row to delete"
+            );
+        }
+
+        // Run 2: sibling sets `batch_cancel = true` while `mut_arm` checks cancellation
+        // (for `via_revise = true`) or preflight runs (for `via_revise = false`).
+        // The launch-record lookup error MUST fail closed as `UncertainDispatch(Store(...))`
+        // and MUST NOT be masked by sibling's `Error::Invalid` or trigger cleanup.
+        let mut store2 = Store::open(&db_path).unwrap();
+        let host2 = ConcurrencyHost::new(
+            trust,
+            &pin,
+            0,
+            BTreeMap::from([
+                (
+                    remote_frame.into(),
+                    JobBehavior::WaitCallCancelledInAuthorize { timeout_ms: 3_000 },
+                ),
+                (
+                    "sibling-job".into(),
+                    JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms: 30 },
+                ),
+            ]),
+        );
+        let err2 = prog
+            .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                ReduceError::UncertainDispatch { ref source, .. }
+                    if matches!(source.as_ref(), ReduceError::Store(_))
+            ),
+            "{label}: launch-record lookup failure must fail closed with UncertainDispatch(Store), got: {err2:?}"
+        );
+        if !via_revise {
+            assert!(
+                host2.dispatched().is_empty(),
+                "{label}: direct preflight failure must dispatch zero calls, got: {:?}",
+                host2.dispatched()
+            );
+        }
+        assert!(
+            !host2.dispatched().contains(&"cleanup-ran".to_string()),
+            "{label}: cleanup MUST NOT run when launch status cannot be proven false, got: {:?}",
+            host2.dispatched()
+        );
+    }
+}
+
+#[test]
+fn nested_watch_and_call_cancelled_by_outer_sibling_preserve_parent_origin() {
+    // Regression for PR #1548 Round-4 Finding 2 (`effects.rs:3161`, `2061`):
+    // In a nested concurrent `parallel` or `for_each`, when an inner `monitor` watch
+    // (either between `claim_watch_launch` and `claim_watch_dispatch`'s `admit`, OR mid-`dispatch_watch`)
+    // or an inner `call` starts BEFORE an outer sibling fails, evaluating `parent_batch_cancel`
+    // LIVE at the moment cancellation is observed MUST propagate parent origin through the inner
+    // join so the outer join classifies the resulting `Deadline`/`UncertainDispatch(Cancelled)`
+    // as consequential sibling cancellation, returns the outer sibling's `Error::Invalid`,
+    // and runs `cleanup(on: always)`.
+    const OUTER_PARALLEL_INNER_WATCH_PARALLEL: &str = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+import "@std/notify@1" as notify
+
+subflow run_watch(repo: git.RepoSlug, num: Int) -> Text {
+  limits { max_active_wall: 15m, max_wall: 20m, max_cost_usd: 2 }
+  monitor m1 {
+    watch: github.fetch_issue@2(repo: repo, issue_number: num, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 2
+    max_events: 1
+    until: ev.title == "ready"
+    on_exhaust: escalate("never ready")
+    on_event(ev) {
+      step n = call notify.send@1(recipient: policy.maintainers, message: "ev1", timeout: 10s)
+    }
+  }
+  emit "w1"
+}
+
+workflow tag_release {
+  policy { allowed_repos: List<git.RepoSlug> }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 30m, max_wall: 45m, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 10s)
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: true) {
+    inner_branch: parallel(max_concurrency: 2, fail_fast: true) {
+      w1: call run_watch(repo: in.repo, num: 101)
+      w2: call notify.send@1(recipient: policy.maintainers, message: "inner-hold", timeout: 30s)
+    }
+    outer_fail: call notify.send@1(recipient: policy.maintainers, message: "outer-fail", timeout: 30s)
+  }
+  outputs { done: true }
+}
+"#;
+
+    const OUTER_PARALLEL_INNER_WATCH_FOREACH: &str = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    issues: List<Int>
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 30m, max_wall: 45m, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 10s)
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: true) {
+    inner_branch: for_each num in policy.issues with (max_items: 4, parallel: 2) {
+      monitor m1 {
+        watch: github.fetch_issue@2(repo: in.repo, issue_number: num, timeout: 1m)
+        mode: on_diff
+        every: 10s
+        max_polls: 2
+        max_events: 1
+        until: ev.title == "ready"
+        on_exhaust: escalate("never ready")
+        on_event(ev) {
+          step n = call notify.send@1(recipient: policy.maintainers, message: "ev", timeout: 10s)
+        }
+      }
+      yield "ok"
+    }
+    outer_fail: call notify.send@1(recipient: policy.maintainers, message: "outer-fail", timeout: 30s)
+  }
+  outputs { done: true }
+}
+"#;
+
+    const OUTER_FOREACH_INNER_WATCH_PARALLEL: &str = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as github
+import "@std/notify@1" as notify
+
+subflow run_watch(repo: git.RepoSlug, num: Int) -> Text {
+  limits { max_active_wall: 15m, max_wall: 20m, max_cost_usd: 2 }
+  monitor m1 {
+    watch: github.fetch_issue@2(repo: repo, issue_number: num, timeout: 1m)
+    mode: on_diff
+    every: 10s
+    max_polls: 2
+    max_events: 1
+    until: ev.title == "ready"
+    on_exhaust: escalate("never ready")
+    on_event(ev) {
+      step n = call notify.send@1(recipient: policy.maintainers, message: "ev1", timeout: 10s)
+    }
+  }
+  emit "w1"
+}
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    lanes: List<Text>
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 30m, max_wall: 45m, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 10s)
+  }
+  step outer = for_each lane in policy.lanes with (max_items: 4, parallel: 2) {
+    step picked = branch lane == "watch" {
+      true => {
+        step inner = parallel(max_concurrency: 2, fail_fast: true) {
+          w1: call run_watch(repo: in.repo, num: 101)
+          w2: call notify.send@1(recipient: policy.maintainers, message: "inner-hold", timeout: 30s)
+        }
+        emit "watch"
+      }
+      else => {
+        step f = call notify.send@1(recipient: policy.maintainers, message: "outer-fail", timeout: 30s)
+        emit "fail"
+      }
+    }
+    yield picked
+  }
+  outputs { done: true }
+}
+"#;
+
+    const OUTER_PARALLEL_INNER_CALL_PARALLEL: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy { allowed_repos: List<git.RepoSlug> }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 30m, max_wall: 45m, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 10s)
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: true) {
+    inner_branch: parallel(max_concurrency: 2, fail_fast: true) {
+      c1: call notify.send@1(recipient: policy.maintainers, message: "inner-call-1", timeout: 30s)
+      c2: call notify.send@1(recipient: policy.maintainers, message: "inner-call-2", timeout: 30s)
+    }
+    outer_fail: call notify.send@1(recipient: policy.maintainers, message: "outer-fail", timeout: 30s)
+  }
+  outputs { done: true }
+}
+"#;
+
+    const OUTER_FOREACH_INNER_CALL_FOREACH: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    lanes: List<Text>
+    subitems: List<Text>
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 30m, max_wall: 45m, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 10s)
+  }
+  step outer = for_each lane in policy.lanes with (max_items: 4, parallel: 2) {
+    step picked = branch lane == "nested" {
+      true => {
+        step inner = for_each sub in policy.subitems with (max_items: 4, parallel: 2) {
+          step c = call notify.send@1(recipient: policy.maintainers, message: sub, timeout: 30s)
+          yield sub
+        }
+        emit "nested"
+      }
+      else => {
+        step f = call notify.send@1(recipient: policy.maintainers, message: "outer-fail", timeout: 30s)
+        emit "fail"
+      }
+    }
+    yield picked
+  }
+  outputs { done: true }
+}
+"#;
+
+    let watch_pin = OperationPin {
+        adapter_digest: digest('5'),
+        authority_instance_id: "concurrency-github-watch".into(),
+        kind: DispatchKind::ReadOnlyObservation,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        },
+    };
+    let inputs = json!({ "repo": REPO });
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "issues": [101, 102],
+        "lanes": ["watch", "fail"],
+    });
+
+    // Part A: Nested watch cancelled between claim_watch_launch and claim_watch_dispatch (`admit`),
+    // AND cancelled mid-`dispatch_watch` (`Connector::Cancelled`), across nested `parallel` & `for_each`.
+    for (label, source, cancel_in_admit) in [
+        (
+            "outer_parallel_inner_watch_parallel_admit",
+            OUTER_PARALLEL_INNER_WATCH_PARALLEL,
+            true,
+        ),
+        (
+            "outer_parallel_inner_watch_parallel_dispatch",
+            OUTER_PARALLEL_INNER_WATCH_PARALLEL,
+            false,
+        ),
+        (
+            "outer_parallel_inner_watch_foreach_admit",
+            OUTER_PARALLEL_INNER_WATCH_FOREACH,
+            true,
+        ),
+        (
+            "outer_foreach_inner_watch_parallel_admit",
+            OUTER_FOREACH_INNER_WATCH_PARALLEL,
+            true,
+        ),
+        (
+            "outer_foreach_inner_watch_parallel_dispatch",
+            OUTER_FOREACH_INNER_WATCH_PARALLEL,
+            false,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let fixture = Fixture::new();
+        let body = fixture.trust_body_with_pr_read(false).replace(
+            r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+            r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@af/github@2.fetch_issue@2"]"#,
+        );
+        let trust =
+            VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+        let prog = pinned(dir.path(), Some(source));
+        let pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "concurrency-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::from([
+                (
+                    WORKER_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('2'),
+                        authority_instance_id: "concurrency-notify".into(),
+                        kind: DispatchKind::Local,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (ISSUE_READ.into(), watch_pin.clone()),
+            ]),
+            providers: BTreeMap::new(),
+        };
+        let ctx = prog
+            .execution_context(
+                {
+                    let mut base = run(&trust, false);
+                    base.workflow = prog.ir().workflow_id.clone();
+                    base
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+
+        let behaviors = if cancel_in_admit {
+            BTreeMap::from([
+                (
+                    "issue-101".into(),
+                    JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                ),
+                (
+                    "issue-102".into(),
+                    JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                ),
+                (
+                    "inner-hold".into(),
+                    JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                ),
+                (
+                    "outer-fail".into(),
+                    JobBehavior::FailAuthorizeAfterWatchPrepared { timeout_ms: 3_000 },
+                ),
+            ])
+        } else {
+            BTreeMap::from([
+                (
+                    "issue-101".into(),
+                    JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                ),
+                (
+                    "issue-102".into(),
+                    JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                ),
+                (
+                    "inner-hold".into(),
+                    JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                ),
+                (
+                    "outer-fail".into(),
+                    JobBehavior::FailAuthorizeAfterOtherStarts {
+                        other_job: "issue-101".into(),
+                        timeout_ms: 3_000,
+                    },
+                ),
+            ])
+        };
+        let mut host = ConcurrencyHost::new(trust, &pin, 0, behaviors);
+        if cancel_in_admit {
+            host = host.with_watch_prepared_wait_job("outer-fail");
+        }
+        let started = Instant::now();
+        let err = prog
+            .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{label}: synchronization timed out ({:?})",
+            started.elapsed()
+        );
+        if cancel_in_admit {
+            assert!(
+                host.watch_prepared_count() >= 1,
+                "{label}: inner watch must have reached watch_prepared before outer sibling failed"
+            );
+            assert!(
+                matches!(
+                    err,
+                    ReduceError::Invalid("outer sibling failed after inner watch prepared")
+                ),
+                "{label}: parent-origin nested watch admit cancellation MUST NOT outrank outer sibling Invalid, got: {err:?}"
+            );
+        } else {
+            assert!(
+                host.cancelled_observed().contains("issue-101"),
+                "{label}: inner watch dispatch must have observed parent-origin cancellation, got: {:?}",
+                host.cancelled_observed()
+            );
+            assert!(
+                matches!(
+                    err,
+                    ReduceError::Invalid("injected mid-flight authorize error")
+                ),
+                "{label}: parent-origin nested watch dispatch cancellation MUST NOT outrank outer sibling Invalid, got: {err:?}"
+            );
+        }
+        assert!(
+            host.dispatched().contains(&"cleanup-ran".to_string()),
+            "{label}: cleanup(on: always) must run after outer sibling ordinary failure, got: {:?}",
+            host.dispatched()
+        );
+    }
+
+    // Part B: Nested calls inside inner `parallel` and inner `for_each` where outer sibling
+    // fails AFTER the inner calls have already started (in-flight dispatch cancelled by parent).
+    let call_policy = json!({
+        "allowed_repos": [REPO],
+        "lanes": ["nested", "fail"],
+        "subitems": ["inner-call-1", "inner-call-2"],
+    });
+    for (label, source) in [
+        (
+            "outer_parallel_inner_call_parallel",
+            OUTER_PARALLEL_INNER_CALL_PARALLEL,
+        ),
+        (
+            "outer_foreach_inner_call_foreach",
+            OUTER_FOREACH_INNER_CALL_FOREACH,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let (prog, mut store, ctx, pin, trust) = setup_concurrency_run(
+            dir.path(),
+            source,
+            &inputs,
+            &call_policy,
+            Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        );
+        let host = ConcurrencyHost::new(
+            trust,
+            &pin,
+            0,
+            BTreeMap::from([
+                (
+                    "inner-call-1".into(),
+                    JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                ),
+                (
+                    "inner-call-2".into(),
+                    JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+                ),
+                (
+                    "outer-fail".into(),
+                    JobBehavior::FailAuthorizeAfterOtherStarts {
+                        other_job: "inner-call-1".into(),
+                        timeout_ms: 3_000,
+                    },
+                ),
+            ]),
+        );
+        let started = Instant::now();
+        let err = prog
+            .execute(&mut store, &ctx.run_id, &inputs, &call_policy, &pin, &host)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{label}: synchronization timed out ({:?})",
+            started.elapsed()
+        );
+        assert!(
+            host.cancelled_observed().contains("inner-call-1"),
+            "{label}: inner call must have observed parent-origin cancellation, got: {:?}",
+            host.cancelled_observed()
+        );
+        assert!(
+            matches!(
+                err,
+                ReduceError::Invalid("injected mid-flight authorize error")
+            ),
+            "{label}: parent-origin nested call cancellation MUST NOT outrank outer sibling Invalid, got: {err:?}"
+        );
+        assert!(
+            host.dispatched().contains(&"cleanup-ran".to_string()),
+            "{label}: cleanup(on: always) must run after outer sibling ordinary failure, got: {:?}",
+            host.dispatched()
+        );
+    }
+}
+
+#[test]
+fn agent_diagnostic_containing_cancel_prose_is_not_treated_as_sibling_cancellation() {
+    // Regression for PR #1548 Round-4 Finding 3 (`mod.rs::is_adapter_cancel_error`):
+    // `af_connector::Error::AgentDiagnostic` carries arbitrary adapter prose (e.g. a file path
+    // containing `"cancel"` such as `"failed to read cancel-config.toml"`). Even when a sibling
+    // fails and sets `batch_cancel` before the independent lane returns that `AgentDiagnostic`,
+    // the independent failure MUST NEVER be misclassified as consequential sibling cancellation.
+    const PARALLEL_DIAG: &str = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  inputs { dummy: Bool }
+  limits { max_active_wall: 30m, max_wall: 30m, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 10s)
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call notify.send@1(recipient: policy.maintainers, message: "diag-job", timeout: 30s)
+    b: call notify.send@1(recipient: policy.maintainers, message: "sibling-fail", timeout: 30s)
+  }
+  outputs { done: true }
+}
+"#;
+
+    const FOREACH_DIAG: &str = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  inputs { jobs: List<Text> }
+  limits { max_active_wall: 30m, max_wall: 30m, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 10s)
+  }
+  step results = for_each item in in.jobs with (max_items: 4, parallel: 2) {
+    step s = call notify.send@1(recipient: policy.maintainers, message: item, timeout: 30s)
+    yield item
+  }
+  outputs { done: true }
+}
+"#;
+
+    let policy = json!({});
+    let diag_msg = "failed to read cancel-config.toml";
+
+    for (mode, source, inputs) in [
+        ("parallel", PARALLEL_DIAG, json!({ "dummy": true })),
+        (
+            "for_each",
+            FOREACH_DIAG,
+            json!({ "jobs": ["diag-job", "sibling-fail"] }),
+        ),
+    ] {
+        for not_dispatched in [false, true] {
+            let dir = tempdir().unwrap();
+            let (prog, mut store, ctx, pin, trust) = setup_concurrency_run(
+                dir.path(),
+                source,
+                &inputs,
+                &policy,
+                Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                },
+            );
+            let host = ConcurrencyHost::new(
+                trust,
+                &pin,
+                0,
+                BTreeMap::from([
+                    (
+                        "diag-job".into(),
+                        JobBehavior::FailWithAgentDiagnosticAfterCallCancelled {
+                            message: diag_msg.into(),
+                            not_dispatched,
+                            timeout_ms: 3_000,
+                        },
+                    ),
+                    (
+                        "sibling-fail".into(),
+                        JobBehavior::FailAuthorizeAfterOtherStarts {
+                            other_job: "diag-job".into(),
+                            timeout_ms: 3_000,
+                        },
+                    ),
+                ]),
+            );
+            let err = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host)
+                .unwrap_err();
+            if not_dispatched {
+                assert!(
+                    matches!(
+                        err,
+                        ReduceError::Connector(af_connector::Error::AgentDiagnostic(ref msg))
+                            if msg == diag_msg
+                    ),
+                    "{mode} not_dispatched=true: AgentDiagnostic with 'cancel' prose must NOT be discarded, got: {err:?}"
+                );
+                assert!(
+                    host.dispatched().contains(&"cleanup-ran".to_string()),
+                    "{mode} not_dispatched=true: cleanup should run for ordinary Connector(AgentDiagnostic)"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        err,
+                        ReduceError::UncertainDispatch { ref source, .. }
+                            if matches!(
+                                source.as_ref(),
+                                ReduceError::Connector(af_connector::Error::AgentDiagnostic(msg))
+                                    if msg == diag_msg
+                            )
+                    ),
+                    "{mode} not_dispatched=false: dispatched AgentDiagnostic with 'cancel' prose must NOT be discarded, got: {err:?}"
+                );
+                assert!(
+                    !host.dispatched().contains(&"cleanup-ran".to_string()),
+                    "{mode} not_dispatched=false: UncertainDispatch must block cleanup"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn resumed_remote_mutation_adapter_loss_or_pin_drift_fails_closed_without_teardown() {
+    // Regression for PR #1548 Round-4 Finding 4 (`effects.rs::preflight_call_adapter`):
+    // After a concurrent `parallel` or `for_each` run launches a `RemoteMutation` (`git.tag`)
+    // and stops with `UncertainDispatch` (leaving `launch_recorded == true` and no checkpoint),
+    // resuming when:
+    //   1. `git.tag`'s adapter is now unavailable (`AdapterUnavailable`), OR
+    //   2. `git.tag`'s live adapter declaration drifts from `call.pin` (`Invalid`), OR
+    //   3. `git.tag`'s adapter is healthy while a sibling lane's adapter is unavailable
+    // MUST fail closed in preflight with `Error::UncertainDispatch`:
+    //   - ZERO preceding calls or sibling lanes dispatch on resume;
+    //   - ZERO `on_error` hooks and ZERO `cleanup(on: always)` teardown run!
+    const PARALLEL_RESUME_MUT: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step h = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    sib_arm: call notify.send@1(recipient: policy.maintainers, message: "sibling-job", timeout: 1m)
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+  }
+  outputs { done: true }
+}
+"#;
+
+    const FOREACH_RESUME_MUT: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    roles: List<Text>
+    target_sha: git.Sha
+  }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 6h, max_wall: 6h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step h = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step clean = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step results = for_each role in policy.roles with (max_items: 2, parallel: 2) {
+    step picked = branch role == "mut" {
+      true => {
+        step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step s = call notify.send@1(recipient: policy.maintainers, message: "sibling-job", timeout: 1m)
+        emit "sib-done"
+      }
+    }
+    yield picked
+  }
+  outputs { done: true }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('4'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let mut drifted_remote_pin = remote_pin.clone();
+    drifted_remote_pin.adapter_digest = digest('9');
+
+    let inputs = json!({ "repo": REPO });
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "roles": ["sib", "mut"],
+        "target_sha": SHA,
+    });
+
+    for (mode, source, remote_frame) in [
+        ("parallel", PARALLEL_RESUME_MUT, "fk1:fan/mut_arm"),
+        (
+            "for_each",
+            FOREACH_RESUME_MUT,
+            "fk1:results@1/picked/$arm0/t",
+        ),
+    ] {
+        for resume_fault in ["adapter_loss", "pin_drift", "sibling_adapter_loss"] {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            // Run 1: `mut_arm` launches `git.tag` and times out (`UncertainDispatch`),
+            // while `sib_arm` does not checkpoint so it would execute on resume if allowed.
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([
+                    (
+                        remote_frame.into(),
+                        JobBehavior::FailDispatch {
+                            hold_ms: 0,
+                            timeout: true,
+                        },
+                    ),
+                    (
+                        "sibling-job".into(),
+                        JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                            other_job: remote_frame.into(),
+                            timeout_ms: 3_000,
+                        },
+                    ),
+                ]),
+            );
+            let err1 = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                .unwrap_err();
+            assert!(
+                matches!(err1, ReduceError::UncertainDispatch { .. }),
+                "{mode}/{resume_fault}: Run 1 must stop with UncertainDispatch, got: {err1:?}"
+            );
+            drop(store);
+
+            // Run 2 (reopened Store): inject adapter loss or pin drift (or sibling adapter loss).
+            let mut store2 = Store::open(&db_path).unwrap();
+            let mut host2 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new());
+            match resume_fault {
+                "adapter_loss" => {
+                    host2 = host2.with_unavailable_operations(BTreeSet::from([REMOTE.into()]));
+                }
+                "pin_drift" => {
+                    host2 = host2.with_mismatched_operations(BTreeMap::from([(
+                        REMOTE.into(),
+                        drifted_remote_pin.clone(),
+                    )]));
+                }
+                "sibling_adapter_loss" => {
+                    host2 = host2.with_unavailable_operations(BTreeSet::from([WORKER_OP.into()]));
+                }
+                _ => unreachable!(),
+            }
+            let err2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap_err();
+            match resume_fault {
+                "adapter_loss" => {
+                    assert!(
+                        matches!(
+                            err2,
+                            ReduceError::UncertainDispatch { ref frame, ref source }
+                                if frame == remote_frame
+                                    && matches!(source.as_ref(), ReduceError::AdapterUnavailable(op) if op == REMOTE)
+                        ),
+                        "{mode}/{resume_fault}: expected UncertainDispatch(AdapterUnavailable), got: {err2:?}"
+                    );
+                }
+                "pin_drift" => {
+                    assert!(
+                        matches!(
+                            err2,
+                            ReduceError::UncertainDispatch { ref frame, ref source }
+                                if frame == remote_frame
+                                    && matches!(
+                                        source.as_ref(),
+                                        ReduceError::Invalid("live adapter differs from pinned declaration")
+                                    )
+                        ),
+                        "{mode}/{resume_fault}: expected UncertainDispatch(pin drift), got: {err2:?}"
+                    );
+                }
+                "sibling_adapter_loss" => {
+                    assert!(
+                        matches!(
+                            err2,
+                            ReduceError::UncertainDispatch { ref frame, ref source }
+                                if frame == remote_frame
+                                    && matches!(source.as_ref(), ReduceError::AdapterUnavailable(op) if op == WORKER_OP)
+                        ),
+                        "{mode}/{resume_fault}: expected UncertainDispatch wrapping sibling AdapterUnavailable, got: {err2:?}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                host2.dispatched().is_empty(),
+                "{mode}/{resume_fault}: ZERO calls, ZERO error hooks, and ZERO cleanup may dispatch on resume, got: {:?}",
                 host2.dispatched()
             );
         }

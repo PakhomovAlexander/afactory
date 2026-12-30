@@ -1463,6 +1463,7 @@ impl Reducer<'_> {
         step: Step<'_>,
         state: &State,
         journal: &Journal<'_, '_, '_>,
+        unresolved_remote_launch: &mut Option<FrameKey>,
     ) -> Result<bool> {
         let Some(exec) = journal.execution else {
             return Ok(true);
@@ -1476,9 +1477,6 @@ impl Reducer<'_> {
             return Ok(true);
         }
         let operation = string(&step.operands["operation"])?;
-        if inline_approval(ops, step).is_some() {
-            return Ok(false);
-        }
         if operation.starts_with("@std/memory@1.")
             || operation == crate::subrun::SUBRUN_OP_ID
             || builtin_review(operation).is_some()
@@ -1487,6 +1485,40 @@ impl Reducer<'_> {
             return Ok(true);
         }
         let is_harness = step.operands["harness"] == "afl-harness@1";
+        let is_remote_mutation = !is_harness && afl_ir::is_remote_mutation(operation);
+        let remote_launch_unresolved = if is_remote_mutation {
+            let Some(pin) = exec.pin.operations.get(operation) else {
+                return Err(Error::AdapterUnavailable(operation.into()));
+            };
+            match remote_mutation_unresolved_launch(exec, journal.store, &frame, operation, pin) {
+                Ok(true) => {
+                    unresolved_remote_launch.get_or_insert_with(|| frame.clone());
+                    true
+                }
+                Ok(false) => false,
+                Err(err) => {
+                    return Err(Error::UncertainDispatch {
+                        frame: frame.as_str().into(),
+                        source: Box::new(err),
+                    });
+                }
+            }
+        } else {
+            false
+        };
+        let wrap_unresolved = |err: Error| {
+            if remote_launch_unresolved {
+                Error::UncertainDispatch {
+                    frame: frame.as_str().into(),
+                    source: Box::new(err),
+                }
+            } else {
+                err
+            }
+        };
+        if !remote_launch_unresolved && inline_approval(ops, step).is_some() {
+            return Ok(false);
+        }
         let resolved_provider = if is_harness {
             let provider_val =
                 match self.eval(&step.operands["args"]["provider"]["expression"], state) {
@@ -1507,8 +1539,8 @@ impl Reducer<'_> {
             }
             None
         };
-        if !is_harness
-            && afl_ir::is_remote_mutation(operation)
+        if !remote_launch_unresolved
+            && is_remote_mutation
             && step.operands["endorse_with"].is_null()
             && step.operands["grant"].is_null()
         {
@@ -1545,7 +1577,7 @@ impl Reducer<'_> {
         let call = match make_call(exec.pin, call_cancellation, step, state, &frame, &arguments) {
             Ok(call) => call,
             Err(err @ (Error::AdapterUnavailable(_) | Error::HostUnavailable(_))) => {
-                return Err(err);
+                return Err(wrap_unresolved(err));
             }
             Err(Error::Reference(_)) => {
                 // Step arguments or subflow-local memory bindings depend on an
@@ -1586,16 +1618,17 @@ impl Reducer<'_> {
                     local_launch_lock: None,
                 }
             }
+            Err(err) if remote_launch_unresolved => return Err(wrap_unresolved(err)),
             Err(_) => return Ok(true),
         };
         if !is_harness && exec.host.publication(&call).is_some() {
             return Ok(true);
         }
-        let (_, declaration) = exec.host.adapter(&call)?;
+        let (_, declaration) = exec.host.adapter(&call).map_err(wrap_unresolved)?;
         if declaration != call.pin {
-            return Err(Error::Invalid(
+            return Err(wrap_unresolved(Error::Invalid(
                 "live adapter differs from pinned declaration",
-            ));
+            )));
         }
         Ok(true)
     }
@@ -1712,6 +1745,7 @@ impl Reducer<'_> {
         }
         check_call_cancellation_for_call(exec, store, &call, journal)?;
         exec.authorize(&call)?;
+        check_call_cancellation_for_call(exec, store, &call, journal)?;
         let publication = exec.host.publication(&call);
         let saved = publication
             .map(|_| store.with(|store| exec.publication_clock(store)))
@@ -1853,11 +1887,48 @@ impl Reducer<'_> {
             && builtin_review(operation).is_none()
             && builtin_bench(operation).is_none()
         {
-            let (_, declaration) = exec.host.adapter(&call)?;
+            let unresolved_remote = in_barrier
+                && call.pin.kind == DispatchKind::RemoteMutation
+                && match remote_mutation_unresolved_launch(exec, store, &frame, operation, call.pin)
+                {
+                    Ok(recorded) => recorded,
+                    Err(err) => {
+                        if let Some(entry) = journal.as_mut() {
+                            entry.uncertain_remote_mutation = true;
+                        }
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(err),
+                        });
+                    }
+                };
+            let (_, declaration) = match exec.host.adapter(&call) {
+                Ok(found) => found,
+                Err(err) => {
+                    if unresolved_remote {
+                        if let Some(entry) = journal.as_mut() {
+                            entry.uncertain_remote_mutation = true;
+                        }
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(err),
+                        });
+                    }
+                    return Err(err);
+                }
+            };
             if declaration != call.pin {
-                return Err(Error::Invalid(
-                    "live adapter differs from pinned declaration",
-                ));
+                let err = Error::Invalid("live adapter differs from pinned declaration");
+                if unresolved_remote {
+                    if let Some(entry) = journal.as_mut() {
+                        entry.uncertain_remote_mutation = true;
+                    }
+                    return Err(Error::UncertainDispatch {
+                        frame: frame.as_str().into(),
+                        source: Box::new(err),
+                    });
+                }
+                return Err(err);
             }
         }
         let key = operation_key(exec, &frame, operation, call.pin)?;
@@ -2025,16 +2096,54 @@ impl Reducer<'_> {
         let adapter = if builtin_review(operation).is_some() || builtin_bench(operation).is_some() {
             None
         } else {
-            let (adapter, declaration) = exec.host.adapter(&call)?;
+            let unresolved_remote = in_barrier
+                && call.pin.kind == DispatchKind::RemoteMutation
+                && match remote_mutation_unresolved_launch(exec, store, &frame, operation, call.pin)
+                {
+                    Ok(recorded) => recorded,
+                    Err(err) => {
+                        if let Some(entry) = journal.as_mut() {
+                            entry.uncertain_remote_mutation = true;
+                        }
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(err),
+                        });
+                    }
+                };
+            let (adapter, declaration) = match exec.host.adapter(&call) {
+                Ok(found) => found,
+                Err(err) => {
+                    if unresolved_remote {
+                        if let Some(entry) = journal.as_mut() {
+                            entry.uncertain_remote_mutation = true;
+                        }
+                        return Err(Error::UncertainDispatch {
+                            frame: frame.as_str().into(),
+                            source: Box::new(err),
+                        });
+                    }
+                    return Err(err);
+                }
+            };
             if declaration != call.pin {
-                return Err(Error::Invalid(
-                    "live adapter differs from pinned declaration",
-                ));
+                let err = Error::Invalid("live adapter differs from pinned declaration");
+                if unresolved_remote {
+                    if let Some(entry) = journal.as_mut() {
+                        entry.uncertain_remote_mutation = true;
+                    }
+                    return Err(Error::UncertainDispatch {
+                        frame: frame.as_str().into(),
+                        source: Box::new(err),
+                    });
+                }
+                return Err(err);
             }
             Some(adapter)
         };
         check_call_cancellation_for_call(exec, store, &call, journal)?;
         exec.authorize(&call)?;
+        check_call_cancellation_for_call(exec, store, &call, journal)?;
         let already_launched = store.with(|store| store.launch_recorded(&effect.key))?;
         let pool_lease = if let Some(placement) = call.placement
             && !already_launched
@@ -2061,19 +2170,36 @@ impl Reducer<'_> {
         let mut launch_parent_batch_cancelled = false;
         let mut launch_uncertain_remote = false;
         let has_batch_cancel = journal.as_ref().is_some_and(|j| j.batch_cancel.is_some());
-        let parent_batch_cancelled = journal
-            .as_ref()
-            .is_some_and(Journal::parent_batch_cancelled);
+        let parent_batch_cancel = journal.as_ref().and_then(|j| j.parent_batch_cancel.clone());
+        let is_parent_batch_cancelled = || {
+            parent_batch_cancel
+                .as_deref()
+                .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+        };
         let launch = store.with(|store| {
             exec.with_admission(store, |store, admission, remaining| {
                 if call.cancellation.load(Ordering::Acquire) {
-                    if call.pin.kind == DispatchKind::RemoteMutation
-                        && store.launch_recorded(&effect.key)?
-                    {
-                        launch_uncertain_remote = true;
-                    } else if has_batch_cancel && !exec.host.cancellation().load(Ordering::Acquire)
-                    {
-                        if parent_batch_cancelled {
+                    if call.pin.kind == DispatchKind::RemoteMutation {
+                        match store.launch_recorded(&effect.key) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                launch_uncertain_remote = true;
+                                return Err(Error::UncertainDispatch {
+                                    frame: frame.as_str().into(),
+                                    source: Box::new(Error::Deadline),
+                                });
+                            }
+                            Err(err) => {
+                                launch_uncertain_remote = true;
+                                return Err(Error::UncertainDispatch {
+                                    frame: frame.as_str().into(),
+                                    source: Box::new(err.into()),
+                                });
+                            }
+                        }
+                    }
+                    if has_batch_cancel && !exec.host.cancellation().load(Ordering::Acquire) {
+                        if is_parent_batch_cancelled() {
                             launch_parent_batch_cancelled = true;
                         } else {
                             launch_batch_cancelled = true;
@@ -2138,10 +2264,14 @@ impl Reducer<'_> {
                             if call.cancellation.load(Ordering::Acquire) {
                                 if call.pin.kind == DispatchKind::RemoteMutation {
                                     pre_dispatch_uncertain_remote = true;
+                                    return Err(Error::UncertainDispatch {
+                                        frame: frame.as_str().into(),
+                                        source: Box::new(Error::Deadline),
+                                    });
                                 } else if has_batch_cancel
                                     && !exec.host.cancellation().load(Ordering::Acquire)
                                 {
-                                    if parent_batch_cancelled {
+                                    if is_parent_batch_cancelled() {
                                         pre_dispatch_parent_batch_cancelled = true;
                                     } else {
                                         pre_dispatch_batch_cancelled = true;
@@ -2303,7 +2433,7 @@ impl Reducer<'_> {
                                 if has_batch_cancel
                                     && !exec.host.cancellation().load(Ordering::Acquire)
                                 {
-                                    if parent_batch_cancelled {
+                                    if is_parent_batch_cancelled() {
                                         builtin_parent_batch_cancelled = true;
                                     } else {
                                         builtin_batch_cancelled = true;
@@ -2331,7 +2461,7 @@ impl Reducer<'_> {
                                 if has_batch_cancel
                                     && !exec.host.cancellation().load(Ordering::Acquire)
                                 {
-                                    if parent_batch_cancelled {
+                                    if is_parent_batch_cancelled() {
                                         builtin_parent_batch_cancelled = true;
                                     } else {
                                         builtin_batch_cancelled = true;
@@ -2763,6 +2893,29 @@ fn check_call_cancellation(
     Err(Error::Deadline)
 }
 
+/// Returns `Ok(true)` if this `RemoteMutation` has a recorded launch whose
+/// outcome is still unresolved (neither `Completed` nor `Absent`), `Ok(false)`
+/// only when the Store affirmatively proves no unresolved launch exists, or
+/// `Err(err)` when key derivation or launch-record lookup fails.
+fn remote_mutation_unresolved_launch(
+    exec: &Execution<'_>,
+    store: &SharedStore<'_>,
+    frame: &FrameKey,
+    operation: &str,
+    pin: &super::execution::OperationPin,
+) -> Result<bool> {
+    let key = operation_key(exec, frame, operation, pin)?;
+    store.with(|store| {
+        let Some((_, state)) = store.effect(&key)? else {
+            return Ok(false);
+        };
+        if matches!(state, EffectState::Completed(_) | EffectState::Absent) {
+            return Ok(false);
+        }
+        Ok(store.launch_recorded(&key)?)
+    })
+}
+
 fn check_call_cancellation_for_call(
     exec: &Execution<'_>,
     store: &SharedStore<'_>,
@@ -2772,16 +2925,28 @@ fn check_call_cancellation_for_call(
     if !call.cancellation.load(Ordering::Acquire) {
         return Ok(());
     }
-    if call.pin.kind == DispatchKind::RemoteMutation
-        && let Ok(key) = operation_key(exec, call.frame, call.operation, call.pin)
-        && store
-            .with(|store| store.launch_recorded(&key))
-            .unwrap_or(false)
-    {
-        if let Some(entry) = journal.as_mut() {
-            entry.uncertain_remote_mutation = true;
+    if call.pin.kind == DispatchKind::RemoteMutation {
+        match remote_mutation_unresolved_launch(exec, store, call.frame, call.operation, call.pin) {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Some(entry) = journal.as_mut() {
+                    entry.uncertain_remote_mutation = true;
+                }
+                return Err(Error::UncertainDispatch {
+                    frame: call.frame.as_str().into(),
+                    source: Box::new(Error::Deadline),
+                });
+            }
+            Err(err) => {
+                if let Some(entry) = journal.as_mut() {
+                    entry.uncertain_remote_mutation = true;
+                }
+                return Err(Error::UncertainDispatch {
+                    frame: call.frame.as_str().into(),
+                    source: Box::new(err),
+                });
+            }
         }
-        return Err(Error::Deadline);
     }
     note_batch_cancel_if_active(exec, store, call.cancellation, journal);
     Err(Error::Deadline)
@@ -3161,14 +3326,19 @@ fn dispatch_watch_attempts(
             );
         }
         let has_batch_cancel = journal.batch_cancel.is_some();
-        let parent_batch_cancelled = journal.parent_batch_cancelled();
+        let parent_batch_cancel = journal.parent_batch_cancel.clone();
+        let is_parent_batch_cancelled = || {
+            parent_batch_cancel
+                .as_deref()
+                .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+        };
         let watch_batch_cancelled = AtomicBool::new(false);
         let watch_parent_batch_cancelled = AtomicBool::new(false);
         let admit = |admission: &approval::Admission<'_>, remaining| -> Result<Duration> {
             check_retention(admission.now_ms, retries - attempt)?;
             if call.cancellation.load(Ordering::Acquire) {
                 if has_batch_cancel && !exec.host.cancellation().load(Ordering::Acquire) {
-                    if parent_batch_cancelled {
+                    if is_parent_batch_cancelled() {
                         watch_parent_batch_cancelled.store(true, Ordering::Release);
                     } else {
                         watch_batch_cancelled.store(true, Ordering::Release);
@@ -3260,7 +3430,7 @@ fn dispatch_watch_attempts(
                         && !exec.host.cancellation().load(Ordering::Acquire)
                         && !matches!(store.with(|s| exec.time(s)), Err(Error::Deadline))
                     {
-                        if parent_batch_cancelled {
+                        if is_parent_batch_cancelled() {
                             journal.parent_batch_cancel_triggered = true;
                         } else {
                             journal.batch_cancel_triggered = true;
