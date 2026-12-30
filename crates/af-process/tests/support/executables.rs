@@ -286,7 +286,15 @@ pub fn held_verified(owned: &Path, path: &Path, expected_sha256: &str) -> PathBu
 }
 
 /// Stream-hash a file with FIPS 180-4 SHA-256 and return lowercase hex.
+///
+/// Prefers the OS's optimized native SHA-256 utility (hardware-accelerated on modern CPUs) so
+/// relocated debug test binaries (~250 MiB) verify in ~0.1s per nextest process instead of ~12s
+/// in unoptimized (`opt-level = 0`) test-binary Rust, falling back to the built-in pure-Rust
+/// implementation when unavailable.
 pub fn sha256_file_hex(path: &Path) -> String {
+    if let Some(digest) = native_sha256_file_hex(path) {
+        return digest;
+    }
     let mut file = std::fs::File::open(path).unwrap_or_else(|error| {
         panic!(
             "opening {} for SHA-256 verification: {error}",
@@ -308,6 +316,30 @@ pub fn sha256_file_hex(path: &Path) -> String {
         state.update(&buffer[..count]);
     }
     encode_hex(&state.finalize())
+}
+
+fn native_sha256_file_hex(path: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("/usr/bin/shasum", &["-a", "256", "--"])];
+    #[cfg(not(target_os = "macos"))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("/usr/bin/sha256sum", &["--"]),
+        ("/bin/sha256sum", &["--"]),
+        ("/usr/bin/shasum", &["-a", "256", "--"]),
+    ];
+    for &(program, args) in candidates {
+        if !Path::new(program).is_file() {
+            continue;
+        }
+        let output = Command::new(program).args(args).arg(path).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = std::str::from_utf8(&output.stdout).ok()?;
+        let token = stdout.split_whitespace().next()?.trim_start_matches('\\');
+        return normalize_sha256_hex(token).ok();
+    }
+    None
 }
 
 /// Hash in-memory bytes with FIPS 180-4 SHA-256 and return lowercase hex.

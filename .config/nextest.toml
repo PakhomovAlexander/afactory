@@ -117,8 +117,6 @@ test(/::identity_rechecks_cancel_an_inflight_status_process$/)
 | test(/::targeted_starter_repair_uses_current_evidence$/)
 | test(/concurrent_short_commands_complete_within_their_real_time_bounds$/)
 | test(/::telemetry_tail_follows_a_live_run_within_the_flush_latency$/)
-| test(/::a_hanging_cli_is_cut_at_the_probe_timeout$/)
-| test(/::telemetry_store_bytes_do_not_grow_with_level$/)
 '''
 threads-required = "num-test-threads"
 priority = 100
