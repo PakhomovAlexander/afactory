@@ -30,6 +30,29 @@ def _minisign_ed25519_flags(binary='minisign'):
     return ['-E'] if match and int(match.group(1)) >= 2 else []
 
 
+def _copy_writable(src, dst):
+    """Copy a file into a throwaway test fixture, restoring owner write permission for
+    sealed read-only AF check sandboxes while preserving any execute bit."""
+    dest = Path(shutil.copy(src, dst))
+    dest.chmod(stat.S_IMODE(dest.stat().st_mode) | stat.S_IWUSR)
+    return dest
+
+
+def _copytree_writable(src, dst):
+    """Copy a directory tree into a throwaway test fixture with owner write permissions
+    restored so sealed read-only AF check sandboxes remain writable and cleanly removable."""
+    dest = Path(shutil.copytree(src, dst, symlinks=True))
+    for root, dirs, files in os.walk(dest):
+        root_path = Path(root)
+        if not root_path.is_symlink():
+            root_path.chmod(stat.S_IMODE(root_path.stat().st_mode) | stat.S_IRWXU)
+        for name in files:
+            file_path = root_path / name
+            if not file_path.is_symlink():
+                file_path.chmod(stat.S_IMODE(file_path.stat().st_mode) | stat.S_IWUSR)
+    return dest
+
+
 def evidence_paths(version):
     return [f'.af/release-checksums/v{version}/{name}' for name in CHECKSUM_FILES]
 
@@ -195,13 +218,13 @@ class Repository(unittest.TestCase):
             self.repo = self.root / 'repo'
             (self.repo / 'scripts').mkdir(parents=True)
             (self.repo / '.af').mkdir()
-            shutil.copytree(SCRIPTS / 'performance/perflab/_vendor',
-                            self.repo / 'scripts/performance/perflab/_vendor')
-            shutil.copytree(SCRIPTS / 'vendor/devrec', self.repo / 'scripts/vendor/devrec')
+            _copytree_writable(SCRIPTS / 'performance/perflab/_vendor',
+                               self.repo / 'scripts/performance/perflab/_vendor')
+            _copytree_writable(SCRIPTS / 'vendor/devrec', self.repo / 'scripts/vendor/devrec')
             shutil.copyfile(SCRIPTS.parent / 'rust-toolchain.toml', self.repo / 'rust-toolchain.toml')
             for script in ('af-pin.py', 'pin-release.sh', 'prepare-release-pin.py',
                            'release_policy.py', 'devrec_records.py'):
-                shutil.copy(SCRIPTS / script, self.repo / 'scripts' / script)
+                _copy_writable(SCRIPTS / script, self.repo / 'scripts' / script)
             records = self.repo / '.config/devrec/.devrec/fragments'
             records.mkdir(parents=True)
             for order, (target, os_, cross) in enumerate(zip(
@@ -218,8 +241,8 @@ class Repository(unittest.TestCase):
             # Keep the fixture and its permission helper available to the fake transport.
             bin_dir = self.root / 'bin'
             bin_dir.mkdir()
-            shutil.copy(Path(__file__), bin_dir / 'fixture_af_pin.py')
-            shutil.copy(SCRIPTS / 'release_fixture.py', bin_dir)
+            _copy_writable(Path(__file__), bin_dir / 'fixture_af_pin.py')
+            _copy_writable(SCRIPTS / 'release_fixture.py', bin_dir / 'release_fixture.py')
             self.env = {**os.environ, 'AF': str(bin_dir / 'af'), 'FAKE_AF_TESTS': str(bin_dir), 'PYTHONDONTWRITEBYTECODE': '1',
                         'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
                         'GIT_AUTHOR_NAME': 'Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
@@ -1295,7 +1318,7 @@ class TrustedPinClassifierAndReconciliation(unittest.TestCase):
 
     def setUp(self):
         Repository.setUp(self)
-        shutil.copy(SCRIPTS / 'pin-classify.py', self.repo / 'scripts/pin-classify.py')
+        _copy_writable(SCRIPTS / 'pin-classify.py', self.repo / 'scripts/pin-classify.py')
         self.changelog('0.3.0', '0.2.0', '0.1.0')
         self.git('add', 'scripts/pin-classify.py', 'CHANGELOG.md')
         self.git('commit', '-qm', 'base with 0.3.0 changelog entry')
@@ -1762,6 +1785,44 @@ class TrustedPinClassifierAndReconciliation(unittest.TestCase):
         self.assertIn('--verify', wf)
         self.assertIn('AF_ENABLE_PIN_FAST_PATH', wf)
         self.assertNotIn('git checkout "$HEAD_SHA"', wf)
+
+    def test_read_only_sealed_source_copies_remain_writable(self):
+        # Model AF's read-only check sandbox (0o555 dirs, 0o444/0o555 files).
+        sealed = self.root / 'sealed-src'
+        nested = sealed / 'tree/sub'
+        nested.mkdir(parents=True)
+        ro_file = sealed / 'af-pin.py'
+        ro_exec = sealed / 'pin-release.sh'
+        ro_nested = nested / 'nested.py'
+        ro_file.write_text('print("ok")\n')
+        ro_exec.write_text('#!/bin/sh\nexit 0\n')
+        ro_nested.write_text('x = 1\n')
+        ro_file.chmod(0o444)
+        ro_exec.chmod(0o555)
+        ro_nested.chmod(0o444)
+        nested.chmod(0o555)
+        (sealed / 'tree').chmod(0o555)
+        try:
+            copied_file = _copy_writable(ro_file, self.root / 'out-af-pin.py')
+            copied_exec = _copy_writable(ro_exec, self.root / 'out-pin-release.sh')
+            copied_tree = _copytree_writable(sealed / 'tree', self.root / 'out-tree')
+            self.assertTrue(stat.S_IMODE(copied_file.stat().st_mode) & stat.S_IWUSR)
+            self.assertTrue(stat.S_IMODE(copied_exec.stat().st_mode) & stat.S_IWUSR)
+            self.assertTrue(stat.S_IMODE(copied_exec.stat().st_mode) & stat.S_IXUSR)
+            copied_file.write_text('modified\n')
+            copied_nested = copied_tree / 'sub/nested.py'
+            self.assertTrue(stat.S_IMODE(copied_nested.stat().st_mode) & stat.S_IWUSR)
+            copied_nested.write_text('x = 2\n')
+            # Fixture setup itself must keep scripts writable for tamper tests.
+            for rel in ('scripts/af-pin.py', 'scripts/pin-classify.py'):
+                mode = stat.S_IMODE((self.repo / rel).stat().st_mode)
+                self.assertTrue(mode & stat.S_IWUSR, f'{rel} is not writable: {oct(mode)}')
+        finally:
+            (sealed / 'tree').chmod(0o755)
+            nested.chmod(0o755)
+            ro_nested.chmod(0o644)
+            ro_exec.chmod(0o755)
+            ro_file.chmod(0o644)
 
 
 if __name__ == '__main__':
