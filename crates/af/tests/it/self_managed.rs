@@ -2591,14 +2591,21 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
     assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
     let _ = std::fs::remove_file(&post_afl_db);
 
-    // Case 2B: Old-schema AFL Store (`afl/store@24`) without durable writer provenance MUST
-    // conservatively block non-interactive rollback `<newer> -> VERSION`, `remove`, and `prune`
-    // because the format string alone does not prove ownership by the exact rollback target!
+    // Case 2B: Old-schema AFL Store (`afl/store@24`), EVEN WITH a plausible single-writer
+    // `store_writers` table naming `VERSION`, MUST conservatively block non-interactive rollback
+    // `<newer> -> VERSION`, `remove VERSION`, and `prune` because foreign AFL formats have no
+    // admitted provenance contract!
     {
         let conn = rusqlite::Connection::open(&afl_db).unwrap();
         conn.execute_batch(
             "CREATE TABLE store_identity (format TEXT PRIMARY KEY, revision INTEGER NOT NULL);
-             INSERT INTO store_identity VALUES ('afl/store@24', 0);",
+             INSERT INTO store_identity VALUES ('afl/store@24', 0);
+             CREATE TABLE store_writers (af_version TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO store_writers (af_version, record) VALUES (?1, '{}')",
+            [VERSION],
         )
         .unwrap();
     }
@@ -2615,13 +2622,43 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
     assert_eq!(
         refused_2b.status.code(),
         Some(1),
-        "old-schema AFL Store with unknown writer must block non-interactive rollback: {}",
+        "old-schema AFL Store (even with store_writers) must block non-interactive rollback: {}",
         out(&refused_2b)
     );
     assert!(
         err(&refused_2b).contains("refusing rollback") && err(&refused_2b).contains("afl/store@24"),
         "{}",
         err(&refused_2b)
+    );
+    let refused_2b_rm = sandbox
+        .command(&real)
+        .args(["self", "remove", VERSION])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_2b_rm.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_2b_rm)
+    );
+    assert!(
+        err(&refused_2b_rm).contains("unproven writer ownership"),
+        "{}",
+        err(&refused_2b_rm)
+    );
+    let prune_2b = sandbox
+        .command(&real)
+        .args(["self", "prune"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .output()
+        .unwrap();
+    assert!(prune_2b.status.success(), "{}", err(&prune_2b));
+    assert!(
+        sandbox.versions().join(VERSION).join("af").is_file(),
+        "prune must protect {VERSION} when foreign AFL Store exists"
     );
     assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
     assert_eq!(sha256_path(&afl_db), old_afl_before);
@@ -3481,6 +3518,102 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
     );
     std::fs::remove_dir_all(&multi_dir).unwrap();
 
+    // Case 3b: Existing `events.sqlite` containing unrelated tables (no `events` or
+    // `store_writers` table) AND an empty Task Store with a symlinked `-wal` sidecar pointing to
+    // a non-empty WAL MUST both report `UnreadableStore { writer_release: null }` and block
+    // mutations + purge!
+    let unrelated_dir = sandbox.path("state/af/task/local/unrelated0000001");
+    std::fs::create_dir_all(&unrelated_dir).unwrap();
+    {
+        let conn = rusqlite::Connection::open(unrelated_dir.join("events.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE scratch (id INTEGER PRIMARY KEY, label TEXT);
+             INSERT INTO scratch VALUES (1, 'foreign');",
+        )
+        .unwrap();
+    }
+    let st_unrel = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(st_unrel.status.success(), "{}", err(&st_unrel));
+    let unrel_doc: serde_json::Value = serde_json::from_slice(&st_unrel.stdout).unwrap();
+    assert!(
+        unrel_doc["active_work"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "events.sqlite"
+                && item["kind"] == "unreadable_store"
+                && item["writer_release"].is_null()),
+        "{unrel_doc}"
+    );
+    let refused_unrel_purge = sandbox
+        .command(&real)
+        .args(["self", "uninstall", "--purge"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_unrel_purge.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_unrel_purge)
+    );
+    assert!(
+        err(&refused_unrel_purge).contains("purge refused:"),
+        "{}",
+        err(&refused_unrel_purge)
+    );
+    std::fs::remove_dir_all(&unrelated_dir).unwrap();
+
+    let sym_wal_target = sandbox.path("non-empty-target.wal");
+    std::fs::write(&sym_wal_target, vec![0x44u8; 4096]).unwrap();
+    let sym_task_dir = sandbox.path("state/af/task/local/symwal0000000001");
+    std::fs::create_dir_all(sym_task_dir.join("cas/objects")).unwrap();
+    drop(af_store::EventStore::open(sym_task_dir.join("events.sqlite")).unwrap());
+    let _ = std::fs::remove_file(sym_task_dir.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(sym_task_dir.join("events.sqlite-shm"));
+    std::os::unix::fs::symlink(&sym_wal_target, sym_task_dir.join("events.sqlite-wal")).unwrap();
+    let refused_sym_remove = sandbox
+        .command(&real)
+        .args(["self", "remove", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_sym_remove.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_sym_remove)
+    );
+    assert!(
+        err(&refused_sym_remove).contains("unproven writer ownership"),
+        "{}",
+        err(&refused_sym_remove)
+    );
+    let refused_sym_purge = sandbox
+        .command(&real)
+        .args(["self", "uninstall", "--purge"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_sym_purge.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_sym_purge)
+    );
+    assert!(
+        err(&refused_sym_purge).contains("symlink or not a regular file"),
+        "{}",
+        err(&refused_sym_purge)
+    );
+    std::fs::remove_dir_all(&sym_task_dir).unwrap();
+
     // Case 4: Corrupt `stores.toml` AND corrupt Project `workspaces.toml` MUST surface as
     // discovery failures and block `update`, `rollback`, `remove`, `prune`, and `uninstall --purge`.
     write(
@@ -3640,6 +3773,144 @@ fn pinned_fallback_resolves_workspace_selector_and_refuses_older_workspace_store
     assert!(!ws_state.join("events.sqlite-wal").exists());
     assert!(!ws_state.join("events.sqlite-shm").exists());
 
+    // `af review resume ID --workspace LABEL` and `af provider doctor ID --workspace LABEL`
+    // MUST resolve `--workspace` identically and refuse pinned fallback even when the repo's
+    // default Task Store is absent!
+    for args in [
+        &["review", "resume", "rev-1", "--workspace", "legacy"][..],
+        &["review", "show", "rev-1", "--workspace", "legacy"][..],
+        &[
+            "provider",
+            "doctor",
+            "rev-1",
+            "--confirm-plan",
+            "plan-1",
+            "--workspace",
+            "legacy",
+        ][..],
+    ] {
+        let refused = sandbox
+            .command(&real)
+            .current_dir(&repo)
+            .args(args)
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            out(&refused)
+        );
+        assert!(
+            err(&refused).contains("was written by af 0.8.1")
+                && err(&refused).contains("No implicit Store migration"),
+            "{args:?}: {}",
+            err(&refused)
+        );
+        assert_eq!(sha256_path(&ws_db), ws_before);
+        assert!(!ws_state.join("events.sqlite-wal").exists());
+        assert!(!ws_state.join("events.sqlite-shm").exists());
+    }
+
+    // Also test `af review resume rev-1 --workspace legacy` against a WAL-bearing Workspace Store
+    // (symlinked `-wal` pointing to a non-empty WAL) and a mixed-release Workspace Store!
+    let wal_target = sandbox.path("ws-non-empty.wal");
+    std::fs::write(&wal_target, vec![0x33u8; 4096]).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&ws_db).unwrap();
+        conn.execute(
+            "INSERT INTO store_writers (af_version, record) VALUES (?1, '{}')",
+            [VERSION],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(ws_state.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(ws_state.join("events.sqlite-shm"));
+    let ws_mixed_before = sha256_path(&ws_db);
+
+    let refused_review_mixed = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["review", "resume", "rev-1", "--workspace", "legacy"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_review_mixed.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_review_mixed)
+    );
+    assert!(
+        err(&refused_review_mixed).contains("multiple releases")
+            && err(&refused_review_mixed).contains("0.8.1"),
+        "{}",
+        err(&refused_review_mixed)
+    );
+    assert_eq!(sha256_path(&ws_db), ws_mixed_before);
+
+    std::os::unix::fs::symlink(&wal_target, ws_state.join("events.sqlite-wal")).unwrap();
+    let refused_review_sym_wal = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["review", "resume", "rev-1", "--workspace", "legacy"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_review_sym_wal.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_review_sym_wal)
+    );
+    assert!(
+        err(&refused_review_sym_wal).contains("symlink or not a regular file"),
+        "{}",
+        err(&refused_review_sym_wal)
+    );
+    std::fs::remove_file(ws_state.join("events.sqlite-wal")).unwrap();
+    let ws_before = sha256_path(&ws_db);
+
+    // Existing `events.sqlite` containing unrelated tables (no `events`/`store_writers`) MUST
+    // refuse pinned fallback rather than being treated as an empty Store!
+    let unrelated_state = sandbox.path("ws-unrelated-db-state");
+    std::fs::create_dir_all(&unrelated_state).unwrap();
+    {
+        let conn = rusqlite::Connection::open(unrelated_state.join("events.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE other_app (id INTEGER PRIMARY KEY, payload TEXT);
+             INSERT INTO other_app VALUES (1, 'keep me');",
+        )
+        .unwrap();
+    }
+    let unrelated_before = sha256_path(&unrelated_state.join("events.sqlite"));
+    let refused_unrelated = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "list", "--state"])
+        .arg(&unrelated_state)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_unrelated.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_unrelated)
+    );
+    assert!(
+        err(&refused_unrelated).contains("missing required `events` table"),
+        "{}",
+        err(&refused_unrelated)
+    );
+    assert_eq!(
+        sha256_path(&unrelated_state.join("events.sqlite")),
+        unrelated_before
+    );
+
     // Unknown `--workspace` under an uninstalled older pin fails closed rather than falling back.
     let refused_unknown_ws = sandbox
         .command(&real)
@@ -3789,4 +4060,44 @@ fn pinned_fallback_resolves_workspace_selector_and_refuses_older_workspace_store
     assert_eq!(sha256_path(&project_db), project_before);
     assert!(!project_dir.join("events.sqlite-wal").exists());
     assert!(!project_dir.join("events.sqlite-shm").exists());
+
+    // `af project show` and symlinked Project WAL MUST also refuse pinned fallback!
+    let refused_project_show = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["project", "show"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_project_show.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_project_show)
+    );
+    assert!(
+        err(&refused_project_show).contains("multiple releases"),
+        "{}",
+        err(&refused_project_show)
+    );
+    std::os::unix::fs::symlink(&wal_target, project_dir.join("events.sqlite-wal")).unwrap();
+    let refused_proj_sym_wal = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["review", "resume", "rev-1", "--workspace", "legacy"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_proj_sym_wal.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_proj_sym_wal)
+    );
+    assert!(
+        err(&refused_proj_sym_wal).contains("symlink or not a regular file"),
+        "{}",
+        err(&refused_proj_sym_wal)
+    );
+    std::fs::remove_file(project_dir.join("events.sqlite-wal")).unwrap();
 }

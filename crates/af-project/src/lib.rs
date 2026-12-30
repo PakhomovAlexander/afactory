@@ -950,7 +950,8 @@ pub fn select(host: &dyn Host, repo: &Path, label: &str) -> Result<Selected, Str
 
 /// Resolve `--workspace <label>` strictly immutably (no locks, no registry writes, no `-wal`/`-shm`
 /// creation) for pre-dispatch pin-conflict checks. Fails closed if the Project Store has an
-/// uncheckpointed WAL, cannot be read immutably, or has no matching Workspace paths.
+/// uncheckpointed, symlinked, non-regular, or unreadable WAL sidecar, cannot be read immutably,
+/// or has no matching Workspace paths.
 pub fn resolve_workspace_state_immutable(
     state_home: &Path,
     project_id: &str,
@@ -958,29 +959,36 @@ pub fn resolve_workspace_state_immutable(
 ) -> Result<PathBuf, String> {
     let directory = store_directory(state_home, project_id);
     let events_path = directory.join("events.sqlite");
-    let has_wal = || {
+    let check_wal = |phase: &str| -> Result<(), String> {
         let mut wal = events_path.as_os_str().to_owned();
         wal.push("-wal");
-        std::fs::symlink_metadata(&wal)
-            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
+        let wal_path = PathBuf::from(wal);
+        match std::fs::symlink_metadata(&wal_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "the Project Store {} WAL sidecar cannot be inspected {phase}: {error}",
+                directory.display()
+            )),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                Err(format!(
+                    "the Project Store {} WAL sidecar is a symlink or not a regular file {phase}",
+                    directory.display()
+                ))
+            }
+            Ok(meta) if meta.len() == 0 => Ok(()),
+            Ok(_) => Err(format!(
+                "the Project Store {} has uncheckpointed WAL frames (events.sqlite-wal) {phase}",
+                directory.display()
+            )),
+        }
     };
-    if has_wal() {
-        return Err(format!(
-            "the Project Store {} has uncheckpointed WAL frames (events.sqlite-wal)",
-            directory.display()
-        ));
-    }
+    check_wal("before inspection")?;
     let store = EventStore::open_immutable(&events_path)
         .map_err(|error| format!("the Project Store {}: {error}", directory.display()))?;
     let events = store
         .replay(RUN_ID)
         .map_err(|error| format!("the Project Store {}: {error}", directory.display()))?;
-    if has_wal() {
-        return Err(format!(
-            "the Project Store {} gained uncheckpointed WAL frames during inspection",
-            directory.display()
-        ));
-    }
+    check_wal("during inspection")?;
     let log = Log::fold(&events)?;
     if let Some(project) = &log.project
         && project.project_id != project_id
@@ -997,10 +1005,16 @@ pub fn resolve_workspace_state_immutable(
         )
     })?;
     let ws_file = file::location(&directory);
-    if let Ok(meta) = std::fs::symlink_metadata(&ws_file)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!("refusing symlink {}", ws_file.display()));
+    match std::fs::symlink_metadata(&ws_file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", ws_file.display())),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(format!(
+                "refusing symlink or non-regular file {}",
+                ws_file.display()
+            ));
+        }
+        Ok(_) => {}
     }
     let paths = file::read(&ws_file)?
         .into_iter()

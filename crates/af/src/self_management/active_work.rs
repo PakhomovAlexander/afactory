@@ -364,11 +364,21 @@ fn scan_active_work_with_outgoing(
 /// Inspect a single Task/Review Store strictly read-only to decide whether falling back to a newer
 /// binary under an uninstalled older project pin would touch incompatible or unfinished state.
 ///
-/// Permits fallback ONLY when the Store does not yet exist, is a brand-new empty Store without
-/// recorded writers or WAL frames, or has a **sole** durable writer matching `running_version()`
-/// (and `VERSION`) with an empty WAL and zero unfinished Tasks. Mixed-release writers, non-empty
-/// WALs, symlinks, non-regular files, and inspection errors all fail closed.
+/// Permits fallback ONLY when the Store does not yet exist, is a brand-new empty Store with a
+/// validated current EventStore layout (no recorded writers and no WAL frames before or after
+/// reading), or has a **sole** durable writer matching `running_version()` (and `VERSION`) with a
+/// validated current layout, an empty WAL, and zero unfinished Tasks. Mixed-release writers,
+/// non-empty or invalid WALs, symlinks, non-regular files, unrecognized/unrelated SQLite tables,
+/// and inspection errors all fail closed.
 pub(crate) fn inspect_store_for_pin(store_dir: &Path, pinned_version: &str) -> Option<String> {
+    inspect_store_for_pin_with_after_read(store_dir, pinned_version, || {})
+}
+
+fn inspect_store_for_pin_with_after_read(
+    store_dir: &Path,
+    pinned_version: &str,
+    after_header_read: impl FnOnce(),
+) -> Option<String> {
     match std::fs::symlink_metadata(store_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
@@ -394,13 +404,17 @@ pub(crate) fn inspect_store_for_pin(store_dir: &Path, pinned_version: &str) -> O
     let events_db = store_dir.join("events.sqlite");
     match std::fs::symlink_metadata(&events_db) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if has_non_empty_wal(&events_db) {
-                return Some(format!(
+            return match inspect_wal(&events_db) {
+                WalState::AbsentOrEmpty => None,
+                WalState::NonEmpty => Some(format!(
                     "Store {} has uncheckpointed WAL frames without events.sqlite",
                     store_dir.display()
-                ));
-            }
-            return None;
+                )),
+                WalState::Unreadable(error) => Some(format!(
+                    "Store {} WAL sidecar could not be verified ({error})",
+                    store_dir.display()
+                )),
+            };
         }
         Err(error) => {
             return Some(format!(
@@ -416,7 +430,7 @@ pub(crate) fn inspect_store_for_pin(store_dir: &Path, pinned_version: &str) -> O
         }
         Ok(_) => {}
     }
-    let (writers, has_events, wal_non_empty) = match read_task_store_header(&events_db) {
+    let header = match read_task_store_header_with_after_read(&events_db, after_header_read) {
         Ok(header) => header,
         Err(error) => {
             return Some(format!(
@@ -425,43 +439,65 @@ pub(crate) fn inspect_store_for_pin(store_dir: &Path, pinned_version: &str) -> O
             ));
         }
     };
-    if wal_non_empty {
-        let writer_note = if writers.is_empty() {
-            String::new()
-        } else {
-            let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
-            let list = distinct
-                .into_iter()
-                .map(|w| format!("af {w}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(" (was written by {list})")
-        };
-        return Some(format!(
-            "Store {} has uncheckpointed WAL frames (events.sqlite-wal){writer_note}",
-            store_dir.display()
-        ));
+    match header.wal_state {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            let writer_note = if header.writers.is_empty() {
+                String::new()
+            } else {
+                let distinct: BTreeSet<&str> = header.writers.iter().map(String::as_str).collect();
+                let list = distinct
+                    .into_iter()
+                    .map(|w| format!("af {w}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" (was written by {list})")
+            };
+            return Some(format!(
+                "Store {} has uncheckpointed WAL frames (events.sqlite-wal){writer_note}",
+                store_dir.display()
+            ));
+        }
+        WalState::Unreadable(error) => {
+            return Some(format!(
+                "Store {} WAL sidecar could not be verified ({error})",
+                store_dir.display()
+            ));
+        }
     }
-    if !has_events && writers.is_empty() {
+    if !header.has_events && header.writers.is_empty() {
+        if let Err(layout_error) = header.current_layout {
+            return Some(format!(
+                "Store {} does not have a valid current Task Store layout ({layout_error})",
+                store_dir.display()
+            ));
+        }
         return None;
     }
     let running = running_version();
-    match sole_durable_writer(&writers, wal_non_empty) {
-        Some(writer) if writer == running && writer == VERSION => {}
+    match sole_durable_writer(&header.writers, false) {
+        Some(writer) if writer == running && writer == VERSION => {
+            if let Err(layout_error) = header.current_layout {
+                return Some(format!(
+                    "Store {} does not have a valid current Task Store layout ({layout_error})",
+                    store_dir.display()
+                ));
+            }
+        }
         Some(writer) => {
             return Some(format!(
                 "Store {} was written by af {writer} (this is af {running})",
                 store_dir.display()
             ));
         }
-        None if writers.is_empty() => {
+        None if header.writers.is_empty() => {
             return Some(format!(
                 "Store {} was written by an older af release (no version marker; this is af {running})",
                 store_dir.display()
             ));
         }
         None => {
-            let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
+            let distinct: BTreeSet<&str> = header.writers.iter().map(String::as_str).collect();
             let list = distinct
                 .into_iter()
                 .map(|w| format!("af {w}"))
@@ -473,7 +509,7 @@ pub(crate) fn inspect_store_for_pin(store_dir: &Path, pinned_version: &str) -> O
             ));
         }
     }
-    // Solely written by this release with an empty WAL: check whether it holds unfinished Tasks.
+    // Solely written by this release with a validated layout and empty WAL: check for unfinished Tasks.
     let mut items = Vec::new();
     let outgoing = BTreeSet::from([VERSION.to_string(), pinned_version.to_string()]);
     inspect_task_store(store_dir, &outgoing, true, unix_now_ms(), &mut items);
@@ -488,13 +524,20 @@ pub(crate) fn inspect_store_for_pin(store_dir: &Path, pinned_version: &str) -> O
     })
 }
 
-/// Inspect a Project Store's lock, WAL, and writer header strictly immutably before reading its
-/// Workspace index during pinned-version fallback checks. Returns `Some(reason)` when the Project
-/// Store is locked, unreadable, uncheckpointed, has mixed-release writers, or is not solely owned
-/// by `running_version()`.
+/// Inspect a Project Store's lock, WAL, layout, and writer header strictly immutably before
+/// reading its Workspace index during pinned-version fallback checks. Returns `Some(reason)` when
+/// the Project Store is locked, unreadable, uncheckpointed, has an invalid layout or WAL sidecar,
+/// has mixed-release writers, or is not solely owned by `running_version()`.
 pub(crate) fn inspect_project_store_header(
     project_dir: &Path,
     _pinned_version: &str,
+) -> Option<String> {
+    inspect_project_store_header_with_after_read(project_dir, || {})
+}
+
+fn inspect_project_store_header_with_after_read(
+    project_dir: &Path,
+    after_header_read: impl FnOnce(),
 ) -> Option<String> {
     match std::fs::symlink_metadata(project_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -540,7 +583,7 @@ pub(crate) fn inspect_project_store_header(
             project_dir.display()
         ));
     }
-    let (writers, has_events, wal_non_empty) = match read_task_store_header(&events_db) {
+    let header = match read_task_store_header_with_after_read(&events_db, after_header_read) {
         Ok(header) => header,
         Err(error) => {
             return Some(format!(
@@ -549,28 +592,43 @@ pub(crate) fn inspect_project_store_header(
             ));
         }
     };
-    if wal_non_empty {
+    match header.wal_state {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            return Some(format!(
+                "Project Store {} has uncheckpointed WAL frames (events.sqlite-wal)",
+                project_dir.display()
+            ));
+        }
+        WalState::Unreadable(error) => {
+            return Some(format!(
+                "Project Store {} WAL sidecar could not be verified ({error})",
+                project_dir.display()
+            ));
+        }
+    }
+    if let Err(layout_error) = header.current_layout {
         return Some(format!(
-            "Project Store {} has uncheckpointed WAL frames (events.sqlite-wal)",
+            "Project Store {} does not have a valid current Store layout ({layout_error})",
             project_dir.display()
         ));
     }
-    if !has_events && writers.is_empty() {
+    if !header.has_events && header.writers.is_empty() {
         return None;
     }
     let running = running_version();
-    match sole_durable_writer(&writers, wal_non_empty) {
+    match sole_durable_writer(&header.writers, false) {
         Some(writer) if writer == running && writer == VERSION => None,
         Some(writer) => Some(format!(
             "Project Store {} was written by af {writer} (this is af {running})",
             project_dir.display()
         )),
-        None if writers.is_empty() => Some(format!(
+        None if header.writers.is_empty() => Some(format!(
             "Project Store {} was written by an older af release (no version marker; this is af {running})",
             project_dir.display()
         )),
         None => {
-            let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
+            let distinct: BTreeSet<&str> = header.writers.iter().map(String::as_str).collect();
             let list = distinct
                 .into_iter()
                 .map(|w| format!("af {w}"))
@@ -582,6 +640,99 @@ pub(crate) fn inspect_project_store_header(
             ))
         }
     }
+}
+
+/// Inspect a single Scenario Store strictly immutably for pinned-version fallback checks.
+///
+/// Permits fallback ONLY when the Store does not yet exist or passes full canonical
+/// `af_scenario::store::World` validation with zero active runs, zero held locks, and empty WAL.
+pub(crate) fn inspect_scenario_store_for_pin(
+    store_dir: &Path,
+    is_default_scenarios: bool,
+) -> Option<String> {
+    match std::fs::symlink_metadata(store_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return Some(format!(
+                "Scenario Store {} could not be inspected ({error})",
+                store_dir.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+            return Some(format!(
+                "Scenario Store {} is a symlink or not a directory",
+                store_dir.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let runs_path = store_dir.join("runs");
+    match std::fs::symlink_metadata(&runs_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(store_dir.join("events.sqlite")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                _ => Some(format!(
+                    "Scenario Store {} is incomplete (runs directory is missing)",
+                    store_dir.display()
+                )),
+            };
+        }
+        Err(error) => {
+            return Some(format!(
+                "Scenario Store {} runs directory could not be inspected ({error})",
+                store_dir.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+            return Some(format!(
+                "Scenario Store {} runs path is a symlink or not a directory",
+                store_dir.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let mut items = Vec::new();
+    inspect_scenario_store(store_dir, is_default_scenarios, &mut items);
+    items.first().map(|item| {
+        format!(
+            "Scenario Store {} has {} `{}` ({})",
+            store_dir.display(),
+            item.kind.label(),
+            item.id,
+            item.state
+        )
+    })
+}
+
+/// Inspect a single AFL state directory strictly immutably for pinned-version fallback checks.
+pub(crate) fn inspect_afl_store_for_pin(afl_dir: &Path) -> Option<String> {
+    match std::fs::symlink_metadata(afl_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return Some(format!(
+                "AFL Store {} could not be inspected ({error})",
+                afl_dir.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+            return Some(format!(
+                "AFL Store {} is a symlink or not a directory",
+                afl_dir.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let mut items = Vec::new();
+    inspect_afl_dir(afl_dir, &mut items);
+    items.first().map(|item| {
+        format!(
+            "AFL Store {} has {} `{}` ({})",
+            afl_dir.display(),
+            item.kind.label(),
+            item.id,
+            item.state
+        )
+    })
 }
 
 /// Guard a default-version transition BEFORE downloading, installing, or mutating symlinks/config.
@@ -1139,11 +1290,47 @@ fn open_sqlite_immutable(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-pub(crate) fn has_non_empty_wal(path: &Path) -> bool {
+/// Fallible observation of `<db>-wal` without following symlinks.
+///
+/// Only `ErrorKind::NotFound` or a verified regular file of length 0 counts as `AbsentOrEmpty`.
+/// Any symlink, non-regular file (directory, FIFO, socket, etc.), or metadata error returns
+/// `Unreadable` so every inspection path fails closed with unknown ownership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WalState {
+    AbsentOrEmpty,
+    NonEmpty,
+    Unreadable(String),
+}
+
+pub(crate) fn inspect_wal(path: &Path) -> WalState {
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
-    std::fs::symlink_metadata(&wal)
-        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink() && meta.len() > 0)
+    let wal_path = PathBuf::from(wal);
+    match std::fs::symlink_metadata(&wal_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => WalState::AbsentOrEmpty,
+        Err(error) => WalState::Unreadable(format!(
+            "cannot inspect WAL sidecar {}: {error}",
+            wal_path.display()
+        )),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            WalState::Unreadable(format!(
+                "WAL sidecar {} is a symlink or not a regular file",
+                wal_path.display()
+            ))
+        }
+        Ok(meta) if meta.len() == 0 => WalState::AbsentOrEmpty,
+        Ok(_) => WalState::NonEmpty,
+    }
+}
+
+fn combine_wal_states(before: WalState, after: WalState) -> WalState {
+    match (before, after) {
+        (WalState::Unreadable(err), _) | (_, WalState::Unreadable(err)) => {
+            WalState::Unreadable(err)
+        }
+        (WalState::NonEmpty, _) | (_, WalState::NonEmpty) => WalState::NonEmpty,
+        (WalState::AbsentOrEmpty, WalState::AbsentOrEmpty) => WalState::AbsentOrEmpty,
+    }
 }
 
 fn immutable_uri(path: &Path) -> String {
@@ -1213,9 +1400,63 @@ fn unix_now_ms() -> u64 {
 // ------------------------------------------------------------------------------------------
 // Task / Review Store inspection (strictly read-only; never replays foreign-release schemas)
 
-fn read_task_store_header(events_db: &Path) -> Result<(Vec<String>, bool, bool), String> {
-    let wal_non_empty = has_non_empty_wal(events_db);
+/// Canonical SQLite user tables belonging to the current `af-store` `EventStore` layout.
+const KNOWN_EVENT_STORE_TABLES: &[&str] = &[
+    "events",
+    "attempt_wall",
+    "attempt_wall_end",
+    "store_writers",
+    "wake_route_traversal_v1",
+    "wake_traversal_v1",
+    "wake_incarnation_v1",
+    "wake_subscriptions_v1",
+    "wake_outbox_v1",
+    "wake_routes_v1",
+    "wake_delivery_v1",
+    "wake_closed_v1",
+    "wake_session_fences_v1",
+    "wake_session_stores_v1",
+];
+
+struct TaskStoreHeader {
+    writers: Vec<String>,
+    has_events: bool,
+    wal_state: WalState,
+    current_layout: Result<(), String>,
+}
+
+/// Strictly immutable Task/Project Store header inspection with pre-read AND post-read WAL
+/// verification and canonical layout validation.
+///
+/// Never treats a missing `events` table, missing `store_writers` table, or unrelated tables as a
+/// validly empty Store, and never returns before rechecking `-wal` after querying SQLite.
+fn read_task_store_header_with_after_read(
+    events_db: &Path,
+    after_read: impl FnOnce(),
+) -> Result<TaskStoreHeader, String> {
+    let pre_wal = inspect_wal(events_db);
+    if let WalState::Unreadable(error) = pre_wal {
+        return Err(error);
+    }
     let conn = open_sqlite_immutable(events_db)?;
+    let has_events_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'events')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_events_table {
+        return Err(
+            "corrupt or unrecognized events.sqlite: missing required `events` table".to_string(),
+        );
+    }
+    let has_events: bool = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM events)", [], |row| {
+            row.get::<_, bool>(0)
+        })
+        .map_err(|error| error.to_string())?;
+
     let has_writers_table: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'store_writers')",
@@ -1226,31 +1467,72 @@ fn read_task_store_header(events_db: &Path) -> Result<(Vec<String>, bool, bool),
     let mut writers = Vec::new();
     if has_writers_table {
         let mut stmt = conn
-            .prepare("SELECT af_version FROM store_writers ORDER BY rowid ASC")
+            .prepare("SELECT af_version, record FROM store_writers ORDER BY rowid ASC")
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let version: String = row.get(0)?;
+                let _record: String = row.get(1)?;
+                Ok(version)
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let version = row.map_err(|error| error.to_string())?;
+            if !af_contracts::store_writer::is_release(&version) {
+                return Err(format!(
+                    "corrupt store_writers entry: invalid release `{version}`"
+                ));
+            }
+            writers.push(version);
+        }
+    }
+
+    let unexpected_tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+            )
             .map_err(|error| error.to_string())?;
         let rows = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|error| error.to_string())?;
+        let mut extra = Vec::new();
         for row in rows {
-            writers.push(row.map_err(|error| error.to_string())?);
+            let name = row.map_err(|error| error.to_string())?;
+            if !KNOWN_EVENT_STORE_TABLES.contains(&name.as_str()) {
+                extra.push(name);
+            }
         }
-    }
-    let has_events_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'events')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    let has_events = if has_events_table {
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM events)", [], |row| {
-            row.get::<_, bool>(0)
-        })
-        .map_err(|error| error.to_string())?
-    } else {
-        false
+        extra
     };
-    Ok((writers, has_events, wal_non_empty))
+    drop(conn);
+
+    let current_layout = if !has_writers_table {
+        Err("missing `store_writers` table".to_string())
+    } else if !unexpected_tables.is_empty() {
+        Err(format!(
+            "unexpected table(s) in events.sqlite: {}",
+            unexpected_tables.join(", ")
+        ))
+    } else {
+        EventStore::open_immutable(events_db)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+
+    after_read();
+    let post_wal = inspect_wal(events_db);
+    let wal_state = combine_wal_states(pre_wal, post_wal);
+    if let WalState::Unreadable(error) = wal_state {
+        return Err(error);
+    }
+
+    Ok(TaskStoreHeader {
+        writers,
+        has_events,
+        wal_state,
+        current_layout,
+    })
 }
 
 /// Return the unique durable owner of a Store only when checkpointed (no non-empty WAL) and
@@ -1279,24 +1561,41 @@ fn inspect_task_store(
     now_ms: u64,
     out: &mut Vec<ActiveWorkItem>,
 ) {
+    inspect_task_store_with_after_read(
+        store_dir,
+        outgoing_versions,
+        include_all_foreign,
+        now_ms,
+        out,
+        || {},
+    );
+}
+
+fn inspect_task_store_with_after_read(
+    store_dir: &Path,
+    outgoing_versions: &BTreeSet<String>,
+    include_all_foreign: bool,
+    now_ms: u64,
+    out: &mut Vec<ActiveWorkItem>,
+    after_header_read: impl FnOnce(),
+) {
     let events_db = store_dir.join("events.sqlite");
     let header = match std::fs::symlink_metadata(&events_db) {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
-            Some(read_task_store_header(&events_db))
-        }
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Some(
+            read_task_store_header_with_after_read(&events_db, after_header_read),
+        ),
         Ok(_) => Some(Err(
             "events.sqlite is a symlink or not a regular file".to_string()
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if has_non_empty_wal(&events_db) {
-                Some(Err(
-                    "dangling uncheckpointed WAL frames (events.sqlite-wal) without events.sqlite"
-                        .to_string(),
-                ))
-            } else {
-                None
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match inspect_wal(&events_db)
+        {
+            WalState::AbsentOrEmpty => None,
+            WalState::NonEmpty => Some(Err(
+                "dangling uncheckpointed WAL frames (events.sqlite-wal) without events.sqlite"
+                    .to_string(),
+            )),
+            WalState::Unreadable(error) => Some(Err(error)),
+        },
         Err(error) => Some(Err(format!("cannot inspect events.sqlite: {error}"))),
     };
 
@@ -1314,7 +1613,7 @@ fn inspect_task_store(
     let Some(header) = header else {
         return;
     };
-    let (writers, has_events, wal_non_empty) = match header {
+    let header = match header {
         Ok(header) => header,
         Err(error) => {
             out.push(ActiveWorkItem {
@@ -1328,39 +1627,68 @@ fn inspect_task_store(
             return;
         }
     };
-    if !has_events && !wal_non_empty {
+
+    // Never drop `?immutable=1` when `-wal` is non-empty (observed either before or after the
+    // immutable header read); report the uncheckpointed WAL directly with zero `-shm` sidecar
+    // creation and conservative unknown ownership (`writer_release: None`), because the WAL may
+    // have been written by a release not yet checkpointed into `store_writers`.
+    match header.wal_state {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            let distinct: BTreeSet<&str> = header.writers.iter().map(String::as_str).collect();
+            let writer_note = if distinct.is_empty() {
+                String::new()
+            } else {
+                let list = distinct
+                    .into_iter()
+                    .map(|w| format!("af {w}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" (checkpointed writer(s): {list})")
+            };
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "uncheckpointed-wal".to_string(),
+                state: format!(
+                    "Store has uncheckpointed WAL frames (events.sqlite-wal){writer_note}; finish or checkpoint active work before changing versions"
+                ),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        WalState::Unreadable(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("unreadable Store WAL: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+    }
+
+    if !header.has_events && header.writers.is_empty() {
+        // An existing `events.sqlite` counts as empty ONLY when its canonical EventStore layout
+        // (including `store_writers` and zero unexpected tables) validates cleanly and the
+        // post-read WAL check above saw no WAL frames.
+        if let Err(layout_error) = header.current_layout {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("invalid Task Store layout: {layout_error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
         return;
     }
 
-    // Never drop `?immutable=1` when `-wal` is non-empty; report the uncheckpointed WAL directly
-    // from immutable metadata inspection with zero `-shm` sidecar creation and conservative
-    // unknown ownership (`writer_release: None`), because the WAL may have been written by a
-    // release not yet checkpointed into `store_writers`.
-    if wal_non_empty {
-        let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
-        let writer_note = if distinct.is_empty() {
-            String::new()
-        } else {
-            let list = distinct
-                .into_iter()
-                .map(|w| format!("af {w}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(" (checkpointed writer(s): {list})")
-        };
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::UnreadableStore,
-            store: store_dir.to_path_buf(),
-            id: "uncheckpointed-wal".to_string(),
-            state: format!(
-                "Store has uncheckpointed WAL frames (events.sqlite-wal){writer_note}; finish or checkpoint active work before changing versions"
-            ),
-            pending_approval: false,
-            writer_release: None,
-        });
-        return;
-    }
-
+    let writers = header.writers;
     let unique_writer = sole_durable_writer(&writers, false);
     let written_by_this = writers.iter().any(|writer| writer == VERSION);
     // Never open an old-version Store with a newer binary for event replay (ADR-0145).
@@ -1401,6 +1729,17 @@ fn inspect_task_store(
 
     // Open unconditionally via `EventStore::open_immutable` (`?immutable=1` only — never falls
     // back to a `-shm`-creating WAL reader even if a writer appends to `-wal` concurrently).
+    if let Err(layout_error) = header.current_layout {
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: store_dir.to_path_buf(),
+            id: "events.sqlite".to_string(),
+            state: format!("Store cannot be read by af {VERSION}: {layout_error}"),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    }
     let store = match EventStore::open_immutable(&events_db) {
         Ok(store) => store,
         Err(error) => {
@@ -1410,7 +1749,7 @@ fn inspect_task_store(
                 id: "events.sqlite".to_string(),
                 state: format!("Store cannot be read by af {VERSION}: {error}"),
                 pending_approval: false,
-                writer_release: unique_writer,
+                writer_release: None,
             });
             return;
         }
@@ -1453,7 +1792,7 @@ fn inspect_task_store(
                 id: "cas".to_string(),
                 state: format!("Store CAS cannot be opened read-only: {error}"),
                 pending_approval: false,
-                writer_release: unique_writer,
+                writer_release: None,
             });
             return;
         }
@@ -1475,17 +1814,32 @@ fn inspect_task_store(
             return;
         }
     };
-    // Fail closed if a concurrent writer produced WAL frames while our immutable read ran.
-    if has_non_empty_wal(&events_db) {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::UnreadableStore,
-            store: store_dir.to_path_buf(),
-            id: "uncheckpointed-wal".to_string(),
-            state: "Store gained uncheckpointed WAL frames (events.sqlite-wal) during inspection; finish or checkpoint active work before changing versions".to_string(),
-            pending_approval: false,
-            writer_release: None,
-        });
-        return;
+    // Fail closed if a concurrent writer produced WAL frames or an invalid WAL sidecar appeared
+    // while our immutable read ran.
+    match inspect_wal(&events_db) {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "uncheckpointed-wal".to_string(),
+                state: "Store gained uncheckpointed WAL frames (events.sqlite-wal) during inspection; finish or checkpoint active work before changing versions".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        WalState::Unreadable(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("unreadable Store WAL during inspection: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
     }
     let writer_label = unique_writer;
     for (task_id, phase, lease_held) in tasks {
@@ -1573,18 +1927,27 @@ fn inspect_afl_dir(afl_dir: &Path, out: &mut Vec<ActiveWorkItem>) {
             pending_approval: false,
             writer_release: None,
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if has_non_empty_wal(&db_path) {
-                out.push(ActiveWorkItem {
-                    kind: ActiveWorkKind::UnreadableStore,
-                    store: db_path,
-                    id: "uncheckpointed-wal".to_string(),
-                    state: "AFL Store has uncheckpointed WAL frames (runs.sqlite-wal) without runs.sqlite".to_string(),
-                    pending_approval: false,
-                    writer_release: None,
-                });
-            }
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match inspect_wal(&db_path) {
+            WalState::AbsentOrEmpty => {}
+            WalState::NonEmpty => out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: db_path,
+                id: "uncheckpointed-wal".to_string(),
+                state:
+                    "AFL Store has uncheckpointed WAL frames (runs.sqlite-wal) without runs.sqlite"
+                        .to_string(),
+                pending_approval: false,
+                writer_release: None,
+            }),
+            WalState::Unreadable(error) => out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: db_path,
+                id: "afl-store".to_string(),
+                state: format!("unreadable AFL Store WAL: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            }),
+        },
         Err(error) => out.push(ActiveWorkItem {
             kind: ActiveWorkKind::UnreadableStore,
             store: db_path,
@@ -1596,29 +1959,19 @@ fn inspect_afl_dir(afl_dir: &Path, out: &mut Vec<ActiveWorkItem>) {
     }
 }
 
-/// Read unique durable `store_writers` provenance from an AFL SQLite database when present.
-///
-/// `afl/store@38` does not currently carry a `store_writers` table; when absent or when more than
-/// one distinct release has written to the Store, returns `None` (unknown writer ownership) rather
-/// than guessing from activation history, file mtimes, or format string alone.
-fn durable_afl_writer(conn: &Connection) -> Result<Option<String>, rusqlite::Error> {
-    let has_writers_table: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'store_writers')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_writers_table {
-        return Ok(None);
-    }
-    let mut stmt = conn.prepare("SELECT af_version FROM store_writers ORDER BY rowid ASC")?;
-    let writers: Vec<String> = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(sole_durable_writer(&writers, false))
-}
-
 fn inspect_afl_store(db_path: &Path, out: &mut Vec<ActiveWorkItem>) {
-    let wal_non_empty = has_non_empty_wal(db_path);
+    let pre_wal = inspect_wal(db_path);
+    if let WalState::Unreadable(error) = pre_wal {
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: db_path.to_path_buf(),
+            id: "afl-store".to_string(),
+            state: format!("unreadable AFL Store WAL: {error}"),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    }
     let conn = match open_sqlite_immutable(db_path) {
         Ok(conn) => conn,
         Err(error) => {
@@ -1652,27 +2005,23 @@ fn inspect_afl_store(db_path: &Path, out: &mut Vec<ActiveWorkItem>) {
             return;
         }
     };
-    let durable_writer = match durable_afl_writer(&conn) {
-        Ok(writer) => writer,
-        Err(error) => {
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::UnreadableStore,
-                store: db_path.to_path_buf(),
-                id: "afl-store".to_string(),
-                state: format!("unreadable AFL Store provenance: {error}"),
-                pending_approval: false,
-                writer_release: None,
-            });
-            return;
-        }
-    };
-    // An uncheckpointed WAL invalidates single-writer provenance because WAL frames may come from
-    // another release not yet checkpointed into `store_writers`.
-    let effective_writer = if wal_non_empty { None } else { durable_writer };
+    // Neither `afl/store@38` nor foreign AFL formats have an admitted release-provenance contract:
+    // NEVER infer or trust `store_writers` from an unverified AFL format, so `writer_release` is
+    // always `None` (conservatively protecting all installed releases and requiring confirmation).
+    let identity_wal = combine_wal_states(pre_wal, inspect_wal(db_path));
+    if let WalState::Unreadable(error) = identity_wal {
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: db_path.to_path_buf(),
+            id: "afl-store".to_string(),
+            state: format!("unreadable AFL Store WAL: {error}"),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    }
+    let wal_non_empty = identity_wal == WalState::NonEmpty;
     if format.as_deref() != Some(afl_engine::storage::STORE_ID) {
-        // Always emit non-matching AFL Stores with durable provenance (or `None` when unproven):
-        // format alone never identifies the exact rollback target, so rollback is allowed only
-        // when `effective_writer` durably matches the rollback target (`blocking_for_target`).
         let found = format.as_deref().unwrap_or("unknown");
         let wal_note = if wal_non_empty {
             " (uncheckpointed WAL present)"
@@ -1688,7 +2037,7 @@ fn inspect_afl_store(db_path: &Path, out: &mut Vec<ActiveWorkItem>) {
                 afl_engine::storage::STORE_ID
             ),
             pending_approval: false,
-            writer_release: effective_writer,
+            writer_release: None,
         });
         return;
     }
@@ -1862,19 +2211,33 @@ fn inspect_afl_store(db_path: &Path, out: &mut Vec<ActiveWorkItem>) {
             id: run_id,
             state,
             pending_approval: pending_decisions > 0,
-            writer_release: effective_writer.clone(),
-        });
-    }
-    if has_non_empty_wal(db_path) {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::UnreadableStore,
-            store: db_path.to_path_buf(),
-            id: "uncheckpointed-wal".to_string(),
-            state: "AFL Store gained uncheckpointed WAL frames (runs.sqlite-wal) during inspection; finish or checkpoint active runs before changing versions".to_string(),
-            pending_approval: false,
             writer_release: None,
         });
-        return;
+    }
+    match inspect_wal(db_path) {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: db_path.to_path_buf(),
+                id: "uncheckpointed-wal".to_string(),
+                state: "AFL Store gained uncheckpointed WAL frames (runs.sqlite-wal) during inspection; finish or checkpoint active runs before changing versions".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        WalState::Unreadable(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: db_path.to_path_buf(),
+                id: "afl-store".to_string(),
+                state: format!("unreadable AFL Store WAL during inspection: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
     }
     out.extend(pending_items);
 }
@@ -2100,16 +2463,30 @@ fn inspect_scenario_store(
         }
     }
 
-    if has_non_empty_wal(&db) {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::UnreadableStore,
-            store: store_dir.to_path_buf(),
-            id: "uncheckpointed-wal".to_string(),
-            state: "Scenario Store has uncheckpointed WAL frames (scenarios.sqlite-wal); finish or checkpoint active runs before changing versions".to_string(),
-            pending_approval: false,
-            writer_release: None,
-        });
-        return;
+    match inspect_wal(&db) {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "uncheckpointed-wal".to_string(),
+                state: "Scenario Store has uncheckpointed WAL frames (scenarios.sqlite-wal); finish or checkpoint active runs before changing versions".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        WalState::Unreadable(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "scenarios.sqlite".to_string(),
+                state: format!("unreadable Scenario Store WAL: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
     }
 
     // Never trust `writer_version` or run fields from a missing-marker or foreign-marker
@@ -2189,16 +2566,30 @@ fn inspect_scenario_store(
             return;
         }
     };
-    if has_non_empty_wal(&db) {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::UnreadableStore,
-            store: store_dir.to_path_buf(),
-            id: "uncheckpointed-wal".to_string(),
-            state: "Scenario Store gained uncheckpointed WAL frames (scenarios.sqlite-wal) during inspection; finish or checkpoint active runs before changing versions".to_string(),
-            pending_approval: false,
-            writer_release: None,
-        });
-        return;
+    match inspect_wal(&db) {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "uncheckpointed-wal".to_string(),
+                state: "Scenario Store gained uncheckpointed WAL frames (scenarios.sqlite-wal) during inspection; finish or checkpoint active runs before changing versions".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        WalState::Unreadable(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "scenarios.sqlite".to_string(),
+                state: format!("unreadable Scenario Store WAL during inspection: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
     }
 
     for (run_id, run) in &world.runs {
@@ -3157,5 +3548,313 @@ mod tests {
         assert!(refusal.contains("af self rollback"));
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["items"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn foreign_afl_format_with_store_writers_still_reports_unknown_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let afl_dir = root.path().join("state/afl");
+        std::fs::create_dir_all(&afl_dir).unwrap();
+        let db_path = afl_dir.join("runs.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE store_identity (format TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+                 INSERT INTO store_identity VALUES ('afl/store@24', 0);
+                 CREATE TABLE store_writers (af_version TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
+                 INSERT INTO store_writers VALUES ('0.16.0', '{}');",
+            )
+            .unwrap();
+        }
+        let before = sha256(&db_path);
+        let mut items = Vec::new();
+        inspect_afl_store(&db_path, &mut items);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(
+            items[0].writer_release, None,
+            "foreign AFL formats have no admitted provenance contract and must stay unknown-owner"
+        );
+        assert!(items[0].state.contains("afl/store@24"));
+        assert_eq!(sha256(&db_path), before);
+
+        let report = ActiveWorkReport { items };
+        assert_eq!(
+            report.blocking_for_target("0.16.0").len(),
+            1,
+            "rollback to the claimed release must still be blocked"
+        );
+        let protection = active_release_protection(&paths);
+        assert!(
+            protection.has_unknown_owner,
+            "remove/prune must conservatively protect all installed releases: {protection:?}"
+        );
+    }
+
+    #[test]
+    fn symlinked_and_non_regular_wal_sidecars_fail_closed_across_all_store_types() {
+        let root = tempfile::tempdir().unwrap();
+        let fake_wal_target = root.path().join("real-non-empty.wal");
+        std::fs::write(&fake_wal_target, vec![0x55u8; 4096]).unwrap();
+
+        // 1. Task Store with symlinked events.sqlite-wal pointing to a non-empty WAL file.
+        let task_dir = root.path().join("task-symlink-wal");
+        std::fs::create_dir_all(task_dir.join("cas/objects")).unwrap();
+        drop(EventStore::open(task_dir.join("events.sqlite")).unwrap());
+        let _ = std::fs::remove_file(task_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(task_dir.join("events.sqlite-shm"));
+        std::os::unix::fs::symlink(&fake_wal_target, task_dir.join("events.sqlite-wal")).unwrap();
+
+        let mut task_items = Vec::new();
+        inspect_task_store(
+            &task_dir,
+            &BTreeSet::from([VERSION.to_string()]),
+            true,
+            unix_now_ms(),
+            &mut task_items,
+        );
+        assert_eq!(task_items.len(), 1, "{task_items:?}");
+        assert_eq!(task_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(task_items[0].writer_release, None);
+        assert!(
+            task_items[0]
+                .state
+                .contains("symlink or not a regular file")
+        );
+
+        let pin_reason = inspect_store_for_pin(&task_dir, "0.8.1");
+        assert!(
+            pin_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("symlink or not a regular file")),
+            "{pin_reason:?}"
+        );
+        let project_reason = inspect_project_store_header(&task_dir, "0.8.1");
+        assert!(
+            project_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("symlink or not a regular file")),
+            "{project_reason:?}"
+        );
+
+        // 2. Non-regular (directory) events.sqlite-wal also fails closed.
+        let dir_wal_task = root.path().join("task-dir-wal");
+        std::fs::create_dir_all(dir_wal_task.join("cas/objects")).unwrap();
+        drop(EventStore::open(dir_wal_task.join("events.sqlite")).unwrap());
+        let _ = std::fs::remove_file(dir_wal_task.join("events.sqlite-wal"));
+        std::fs::create_dir_all(dir_wal_task.join("events.sqlite-wal")).unwrap();
+        assert!(matches!(
+            inspect_wal(&dir_wal_task.join("events.sqlite")),
+            WalState::Unreadable(_)
+        ));
+        assert!(inspect_store_for_pin(&dir_wal_task, "0.8.1").is_some());
+
+        // 3. AFL Store with symlinked runs.sqlite-wal pointing to a non-empty WAL file.
+        let afl_dir = root.path().join("afl-symlink-wal");
+        std::fs::create_dir_all(&afl_dir).unwrap();
+        let afl_db = afl_dir.join("runs.sqlite");
+        drop(afl_engine::storage::Store::create(&afl_db).unwrap());
+        let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-wal"));
+        let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-shm"));
+        std::os::unix::fs::symlink(&fake_wal_target, afl_dir.join("runs.sqlite-wal")).unwrap();
+
+        let mut afl_items = Vec::new();
+        inspect_afl_store(&afl_db, &mut afl_items);
+        assert_eq!(afl_items.len(), 1, "{afl_items:?}");
+        assert_eq!(afl_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(afl_items[0].writer_release, None);
+        assert!(afl_items[0].state.contains("symlink or not a regular file"));
+
+        // 4. `af_project::resolve_workspace_state_immutable` rejects symlinked Project WAL.
+        let state_home = root.path().join("xdg-state");
+        let project_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let proj_dir = af_project::store_directory(&state_home, project_id);
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        drop(EventStore::open(proj_dir.join("events.sqlite")).unwrap());
+        let _ = std::fs::remove_file(proj_dir.join("events.sqlite-wal"));
+        std::os::unix::fs::symlink(&fake_wal_target, proj_dir.join("events.sqlite-wal")).unwrap();
+        let err = af_project::resolve_workspace_state_immutable(&state_home, project_id, "main")
+            .unwrap_err();
+        assert!(
+            err.contains("symlink or not a regular file"),
+            "resolve_workspace_state_immutable must fail closed on symlinked WAL: {err}"
+        );
+    }
+
+    #[test]
+    fn post_read_wal_appearance_blocks_empty_foreign_and_pin_fallback_returns() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Empty valid Task Store: WAL appears AFTER immutable SQLite header read.
+        let empty_dir = root.path().join("empty-race");
+        std::fs::create_dir_all(empty_dir.join("cas/objects")).unwrap();
+        let empty_db = empty_dir.join("events.sqlite");
+        drop(EventStore::open(&empty_db).unwrap());
+        let _ = std::fs::remove_file(empty_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(empty_dir.join("events.sqlite-shm"));
+
+        let mut empty_items = Vec::new();
+        let empty_wal = empty_dir.join("events.sqlite-wal");
+        inspect_task_store_with_after_read(
+            &empty_dir,
+            &BTreeSet::from([VERSION.to_string()]),
+            false,
+            unix_now_ms(),
+            &mut empty_items,
+            || {
+                std::fs::write(&empty_wal, vec![0x42u8; 4096]).unwrap();
+            },
+        );
+        assert_eq!(empty_items.len(), 1, "{empty_items:?}");
+        assert_eq!(empty_items[0].id, "uncheckpointed-wal");
+        assert_eq!(empty_items[0].writer_release, None);
+        let _ = std::fs::remove_file(&empty_wal);
+
+        // Pinned fallback on the same empty Store also catches post-read WAL appearance.
+        let pin_reason = inspect_store_for_pin_with_after_read(&empty_dir, "0.8.1", || {
+            std::fs::write(&empty_wal, vec![0x42u8; 4096]).unwrap();
+        });
+        assert!(
+            pin_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("uncheckpointed WAL frames")),
+            "{pin_reason:?}"
+        );
+        let _ = std::fs::remove_file(&empty_wal);
+
+        // 2. Foreign 0.15.0 Store: WAL appears AFTER immutable header read -> MUST NOT return
+        //    early with stale `writer_release = Some("0.15.0")` or silent skip on rollback!
+        let foreign_dir = root.path().join("foreign-race");
+        make_foreign_task_store(&foreign_dir, Some("0.15.0"));
+        let foreign_wal = foreign_dir.join("events.sqlite-wal");
+        let mut foreign_items = Vec::new();
+        inspect_task_store_with_after_read(
+            &foreign_dir,
+            &BTreeSet::from(["0.16.0".to_string()]),
+            false,
+            unix_now_ms(),
+            &mut foreign_items,
+            || {
+                std::fs::write(&foreign_wal, vec![0x42u8; 4096]).unwrap();
+            },
+        );
+        assert_eq!(foreign_items.len(), 1, "{foreign_items:?}");
+        assert_eq!(foreign_items[0].id, "uncheckpointed-wal");
+        assert_eq!(
+            foreign_items[0].writer_release, None,
+            "post-read WAL must clear writer ownership instead of trusting stale foreign header"
+        );
+        let _ = std::fs::remove_file(&foreign_wal);
+
+        // 3. Project Store header: symlinked WAL appears AFTER header read -> fails closed.
+        let target = root.path().join("wal-target");
+        std::fs::write(&target, vec![0x42u8; 4096]).unwrap();
+        let proj_reason = inspect_project_store_header_with_after_read(&empty_dir, || {
+            std::os::unix::fs::symlink(&target, &empty_wal).unwrap();
+        });
+        assert!(
+            proj_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("symlink or not a regular file")),
+            "{proj_reason:?}"
+        );
+    }
+
+    #[test]
+    fn existing_events_sqlite_with_unrelated_tables_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. Existing events.sqlite containing unrelated tables (no `events`, no `store_writers`).
+        let unrelated_dir = root.path().join("unrelated-db");
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        {
+            let conn = Connection::open(unrelated_dir.join("events.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);
+                 INSERT INTO notes VALUES (1, 'not an af store');",
+            )
+            .unwrap();
+        }
+        let mut items = Vec::new();
+        inspect_task_store(
+            &unrelated_dir,
+            &BTreeSet::from([VERSION.to_string()]),
+            false,
+            unix_now_ms(),
+            &mut items,
+        );
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(items[0].writer_release, None);
+        assert!(items[0].state.contains("missing required `events` table"));
+        let pin_reason = inspect_store_for_pin(&unrelated_dir, "0.8.1");
+        assert!(
+            pin_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("missing required `events` table")),
+            "{pin_reason:?}"
+        );
+
+        // 2. Existing events.sqlite with valid EventStore layout PLUS an unexpected extra table.
+        let extra_dir = root.path().join("extra-table-db");
+        std::fs::create_dir_all(extra_dir.join("cas/objects")).unwrap();
+        drop(EventStore::open(extra_dir.join("events.sqlite")).unwrap());
+        {
+            let conn = Connection::open(extra_dir.join("events.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE rogue (id INTEGER PRIMARY KEY);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_file(extra_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(extra_dir.join("events.sqlite-shm"));
+        let mut extra_items = Vec::new();
+        inspect_task_store(
+            &extra_dir,
+            &BTreeSet::from([VERSION.to_string()]),
+            false,
+            unix_now_ms(),
+            &mut extra_items,
+        );
+        assert_eq!(extra_items.len(), 1, "{extra_items:?}");
+        assert_eq!(extra_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(extra_items[0].writer_release, None);
+        assert!(extra_items[0].state.contains("unexpected table(s)"));
+        assert!(
+            inspect_store_for_pin(&extra_dir, "0.8.1")
+                .as_deref()
+                .is_some_and(|r| r.contains("unexpected table(s)"))
+        );
+
+        // 3. Existing events.sqlite with `events` table (empty) but missing `store_writers`.
+        let no_writers_dir = root.path().join("no-writers-db");
+        std::fs::create_dir_all(no_writers_dir.join("cas/objects")).unwrap();
+        drop(EventStore::open(no_writers_dir.join("events.sqlite")).unwrap());
+        {
+            let conn = Connection::open(no_writers_dir.join("events.sqlite")).unwrap();
+            conn.execute_batch("DROP TABLE store_writers; PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(no_writers_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(no_writers_dir.join("events.sqlite-shm"));
+        let mut nw_items = Vec::new();
+        inspect_task_store(
+            &no_writers_dir,
+            &BTreeSet::from([VERSION.to_string()]),
+            false,
+            unix_now_ms(),
+            &mut nw_items,
+        );
+        assert_eq!(nw_items.len(), 1, "{nw_items:?}");
+        assert_eq!(nw_items[0].kind, ActiveWorkKind::UnreadableStore);
+        assert_eq!(nw_items[0].writer_release, None);
+        assert!(nw_items[0].state.contains("missing `store_writers` table"));
+        assert!(
+            inspect_store_for_pin(&no_writers_dir, "0.8.1")
+                .as_deref()
+                .is_some_and(|r| r.contains("missing `store_writers` table"))
+        );
     }
 }
