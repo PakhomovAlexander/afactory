@@ -1,0 +1,36 @@
+[package]
+name = "af-controller"
+description = "Native single-active controller node for AFactory pool orchestration"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+af-contracts = { path = "../af-contracts" }
+af-process = { path = "../af-process" }
+af-redact = { path = "../af-redact" }
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["std"] }
+hmac = "0.12.1"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+subtle = "2.6.1"
+thiserror = "2.0.20"
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.5", features = ["fs", "process", "system", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+exacl = "0.13.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

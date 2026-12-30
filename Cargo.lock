@@ -119,6 +119,27 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "af-controller"
+version = "0.16.0"
+dependencies = [
+ "af-contracts",
+ "af-process",
+ "af-redact",
+ "ed25519-dalek",
+ "exacl",
+ "hmac",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
  "thiserror 2.0.20",
 ]
 

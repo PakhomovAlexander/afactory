@@ -47,6 +47,9 @@ crates/
   af-scenario/ Scenario contracts, durable Runs, Ant scheduling and admission, and
                  bounded orchestration through explicit application adapters
   af-redact/   shared credential detection and bounded diagnostic text redaction
+  af-controller/ single-active SQLite WAL controller node (queue, DAG, grants,
+                 signed Linux worker registry, fencing, reconciliation; zero
+                 af-telemetry or LLM runner dependencies)
   af-telemetry/ Segments and their consumer thread, blobs, structured redaction, the
                  tracing subscriber, the rebuildable index, the run views and the telemetry
                  kind of the Storage Budget; never read by the kernel (ADR-0153)
@@ -76,6 +79,7 @@ the principal workspace dependencies; each crate's `Cargo.toml` lists its direct
 | `af-pipeline-config` | Parses and validates definitions, packages, pins and authority using contracts, graph and infrastructure. It has no runtime dependency. |
 | `af-runtime`, Provider adapters | Runtime depends on config, graph and infrastructure and receives Worker adapters. Claude, Codex and Pi depend on shared runner contracts and storage, with no dependency on runtime or each other. |
 | `af-scenario`, `af-project` | Scenario depends on contracts, Store, process and sandbox; Project also uses config, graph, runtime, runner and source capture. Each receives application services through its own `Host`; neither depends on `af`. |
+| `af-controller` | Isolated single-active controller library (SQLite WAL store, queue/DAG, grant ledger, worker fencing and reconciliation) depending only on contracts, process and `af-redact`, with zero path to `af-telemetry`, LLM runners, sandboxes or Etcd. |
 | `af` | Composes the libraries, implements their Host interfaces, owns machine policy and Provider bindings, and presents the CLI/TUI. `af-source-issue` supplies bounded issue capture. |
 
 `af_runner::models` owns model/effort validation for Claude, Codex and Pi, including

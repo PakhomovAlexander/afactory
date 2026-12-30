@@ -21,6 +21,7 @@ pub mod cache;
 pub mod canonical_json;
 pub mod change_set;
 pub mod ci_health;
+pub mod controller;
 pub mod credential;
 pub mod demand;
 pub mod disposition;
