@@ -6830,7 +6830,7 @@ class ArchiveSharding(unittest.TestCase):
         for row in matrix:
             by_key.setdefault((row['platform'], row['class']), []).append(row['shard_id'])
         self.assertEqual(by_key[('Linux', 'functional')], [0, 1, 2])
-        self.assertEqual(by_key[('Linux', 'e2e')], [0, 1, 2, 3])
+        self.assertEqual(by_key[('Linux', 'e2e')], [0, 1, 2, 3, 4, 5])
         self.assertEqual(by_key[('Linux', 'uix')], [0])
         self.assertEqual(by_key[('Linux', 'perf')], [0, 1])
         self.assertEqual(by_key[('macOS', 'e2e')], [0, 1])
