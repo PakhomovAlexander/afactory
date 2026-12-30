@@ -356,11 +356,15 @@ pub(super) fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
             "Bool" => Bindable::Bool(value.as_bool().ok_or(Error::Invalid("decision boolean"))?),
             "Principal" => Bindable::Principal(string(value)?.into()),
             "Digest" => Bindable::Digest(string(value)?.into()),
+            "@af/git@1.Sha" => Bindable::Digest(
+                afl_ir::canonical_git_sha(string(value)?)
+                    .ok_or(Error::Invalid("decision git SHA"))?,
+            ),
             "ArtifactRef" | "@af/git@1.RepoTree" | "@std/fs@1.DirRef" => {
                 Bindable::ArtifactRef(string(value)?.into())
             }
             "Uri" => Bindable::Uri(string(value)?.into()),
-            "Text" | "@af/git@1.RepoSlug" | "@af/git@1.Sha" | "@af/git@1.Branch" => {
+            "Text" | "@af/git@1.RepoSlug" | "@af/git@1.Branch" => {
                 Bindable::Text(string(value)?.into())
             }
             "Bytes"
@@ -429,21 +433,89 @@ pub(super) fn encode(ty: &Value, value: &Value) -> Result<Bindable> {
 
 #[cfg(test)]
 #[test]
-fn selected_git_sha_and_text_sign_as_text() {
+fn selected_git_sha_and_text_sign_with_disjoint_wrappers() {
     let sha = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
     let text = json!({"kind": "scalar", "value": "Text"});
     let union = json!({"kind": "union", "value": [sha, text]});
-    let value = json!("sha1:0123456789abcdef0123456789abcdef01234567");
-    let expected = serde_json::to_vec(&value).unwrap();
-    for arm in [sha, text] {
-        let tagged = afl_ir::binding::tagged(&arm, value.clone());
-        let engine = encode(&union, &tagged).unwrap().signing_bytes().unwrap();
-        let shared = afl_ir::binding::encode_v3(&union, &tagged).unwrap();
+    let list_union = json!({
+        "kind": "union",
+        "value": [
+            {"kind": "list", "value": sha},
+            {"kind": "list", "value": text},
+        ]
+    });
+    let rec_union = json!({
+        "kind": "union",
+        "value": [
+            {"kind": "record", "value": {"commit": sha}},
+            {"kind": "record", "value": {"commit": text}},
+        ]
+    });
+    let prefixed = json!("sha1:0123456789abcdef0123456789abcdef01234567");
+    let raw_hex = json!("0123456789abcdef0123456789abcdef01234567");
+
+    for value in [&prefixed, &raw_hex] {
+        // Direct union: git.Sha | Text
+        let sha_tagged = afl_ir::binding::tagged(&sha, value.clone());
+        let text_tagged = afl_ir::binding::tagged(&text, value.clone());
+        let engine_sha = encode(&union, &sha_tagged)
+            .unwrap()
+            .signing_bytes()
+            .unwrap();
+        let engine_text = encode(&union, &text_tagged)
+            .unwrap()
+            .signing_bytes()
+            .unwrap();
+        let shared_sha = afl_ir::binding::encode_v3(&union, &sha_tagged).unwrap();
+        let shared_text = afl_ir::binding::encode_v3(&union, &text_tagged).unwrap();
         assert_eq!(
-            afl_ir::binding::canonical(&shared).unwrap().as_bytes(),
-            engine.as_slice()
+            afl_ir::binding::canonical(&shared_sha).unwrap().as_bytes(),
+            engine_sha.as_slice()
         );
-        assert_eq!(engine, expected);
+        assert_eq!(
+            afl_ir::binding::canonical(&shared_text).unwrap().as_bytes(),
+            engine_text.as_slice()
+        );
+        assert_eq!(
+            engine_sha,
+            br#"{"$digest":"sha1:0123456789abcdef0123456789abcdef01234567"}"#.to_vec()
+        );
+        assert_eq!(engine_text, serde_json::to_vec(value).unwrap());
+        assert_ne!(engine_sha, engine_text);
+
+        // Union of lists & union of records also preserve disjoint wrappers.
+        for (ty, sha_arm, text_arm) in [
+            (
+                &list_union,
+                afl_ir::binding::tagged(&json!({"kind": "list", "value": sha}), json!([value])),
+                afl_ir::binding::tagged(&json!({"kind": "list", "value": text}), json!([value])),
+            ),
+            (
+                &rec_union,
+                afl_ir::binding::tagged(
+                    &json!({"kind": "record", "value": {"commit": sha}}),
+                    json!({"commit": value}),
+                ),
+                afl_ir::binding::tagged(
+                    &json!({"kind": "record", "value": {"commit": text}}),
+                    json!({"commit": value}),
+                ),
+            ),
+        ] {
+            let e_sha = encode(ty, &sha_arm).unwrap().signing_bytes().unwrap();
+            let e_text = encode(ty, &text_arm).unwrap().signing_bytes().unwrap();
+            let s_sha = afl_ir::binding::encode_v3(ty, &sha_arm).unwrap();
+            let s_text = afl_ir::binding::encode_v3(ty, &text_arm).unwrap();
+            assert_eq!(
+                afl_ir::binding::canonical(&s_sha).unwrap().as_bytes(),
+                e_sha.as_slice()
+            );
+            assert_eq!(
+                afl_ir::binding::canonical(&s_text).unwrap().as_bytes(),
+                e_text.as_slice()
+            );
+            assert_ne!(e_sha, e_text);
+        }
     }
 }
 

@@ -2635,6 +2635,15 @@ struct ParallelArmSpec<'a> {
     optional: bool,
 }
 
+const MAX_PREFLIGHT_SUBFLOW_DEPTH: usize = 64;
+
+struct PreflightFailure {
+    frame: FrameKey,
+    target: String,
+    state: State,
+    error: Error,
+}
+
 struct ParallelLaneOutcome {
     outcome: std::result::Result<Value, LaneStop>,
     exit_bench_roots: BTreeMap<String, String>,
@@ -3515,7 +3524,8 @@ impl Reducer<'_> {
         prefix: &str,
         state: &State,
         journal: &Journal<'_, '_, '_>,
-    ) -> Result<()> {
+        depth: usize,
+    ) -> std::result::Result<bool, Box<PreflightFailure>> {
         let mut nested = state.clone();
         let nested_prefix = format!("{prefix}/");
         for step in ops {
@@ -3537,11 +3547,110 @@ impl Reducer<'_> {
                         nested.values.insert(step.path.into(), value);
                     }
                 }
-                "call" => self.preflight_call_adapter(ops, *step, &nested, journal)?,
-                _ => break,
+                "call" => match self.preflight_call_adapter(ops, *step, &nested, journal) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(false),
+                    Err(error) => {
+                        let Ok(frame) = nested.frame(step.path) else {
+                            return Ok(false);
+                        };
+                        let target = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
+                        return Err(Box::new(PreflightFailure {
+                            frame,
+                            target,
+                            state: nested,
+                            error,
+                        }));
+                    }
+                },
+                "subflow" => {
+                    if !self.preflight_subflow_step(ops, *step, &nested, journal, depth)? {
+                        return Ok(false);
+                    }
+                }
+                "parallel" => {
+                    if !self.preflight_nested_parallel_step(ops, *step, &nested, journal, depth)? {
+                        return Ok(false);
+                    }
+                }
+                "emit" | "yield" => return Ok(true),
+                _ => return Ok(false),
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    fn preflight_subflow_step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+    ) -> std::result::Result<bool, Box<PreflightFailure>> {
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
+        }
+        let Ok(frame) = state.frame(step.path) else {
+            return Ok(false);
+        };
+        if journal
+            .store
+            .with(|store| store.checkpoint(journal.run_id, &frame))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let mut sub_state = state.clone();
+        if let Ok(values) = self.values(&step.operands["args"], state) {
+            sub_state
+                .values
+                .insert(format!("{}/$args", step.path), values);
+        }
+        self.preflight_unconditional_block(ops, step.path, &sub_state, journal, depth + 1)
+    }
+
+    fn preflight_nested_parallel_step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+    ) -> std::result::Result<bool, Box<PreflightFailure>> {
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
+        }
+        let Ok(frame) = state.frame(step.path) else {
+            return Ok(false);
+        };
+        if journal
+            .store
+            .with(|store| store.checkpoint(journal.run_id, &frame))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(true);
+        }
+        let Ok(raw_arms) = array(&step.operands["arms"]) else {
+            return Ok(false);
+        };
+        let mut all_unconditional = true;
+        for arm in raw_arms {
+            let Ok(arm_path) = string(&arm["path"]) else {
+                return Ok(false);
+            };
+            let Some(arm_step) = ops.iter().copied().find(|op| op.path == arm_path) else {
+                return Ok(false);
+            };
+            if !self.preflight_arm_step(ops, arm_step, state, journal, depth + 1)? {
+                all_unconditional = false;
+            }
+        }
+        Ok(all_unconditional)
     }
 
     fn preflight_arm_step(
@@ -3550,28 +3659,27 @@ impl Reducer<'_> {
         step: Step<'_>,
         state: &State,
         journal: &Journal<'_, '_, '_>,
-    ) -> Result<()> {
+        depth: usize,
+    ) -> std::result::Result<bool, Box<PreflightFailure>> {
         match step.opcode {
-            "call" => self.preflight_call_adapter(ops, step, state, journal),
-            "subflow" => {
-                let frame = state.frame(step.path)?;
-                if journal
-                    .store
-                    .with(|store| store.checkpoint(journal.run_id, &frame))?
-                    .is_some()
-                {
-                    return Ok(());
+            "call" => match self.preflight_call_adapter(ops, step, state, journal) {
+                Ok(unconditional) => Ok(unconditional),
+                Err(error) => {
+                    let Ok(frame) = state.frame(step.path) else {
+                        return Ok(false);
+                    };
+                    let target = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
+                    Err(Box::new(PreflightFailure {
+                        frame,
+                        target,
+                        state: state.clone(),
+                        error,
+                    }))
                 }
-                let Ok(values) = self.values(&step.operands["args"], state) else {
-                    return Ok(());
-                };
-                let mut sub_state = state.clone();
-                sub_state
-                    .values
-                    .insert(format!("{}/$args", step.path), values);
-                self.preflight_unconditional_block(ops, step.path, &sub_state, journal)
-            }
-            _ => Ok(()),
+            },
+            "subflow" => self.preflight_subflow_step(ops, step, state, journal, depth),
+            "parallel" => self.preflight_nested_parallel_step(ops, step, state, journal, depth),
+            _ => Ok(false),
         }
     }
 
@@ -3581,19 +3689,14 @@ impl Reducer<'_> {
         arms: &[ParallelArmSpec<'_>],
         state: &State,
         journal: &Journal<'_, '_, '_>,
-    ) -> Option<usize> {
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
         if journal.saved_body_failure.is_some() {
-            return None;
+            return Ok(());
         }
-        for (idx, arm) in arms.iter().enumerate() {
-            if self
-                .preflight_arm_step(ops, arm.step, state, journal)
-                .is_err()
-            {
-                return Some(idx);
-            }
+        for arm in arms {
+            self.preflight_arm_step(ops, arm.step, state, journal, 0)?;
         }
-        None
+        Ok(())
     }
 
     fn preflight_for_each_items(
@@ -3604,9 +3707,9 @@ impl Reducer<'_> {
         items: &[Value],
         state: &State,
         journal: &Journal<'_, '_, '_>,
-    ) -> Option<usize> {
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
         if journal.saved_body_failure.is_some() {
-            return None;
+            return Ok(());
         }
         for (idx, item) in items.iter().enumerate() {
             let mut nested = state.clone();
@@ -3618,14 +3721,39 @@ impl Reducer<'_> {
                 &state.bench_roots,
                 &mut nested.bench_roots,
             );
-            if self
-                .preflight_unconditional_block(ops, path, &nested, journal)
-                .is_err()
-            {
-                return Some(idx);
-            }
+            self.preflight_unconditional_block(ops, path, &nested, journal, 0)?;
         }
-        None
+        Ok(())
+    }
+
+    fn finish_preflight_failure(
+        &self,
+        ops: &[Step<'_>],
+        barrier_frame: FrameKey,
+        failure: Box<PreflightFailure>,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_, '_>>,
+    ) -> Result<Control> {
+        let PreflightFailure {
+            frame,
+            target,
+            state: failure_state,
+            error,
+        } = *failure;
+        if !error.stops_teardown()
+            && state.hook_trigger.is_none()
+            && state.decision_hook.is_none()
+            && let Err(hook_error) =
+                self.fire_step_hooks(ops, "on_error", &frame, &target, &failure_state, journal)
+            && hook_error.stops_teardown()
+        {
+            return Err(hook_error);
+        }
+        let result: Result<Control> = Err(error);
+        if let Some(entry) = journal.as_mut() {
+            entry.record_body_failure(barrier_frame, &result);
+        }
+        result
     }
 
     fn parallel_step(
@@ -3828,56 +3956,17 @@ impl Reducer<'_> {
         }
 
         // Preflight adapter/provider availability before spawning concurrent workers
-        // so missing/mismatched adapters fail immediately without launching sibling
-        // calls or polluting the Store with unsettled sibling dispatches.
-        let failing_arm = journal
+        // so missing/mismatched adapters fail immediately without executing preceding
+        // calls in the failing lane, launching siblings, or polluting the Store.
+        let barrier_frame = state.frame(path)?;
+        if let Some(entry) = journal.as_ref() {
+            entry.replay_body_failure(&barrier_frame)?;
+        }
+        let preflight_err = journal
             .as_ref()
-            .and_then(|entry| self.preflight_parallel_arms(ops, &arms, state, entry));
-        if let Some(failing_idx) = failing_arm {
-            let pushed_barrier =
-                if let (Some(epoch), Some(entry)) = (barrier_epoch, journal.as_mut()) {
-                    let mut scope = if let Some(parent) = entry.barriers.last() {
-                        BarrierScope::new_nested(parent)
-                    } else {
-                        BarrierScope::new(epoch)
-                    };
-                    scope.hook_failed = Some(false);
-                    entry.barriers.push(scope);
-                    true
-                } else {
-                    false
-                };
-            let mut arm_state = state.clone();
-            let arm_result = self.frame(ops, arms[failing_idx].step, &mut arm_state, journal);
-            let from_hook = journal
-                .as_mut()
-                .and_then(Journal::parallel_arm_hook_failed)
-                .is_some_and(std::mem::take);
-            if pushed_barrier && let Some(entry) = journal.as_mut() {
-                entry.barriers.pop();
-            }
-            match arm_result {
-                Ok(Control::Bind(_)) => {}
-                Ok(exit) => {
-                    if from_hook
-                        && let Some(failed) =
-                            journal.as_mut().and_then(Journal::parallel_arm_hook_failed)
-                    {
-                        *failed = true;
-                    }
-                    return Ok(exit);
-                }
-                Err(err) => {
-                    if from_hook
-                        && !err.stops_teardown()
-                        && let Some(failed) =
-                            journal.as_mut().and_then(Journal::parallel_arm_hook_failed)
-                    {
-                        *failed = true;
-                    }
-                    return Err(err);
-                }
-            }
+            .and_then(|entry| self.preflight_parallel_arms(ops, &arms, state, entry).err());
+        if let Some(failure) = preflight_err {
+            return self.finish_preflight_failure(ops, barrier_frame, failure, state, journal);
         }
 
         // Bounded concurrent execution using scoped worker threads.
@@ -4565,44 +4654,18 @@ impl Reducer<'_> {
             };
         }
 
-        // Preflight adapter/provider availability before spawning concurrent workers.
-        let failing_item = journal
-            .as_ref()
-            .and_then(|entry| self.preflight_for_each_items(ops, path, args, items, state, entry));
-        if let Some(failing_idx) = failing_item {
-            let pushed_barrier =
-                if let (Some(epoch), Some(entry)) = (barrier_epoch, journal.as_mut()) {
-                    let scope = if let Some(parent) = entry.barriers.last() {
-                        BarrierScope::new_nested(parent)
-                    } else {
-                        BarrierScope::new(epoch)
-                    };
-                    entry.barriers.push(scope);
-                    true
-                } else {
-                    false
-                };
-            let mut nested = state.clone();
-            nested.epochs.push((path.into(), failing_idx as u64));
-            nested
-                .values
-                .insert(format!("{path}/$item"), items[failing_idx].clone());
-            record_expr_bench_roots(
-                &format!("{path}/$item"),
-                &args["source"]["expression"],
-                &state.bench_roots,
-                &mut nested.bench_roots,
-            );
-            let iter_result = self.block(ops, path, &mut nested, journal);
-            if pushed_barrier && let Some(entry) = journal.as_mut() {
-                entry.barriers.pop();
-            }
-            match iter_result {
-                Ok(Control::Emit(_) | Control::Next) => {}
-                Ok(exit @ (Control::Cancelled(_) | Control::Escalated(_))) => return Ok(exit),
-                Ok(_) => return Err(Error::Invalid("for_each exit")),
-                Err(err) => return Err(err),
-            }
+        // Preflight adapter/provider availability before spawning concurrent workers
+        // without executing any preceding calls in the failing iteration.
+        let barrier_frame = state.frame(path)?;
+        if let Some(entry) = journal.as_ref() {
+            entry.replay_body_failure(&barrier_frame)?;
+        }
+        let preflight_err = journal.as_ref().and_then(|entry| {
+            self.preflight_for_each_items(ops, path, args, items, state, entry)
+                .err()
+        });
+        if let Some(failure) = preflight_err {
+            return self.finish_preflight_failure(ops, barrier_frame, failure, state, journal);
         }
 
         // Bounded concurrent execution using scoped worker threads.

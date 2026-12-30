@@ -1456,18 +1456,18 @@ impl Reducer<'_> {
 
     /// Side-effect-free preflight checking whether a direct `call` step's required
     /// adapter/provider is pinned and available on the live host before launching
-    /// sibling concurrent lanes. Skips already-checkpointed steps, builtin/memory/
-    /// subrun operations, inline approvals, publication sinks, and expressions that
-    /// depend on unbound arm-local references.
+    /// sibling concurrent lanes. Returns `Ok(true)` if subsequent steps in the same
+    /// block remain unconditional, or `Ok(false)` when an inline approval gate may
+    /// halt the lane before later steps execute.
     pub(super) fn preflight_call_adapter(
         &self,
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &State,
         journal: &Journal<'_, '_, '_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(exec) = journal.execution else {
-            return Ok(());
+            return Ok(true);
         };
         let frame = state.frame(step.path)?;
         if journal
@@ -1475,42 +1475,69 @@ impl Reducer<'_> {
             .with(|store| store.checkpoint(journal.run_id, &frame))?
             .is_some()
         {
-            return Ok(());
+            return Ok(true);
         }
         let operation = string(&step.operands["operation"])?;
+        if inline_approval(ops, step).is_some() {
+            return Ok(false);
+        }
         if operation.starts_with("@std/memory@1.")
             || operation == crate::subrun::SUBRUN_OP_ID
             || builtin_review(operation).is_some()
             || builtin_bench(operation).is_some()
-            || inline_approval(ops, step).is_some()
         {
-            return Ok(());
+            return Ok(true);
         }
-        if step.operands["harness"] == "afl-harness@1" {
+        let is_harness = step.operands["harness"] == "afl-harness@1";
+        let resolved_provider = if is_harness {
             let provider_val =
                 match self.eval(&step.operands["args"]["provider"]["expression"], state) {
                     Ok(val) => val,
                     Err(Error::Reference(path)) if path.starts_with("env.") => {
                         return Err(Error::Reference(path));
                     }
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(true),
                 };
-            let provider = string(&provider_val)?;
-            if !exec.pin.providers.contains_key(provider) {
+            let provider = string(&provider_val)?.to_owned();
+            if !exec.pin.providers.contains_key(&provider) {
                 return Err(Error::AdapterUnavailable(operation.into()));
             }
-        } else if !exec.pin.operations.contains_key(operation) {
-            return Err(Error::AdapterUnavailable(operation.into()));
-        }
-        if !step.operands["endorse_with"].is_null() {
-            return Ok(());
+            Some(provider)
+        } else {
+            if !exec.pin.operations.contains_key(operation) {
+                return Err(Error::AdapterUnavailable(operation.into()));
+            }
+            None
+        };
+        if !step.operands["endorse_with"].is_null()
+            || (!is_harness && afl_ir::is_remote_mutation(operation))
+        {
+            return Ok(true);
         }
         let mut arguments = match self.values(&step.operands["args"], state) {
-            Ok(args) => args,
-            Err(_) => return Ok(()),
+            Ok(mut args) => {
+                if bind_invocation_filesystem_trust(step, state, &mut args).is_err() {
+                    if let Some(provider) = &resolved_provider {
+                        json!({"provider": provider})
+                    } else {
+                        json!({})
+                    }
+                } else {
+                    args
+                }
+            }
+            Err(_) => {
+                if let Some(provider) = &resolved_provider {
+                    json!({"provider": provider})
+                } else {
+                    json!({})
+                }
+            }
         };
-        if bind_invocation_filesystem_trust(step, state, &mut arguments).is_err() {
-            return Ok(());
+        if let Some(provider) = &resolved_provider
+            && arguments.get("provider").and_then(Value::as_str).is_none()
+        {
+            arguments = json!({"provider": provider});
         }
         let call_cancellation = journal
             .call_cancellation()
@@ -1520,10 +1547,49 @@ impl Reducer<'_> {
             Err(err @ (Error::AdapterUnavailable(_) | Error::HostUnavailable(_))) => {
                 return Err(err);
             }
-            Err(_) => return Ok(()),
+            Err(Error::Reference(_)) => {
+                // Step arguments or subflow-local memory bindings depend on an
+                // earlier step; construct a minimal Call carrying the resolved
+                // provider/operation pin so `Host::adapter` availability is still checked.
+                let pin = if let Some(provider) = resolved_provider.as_deref() {
+                    exec.pin
+                        .providers
+                        .get(provider)
+                        .ok_or_else(|| Error::AdapterUnavailable(operation.into()))?
+                } else {
+                    exec.pin
+                        .operations
+                        .get(operation)
+                        .ok_or_else(|| Error::AdapterUnavailable(operation.into()))?
+                };
+                Call {
+                    frame: &frame,
+                    operation,
+                    arguments: &arguments,
+                    provider: resolved_provider.as_deref(),
+                    pin,
+                    timeout: Duration::from_millis(
+                        step.operands["timing"]["timeout_ms"].as_u64().unwrap_or(1),
+                    ),
+                    cancellation: call_cancellation,
+                    tools: step.operands["tools"].as_array().map_or(&[], Vec::as_slice),
+                    memory_bindings: Vec::new(),
+                    memory_snapshots: Vec::new(),
+                    read_only: step.operands["read_only"].as_bool().unwrap_or(false),
+                    workspace_access: step
+                        .operands
+                        .get("workspace_access")
+                        .and_then(Value::as_str),
+                    result_type: &step.operands["result_type"],
+                    placement: step.operands["placement"].as_str(),
+                    pool_target: None,
+                    local_launch_lock: None,
+                }
+            }
+            Err(_) => return Ok(true),
         };
-        if exec.host.publication(&call).is_some() {
-            return Ok(());
+        if !is_harness && exec.host.publication(&call).is_some() {
+            return Ok(true);
         }
         let (_, declaration) = exec.host.adapter(&call)?;
         if declaration != call.pin {
@@ -1531,7 +1597,7 @@ impl Reducer<'_> {
                 "live adapter differs from pinned declaration",
             ));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn effect(
@@ -2644,6 +2710,10 @@ fn truncate_include_tail(items: Vec<Value>, max_tokens: u64) -> Result<Vec<Value
 }
 
 pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
+    bindable_value(ty, value, false)
+}
+
+fn bindable_value(ty: &Value, value: &Value, in_union: bool) -> Result<Bindable> {
     let spec = &ty["value"];
     let invalid = Error::Invalid("typed operation value");
     let number = || {
@@ -2673,14 +2743,14 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
             "Digest" => Bindable::Digest(text()?),
             "@af/git@1.Sha" => {
                 let sha = text()?;
-                let raw_hex = matches!(sha.len(), 40 | 64)
-                    && sha
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-                if !(raw_hex || afl_ir::valid_git_sha(&sha)) {
+                let Some(canonical) = afl_ir::canonical_git_sha(&sha) else {
                     return Err(invalid);
+                };
+                if in_union {
+                    Bindable::Digest(canonical)
+                } else {
+                    Bindable::Text(sha)
                 }
-                Bindable::Text(sha)
             }
             "ArtifactRef" | "@af/git@1.RepoTree" | "@std/fs@1.DirRef" => {
                 Bindable::ArtifactRef(text()?)
@@ -2703,16 +2773,20 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
         "union" => {
             let (arm, inner) =
                 afl_ir::runtime::tagged_member(value, array(spec)?).ok_or(invalid)?;
-            bindable(arm, inner)?
+            bindable_value(arm, inner, true)?
         }
         "list" => Bindable::List(
             array(value)?
                 .iter()
-                .map(|item| bindable(spec, item))
+                .map(|item| bindable_value(spec, item, in_union))
                 .collect::<Result<_>>()?,
         ),
         "optional" if value.is_null() => Bindable::Optional(None),
-        "optional" => Bindable::Optional(Some(Box::new(bindable(spec, &value["some"])?))),
+        "optional" => Bindable::Optional(Some(Box::new(bindable_value(
+            spec,
+            &value["some"],
+            in_union,
+        )?))),
         "tuple" => {
             let types = array(spec)?;
             let values = array(value)?;
@@ -2723,7 +2797,7 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
                 types
                     .iter()
                     .zip(values)
-                    .map(|(ty, item)| bindable(ty, item))
+                    .map(|(ty, item)| bindable_value(ty, item, in_union))
                     .collect::<Result<_>>()?,
             )
         }
@@ -2740,7 +2814,9 @@ pub(super) fn bindable(ty: &Value, value: &Value) -> Result<Bindable> {
             Bindable::Record(
                 fields
                     .iter()
-                    .map(|(name, ty)| Ok((name.clone(), bindable(ty, &value[name])?)))
+                    .map(|(name, ty)| {
+                        Ok((name.clone(), bindable_value(ty, &value[name], in_union)?))
+                    })
                     .collect::<Result<_>>()?,
             )
         }
@@ -3332,6 +3408,28 @@ mod git_sha_tests {
                 "{sha}"
             );
         }
+    }
+
+    #[test]
+    fn git_sha_union_alternatives_keep_disjoint_wrappers_in_consumer_bindable() {
+        let sha = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
+        let text = json!({"kind": "scalar", "value": "Text"});
+        let union = json!({"kind": "union", "value": [sha, text]});
+        let value = json!("sha1:0123456789abcdef0123456789abcdef01234567");
+        let sha_bytes = bindable(&union, &afl_ir::binding::tagged(&sha, value.clone()))
+            .unwrap()
+            .signing_bytes()
+            .unwrap();
+        let text_bytes = bindable(&union, &afl_ir::binding::tagged(&text, value.clone()))
+            .unwrap()
+            .signing_bytes()
+            .unwrap();
+        assert_eq!(
+            sha_bytes,
+            br#"{"$digest":"sha1:0123456789abcdef0123456789abcdef01234567"}"#.to_vec()
+        );
+        assert_eq!(text_bytes, serde_json::to_vec(&value).unwrap());
+        assert_ne!(sha_bytes, text_bytes);
     }
 
     #[test]

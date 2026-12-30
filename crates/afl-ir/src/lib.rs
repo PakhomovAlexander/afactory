@@ -184,6 +184,23 @@ pub fn valid_git_sha(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Normalize a canonical (`sha1:`/`sha256:`) or raw lowercase hex (40/64-char)
+/// Git object ID into its canonical digest spelling for signed bindings.
+pub fn canonical_git_sha(value: &str) -> Option<String> {
+    if valid_git_sha(value) {
+        return Some(value.to_owned());
+    }
+    let lower_hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    match value.len() {
+        40 if lower_hex(value) => Some(format!("sha1:{value}")),
+        64 if lower_hex(value) => Some(format!("sha256:{value}")),
+        _ => None,
+    }
+}
+
 /// Checks the signing syntax for an Identifier input.
 pub fn valid_identifier(value: &str) -> bool {
     !value.is_empty()

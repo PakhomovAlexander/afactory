@@ -64,10 +64,6 @@ pub fn tagged(ty: &Value, value: Value) -> Value {
 
 /// Encode one evaluated value with the signed-decision@3 type wrappers.
 pub fn encode_v3(ty: &Value, value: &Value) -> Result<Value, &'static str> {
-    encode_value(ty, value, false)
-}
-
-fn encode_value(ty: &Value, value: &Value, in_union: bool) -> Result<Value, &'static str> {
     let spec = &ty["value"];
     match ty["kind"].as_str() {
         Some("union") => {
@@ -75,15 +71,11 @@ fn encode_value(ty: &Value, value: &Value, in_union: bool) -> Result<Value, &'st
             if !spec.as_array().is_some_and(|arms| arms.contains(arm)) {
                 return Err("missing or invalid decision union alternative");
             }
-            encode_value(arm, value.get("value").ok_or("missing union value")?, true)
+            encode_v3(arm, value.get("value").ok_or("missing union value")?)
         }
         Some("empty") if value.is_null() => Ok(Value::Null),
         Some("optional") if value.is_null() => Ok(Value::Null),
-        Some("optional") => encode_value(
-            spec,
-            crate::runtime::unwrap_some(value).unwrap_or(value),
-            in_union,
-        ),
+        Some("optional") => encode_v3(spec, crate::runtime::unwrap_some(value).unwrap_or(value)),
         Some("list" | "tuple") => {
             let items = value.as_array().ok_or("expected decision sequence")?;
             if ty["kind"] == "tuple"
@@ -97,14 +89,13 @@ fn encode_value(ty: &Value, value: &Value, in_union: bool) -> Result<Value, &'st
                 .iter()
                 .enumerate()
                 .map(|(index, item)| {
-                    encode_value(
+                    encode_v3(
                         if ty["kind"] == "tuple" {
                             &spec[index]
                         } else {
                             spec
                         },
                         item,
-                        in_union,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -120,11 +111,10 @@ fn encode_value(ty: &Value, value: &Value, in_union: bool) -> Result<Value, &'st
                 .as_object()
                 .ok_or("expected decision record")?
                 .iter()
-                .map(|(key, item)| Ok((key.clone(), encode_value(&fields[key], item, in_union)?)))
+                .map(|(key, item)| Ok((key.clone(), encode_v3(&fields[key], item)?)))
                 .collect::<Result<_, _>>()
                 .map(Value::Object)
         }
-        Some("scalar") if in_union && spec == "@af/git@1.Sha" => encode_scalar("Text", value),
         Some("scalar") => encode_scalar(spec.as_str().ok_or("invalid decision type")?, value),
         _ => Err("unsupported decision type"),
     }
@@ -163,7 +153,12 @@ fn encode_scalar(ty: &str, value: &Value) -> Result<Value, &'static str> {
         }
         "Principal" => "$principal",
         "Identifier" => "$ident",
-        "Digest" | "@af/git@1.Sha" => "$digest",
+        "Digest" => "$digest",
+        "@af/git@1.Sha" => {
+            let spelling = value.as_str().ok_or("expected decision string")?;
+            let canonical = crate::canonical_git_sha(spelling).ok_or("invalid decision git SHA")?;
+            return Ok(json!({"$digest": canonical}));
+        }
         "Uri" | "@std/types@1.Url" => {
             return Ok(
                 json!({"$uri": normalize_uri(value.as_str().ok_or("expected decision URI")?)?}),
@@ -471,6 +466,11 @@ mod tests {
                 json!({"$digest":"sha1:0123456789abcdef0123456789abcdef01234567"}),
             ),
             (
+                "@af/git@1.Sha",
+                json!("sha1:0123456789abcdef0123456789abcdef01234567"),
+                json!({"$digest":"sha1:0123456789abcdef0123456789abcdef01234567"}),
+            ),
+            (
                 "ArtifactRef",
                 json!("artifact:sha1:0123456789abcdef0123456789abcdef01234567@text/plain:1"),
                 json!({"$artifact_ref":"artifact:sha1:0123456789abcdef0123456789abcdef01234567@text/plain:1"}),
@@ -506,6 +506,163 @@ mod tests {
             canonical(&wire).unwrap(),
             r#"{"$digest":"sha1:0123456789abcdef0123456789abcdef01234567"}"#
         );
+        // Raw 40-char lowercase Git OIDs normalize into the canonical $digest wrapper.
+        let raw_wire = encode_v3(&ty, &json!("0123456789abcdef0123456789abcdef01234567")).unwrap();
+        assert_eq!(wire, raw_wire);
+    }
+
+    #[test]
+    fn git_sha_and_text_union_alternatives_never_collide_in_binding_or_triage_promotion() {
+        let sha_ty = json!({"kind": "scalar", "value": "@af/git@1.Sha"});
+        let text_ty = json!({"kind": "scalar", "value": "Text"});
+        let sha_or_text = json!({"kind": "union", "value": [sha_ty, text_ty]});
+        let list_sha_or_text = json!({"kind": "list", "value": sha_or_text});
+        let list_union = json!({
+            "kind": "union",
+            "value": [
+                {"kind": "list", "value": sha_ty},
+                {"kind": "list", "value": text_ty},
+            ]
+        });
+        let rec_union = json!({
+            "kind": "union",
+            "value": [
+                {"kind": "record", "value": {"commit": sha_ty}},
+                {"kind": "record", "value": {"commit": text_ty}},
+            ]
+        });
+
+        let sha = json!("sha1:0123456789abcdef0123456789abcdef01234567");
+        let expected_digest = json!({"$digest": "sha1:0123456789abcdef0123456789abcdef01234567"});
+
+        // 1. Direct union: git.Sha | Text
+        let as_sha = encode_v3(&sha_or_text, &tagged(&sha_ty, sha.clone())).unwrap();
+        let as_text = encode_v3(&sha_or_text, &tagged(&text_ty, sha.clone())).unwrap();
+        assert_eq!(as_sha, expected_digest);
+        assert_eq!(as_text, sha);
+        assert_ne!(as_sha, as_text);
+
+        // 2. List of union & union of lists
+        let list_as_sha =
+            encode_v3(&list_sha_or_text, &json!([tagged(&sha_ty, sha.clone())])).unwrap();
+        let list_as_text =
+            encode_v3(&list_sha_or_text, &json!([tagged(&text_ty, sha.clone())])).unwrap();
+        assert_eq!(list_as_sha, json!([expected_digest]));
+        assert_eq!(list_as_text, json!([sha]));
+        assert_ne!(list_as_sha, list_as_text);
+
+        let union_list_sha = encode_v3(
+            &list_union,
+            &tagged(&json!({"kind": "list", "value": sha_ty}), json!([sha])),
+        )
+        .unwrap();
+        let union_list_text = encode_v3(
+            &list_union,
+            &tagged(&json!({"kind": "list", "value": text_ty}), json!([sha])),
+        )
+        .unwrap();
+        assert_eq!(union_list_sha, json!([expected_digest]));
+        assert_eq!(union_list_text, json!([sha]));
+        assert_ne!(union_list_sha, union_list_text);
+
+        // 3. Union of records
+        let union_rec_sha = encode_v3(
+            &rec_union,
+            &tagged(
+                &json!({"kind": "record", "value": {"commit": sha_ty}}),
+                json!({"commit": sha}),
+            ),
+        )
+        .unwrap();
+        let union_rec_text = encode_v3(
+            &rec_union,
+            &tagged(
+                &json!({"kind": "record", "value": {"commit": text_ty}}),
+                json!({"commit": sha}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(union_rec_sha, json!({"commit": expected_digest}));
+        assert_eq!(union_rec_text, json!({"commit": sha}));
+        assert_ne!(union_rec_sha, union_rec_text);
+
+        // 4. verify_triage_promotion rejects SHA <-> Text substitution in both directions
+        //    (top-level, inside lists, and inside records) while accepting matching types.
+        for (ty, sha_val, text_val) in [
+            (
+                sha_or_text.clone(),
+                tagged(&sha_ty, sha.clone()),
+                tagged(&text_ty, sha.clone()),
+            ),
+            (
+                list_union.clone(),
+                tagged(&json!({"kind": "list", "value": sha_ty}), json!([sha])),
+                tagged(&json!({"kind": "list", "value": text_ty}), json!([sha])),
+            ),
+            (
+                rec_union.clone(),
+                tagged(
+                    &json!({"kind": "record", "value": {"commit": sha_ty}}),
+                    json!({"commit": sha}),
+                ),
+                tagged(
+                    &json!({"kind": "record", "value": {"commit": text_ty}}),
+                    json!({"commit": sha}),
+                ),
+            ),
+        ] {
+            let promoted_fields = json!({"commit": "commit"});
+            let arg_types = json!({"commit": {"ty": ty}});
+            let result_type = json!({"kind": "record", "value": {"commit": ty}});
+
+            let mut sha_map = serde_json::Map::new();
+            sha_map.insert("commit".into(), sha_val);
+            let mut text_map = serde_json::Map::new();
+            text_map.insert("commit".into(), text_val);
+
+            // Matching selected types succeed.
+            assert!(
+                verify_triage_promotion(
+                    &promoted_fields,
+                    &arg_types,
+                    &result_type,
+                    &sha_map,
+                    &sha_map,
+                )
+                .is_ok()
+            );
+            assert!(
+                verify_triage_promotion(
+                    &promoted_fields,
+                    &arg_types,
+                    &result_type,
+                    &text_map,
+                    &text_map,
+                )
+                .is_ok()
+            );
+            // Substituting Text for endorsed git.Sha (or git.Sha for Text) MUST fail closed.
+            assert_eq!(
+                verify_triage_promotion(
+                    &promoted_fields,
+                    &arg_types,
+                    &result_type,
+                    &sha_map,
+                    &text_map,
+                ),
+                Err("triage_untrusted promoted field differs from endorsed canonical JCS")
+            );
+            assert_eq!(
+                verify_triage_promotion(
+                    &promoted_fields,
+                    &arg_types,
+                    &result_type,
+                    &text_map,
+                    &sha_map,
+                ),
+                Err("triage_untrusted promoted field differs from endorsed canonical JCS")
+            );
+        }
     }
 
     #[test]

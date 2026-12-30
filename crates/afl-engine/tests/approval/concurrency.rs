@@ -3738,3 +3738,628 @@ workflow tag_release {
     );
     assert!(!host.cancellation().load(Ordering::Acquire));
 }
+
+#[test]
+fn parallel_and_for_each_nested_subflow_preflight_catches_unavailable_adapter_without_sibling_dispatch()
+ {
+    let count_effects = |db: &Path| -> i64 {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM effects", [], |row| row.get(0))
+            .unwrap()
+    };
+
+    // 1. Nested subflow (outer -> inner -> missing unpinned provider) inside parallel arm,
+    //    tested in both arm orders alongside a 30s-blocking sibling `sol`.
+    for blocking_first in [false, true] {
+        let arms = if blocking_first {
+            r#"
+    sol: agent.run(agent: sol, context: ctx_sol)
+    nested: call outer_flow(tag: "nested-arm")
+"#
+        } else {
+            r#"
+    nested: call outer_flow(tag: "nested-arm")
+    sol: agent.run(agent: sol, context: ctx_sol)
+"#
+        };
+        let source = format!(
+            r#"afl 1
+subflow inner_flow(label: Text) -> Text {{
+  limits {{ max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }}
+  agent missing {{
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  context ctx_inner {{ include: [label], max_tokens: 4, on_overflow: fail }}
+  step r = agent.run(agent: missing, context: ctx_inner)
+  emit r.summary
+}}
+
+subflow outer_flow(tag: Text) -> Text {{
+  limits {{ max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }}
+  step sub = call inner_flow(label: tag)
+  emit sub
+}}
+
+workflow provider_call {{
+  limits {{ max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }}
+  agent sol {{
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }}
+  context ctx_sol {{ include: ["sol"], max_tokens: 4, on_overflow: fail }}
+  step panel = parallel(max_concurrency: 2, fail_fast: false) {{{arms}}}
+  outputs {{ ok: panel.sol.summary }}
+}}
+"#
+        );
+        let dir = tempdir().unwrap();
+        let (prog, mut store, ctx, pin, trust) = setup_concurrency_run(
+            dir.path(),
+            &source,
+            &json!({}),
+            &json!({}),
+            Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            Allowance {
+                cost_microusd: 10,
+                tokens: 10,
+            },
+        );
+        let host = ConcurrencyHost::new(
+            trust,
+            &pin,
+            0,
+            BTreeMap::from([(
+                "sol".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            )]),
+        );
+        let env = json!({
+            "local": "local",
+            "gemini_carbon": "gemini_carbon",
+        });
+        let admitted = afl_engine::reducer::execution::AdmittedExecution {
+            run: &ctx,
+            inputs: &json!({}),
+            policy: &json!({}),
+            env: &env,
+            execution: &pin,
+        };
+        let started = Instant::now();
+        let err = prog
+            .execute_admitted(&mut store, admitted, &host)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blocking_first={blocking_first}: nested subflow preflight must fail without blocking on sol"
+        );
+        assert!(
+            matches!(err, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"),
+            "blocking_first={blocking_first}: expected AdapterUnavailable, got: {err:?}"
+        );
+        assert!(
+            host.dispatched().is_empty(),
+            "blocking_first={blocking_first}: zero dispatches allowed, got: {:?}",
+            host.dispatched()
+        );
+        assert_eq!(count_effects(&dir.path().join("store.sqlite")), 0);
+    }
+
+    // 2. Nested subflow where outer runs a preceding available call `prep`, passes
+    //    `prep.summary` dynamically into `inner_flow`, and `inner_flow` uses a pinned
+    //    provider whose live `Host::adapter` returns `AdapterUnavailable`:
+    //    neither `prep` nor blocking sibling `sol` may dispatch!
+    const NESTED_DYNAMIC_LIVE_MISSING: &str = r#"afl 1
+subflow inner_flow(prev: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  agent missing_live {
+    provider: env.missing_live
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_inner { include: [prev], max_tokens: 4, on_overflow: fail }
+  step bad = agent.run(agent: missing_live, context: ctx_inner)
+  emit bad.summary
+}
+
+subflow outer_flow(tag: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_prep { include: [tag], max_tokens: 4, on_overflow: fail }
+  step prep = agent.run(agent: worker, context: ctx_prep)
+  step sub = call inner_flow(prev: prep.summary)
+  emit sub
+}
+
+workflow provider_call {
+  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  agent sol {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_sol { include: ["sol"], max_tokens: 4, on_overflow: fail }
+  step panel = parallel(max_concurrency: 2, fail_fast: false) {
+    sol: agent.run(agent: sol, context: ctx_sol)
+    nested: call outer_flow(tag: "prep-step")
+  }
+  outputs { ok: panel.sol.summary }
+}
+"#;
+    let dir2 = tempdir().unwrap();
+    let (prog2, mut store2, ctx2, mut pin2, trust2) = setup_concurrency_run(
+        dir2.path(),
+        NESTED_DYNAMIC_LIVE_MISSING,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let local_pin2 = pin2.providers["local"].clone();
+    pin2.providers.insert("missing_live".into(), local_pin2);
+    let host2 = ConcurrencyHost::new(
+        trust2,
+        &pin2,
+        0,
+        BTreeMap::from([(
+            "sol".into(),
+            JobBehavior::BlockUntilCallCancelled {
+                max_wait_ms: 30_000,
+            },
+        )]),
+    )
+    .with_unavailable_providers(BTreeSet::from(["missing_live".into()]));
+    let env2 = json!({
+        "local": "local",
+        "missing_live": "missing_live",
+    });
+    let started2 = Instant::now();
+    let err2 = prog2
+        .execute_admitted(
+            &mut store2,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx2,
+                inputs: &json!({}),
+                policy: &json!({}),
+                env: &env2,
+                execution: &pin2,
+            },
+            &host2,
+        )
+        .unwrap_err();
+    assert!(started2.elapsed() < Duration::from_secs(2));
+    assert!(matches!(err2, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    assert!(
+        host2.dispatched().is_empty(),
+        "neither prep nor sol may dispatch when nested subflow fails preflight, got: {:?}",
+        host2.dispatched()
+    );
+    assert_eq!(count_effects(&dir2.path().join("store.sqlite")), 0);
+
+    // 3. Concurrent for_each invoking nested subflows (outer -> inner -> unavailable adapter).
+    const FOREACH_NESTED_SUBFLOW: &str = r#"afl 1
+subflow inner_flow(label: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  agent missing {
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_inner { include: [label], max_tokens: 4, on_overflow: fail }
+  step bad = agent.run(agent: missing, context: ctx_inner)
+  emit bad.summary
+}
+
+subflow outer_flow(item: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  step sub = call inner_flow(label: item)
+  emit sub
+}
+
+workflow provider_call {
+  inputs { jobs: List<Text> }
+  limits { max_active_wall: 3h, max_wall: 3h, max_cost_usd: 5 }
+  step results = for_each j in in.jobs with (max_items: 2, parallel: 2) {
+    step res = call outer_flow(item: j)
+    yield res
+  }
+  outputs { ordered: results }
+}
+"#;
+    let dir3 = tempdir().unwrap();
+    let inputs3 = json!({"jobs": ["j1", "j2"]});
+    let (prog3, mut store3, ctx3, pin3, trust3) = setup_concurrency_run(
+        dir3.path(),
+        FOREACH_NESTED_SUBFLOW,
+        &inputs3,
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host3 = ConcurrencyHost::new(trust3, &pin3, 0, BTreeMap::new());
+    let env3 = json!({
+        "local": "local",
+        "gemini_carbon": "gemini_carbon",
+    });
+    let err3 = prog3
+        .execute_admitted(
+            &mut store3,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx3,
+                inputs: &inputs3,
+                policy: &json!({}),
+                env: &env3,
+                execution: &pin3,
+            },
+            &host3,
+        )
+        .unwrap_err();
+    assert!(matches!(err3, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    assert!(host3.dispatched().is_empty());
+    assert_eq!(count_effects(&dir3.path().join("store.sqlite")), 0);
+}
+
+#[test]
+fn failed_adapter_preflight_skips_preceding_lane_calls_and_runs_cleanup_and_error_hooks() {
+    let list_effect_frames = |db: &Path| -> Vec<String> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT frame_key FROM effects ORDER BY frame_key")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    };
+
+    // 1. Concurrent for_each body: Step 1 = available call (would block 30s if dispatched),
+    //    Step 2 = unavailable adapter depending on Step 1 output.
+    //    Preflight must return AdapterUnavailable immediately with ZERO dispatches of Step 1,
+    //    while still running the workflow's on_error hook and cleanup(on: always).
+    const FOREACH_PRECEDING_CALL: &str = r#"afl 1
+workflow provider_call {
+  inputs { jobs: List<Text> }
+  limits { max_active_wall: 3h, max_wall: 3h, max_cost_usd: 5 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent missing {
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_hook { include: ["hook-second"], max_tokens: 4, on_overflow: fail }
+  context ctx_clean { include: ["cleanup-ran"], max_tokens: 4, on_overflow: fail }
+  hook on_bad_step on_error(target: second) for provider_call {
+    step note = agent.run(agent: available, context: ctx_hook)
+  }
+  cleanup(on: always) {
+    step clean = agent.run(agent: available, context: ctx_clean)
+  }
+  step results = for_each j in in.jobs with (max_items: 2, parallel: 2) {
+    context ctx1 { include: [j], max_tokens: 4, on_overflow: fail }
+    step first = agent.run(agent: available, context: ctx1)
+    context ctx2 { include: [first.summary], max_tokens: 4, on_overflow: fail }
+    step second = agent.run(agent: missing, context: ctx2)
+    yield second.summary
+  }
+  outputs { ordered: results }
+}
+"#;
+    let dir1 = tempdir().unwrap();
+    let inputs1 = json!({"jobs": ["job-1", "job-2"]});
+    let (prog1, mut store1, ctx1, pin1, trust1) = setup_concurrency_run(
+        dir1.path(),
+        FOREACH_PRECEDING_CALL,
+        &inputs1,
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host1 = ConcurrencyHost::new(
+        trust1,
+        &pin1,
+        0,
+        BTreeMap::from([
+            (
+                "job-1".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+            (
+                "job-2".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+        ]),
+    );
+    let env = json!({
+        "local": "local",
+        "gemini_carbon": "gemini_carbon",
+    });
+    let started1 = Instant::now();
+    let err1 = prog1
+        .execute_admitted(
+            &mut store1,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx1,
+                inputs: &inputs1,
+                policy: &json!({}),
+                env: &env,
+                execution: &pin1,
+            },
+            &host1,
+        )
+        .unwrap_err();
+    assert!(
+        started1.elapsed() < Duration::from_secs(2),
+        "for_each preflight must fail immediately without executing preceding step `first`"
+    );
+    assert!(matches!(err1, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    let dispatched1 = host1.dispatched();
+    assert!(
+        !dispatched1.iter().any(|j| j == "job-1" || j == "job-2"),
+        "preceding step `first` must NEVER dispatch on preflight failure, got: {dispatched1:?}"
+    );
+    assert!(
+        dispatched1.contains(&"hook-second".to_string()),
+        "targeted on_error hook for failing step must run, got: {dispatched1:?}"
+    );
+    assert!(
+        dispatched1.contains(&"cleanup-ran".to_string()),
+        "cleanup(on: always) must still execute, got: {dispatched1:?}"
+    );
+    let frames1 = list_effect_frames(&dir1.path().join("store.sqlite"));
+    assert!(
+        !frames1
+            .iter()
+            .any(|f| f.starts_with("fk1:results@") && !f.contains("/$on_error/")),
+        "zero for_each iteration body effects may be written, got: {frames1:?}"
+    );
+    assert!(
+        frames1
+            .iter()
+            .any(|f| f == "fk1:results@0/second/$on_error/$hook/on_bad_step/note"),
+        "expected targeted on_error hook frame, got: {frames1:?}"
+    );
+
+    // 2. Concurrent parallel subflow arm: arm `a` runs a subflow with
+    //    [Step 1 = available call (would block 30s), Step 2 = unavailable adapter],
+    //    and sibling arm `b` would also block 30s.
+    //    Neither Step 1 in arm `a` nor sibling arm `b` may dispatch, while on_error and
+    //    cleanup(on: always) still run cleanly.
+    const PARALLEL_SUBFLOW_PRECEDING_CALL: &str = r#"afl 1
+subflow two_step(tag: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent missing {
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx1 { include: [tag], max_tokens: 4, on_overflow: fail }
+  step first = agent.run(agent: available, context: ctx1)
+  context ctx2 { include: [first.summary], max_tokens: 4, on_overflow: fail }
+  step second = agent.run(agent: missing, context: ctx2)
+  emit second.summary
+}
+
+workflow provider_call {
+  limits { max_active_wall: 3h, max_wall: 3h, max_cost_usd: 5 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_b { include: ["arm-b"], max_tokens: 4, on_overflow: fail }
+  context ctx_hook { include: ["hook-second"], max_tokens: 4, on_overflow: fail }
+  context ctx_clean { include: ["cleanup-ran"], max_tokens: 4, on_overflow: fail }
+  hook on_bad_step on_error(target: second) for provider_call {
+    step note = agent.run(agent: available, context: ctx_hook)
+  }
+  cleanup(on: always) {
+    step clean = agent.run(agent: available, context: ctx_clean)
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    a: call two_step(tag: "arm-a-first")
+    b: agent.run(agent: available, context: ctx_b)
+  }
+  outputs { ok: fan.b.summary }
+}
+"#;
+    let dir2 = tempdir().unwrap();
+    let (prog2, mut store2, ctx2, pin2, trust2) = setup_concurrency_run(
+        dir2.path(),
+        PARALLEL_SUBFLOW_PRECEDING_CALL,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host2 = ConcurrencyHost::new(
+        trust2,
+        &pin2,
+        0,
+        BTreeMap::from([
+            (
+                "arm-a-first".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+            (
+                "arm-b".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+        ]),
+    );
+    let started2 = Instant::now();
+    let err2 = prog2
+        .execute_admitted(
+            &mut store2,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx2,
+                inputs: &json!({}),
+                policy: &json!({}),
+                env: &env,
+                execution: &pin2,
+            },
+            &host2,
+        )
+        .unwrap_err();
+    assert!(
+        started2.elapsed() < Duration::from_secs(2),
+        "parallel subflow preflight must fail immediately without running Step 1 or arm b"
+    );
+    assert!(matches!(err2, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    let dispatched2 = host2.dispatched();
+    assert!(
+        !dispatched2
+            .iter()
+            .any(|j| j == "arm-a-first" || j == "arm-b"),
+        "neither arm-a Step 1 nor sibling arm-b may dispatch, got: {dispatched2:?}"
+    );
+    assert!(dispatched2.contains(&"hook-second".to_string()));
+    assert!(dispatched2.contains(&"cleanup-ran".to_string()));
+    let frames2 = list_effect_frames(&dir2.path().join("store.sqlite"));
+    assert!(
+        !frames2
+            .iter()
+            .any(|f| f.starts_with("fk1:fan/") && !f.contains("/$on_error/")),
+        "zero parallel arm body effects may be written, got: {frames2:?}"
+    );
+    assert!(
+        frames2
+            .iter()
+            .any(|f| f == "fk1:fan/a/second/$on_error/$hook/on_bad_step/note"),
+        "expected targeted on_error hook frame, got: {frames2:?}"
+    );
+
+    // 3. Negative control: when an inner subflow exits early via `require false` BEFORE
+    //    a later unavailable adapter call, preflight stops scanning at `require` and does
+    //    NOT falsely raise AdapterUnavailable for unreachable code.
+    const CONDITIONAL_UNREACHABLE_MISSING: &str = r#"afl 1
+subflow guarded_inner() -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  require false else cancel("early-stop")
+  emit "unreachable"
+}
+
+subflow guarded_outer() -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  agent missing {
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_bad { include: ["bad"], max_tokens: 4, on_overflow: fail }
+  step g = call guarded_inner()
+  step bad = agent.run(agent: missing, context: ctx_bad)
+  emit bad.summary
+}
+
+workflow provider_call {
+  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_b { include: ["arm-b"], max_tokens: 4, on_overflow: fail }
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    a: call guarded_outer()
+    b: agent.run(agent: available, context: ctx_b)
+  }
+  outputs { ok: fan.b.summary }
+}
+"#;
+    let dir3 = tempdir().unwrap();
+    let (prog3, mut store3, ctx3, pin3, trust3) = setup_concurrency_run(
+        dir3.path(),
+        CONDITIONAL_UNREACHABLE_MISSING,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host3 = ConcurrencyHost::new(trust3, &pin3, 0, BTreeMap::new());
+    let out3 = prog3
+        .execute_admitted(
+            &mut store3,
+            afl_engine::reducer::execution::AdmittedExecution {
+                run: &ctx3,
+                inputs: &json!({}),
+                policy: &json!({}),
+                env: &env,
+                execution: &pin3,
+            },
+            &host3,
+        )
+        .unwrap();
+    assert_eq!(out3, RunOutcome::Cancelled("early-stop".into()));
+}
