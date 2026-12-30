@@ -74,10 +74,12 @@ without internal vocabulary and retire the earlier `raw.yml` and `feature_reques
   OS/architecture, expected result, and short redacted error fields.
 
 Every form opens with a pre-submission notice stating its audience, public visibility (requiring
-GitHub sign-in), private security reporting via `SECURITY.md`, and what to omit (prompts,
+GitHub sign-in), private security reporting via GitHub Private Vulnerability Reporting
+(`/security/advisories/new`, documented in `SECURITY.md`), and what to omit (prompts,
 tokens, API keys, private repository names/paths, and raw logs) with concrete redaction
 examples. `.github/ISSUE_TEMPLATE/config.yml` disables blank issues, omits disabled GitHub
-Discussions links, and points security reports to `SECURITY.md#reporting-a-vulnerability`.
+Discussions links, and points security reports directly to GitHub Private Vulnerability
+Reporting (`/security/advisories/new`).
 
 Every form applies `triage/pending` so all new external issues enter the same triage queue.
 The `bug` queue hint on `bug_report.yml` (and any legacy `enhancement` label on existing

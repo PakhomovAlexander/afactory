@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability (private)
-    url: https://github.com/PakhomovAlexander/afactory/blob/main/SECURITY.md#reporting-a-vulnerability
-    about: Never open a public issue for a vulnerability or sensitive report. Read SECURITY.md for the private reporting route and what to omit.
+    url: https://github.com/PakhomovAlexander/afactory/security/advisories/new
+    about: Never open a public issue for a vulnerability or sensitive report. Submit privately via GitHub Private Vulnerability Reporting (requires GitHub sign-in; see SECURITY.md for what to omit).

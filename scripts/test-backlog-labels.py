@@ -230,11 +230,12 @@ class Templates(unittest.TestCase):
         self.assertGreaterEqual(len(items), 2, name)
         self.assertEqual(field(items[0], 'type'), 'markdown', (name, 'first body item must be pre-submission notice'))
         intro = items[0].lower()
-        for needle in ('public', 'signing in to github', 'maintainer', 'security.md#reporting-a-vulnerability',
+        for needle in ('public', 'signing in to github', 'maintainer',
+                       'https://github.com/pakhomovalexander/afactory/security/advisories/new',
+                       'security.md#reporting-a-vulnerability',
                        'what to omit', '<redacted_token>', '/path/to/repo'):
             self.assertIn(needle, intro, (name, needle))
         self.assertNotRegex(text, r'(?i)github\.com/PakhomovAlexander/afactory/discussions', name)
-        self.assertNotIn('security/advisories/new', text, name)
         prose = re.sub(r'(?m)^labels:.*$', '', text)
         for pattern in self.FORBIDDEN_JARGON:
             self.assertNotRegex(prose, pattern, (name, pattern))
@@ -300,16 +301,27 @@ class Templates(unittest.TestCase):
         self.assertNotIn('\t', text)
         self.assertRegex(text, r'(?m)^blank_issues_enabled: false$')
         self.assertNotRegex(text, r'(?i)/discussions\b')
-        self.assertNotIn('security/advisories/new', text)
         self.assertEqual(self.EMAIL_RE.findall(text), [])
         urls = re.findall(r'(?m)^\s*url:\s*(\S+)\s*$', text)
         self.assertTrue(urls, 'config.yml must define at least one contact link')
         for url in urls:
             self.assertTrue(url.startswith('https://'), url)
         self.assertIn(
-            'https://github.com/PakhomovAlexander/afactory/blob/main/SECURITY.md#reporting-a-vulnerability',
+            'https://github.com/PakhomovAlexander/afactory/security/advisories/new',
             urls,
         )
+
+    def test_security_policy_documents_live_private_vulnerability_reporting(self):
+        text = (ROOT / 'SECURITY.md').read_text(encoding='utf-8')
+        self.assertNotIn('\t', text)
+        self.assertNotRegex(text, r'(?i)/discussions\b')
+        self.assertEqual(self.EMAIL_RE.findall(text), [])
+        section = text.split('## Reporting a vulnerability', 1)[1].split('\n## Security model', 1)[0]
+        section_norm = re.sub(r'\s+', ' ', section.lower())
+        self.assertIn('https://github.com/pakhomovalexander/afactory/security/advisories/new', section_norm)
+        self.assertIn('within 7 days', section_norm)
+        self.assertIn('coordinated disclosure', section_norm)
+        self.assertNotIn('not yet enabled', section_norm)
 
 
 if __name__ == '__main__':

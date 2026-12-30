@@ -8,7 +8,7 @@ body:
       value: |
         **Audience and visibility:** This form opens a **public GitHub issue** visible to the AFactory maintainer and anyone on the internet. Submitting requires signing in to GitHub.
 
-        **Sensitive or security reports:** Do **not** report security vulnerabilities here. Follow [SECURITY.md](https://github.com/PakhomovAlexander/afactory/blob/main/SECURITY.md#reporting-a-vulnerability) for private reporting.
+        **Sensitive or security reports:** Do **not** report security vulnerabilities here. Submit privately via [GitHub Private Vulnerability Reporting](https://github.com/PakhomovAlexander/afactory/security/advisories/new) (see [SECURITY.md](https://github.com/PakhomovAlexander/afactory/blob/main/SECURITY.md#reporting-a-vulnerability) for what to omit).
 
         **What to omit before submitting:** Never include prompts, API keys, OAuth tokens, login URLs or codes, private repository names, personal home paths, or raw log files.
 

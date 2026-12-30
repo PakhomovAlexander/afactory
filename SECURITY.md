@@ -24,17 +24,10 @@ releases on that line (`1.N.1`, `1.N.2`, …).
 - **Audience:** The AFactory repository maintainer.
 - **Visibility:** **Private** — never open a public GitHub issue or pull request for a
   security vulnerability or sensitive report.
+- **Route:** Submit privately through GitHub Private Vulnerability Reporting (requires
+  signing in to GitHub):
+  <https://github.com/PakhomovAlexander/afactory/security/advisories/new>
 - **Email:** There is no email route for security reports or ordinary feedback.
-
-### Private reporting status
-
-GitHub Private Vulnerability Reporting (`/security/advisories/new`) is not yet enabled on
-this repository. Before public promotion, the maintainer will enable and privately verify
-GitHub Private Vulnerability Reporting — or record an owner-approved private intake route
-here — and replace this notice with the verified private intake link.
-
-Until that verified private route is live, do not post vulnerability details, credentials,
-private paths, or raw logs in any public issue or pull request.
 
 ### What to include
 
@@ -57,11 +50,10 @@ values before sharing:
 
 ### Response and disclosure
 
-Once your report reaches the verified private route, you will get an acknowledgement within
-7 days. After that, expect a first assessment of severity and scope, a fix or a mitigation
-on the supported line, and credit in the advisory and the CHANGELOG unless you ask not to be
-named. Coordinated disclosure is the default: the advisory is published when the fixed
-release is available.
+You will get an acknowledgement within 7 days. After that, expect a first assessment of
+severity and scope, a fix or a mitigation on the supported line, and credit in the advisory
+and the CHANGELOG unless you ask not to be named. Coordinated disclosure is the default: the
+advisory is published when the fixed release is available.
 
 For non-sensitive questions, first-run feedback, or ordinary bugs, use the public issue forms
 at <https://github.com/PakhomovAlexander/afactory/issues/new/choose> (public; requires
