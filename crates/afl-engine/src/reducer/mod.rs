@@ -541,7 +541,7 @@ impl Program {
         let body_failure_key = FrameKey::new(BODY_FAILURE_FRAME)?;
         let saved_body_failure = store
             .with(|store| store.checkpoint(run_id, &body_failure_key))?
-            .map(|bytes| serde_json::from_slice::<(FrameKey, String)>(&bytes))
+            .map(|bytes| SavedBodyFailure::decode(&bytes))
             .transpose()?;
         let mut journal = Some(Journal::new_root(
             store,
@@ -566,7 +566,7 @@ impl Program {
                         .expect("run journal")
                         .body_failure
                         .take()
-                        .filter(|(_, message)| *message == error.to_string());
+                        .filter(|saved| saved.message == error.to_string());
                 }
                 let terminal_kind = terminal_kind(&terminal);
                 let drain_frame = FrameKey::new("fk1:$drain")?;
@@ -689,7 +689,7 @@ impl Program {
             let entry = journal.as_mut().expect("run journal");
             entry.store.with(|store| {
                 if let Some(failure) = &body_failure {
-                    let bytes = serde_json::to_vec(failure)?;
+                    let bytes = failure.encode()?;
                     store.record_checkpoint(run_id, &body_failure_key, &bytes)?;
                 }
                 for (index, (frame, message, registrations)) in failures.iter().enumerate() {
@@ -1974,6 +1974,44 @@ impl<'store> SharedStore<'store> {
 
 type BarrierMemoryTargets = BTreeSet<(crate::storage::MemoryScopeKey, String)>;
 
+#[derive(Clone)]
+struct SavedBodyFailure {
+    frame: FrameKey,
+    message: String,
+    registrations: Option<Vec<u8>>,
+}
+
+impl SavedBodyFailure {
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if let Ok((frame, message)) = serde_json::from_slice::<(FrameKey, String)>(bytes) {
+            return Ok(Self {
+                frame,
+                message,
+                registrations: None,
+            });
+        }
+        let (frame, message, registrations) =
+            serde_json::from_slice::<(FrameKey, String, Option<Vec<u8>>)>(bytes)?;
+        Ok(Self {
+            frame,
+            message,
+            registrations,
+        })
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        if let Some(registrations) = &self.registrations {
+            Ok(serde_json::to_vec(&(
+                &self.frame,
+                &self.message,
+                Some(registrations),
+            ))?)
+        } else {
+            Ok(serde_json::to_vec(&(&self.frame, &self.message))?)
+        }
+    }
+}
+
 struct Journal<'a, 'store, 'host> {
     store: &'a SharedStore<'store>,
     run_id: &'a str,
@@ -1994,11 +2032,13 @@ struct Journal<'a, 'store, 'host> {
     pending_barrier_commit: Option<crate::storage::BarrierOutbox>,
     // Batch-scoped cancellation token for concurrent parallel / for_each siblings.
     // Never mutates the parent run's global host cancellation flag.
+    pub(super) parent_batch_cancel: Option<Arc<AtomicBool>>,
     pub(super) batch_cancel: Option<Arc<AtomicBool>>,
+    pub(super) batch_cancel_triggered: bool,
     pub(super) uncertain_remote_mutation: bool,
     in_teardown: bool,
-    body_failure: Option<(FrameKey, String)>,
-    saved_body_failure: Option<&'a (FrameKey, String)>,
+    body_failure: Option<SavedBodyFailure>,
+    saved_body_failure: Option<&'a SavedBodyFailure>,
 }
 
 impl Journal<'_, '_, '_> {
@@ -2011,24 +2051,37 @@ impl Journal<'_, '_, '_> {
 
     fn replay_body_failure(&self, frame: &FrameKey) -> Result<()> {
         if !self.in_teardown
-            && let Some((saved_frame, message)) = self.saved_body_failure
-            && saved_frame == frame
+            && let Some(saved) = self.saved_body_failure
+            && &saved.frame == frame
         {
             return Err(Error::TeardownFailure {
                 frame: frame.clone(),
-                message: message.clone(),
+                message: saved.message.clone(),
             });
         }
         Ok(())
     }
 
     fn record_body_failure<T>(&mut self, frame: FrameKey, result: &Result<T>) {
+        self.record_body_failure_with_registrations(frame, result, None);
+    }
+
+    fn record_body_failure_with_registrations<T>(
+        &mut self,
+        frame: FrameKey,
+        result: &Result<T>,
+        registrations: Option<Vec<u8>>,
+    ) {
         if !self.in_teardown
             && self.body_failure.is_none()
             && let Err(error) = result
             && !error.stops_teardown()
         {
-            self.body_failure = Some((frame, error.to_string()));
+            self.body_failure = Some(SavedBodyFailure {
+                frame,
+                message: error.to_string(),
+                registrations,
+            });
         }
     }
 
@@ -2105,7 +2158,7 @@ impl<'a, 'store, 'host> Journal<'a, 'store, 'host> {
         run_id: &'a str,
         admission: Option<&'a approval::Admission<'a>>,
         execution: Option<&'host execution::Execution<'host>>,
-        saved_body_failure: Option<&'a (FrameKey, String)>,
+        saved_body_failure: Option<&'a SavedBodyFailure>,
     ) -> Self {
         Self {
             store,
@@ -2122,7 +2175,9 @@ impl<'a, 'store, 'host> Journal<'a, 'store, 'host> {
             inherited_event_dirty: BTreeSet::new(),
             live_barrier_writes: Vec::new(),
             pending_barrier_commit: None,
+            parent_batch_cancel: None,
             batch_cancel: None,
+            batch_cancel_triggered: false,
             uncertain_remote_mutation: false,
             in_teardown: false,
             body_failure: None,
@@ -2294,6 +2349,12 @@ impl<'a, 'store, 'host> Journal<'a, 'store, 'host> {
             .or_else(|| self.execution.map(|exec| exec.host.cancellation()))
     }
 
+    pub(super) fn parent_batch_cancelled(&self) -> bool {
+        self.parent_batch_cancel
+            .as_deref()
+            .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+    }
+
     fn batch_cancelled(&self) -> bool {
         self.batch_cancel
             .as_deref()
@@ -2302,6 +2363,25 @@ impl<'a, 'store, 'host> Journal<'a, 'store, 'host> {
 
     fn is_cancelled(&self) -> bool {
         self.host_cancelled() || self.batch_cancelled()
+    }
+
+    fn run_deadline_expired(&self) -> bool {
+        self.execution.is_some_and(|exec| {
+            matches!(
+                self.store.with(|store| exec.time(store)),
+                Err(Error::Deadline)
+            )
+        })
+    }
+
+    fn note_batch_cancel_if_applicable(&mut self) {
+        if self.batch_cancelled()
+            && !self.host_cancelled()
+            && !self.parent_batch_cancelled()
+            && !self.run_deadline_expired()
+        {
+            self.batch_cancel_triggered = true;
+        }
     }
 
     fn has_local_subruns(&self) -> bool {
@@ -2334,7 +2414,7 @@ struct LaneShared<'a, 'store, 'host> {
     batch_cancel: Arc<AtomicBool>,
     barrier_epoch: u64,
     in_teardown: bool,
-    saved_body_failure: Option<&'a (FrameKey, String)>,
+    saved_body_failure: Option<&'a SavedBodyFailure>,
 }
 
 impl<'a, 'store, 'host> LaneShared<'a, 'store, 'host> {
@@ -2381,7 +2461,9 @@ impl<'a, 'store, 'host> LaneShared<'a, 'store, 'host> {
             inherited_event_dirty: self.inherited_event_dirty.clone(),
             live_barrier_writes: self.live_barrier_writes.clone(),
             pending_barrier_commit: None,
+            parent_batch_cancel: self.parent_batch_cancel.clone(),
             batch_cancel: Some(Arc::clone(&self.batch_cancel)),
+            batch_cancel_triggered: false,
             uncertain_remote_mutation: false,
             in_teardown: self.in_teardown,
             body_failure: None,
@@ -2405,6 +2487,15 @@ impl<'a, 'store, 'host> LaneShared<'a, 'store, 'host> {
     fn cancel_batch(&self) {
         self.batch_cancel.store(true, Ordering::Release);
     }
+
+    fn run_deadline_expired(&self) -> bool {
+        self.execution.is_some_and(|exec| {
+            matches!(
+                self.store.with(|store| exec.time(store)),
+                Err(Error::Deadline)
+            )
+        })
+    }
 }
 
 struct WorkerExitGuard<'a> {
@@ -2422,6 +2513,160 @@ impl Drop for WorkerExitGuard<'_> {
             cvar.notify_all();
         }
     }
+}
+
+fn ir_path_from_frame_key(frame: &str) -> String {
+    let tail = frame
+        .rsplit_once("/$hook/")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| frame.strip_prefix("fk1:").unwrap_or(frame));
+    tail.split('/')
+        .map(|seg| seg.split_once('@').map_or(seg, |(base, _)| base))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn lookup_checkpointed_memory(
+    call_frame: &str,
+    memory_path: &str,
+    state: &State,
+    memory_checkpoints: &BTreeMap<String, Vec<(String, Value)>>,
+) -> Result<(crate::storage::MemoryScopeKey, String)> {
+    let binding = memory_checkpoints
+        .get(memory_path)
+        .and_then(|entries| {
+            entries
+                .iter()
+                .filter_map(|(mem_frame, val)| {
+                    let prefix = mem_frame.rsplit_once('/').map_or("fk1:", |(dir, _)| dir);
+                    let matches = prefix == "fk1:"
+                        || call_frame
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('@'));
+                    matches.then_some((prefix.len(), val))
+                })
+                .max_by_key(|(len, _)| *len)
+                .map(|(_, val)| val)
+        })
+        .or_else(|| state.values.get(memory_path))
+        .ok_or_else(|| Error::Reference(memory_path.into()))?;
+    let name = string(&binding["name"])?.to_owned();
+    let scope = crate::storage::MemoryScopeKey::parse(string(&binding["scope_key"])?)?;
+    Ok((scope, name))
+}
+
+fn record_step_memory_reads(
+    call_frame: &str,
+    step: Step<'_>,
+    state: &State,
+    memory_checkpoints: &BTreeMap<String, Vec<(String, Value)>>,
+    journal: &mut Journal<'_, '_, '_>,
+) -> Result<()> {
+    if step.opcode != "call" {
+        return Ok(());
+    }
+    let operation = string(&step.operands["operation"])?;
+    match operation {
+        "@std/memory@1.kv.get@1" => {
+            let memory_path = string(&step.operands["memory"])?;
+            let (scope, name) =
+                lookup_checkpointed_memory(call_frame, memory_path, state, memory_checkpoints)?;
+            if journal.has_deferred_kv_write(&scope, &name) {
+                return Err(Error::Invalid(
+                    "cannot read memory inside a concurrent barrier with uncommitted deferred writes",
+                ));
+            }
+            journal.record_barrier_kv_read(&scope, &name);
+        }
+        "@std/memory@1.event_log.recent@1" => {
+            let memory_path = string(&step.operands["memory"])?;
+            let (scope, name) =
+                lookup_checkpointed_memory(call_frame, memory_path, state, memory_checkpoints)?;
+            if journal.has_deferred_event_write(&scope, &name) {
+                return Err(Error::Invalid(
+                    "cannot read memory inside a concurrent barrier with uncommitted deferred writes",
+                ));
+            }
+            journal.record_barrier_event_read(&scope, &name);
+        }
+        op if op.starts_with("@std/memory@1.") => {}
+        _ => {
+            if let Some(raw) = step.operands.get("memory").filter(|v| !v.is_null()) {
+                for entry in array(raw)? {
+                    let path = string(&entry["path"])?;
+                    let (scope, name) =
+                        lookup_checkpointed_memory(call_frame, path, state, memory_checkpoints)?;
+                    if journal.has_deferred_memory_write(scope.as_str(), &name) {
+                        return Err(Error::Invalid(
+                            "cannot snapshot memory inside a concurrent barrier with uncommitted deferred writes",
+                        ));
+                    }
+                    journal.record_barrier_snapshot_read(&scope, &name);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_checkpointed_barrier_reads(
+    ops: &[Step<'_>],
+    step: Step<'_>,
+    state: &State,
+    key: &FrameKey,
+    journal: &mut Journal<'_, '_, '_>,
+) -> Result<()> {
+    if step.opcode == "call" {
+        return record_step_memory_reads(key.as_str(), step, state, &BTreeMap::new(), journal);
+    }
+    if !matches!(
+        step.opcode,
+        "subflow" | "branch" | "match" | "parallel" | "for" | "for_each" | "revise"
+    ) {
+        return Ok(());
+    }
+    let checkpoints = journal
+        .store
+        .with(|store| store.list_checkpoints(journal.run_id))?;
+    let slash_prefix = format!("{}/", key.as_str());
+    let at_prefix = format!("{}@", key.as_str());
+    let descendants: Vec<(FrameKey, Vec<u8>)> = checkpoints
+        .into_iter()
+        .filter(|(frame, _)| {
+            let s = frame.as_str();
+            s.starts_with(&slash_prefix) || s.starts_with(&at_prefix)
+        })
+        .collect();
+    if descendants.is_empty() {
+        return Ok(());
+    }
+    let mut memory_checkpoints: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
+    for (frame, bytes) in &descendants {
+        let ir_path = ir_path_from_frame_key(frame.as_str());
+        if let Some(op) = ops
+            .iter()
+            .copied()
+            .find(|op| op.path == ir_path && op.opcode == "memory")
+            && let Ok(cp) = Checkpoint::decode(bytes)
+            && let Control::Bind(val) = cp.control
+        {
+            memory_checkpoints
+                .entry(op.path.to_owned())
+                .or_default()
+                .push((frame.as_str().to_owned(), val));
+        }
+    }
+    for (frame, _) in &descendants {
+        let ir_path = ir_path_from_frame_key(frame.as_str());
+        if let Some(op) = ops
+            .iter()
+            .copied()
+            .find(|op| op.path == ir_path && op.opcode == "call")
+        {
+            record_step_memory_reads(frame.as_str(), op, state, &memory_checkpoints, journal)?;
+        }
+    }
+    Ok(())
 }
 
 fn check_cross_lane_barrier_conflicts(lanes: &[(&BarrierReads, &BarrierOutbox)]) -> Result<()> {
@@ -2595,10 +2840,9 @@ fn is_run_fatal_stop(stop: &LaneStop) -> bool {
     )
 }
 
-fn is_consequential_cancel_error(err: &Error) -> bool {
+pub(super) fn is_consequential_cancel_error(err: &Error) -> bool {
     match err {
-        Error::Deadline
-        | Error::Connector(af_connector::Error::Cancelled | af_connector::Error::TimedOut) => true,
+        Error::Deadline | Error::Connector(af_connector::Error::Cancelled) => true,
         Error::Connector(af_connector::Error::AgentDiagnostic(msg)) => {
             msg.to_ascii_lowercase().contains("cancel")
         }
@@ -2637,10 +2881,32 @@ struct ParallelArmSpec<'a> {
 
 const MAX_PREFLIGHT_SUBFLOW_DEPTH: usize = 64;
 
+#[derive(Default)]
+struct PreflightRegistrations {
+    cleanups: Vec<Cleanup>,
+    obligations: Vec<Obligation>,
+    decision_hooks: Vec<(String, State)>,
+    event_hooks: Vec<(String, String, State)>,
+    drain_hooks: Vec<DrainHook>,
+    memory_contracts: Vec<(crate::storage::MemoryScopeKey, String, Vec<u8>)>,
+}
+
+impl PreflightRegistrations {
+    fn extend(&mut self, other: Self) {
+        self.cleanups.extend(other.cleanups);
+        self.obligations.extend(other.obligations);
+        self.decision_hooks.extend(other.decision_hooks);
+        self.event_hooks.extend(other.event_hooks);
+        self.drain_hooks.extend(other.drain_hooks);
+        self.memory_contracts.extend(other.memory_contracts);
+    }
+}
+
 struct PreflightFailure {
     frame: FrameKey,
     target: String,
     state: State,
+    registrations: PreflightRegistrations,
     error: Error,
 }
 
@@ -2650,7 +2916,7 @@ struct ParallelLaneOutcome {
     cleanups: Vec<Cleanup>,
     obligations: Vec<Obligation>,
     drain_hooks: Vec<DrainHook>,
-    body_failure: Option<(FrameKey, String)>,
+    body_failure: Option<SavedBodyFailure>,
     from_hook: bool,
     consequential_cancel: bool,
     uncertain_remote_mutation: bool,
@@ -2663,7 +2929,7 @@ struct ForEachLaneOutcome {
     cleanups: Vec<Cleanup>,
     obligations: Vec<Obligation>,
     drain_hooks: Vec<DrainHook>,
-    body_failure: Option<(FrameKey, String)>,
+    body_failure: Option<SavedBodyFailure>,
     consequential_cancel: bool,
     uncertain_remote_mutation: bool,
     outbox: BarrierOutbox,
@@ -3274,6 +3540,9 @@ impl Reducer<'_> {
             if let Some(Err(exit)) = approval {
                 return Ok(exit);
             }
+            if journal.barriers.last().is_some() {
+                restore_checkpointed_barrier_reads(ops, step, state, key, journal)?;
+            }
             if let Some(outbox) = checkpoint.deferred_writes
                 && journal.barriers.last().is_some()
             {
@@ -3518,6 +3787,7 @@ impl Reducer<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preflight_unconditional_block(
         &self,
         ops: &[Step<'_>],
@@ -3525,6 +3795,8 @@ impl Reducer<'_> {
         state: &State,
         journal: &Journal<'_, '_, '_>,
         depth: usize,
+        regs: &mut PreflightRegistrations,
+        seen_unexecuted_call: &mut bool,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
         let mut nested = state.clone();
         let nested_prefix = format!("{prefix}/");
@@ -3536,40 +3808,241 @@ impl Reducer<'_> {
                 continue;
             }
             match step.opcode {
-                "policy" | "limits" | "memory" | "hook" | "obligation" | "cleanup" => {}
+                "policy" | "limits" => {}
+                "memory" => {
+                    if let Ok(name) = string(&step.operands["name"])
+                        && let Ok(scope_key) = match string(&step.operands["scope"]["kind"]) {
+                            Ok("run") => crate::storage::MemoryScopeKey::for_run(journal.run_id)
+                                .map_err(Error::from),
+                            Ok("entity") => {
+                                let key_val = self.eval(&step.operands["scope"]["key"], &nested);
+                                let tenant_val =
+                                    self.eval(&step.operands["scope"]["tenant"], &nested);
+                                match (key_val, tenant_val) {
+                                    (Ok(kv), Ok(tv)) => {
+                                        let jcs = crate::approval::encoding::canonical(&kv)
+                                            .map_err(|_| Error::Invalid("entity scope key"));
+                                        let tenant = tv.as_str().filter(|s| !s.is_empty());
+                                        match (jcs, tenant) {
+                                            (Ok(jcs), Some(tenant)) => {
+                                                crate::storage::MemoryScopeKey::for_entity(
+                                                    tenant, &jcs,
+                                                )
+                                                .map_err(Error::from)
+                                            }
+                                            _ => Err(Error::Invalid("entity scope key")),
+                                        }
+                                    }
+                                    _ => Err(Error::Invalid("entity scope key")),
+                                }
+                            }
+                            _ => Err(Error::Invalid("memory scope kind")),
+                        }
+                    {
+                        let contract = json!({
+                            "kind": step.operands["kind"],
+                            "key_type": step.operands["key_type"],
+                            "value_type": step.operands["value_type"],
+                            "min_trust": step.operands["min_trust"],
+                        });
+                        if !*seen_unexecuted_call
+                            && let Ok(contract_jcs) =
+                                crate::approval::encoding::canonical(&contract)
+                        {
+                            regs.memory_contracts.push((
+                                scope_key.clone(),
+                                name.to_owned(),
+                                contract_jcs,
+                            ));
+                        }
+                        nested.values.insert(
+                            step.path.into(),
+                            json!({
+                                "name": name,
+                                "scope_key": scope_key.as_str(),
+                            }),
+                        );
+                    }
+                }
+                "hook" => {
+                    if !*seen_unexecuted_call
+                        && nested.hook_trigger.is_none()
+                        && nested.decision_hook.is_none()
+                        && let Some(event) = step.operands["event"].as_str()
+                    {
+                        if event == "on_decision_requested" {
+                            regs.decision_hooks.push((step.path.into(), nested.clone()));
+                        } else if event == "on_drain" {
+                            regs.drain_hooks.push(DrainHook {
+                                path: step.path.into(),
+                                captured: nested.clone(),
+                            });
+                        } else if is_step_hook_event(event)
+                            || matches!(event, "on_exhaust" | "on_timeout")
+                        {
+                            regs.event_hooks.push((
+                                step.path.into(),
+                                event.to_owned(),
+                                nested.clone(),
+                            ));
+                        }
+                    }
+                }
+                "obligation" => {
+                    if !*seen_unexecuted_call
+                        && let Ok(name) = string(&step.operands["name"])
+                        && let Ok(on_mode) = string(&step.operands["on"])
+                        && let Ok(frame) = nested.frame(step.path)
+                    {
+                        let settled = journal
+                            .store
+                            .with(|store| store.obligation_settled(journal.run_id, &frame))
+                            .ok()
+                            .flatten()
+                            .unwrap_or(false);
+                        if settled {
+                            nested.settled_obligations.insert(frame.clone());
+                        }
+                        let captured = nested.clone();
+                        nested
+                            .obligation_frames
+                            .insert(name.to_owned(), frame.clone());
+                        regs.obligations.push(Obligation {
+                            path: step.path.to_owned(),
+                            name: name.to_owned(),
+                            on_mode: on_mode.to_owned(),
+                            frame,
+                            captured,
+                        });
+                    }
+                }
+                "cleanup" => {
+                    if !*seen_unexecuted_call && step.operands["on"] == "always" {
+                        regs.cleanups.push(Cleanup {
+                            path: step.path.into(),
+                            captured: nested.clone(),
+                        });
+                    }
+                }
                 "let" => {
                     if let Ok(value) = self.eval(&step.operands["expression"], &nested) {
+                        let parent_roots = nested.bench_roots.clone();
+                        record_expr_bench_roots(
+                            step.path,
+                            &step.operands["expression"],
+                            &parent_roots,
+                            &mut nested.bench_roots,
+                        );
+                        let step_trust = step.operands["effective_trust"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                reference_root(&step.operands["expression"])
+                                    .and_then(|k| nested.value_trust.get(k))
+                                    .cloned()
+                            })
+                            .unwrap_or_else(|| "PolicyLiteral".into());
+                        nested.value_trust.insert(step.path.into(), step_trust);
                         nested.values.insert(step.path.into(), value);
+                        let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                        nested.settled.insert(short.to_owned());
                     }
                 }
                 "context" => {
                     if let Ok(value) = self.context(step.operands, &nested) {
+                        let step_trust = step.operands["effective_trust"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                value
+                                    .get("filesystem")
+                                    .and_then(|f| f.get("effective_trust"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| "PolicyLiteral".into());
+                        nested.value_trust.insert(step.path.into(), step_trust);
                         nested.values.insert(step.path.into(), value);
+                        let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                        nested.settled.insert(short.to_owned());
                     }
                 }
-                "call" => match self.preflight_call_adapter(ops, *step, &nested, journal) {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(false),
-                    Err(error) => {
-                        let Ok(frame) = nested.frame(step.path) else {
-                            return Ok(false);
-                        };
-                        let target = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
-                        return Err(Box::new(PreflightFailure {
-                            frame,
-                            target,
-                            state: nested,
-                            error,
-                        }));
+                "call" => {
+                    if let Ok(frame) = nested.frame(step.path)
+                        && let Ok(Some(bytes)) = journal
+                            .store
+                            .with(|store| store.checkpoint(journal.run_id, &frame))
+                        && let Ok(cp) = Checkpoint::decode(&bytes)
+                    {
+                        if !*seen_unexecuted_call {
+                            regs.cleanups.extend(cp.cleanups);
+                            regs.obligations.extend(cp.obligations);
+                            regs.drain_hooks.extend(cp.drain_hooks);
+                        }
+                        if let Control::Bind(val) = cp.control {
+                            nested.values.insert(step.path.into(), val);
+                            let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                            nested.settled.insert(short.to_owned());
+                        }
+                        continue;
                     }
-                },
+                    match self.preflight_call_adapter(ops, *step, &nested, journal) {
+                        Ok(true) => {
+                            *seen_unexecuted_call = true;
+                        }
+                        Ok(false) => return Ok(false),
+                        Err(error) => {
+                            let Ok(frame) = nested.frame(step.path) else {
+                                return Ok(false);
+                            };
+                            let target =
+                                step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
+                            return Err(Box::new(PreflightFailure {
+                                frame,
+                                target,
+                                state: nested,
+                                registrations: std::mem::take(regs),
+                                error,
+                            }));
+                        }
+                    }
+                }
                 "subflow" => {
-                    if !self.preflight_subflow_step(ops, *step, &nested, journal, depth)? {
+                    if !self.preflight_subflow_step(
+                        ops,
+                        *step,
+                        &nested,
+                        journal,
+                        depth,
+                        regs,
+                        seen_unexecuted_call,
+                    )? {
                         return Ok(false);
                     }
                 }
                 "parallel" => {
-                    if !self.preflight_nested_parallel_step(ops, *step, &nested, journal, depth)? {
+                    if !self.preflight_nested_parallel_step(
+                        ops,
+                        *step,
+                        &nested,
+                        journal,
+                        depth,
+                        regs,
+                        seen_unexecuted_call,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                "branch" | "match" => {
+                    if !self.preflight_branch_or_match_step(
+                        ops,
+                        *step,
+                        &nested,
+                        journal,
+                        depth,
+                        regs,
+                        seen_unexecuted_call,
+                    )? {
                         return Ok(false);
                     }
                 }
@@ -3580,6 +4053,7 @@ impl Reducer<'_> {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preflight_subflow_step(
         &self,
         ops: &[Step<'_>],
@@ -3587,6 +4061,8 @@ impl Reducer<'_> {
         state: &State,
         journal: &Journal<'_, '_, '_>,
         depth: usize,
+        regs: &mut PreflightRegistrations,
+        seen_unexecuted_call: &mut bool,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
@@ -3594,24 +4070,51 @@ impl Reducer<'_> {
         let Ok(frame) = state.frame(step.path) else {
             return Ok(false);
         };
-        if journal
+        if let Ok(Some(bytes)) = journal
             .store
             .with(|store| store.checkpoint(journal.run_id, &frame))
-            .ok()
-            .flatten()
-            .is_some()
         {
+            if !*seen_unexecuted_call && let Ok(cp) = Checkpoint::decode(&bytes) {
+                regs.cleanups.extend(cp.cleanups);
+                regs.obligations.extend(cp.obligations);
+                regs.drain_hooks.extend(cp.drain_hooks);
+            }
             return Ok(true);
         }
         let mut sub_state = state.clone();
+        sub_state.path = step.path.into();
+        sub_state.exit_bench_roots.clear();
         if let Ok(values) = self.values(&step.operands["args"], state) {
             sub_state
                 .values
                 .insert(format!("{}/$args", step.path), values);
         }
-        self.preflight_unconditional_block(ops, step.path, &sub_state, journal, depth + 1)
+        let mut sub_regs = PreflightRegistrations::default();
+        let mut sub_unexecuted = *seen_unexecuted_call;
+        match self.preflight_unconditional_block(
+            ops,
+            step.path,
+            &sub_state,
+            journal,
+            depth + 1,
+            &mut sub_regs,
+            &mut sub_unexecuted,
+        ) {
+            Ok(unconditional) => {
+                regs.extend(sub_regs);
+                *seen_unexecuted_call |= sub_unexecuted;
+                Ok(unconditional)
+            }
+            Err(mut failure) => {
+                let mut combined = std::mem::take(regs);
+                combined.extend(failure.registrations);
+                failure.registrations = combined;
+                Err(failure)
+            }
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preflight_nested_parallel_step(
         &self,
         ops: &[Step<'_>],
@@ -3619,6 +4122,8 @@ impl Reducer<'_> {
         state: &State,
         journal: &Journal<'_, '_, '_>,
         depth: usize,
+        regs: &mut PreflightRegistrations,
+        seen_unexecuted_call: &mut bool,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
@@ -3626,19 +4131,22 @@ impl Reducer<'_> {
         let Ok(frame) = state.frame(step.path) else {
             return Ok(false);
         };
-        if journal
+        if let Ok(Some(bytes)) = journal
             .store
             .with(|store| store.checkpoint(journal.run_id, &frame))
-            .ok()
-            .flatten()
-            .is_some()
         {
+            if !*seen_unexecuted_call && let Ok(cp) = Checkpoint::decode(&bytes) {
+                regs.cleanups.extend(cp.cleanups);
+                regs.obligations.extend(cp.obligations);
+                regs.drain_hooks.extend(cp.drain_hooks);
+            }
             return Ok(true);
         }
         let Ok(raw_arms) = array(&step.operands["arms"]) else {
             return Ok(false);
         };
         let mut all_unconditional = true;
+        let mut any_unexecuted = *seen_unexecuted_call;
         for arm in raw_arms {
             let Ok(arm_path) = string(&arm["path"]) else {
                 return Ok(false);
@@ -3646,13 +4154,131 @@ impl Reducer<'_> {
             let Some(arm_step) = ops.iter().copied().find(|op| op.path == arm_path) else {
                 return Ok(false);
             };
-            if !self.preflight_arm_step(ops, arm_step, state, journal, depth + 1)? {
-                all_unconditional = false;
+            let mut arm_regs = PreflightRegistrations::default();
+            let mut arm_unexecuted = *seen_unexecuted_call;
+            match self.preflight_arm_step(
+                ops,
+                arm_step,
+                state,
+                journal,
+                depth + 1,
+                &mut arm_regs,
+                &mut arm_unexecuted,
+            ) {
+                Ok(unconditional) => {
+                    any_unexecuted |= arm_unexecuted;
+                    if !unconditional {
+                        all_unconditional = false;
+                    }
+                }
+                Err(mut failure) => {
+                    let mut combined = std::mem::take(regs);
+                    combined.extend(failure.registrations);
+                    failure.registrations = combined;
+                    return Err(failure);
+                }
             }
         }
+        *seen_unexecuted_call |= any_unexecuted;
         Ok(all_unconditional)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_branch_or_match_step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+        regs: &mut PreflightRegistrations,
+        seen_unexecuted_call: &mut bool,
+    ) -> std::result::Result<bool, Box<PreflightFailure>> {
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH || *seen_unexecuted_call {
+            return Ok(false);
+        }
+        let Ok(frame) = state.frame(step.path) else {
+            return Ok(false);
+        };
+        if let Ok(Some(bytes)) = journal
+            .store
+            .with(|store| store.checkpoint(journal.run_id, &frame))
+        {
+            if let Ok(cp) = Checkpoint::decode(&bytes) {
+                regs.cleanups.extend(cp.cleanups);
+                regs.obligations.extend(cp.obligations);
+                regs.drain_hooks.extend(cp.drain_hooks);
+            }
+            return Ok(true);
+        }
+        let args = step.operands;
+        let subject_expr = &args["subject"]["expression"];
+        let subject_type = &args["subject"]["ty"];
+        let Ok(subject) = self.eval(subject_expr, state) else {
+            return Ok(false);
+        };
+        let Ok(arms) = array(&args["arms"]) else {
+            return Ok(false);
+        };
+        for arm in arms {
+            let Ok(path) = string(&arm["body"]) else {
+                return Ok(false);
+            };
+            let guard = &arm["guard"];
+            let mut arm_state = state.clone();
+            arm_state.path = step.path.into();
+            arm_state.exit_bench_roots.clear();
+            let matched = if let Some(when) = guard.get("when") {
+                let Ok(val) = self.eval(&when["expression"], state) else {
+                    return Ok(false);
+                };
+                let Ok(cond) = boolean(&val) else {
+                    return Ok(false);
+                };
+                cond
+            } else {
+                let Ok(cond) = match_pattern(
+                    guard,
+                    &subject,
+                    subject_type,
+                    subject_expr,
+                    path,
+                    &mut arm_state,
+                ) else {
+                    return Ok(false);
+                };
+                cond
+            };
+            if matched {
+                let mut arm_regs = PreflightRegistrations::default();
+                let mut arm_unexecuted = *seen_unexecuted_call;
+                return match self.preflight_unconditional_block(
+                    ops,
+                    path,
+                    &arm_state,
+                    journal,
+                    depth + 1,
+                    &mut arm_regs,
+                    &mut arm_unexecuted,
+                ) {
+                    Ok(unconditional) => {
+                        regs.extend(arm_regs);
+                        *seen_unexecuted_call |= arm_unexecuted;
+                        Ok(unconditional)
+                    }
+                    Err(mut failure) => {
+                        let mut combined = std::mem::take(regs);
+                        combined.extend(failure.registrations);
+                        failure.registrations = combined;
+                        Err(failure)
+                    }
+                };
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn preflight_arm_step(
         &self,
         ops: &[Step<'_>],
@@ -3660,25 +4286,71 @@ impl Reducer<'_> {
         state: &State,
         journal: &Journal<'_, '_, '_>,
         depth: usize,
+        regs: &mut PreflightRegistrations,
+        seen_unexecuted_call: &mut bool,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
         match step.opcode {
-            "call" => match self.preflight_call_adapter(ops, step, state, journal) {
-                Ok(unconditional) => Ok(unconditional),
-                Err(error) => {
-                    let Ok(frame) = state.frame(step.path) else {
-                        return Ok(false);
-                    };
-                    let target = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
-                    Err(Box::new(PreflightFailure {
-                        frame,
-                        target,
-                        state: state.clone(),
-                        error,
-                    }))
+            "call" => {
+                if let Ok(frame) = state.frame(step.path)
+                    && let Ok(Some(bytes)) = journal
+                        .store
+                        .with(|store| store.checkpoint(journal.run_id, &frame))
+                {
+                    if !*seen_unexecuted_call && let Ok(cp) = Checkpoint::decode(&bytes) {
+                        regs.cleanups.extend(cp.cleanups);
+                        regs.obligations.extend(cp.obligations);
+                        regs.drain_hooks.extend(cp.drain_hooks);
+                    }
+                    return Ok(true);
                 }
-            },
-            "subflow" => self.preflight_subflow_step(ops, step, state, journal, depth),
-            "parallel" => self.preflight_nested_parallel_step(ops, step, state, journal, depth),
+                match self.preflight_call_adapter(ops, step, state, journal) {
+                    Ok(true) => {
+                        *seen_unexecuted_call = true;
+                        Ok(true)
+                    }
+                    Ok(false) => Ok(false),
+                    Err(error) => {
+                        let Ok(frame) = state.frame(step.path) else {
+                            return Ok(false);
+                        };
+                        let target = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
+                        Err(Box::new(PreflightFailure {
+                            frame,
+                            target,
+                            state: state.clone(),
+                            registrations: std::mem::take(regs),
+                            error,
+                        }))
+                    }
+                }
+            }
+            "subflow" => self.preflight_subflow_step(
+                ops,
+                step,
+                state,
+                journal,
+                depth,
+                regs,
+                seen_unexecuted_call,
+            ),
+            "parallel" => self.preflight_nested_parallel_step(
+                ops,
+                step,
+                state,
+                journal,
+                depth,
+                regs,
+                seen_unexecuted_call,
+            ),
+            "branch" | "match" => self.preflight_branch_or_match_step(
+                ops,
+                step,
+                state,
+                journal,
+                depth,
+                regs,
+                seen_unexecuted_call,
+            ),
             _ => Ok(false),
         }
     }
@@ -3693,8 +4365,34 @@ impl Reducer<'_> {
         if journal.saved_body_failure.is_some() {
             return Ok(());
         }
+        let mut completed_regs = PreflightRegistrations::default();
         for arm in arms {
-            self.preflight_arm_step(ops, arm.step, state, journal, 0)?;
+            if let Ok(frame) = state.frame(arm.step.path)
+                && let Ok(Some(bytes)) = journal
+                    .store
+                    .with(|store| store.checkpoint(journal.run_id, &frame))
+                && let Ok(cp) = Checkpoint::decode(&bytes)
+            {
+                completed_regs.cleanups.extend(cp.cleanups);
+                completed_regs.obligations.extend(cp.obligations);
+                completed_regs.drain_hooks.extend(cp.drain_hooks);
+                continue;
+            }
+            let mut arm_regs = PreflightRegistrations::default();
+            let mut seen_unexecuted = false;
+            if let Err(mut failure) = self.preflight_arm_step(
+                ops,
+                arm.step,
+                state,
+                journal,
+                0,
+                &mut arm_regs,
+                &mut seen_unexecuted,
+            ) {
+                completed_regs.extend(failure.registrations);
+                failure.registrations = completed_regs;
+                return Err(failure);
+            }
         }
         Ok(())
     }
@@ -3721,8 +4419,49 @@ impl Reducer<'_> {
                 &state.bench_roots,
                 &mut nested.bench_roots,
             );
-            self.preflight_unconditional_block(ops, path, &nested, journal, 0)?;
+            let mut iter_regs = PreflightRegistrations::default();
+            let mut seen_unexecuted = false;
+            self.preflight_unconditional_block(
+                ops,
+                path,
+                &nested,
+                journal,
+                0,
+                &mut iter_regs,
+                &mut seen_unexecuted,
+            )?;
         }
+        Ok(())
+    }
+
+    fn commit_preflight_registrations(
+        registrations: PreflightRegistrations,
+        journal: &mut Option<Journal<'_, '_, '_>>,
+    ) -> Result<()> {
+        let Some(entry) = journal.as_mut() else {
+            return Ok(());
+        };
+        let run_id = entry.run_id;
+        for (scope_key, name, contract_jcs) in registrations.memory_contracts {
+            entry
+                .store
+                .with(|store| store.bind_memory_contract(&scope_key, &name, &contract_jcs))?;
+        }
+        for obligation in registrations.obligations {
+            entry.store.with(|store| {
+                store.register_obligation(
+                    run_id,
+                    &obligation.name,
+                    &obligation.frame,
+                    &obligation.on_mode,
+                )
+            })?;
+            entry.obligations.push(obligation);
+        }
+        entry.decision_hooks.extend(registrations.decision_hooks);
+        entry.event_hooks.extend(registrations.event_hooks);
+        entry.drain_hooks.extend(registrations.drain_hooks);
+        entry.cleanups.extend(registrations.cleanups);
         Ok(())
     }
 
@@ -3738,8 +4477,13 @@ impl Reducer<'_> {
             frame,
             target,
             state: failure_state,
+            registrations,
             error,
         } = *failure;
+        let reg_start = journal
+            .as_ref()
+            .map_or((0, 0, 0), Journal::registration_counts);
+        Self::commit_preflight_registrations(registrations, journal)?;
         if !error.stops_teardown()
             && state.hook_trigger.is_none()
             && state.decision_hook.is_none()
@@ -3751,7 +4495,8 @@ impl Reducer<'_> {
         }
         let result: Result<Control> = Err(error);
         if let Some(entry) = journal.as_mut() {
-            entry.record_body_failure(barrier_frame, &result);
+            let saved_regs = entry.checkpoint_registrations(reg_start)?;
+            entry.record_body_failure_with_registrations(barrier_frame, &result, saved_regs);
         }
         result
     }
@@ -3836,7 +4581,10 @@ impl Reducer<'_> {
             let mut best_stop: Option<LaneStop> = None;
             let mut best_stop_from_hook = false;
             for arm in &arms {
-                if journal.as_ref().is_some_and(Journal::host_cancelled) {
+                if journal.as_ref().is_some_and(Journal::is_cancelled) {
+                    if let Some(entry) = journal.as_mut() {
+                        entry.note_batch_cancel_if_applicable();
+                    }
                     if pick_higher_priority_stop(&mut best_stop, LaneStop::Err(Error::Deadline)) {
                         best_stop_from_hook = false;
                     }
@@ -3959,7 +4707,14 @@ impl Reducer<'_> {
         // so missing/mismatched adapters fail immediately without executing preceding
         // calls in the failing lane, launching siblings, or polluting the Store.
         let barrier_frame = state.frame(path)?;
-        if let Some(entry) = journal.as_ref() {
+        if let Some(entry) = journal.as_mut()
+            && !entry.in_teardown
+            && let Some(saved) = entry.saved_body_failure
+            && saved.frame == barrier_frame
+        {
+            if let Some(bytes) = saved.registrations.as_deref() {
+                entry.restore_registrations(bytes)?;
+            }
             entry.replay_body_failure(&barrier_frame)?;
         }
         let preflight_err = journal
@@ -4032,14 +4787,14 @@ impl Reducer<'_> {
                             .pop()
                             .map(|b| (b.outbox, b.reads, b.hook_failed.unwrap_or(false)))
                             .unwrap_or_default();
-                        let prior_batch_cancel = shared.batch_cancel.load(Ordering::Acquire)
-                            && !shared.parent_cancelled();
                         let mapped = match outcome {
                             Ok(Control::Bind(value)) => Ok(value),
                             Ok(exit) => Err(LaneStop::Exit(exit)),
                             Err(err) => Err(LaneStop::Err(err)),
                         };
-                        let consequential_cancel = prior_batch_cancel
+                        let consequential_cancel = lj.batch_cancel_triggered
+                            && !shared.parent_cancelled()
+                            && !shared.run_deadline_expired()
                             && !lj.uncertain_remote_mutation
                             && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));
                         let should_abort = match &mapped {
@@ -4090,6 +4845,9 @@ impl Reducer<'_> {
             }
         });
 
+        let run_deadline_expired = shared.run_deadline_expired();
+        drop(shared);
+
         let slots = slots
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4101,7 +4859,7 @@ impl Reducer<'_> {
         let mut best_stop_from_hook = false;
         let mut consequential_stop: Option<LaneStop> = None;
         let mut consequential_stop_from_hook = false;
-        let mut consequential_body_failure: Option<(FrameKey, String)> = None;
+        let mut consequential_body_failure: Option<SavedBodyFailure> = None;
         let mut any_unstarted = false;
 
         for (arm, slot) in arms.iter().zip(slots) {
@@ -4182,6 +4940,14 @@ impl Reducer<'_> {
         }
 
         if let Some(stop) = best_stop {
+            if is_consequential_cancel_stop(&stop)
+                && parent_journal.batch_cancelled()
+                && !parent_journal.host_cancelled()
+                && !parent_journal.parent_batch_cancelled()
+                && !run_deadline_expired
+            {
+                parent_journal.batch_cancel_triggered = true;
+            }
             if best_stop_from_hook
                 && !matches!(&stop, LaneStop::Err(error) if error.stops_teardown())
                 && let Some(failed) = parent_journal.parallel_arm_hook_failed()
@@ -4577,7 +5343,10 @@ impl Reducer<'_> {
             let mut iter_memory_records: Vec<(BarrierReads, BarrierOutbox)> = Vec::new();
             let loop_result: Result<std::result::Result<(), Control>> = (|| {
                 for (idx, item) in items.iter().enumerate() {
-                    if journal.as_ref().is_some_and(Journal::host_cancelled) {
+                    if journal.as_ref().is_some_and(Journal::is_cancelled) {
+                        if let Some(entry) = journal.as_mut() {
+                            entry.note_batch_cancel_if_applicable();
+                        }
                         return Err(Error::Deadline);
                     }
                     let (kv_before, ev_before) = if pushed_barrier {
@@ -4657,7 +5426,14 @@ impl Reducer<'_> {
         // Preflight adapter/provider availability before spawning concurrent workers
         // without executing any preceding calls in the failing iteration.
         let barrier_frame = state.frame(path)?;
-        if let Some(entry) = journal.as_ref() {
+        if let Some(entry) = journal.as_mut()
+            && !entry.in_teardown
+            && let Some(saved) = entry.saved_body_failure
+            && saved.frame == barrier_frame
+        {
+            if let Some(bytes) = saved.registrations.as_deref() {
+                entry.restore_registrations(bytes)?;
+            }
             entry.replay_body_failure(&barrier_frame)?;
         }
         let preflight_err = journal.as_ref().and_then(|entry| {
@@ -4737,8 +5513,6 @@ impl Reducer<'_> {
                             .pop()
                             .map(|b| (b.outbox, b.reads))
                             .unwrap_or_default();
-                        let prior_batch_cancel = shared.batch_cancel.load(Ordering::Acquire)
-                            && !shared.parent_cancelled();
                         let mapped = match outcome {
                             Ok(Control::Emit(val)) => Ok(Some(val)),
                             Ok(Control::Next) => Ok(None),
@@ -4748,7 +5522,9 @@ impl Reducer<'_> {
                             Ok(_) => Err(LaneStop::Err(Error::Invalid("for_each exit"))),
                             Err(err) => Err(LaneStop::Err(err)),
                         };
-                        let consequential_cancel = prior_batch_cancel
+                        let consequential_cancel = lj.batch_cancel_triggered
+                            && !shared.parent_cancelled()
+                            && !shared.run_deadline_expired()
                             && !lj.uncertain_remote_mutation
                             && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));
                         let should_abort = mapped.is_err() && !consequential_cancel;
@@ -4776,6 +5552,9 @@ impl Reducer<'_> {
             }
         });
 
+        let run_deadline_expired = shared.run_deadline_expired();
+        drop(shared);
+
         let slots = slots
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4784,7 +5563,7 @@ impl Reducer<'_> {
         let mut lane_memory_records: Vec<(BarrierReads, BarrierOutbox)> = Vec::new();
         let mut best_stop: Option<LaneStop> = None;
         let mut consequential_stop: Option<LaneStop> = None;
-        let mut consequential_body_failure: Option<(FrameKey, String)> = None;
+        let mut consequential_body_failure: Option<SavedBodyFailure> = None;
         let mut any_unstarted = false;
 
         for slot in slots {
@@ -4846,6 +5625,14 @@ impl Reducer<'_> {
         }
 
         if let Some(stop) = best_stop {
+            if is_consequential_cancel_stop(&stop)
+                && parent_journal.batch_cancelled()
+                && !parent_journal.host_cancelled()
+                && !parent_journal.parent_batch_cancelled()
+                && !run_deadline_expired
+            {
+                parent_journal.batch_cancel_triggered = true;
+            }
             return match stop {
                 LaneStop::Err(err) => Err(err),
                 LaneStop::Exit(exit) => Ok(exit),

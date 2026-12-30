@@ -23,9 +23,12 @@ enum JobBehavior {
     FailDispatch { hold_ms: u64, timeout: bool },
     FailDispatchAfterHostCancelled { timeout_ms: u64 },
     FailAuthorizeOnce,
+    HoldMsThenFailAuthorizeOnce { hold_ms: u64 },
     FailAuthorizeOnceAfterOtherFinishes { other_job: String, timeout_ms: u64 },
     FailAuthorizeAfterHostCancelled { timeout_ms: u64 },
     FailAuthorizeAfterOtherStarts { other_job: String, timeout_ms: u64 },
+    AdvanceClockPastDeadlineAfterCallCancelled { advance_ms: i64, timeout_ms: u64 },
+    FailWithTimedOutAfterCallCancelled { timeout_ms: u64 },
     BlockUntilCallCancelled { max_wait_ms: u64 },
     HoldUntilOtherStarts { other_job: String, timeout_ms: u64 },
     CancelHostAfterBarrier { hold_ms: u64 },
@@ -75,13 +78,52 @@ impl BarrierTracker {
     }
 }
 
+struct DummyPublicationSink;
+
+impl afl_engine::reducer::execution::PublicationAdapter for DummyPublicationSink {
+    fn prepare(
+        &self,
+        store: &mut Store,
+        _call: &afl_engine::reducer::execution::PublicationCall<'_>,
+        mut spec: afl_engine::approval::DecisionSpec,
+        admission: &Admission<'_>,
+        ttl_ms: i64,
+        _record: bool,
+    ) -> Result<PreparedDecision> {
+        spec.expires_at_ms = admission.now_ms.saturating_add(ttl_ms);
+        Ok(approval::prepare(store, &spec, admission)?)
+    }
+
+    fn check_pending_consumer(
+        &self,
+        _pending: &afl_engine::publication::PendingConsumer<'_>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        _store: &mut Store,
+        _call: &afl_engine::reducer::execution::PublicationCall<'_>,
+        _approval: afl_engine::publication::Approval<'_>,
+        _admission: &Admission<'_>,
+    ) -> Result<Value> {
+        Ok(json!({ "commit_sha": SHA }))
+    }
+}
+
 struct ConcurrencyHost<'a> {
     trust: VerifiedTrust,
     pin: &'a ExecutionPolicy,
     cancellation: AtomicBool,
+    clock_offset_ms: AtomicI64,
     behaviors: BTreeMap<String, JobBehavior>,
     subruns: BTreeMap<String, std::path::PathBuf>,
     unavailable_providers: BTreeSet<String>,
+    unavailable_operations: BTreeSet<String>,
+    mismatched_operations: BTreeMap<String, OperationPin>,
+    publication_operations: BTreeSet<String>,
+    publication_sink: DummyPublicationSink,
     state: Mutex<BarrierTracker>,
     cond: Condvar,
 }
@@ -97,9 +139,14 @@ impl<'a> ConcurrencyHost<'a> {
             trust,
             pin,
             cancellation: AtomicBool::new(false),
+            clock_offset_ms: AtomicI64::new(0),
             behaviors,
             subruns: BTreeMap::new(),
             unavailable_providers: BTreeSet::new(),
+            unavailable_operations: BTreeSet::new(),
+            mismatched_operations: BTreeMap::new(),
+            publication_operations: BTreeSet::new(),
+            publication_sink: DummyPublicationSink,
             state: Mutex::new(BarrierTracker::new(barrier_target)),
             cond: Condvar::new(),
         }
@@ -107,6 +154,21 @@ impl<'a> ConcurrencyHost<'a> {
 
     fn with_unavailable_providers(mut self, providers: BTreeSet<String>) -> Self {
         self.unavailable_providers = providers;
+        self
+    }
+
+    fn with_unavailable_operations(mut self, operations: BTreeSet<String>) -> Self {
+        self.unavailable_operations = operations;
+        self
+    }
+
+    fn with_mismatched_operations(mut self, operations: BTreeMap<String, OperationPin>) -> Self {
+        self.mismatched_operations = operations;
+        self
+    }
+
+    fn with_publication_operations(mut self, operations: BTreeSet<String>) -> Self {
+        self.publication_operations = operations;
         self
     }
 
@@ -202,9 +264,15 @@ impl Host for ConcurrencyHost<'_> {
     }
 
     fn clock(&self) -> Result<ClockSample> {
+        let offset = self.clock_offset_ms.load(Ordering::Acquire);
+        let boot_delta = u64::try_from(offset.max(0)).unwrap_or(0);
+        let mut evidence = self.pin.origin.clone();
+        evidence.boot_ms = evidence.boot_ms.saturating_add(boot_delta);
+        evidence.utc_lower_ms = evidence.utc_lower_ms.saturating_add(offset);
+        evidence.utc_upper_ms = evidence.utc_upper_ms.saturating_add(offset);
         Ok(ClockSample {
-            evidence: self.pin.origin.clone(),
-            observed_utc_ms: NOW,
+            evidence,
+            observed_utc_ms: NOW.saturating_add(offset),
         })
     }
 
@@ -228,6 +296,15 @@ impl Host for ConcurrencyHost<'_> {
         })
     }
 
+    fn publication(
+        &self,
+        call: &Call<'_>,
+    ) -> Option<&dyn afl_engine::reducer::execution::PublicationAdapter> {
+        self.publication_operations
+            .contains(call.operation)
+            .then_some(&self.publication_sink)
+    }
+
     fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
         if let Some(provider) = call.provider {
             if self.unavailable_providers.contains(provider) {
@@ -240,6 +317,12 @@ impl Host for ConcurrencyHost<'_> {
                 .ok_or_else(|| ReduceError::AdapterUnavailable(call.operation.into()))?;
             return Ok((self, pin));
         }
+        if self.unavailable_operations.contains(call.operation) {
+            return Err(ReduceError::AdapterUnavailable(call.operation.into()));
+        }
+        if let Some(bad_pin) = self.mismatched_operations.get(call.operation) {
+            return Ok((self, bad_pin));
+        }
         let pin = self
             .pin
             .operations
@@ -250,6 +333,33 @@ impl Host for ConcurrencyHost<'_> {
 
     fn authorize(&self, _run: &RunContext, call: &Call<'_>) -> Result<()> {
         let job = job_label(call);
+        if let Some(JobBehavior::AdvanceClockPastDeadlineAfterCallCancelled {
+            advance_ms,
+            timeout_ms,
+        }) = self.behaviors.get(&job).cloned()
+        {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            while !call.cancellation.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.clock_offset_ms.fetch_add(advance_ms, Ordering::AcqRel);
+            return Ok(());
+        }
+        if let Some(JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms }) =
+            self.behaviors.get(&job).cloned()
+        {
+            let should_fail = self
+                .state
+                .lock()
+                .unwrap()
+                .fail_authorize_once_consumed
+                .insert(job.clone());
+            if should_fail {
+                std::thread::sleep(Duration::from_millis(hold_ms));
+                return Err(ReduceError::Invalid("injected delayed pre-launch failure"));
+            }
+            return Ok(());
+        }
         if let Some(JobBehavior::FailAuthorizeAfterHostCancelled { timeout_ms }) =
             self.behaviors.get(&job).cloned()
         {
@@ -441,10 +551,19 @@ impl Adapter for ConcurrencyHost<'_> {
                 }
                 Ok(())
             }
+            Some(JobBehavior::FailWithTimedOutAfterCallCancelled { timeout_ms }) => {
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                while !call.cancellation.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(ReduceError::Connector(af_connector::Error::TimedOut))
+            }
             Some(JobBehavior::FailAuthorizeOnce)
+            | Some(JobBehavior::HoldMsThenFailAuthorizeOnce { .. })
             | Some(JobBehavior::FailAuthorizeOnceAfterOtherFinishes { .. })
             | Some(JobBehavior::FailAuthorizeAfterHostCancelled { .. })
             | Some(JobBehavior::FailAuthorizeAfterOtherStarts { .. })
+            | Some(JobBehavior::AdvanceClockPastDeadlineAfterCallCancelled { .. })
             | None => {
                 if barrier_hold > Duration::ZERO {
                     std::thread::sleep(barrier_hold);
@@ -3095,7 +3214,7 @@ workflow provider_call {{
     //    preflight must still reject immediately with 0 dispatches and 0 effects.
     const PINNED_HOST_MISSING: &str = r#"afl 1
 workflow provider_call {
-  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
   agent sol {
     provider: env.local
     read_only: true
@@ -3173,7 +3292,7 @@ workflow provider_call {
     const FOREACH_MISSING: &str = r#"afl 1
 workflow provider_call {
   inputs { jobs: List<Text> }
-  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
   agent missing {
     provider: env.gemini_carbon
     read_only: true
@@ -3276,7 +3395,7 @@ fn parallel_and_for_each_fail_fast_cancels_in_flight_sibling_without_polluting_h
     //    stays false, cleanup(on: always) executes, and arm `a`'s Error::Invalid is returned unmasked!
     const PARALLEL_FAIL_FAST_CLEANUP: &str = r#"afl 1
 workflow provider_call {
-  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
   agent worker {
     provider: env.local
     read_only: true
@@ -3372,8 +3491,8 @@ workflow provider_call {
     //    run-fatal AdapterUnavailable must cancel in-flight `b` promptly, preserve host.cancellation()
     //    == false, run cleanup(on: always), and return AdapterUnavailable unmasked!
     const PARALLEL_DYNAMIC_UNAVAILABLE: &str = r#"afl 1
-workflow provider_call {
-  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+subflow dynamic_arm() -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
   agent worker {
     provider: env.local
     read_only: true
@@ -3388,20 +3507,32 @@ workflow provider_call {
   }
   context ctx_gate { include: ["gate-a"], max_tokens: 4, on_overflow: fail }
   context ctx_missing { include: ["missing-a"], max_tokens: 4, on_overflow: fail }
+  step g = agent.run(agent: worker, context: ctx_gate)
+  step picked = branch g.blockers == 0 {
+    true => {
+      step m = agent.run(agent: missing, context: ctx_missing)
+      emit m.summary
+    }
+    else => { emit "skip" }
+  }
+  emit picked
+}
+
+workflow provider_call {
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
   context ctx_b { include: ["arm-b"], max_tokens: 4, on_overflow: fail }
   context ctx_clean { include: ["cleanup-ran"], max_tokens: 4, on_overflow: fail }
   cleanup(on: always) {
     step c = agent.run(agent: worker, context: ctx_clean)
   }
   step fan = parallel(max_concurrency: 2, fail_fast: false) {
-    a: branch true {
-      true => {
-        step g = agent.run(agent: worker, context: ctx_gate)
-        step m = agent.run(agent: missing, context: ctx_missing)
-        emit m.summary
-      }
-      else => { emit "skip" }
-    }
+    a: call dynamic_arm()
     b: agent.run(agent: worker, context: ctx_b)
   }
   outputs { ok: fan.b.summary }
@@ -3475,7 +3606,7 @@ workflow provider_call {
     const FOREACH_FAIL_FAST_CLEANUP: &str = r#"afl 1
 workflow provider_call {
   inputs { jobs: List<Text> }
-  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
   agent worker {
     provider: env.local
     read_only: true
@@ -3559,7 +3690,7 @@ workflow provider_call {
     //    and Outcome::Cancelled("arm-a-abort") is returned cleanly!
     const PARALLEL_CANCEL_EXIT_CLEANUP: &str = r#"afl 1
 workflow provider_call {
-  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
   agent worker {
     provider: env.local
     read_only: true
@@ -3888,7 +4019,7 @@ subflow outer_flow(tag: Text) -> Text {
 }
 
 workflow provider_call {
-  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
   agent sol {
     provider: env.local
     read_only: true
@@ -4317,7 +4448,7 @@ subflow guarded_outer() -> Text {
 }
 
 workflow provider_call {
-  limits { max_active_wall: 2h, max_wall: 2h, max_cost_usd: 5 }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
   agent available {
     provider: env.local
     read_only: true
@@ -4362,4 +4493,1464 @@ workflow provider_call {
         )
         .unwrap();
     assert_eq!(out3, RunOutcome::Cancelled("early-stop".into()));
+}
+
+#[test]
+fn preflight_failure_preserves_preceding_cleanup_and_obligation_registrations_through_teardown_and_resume()
+ {
+    // 1. Concurrent for_each(..., parallel: 2) with lane-local `obligation` declared
+    //    BEFORE [first = available, second = missing]:
+    //    preflight fails fast without dispatching `first`, runs iteration 0's obligation
+    //    with its captured state & exact replay frame identity, and never registers
+    //    sibling iteration 1's obligation.
+    const FOREACH_LANE_OBLIGATION: &str = r#"afl 1
+workflow provider_call {
+  inputs { jobs: List<Text> }
+  limits { max_active_wall: 3h, max_wall: 3h, max_cost_usd: 5 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent missing {
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  step results = for_each j in in.jobs with (max_items: 2, parallel: 2) {
+    let label = j
+    obligation lane_ob(on: always) {
+      context ctx_o { include: [label], max_tokens: 4, on_overflow: fail }
+      step ob_step = agent.run(agent: available, context: ctx_o)
+    }
+    context ctx1 { include: ["first"], max_tokens: 4, on_overflow: fail }
+    step first = agent.run(agent: available, context: ctx1)
+    context ctx2 { include: [first.summary], max_tokens: 4, on_overflow: fail }
+    step second = agent.run(agent: missing, context: ctx2)
+    yield second.summary
+  }
+  outputs { ordered: results }
+}
+"#;
+    let dir1 = tempdir().unwrap();
+    let inputs1 = json!({"jobs": ["job-alpha", "job-beta"]});
+    let (prog1, mut store1, ctx1, pin1, trust1) = setup_concurrency_run(
+        dir1.path(),
+        FOREACH_LANE_OBLIGATION,
+        &inputs1,
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host1 = ConcurrencyHost::new(
+        trust1,
+        &pin1,
+        0,
+        BTreeMap::from([(
+            "first".into(),
+            JobBehavior::BlockUntilCallCancelled {
+                max_wait_ms: 30_000,
+            },
+        )]),
+    );
+    let env = json!({
+        "local": "local",
+        "gemini_carbon": "gemini_carbon",
+    });
+    let started1 = Instant::now();
+    let err1 = prog1
+        .execute_admitted(
+            &mut store1,
+            AdmittedExecution {
+                run: &ctx1,
+                inputs: &inputs1,
+                policy: &json!({}),
+                env: &env,
+                execution: &pin1,
+            },
+            &host1,
+        )
+        .unwrap_err();
+    assert!(started1.elapsed() < Duration::from_secs(2));
+    assert!(matches!(err1, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    let dispatched1 = host1.dispatched();
+    assert_eq!(
+        dispatched1,
+        vec!["job-alpha".to_string()],
+        "only failing iteration 0's obligation must run with captured `label` (zero `first` or sibling dispatches)"
+    );
+    assert_eq!(
+        store1
+            .obligation_settled(
+                &ctx1.run_id,
+                &FrameKey::new("fk1:results@0/lane_ob").unwrap()
+            )
+            .unwrap(),
+        Some(true),
+        "failing iteration 0 obligation must be registered and settled at its exact replay frame"
+    );
+    assert_eq!(
+        store1
+            .obligation_settled(
+                &ctx1.run_id,
+                &FrameKey::new("fk1:results@1/lane_ob").unwrap()
+            )
+            .unwrap(),
+        None,
+        "sibling iteration 1 obligation must NOT be registered"
+    );
+
+    // 2. Concurrent parallel(max_concurrency: 2, fail_fast: false) with:
+    //    - arm `bad` declaring `cleanup(on: always)` + nested subflow `outer -> inner`
+    //      each declaring `obligation(on: always)` BEFORE [first = available, second = missing],
+    //    - sibling arm `sib` declaring its own `cleanup(on: always)` + blocking body.
+    //    Neither `first` nor sibling `sib` dispatches, sibling `sib`'s cleanup does NOT run,
+    //    and arm `bad`'s cleanup and nested obligations run in exact teardown order!
+    const PARALLEL_CLEANUP_AND_NESTED_OBLIGATIONS: &str = r#"afl 1
+subflow inner_flow(tag: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent missing {
+    provider: env.gemini_carbon
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  obligation ob_inner(on: always) {
+    context ctx_oi { include: ["ob-inner"], max_tokens: 4, on_overflow: fail }
+    step oi = agent.run(agent: available, context: ctx_oi)
+  }
+  context ctx1 { include: [tag], max_tokens: 4, on_overflow: fail }
+  step first = agent.run(agent: available, context: ctx1)
+  context ctx2 { include: [first.summary], max_tokens: 4, on_overflow: fail }
+  step second = agent.run(agent: missing, context: ctx2)
+  emit second.summary
+}
+
+subflow outer_flow(tag: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h, max_cost_usd: 2 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  obligation ob_outer(on: always) {
+    context ctx_oo { include: ["ob-outer"], max_tokens: 4, on_overflow: fail }
+    step oo = agent.run(agent: available, context: ctx_oo)
+  }
+  step sub = call inner_flow(tag: tag)
+  emit sub
+}
+
+workflow provider_call {
+  limits { max_active_wall: 3h, max_wall: 3h, max_cost_usd: 5 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    sib: branch true {
+      true => {
+        cleanup(on: always) {
+          context ctx_cs { include: ["cleanup-sibling"], max_tokens: 4, on_overflow: fail }
+          step cs = agent.run(agent: available, context: ctx_cs)
+        }
+        context ctx_sb { include: ["sibling-body"], max_tokens: 4, on_overflow: fail }
+        step sb = agent.run(agent: available, context: ctx_sb)
+        emit sb.summary
+      }
+      else => { emit "skip" }
+    }
+    bad: branch true {
+      true => {
+        let arm_label = "cleanup-arm-bad"
+        cleanup(on: always) {
+          context ctx_cb { include: [arm_label], max_tokens: 4, on_overflow: fail }
+          step cb = agent.run(agent: available, context: ctx_cb)
+        }
+        step sub = call outer_flow(tag: "inner-first")
+        emit sub
+      }
+      else => { emit "skip" }
+    }
+  }
+  outputs { ok: fan.sib }
+}
+"#;
+    let dir2 = tempdir().unwrap();
+    let (prog2, mut store2, ctx2, pin2, trust2) = setup_concurrency_run(
+        dir2.path(),
+        PARALLEL_CLEANUP_AND_NESTED_OBLIGATIONS,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host2 = ConcurrencyHost::new(
+        trust2,
+        &pin2,
+        0,
+        BTreeMap::from([
+            (
+                "sibling-body".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+            (
+                "inner-first".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+        ]),
+    );
+    let started2 = Instant::now();
+    let err2 = prog2
+        .execute_admitted(
+            &mut store2,
+            AdmittedExecution {
+                run: &ctx2,
+                inputs: &json!({}),
+                policy: &json!({}),
+                env: &env,
+                execution: &pin2,
+            },
+            &host2,
+        )
+        .unwrap_err();
+    assert!(started2.elapsed() < Duration::from_secs(2));
+    assert!(matches!(err2, ReduceError::AdapterUnavailable(ref op) if op == "@std/agent@1.run@1"));
+    assert_eq!(
+        host2.dispatched(),
+        vec![
+            "ob-inner".to_string(),
+            "ob-outer".to_string(),
+            "cleanup-arm-bad".to_string(),
+        ],
+        "failing arm's nested obligations (LIFO) + cleanup must run in exact teardown order with zero body/sibling dispatches"
+    );
+
+    // 3. Teardown interrupt & resume after preflight failure: parallel arm cleanup is
+    //    interrupted mid-teardown by host cancellation (`Error::Deadline` -> stops_teardown,
+    //    persisting `BODY_FAILURE_FRAME` + registrations), then resumes in a reopened Store
+    //    even after the live adapter becomes available — preserving the saved body failure
+    //    and finishing the remaining cleanup step without dispatching body or sibling calls!
+    const PAUSED_TEARDOWN_PREFLIGHT: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 3h, max_wall: 3h, max_cost_usd: 5 }
+  agent available {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent flaky_live {
+    provider: env.flaky_live
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_sib { include: ["blocking-sibling"], max_tokens: 4, on_overflow: fail }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    sib: agent.run(agent: available, context: ctx_sib)
+    bad: branch true {
+      true => {
+        cleanup(on: always) {
+          context ctx_c1 { include: ["cleanup-part-1"], max_tokens: 4, on_overflow: fail }
+          step c1 = agent.run(agent: available, context: ctx_c1)
+          context ctx_c2 { include: ["cleanup-part-2"], max_tokens: 4, on_overflow: fail }
+          step c2 = agent.run(agent: available, context: ctx_c2)
+        }
+        context ctx1 { include: ["preceding-call"], max_tokens: 4, on_overflow: fail }
+        step first = agent.run(agent: available, context: ctx1)
+        context ctx2 { include: [first.summary], max_tokens: 4, on_overflow: fail }
+        step second = agent.run(agent: flaky_live, context: ctx2)
+        emit second.summary
+      }
+      else => { emit "skip" }
+    }
+  }
+  outputs { ok: fan.sib.summary }
+}
+"#;
+    let dir3 = tempdir().unwrap();
+    let inputs3 = json!({});
+    let (prog3, mut store3, ctx3, mut pin3, trust3) = setup_concurrency_run(
+        dir3.path(),
+        PAUSED_TEARDOWN_PREFLIGHT,
+        &inputs3,
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let local_pin3 = pin3.providers["local"].clone();
+    pin3.providers.insert("flaky_live".into(), local_pin3);
+    let env3 = json!({
+        "local": "local",
+        "flaky_live": "flaky_live",
+    });
+    let host3_run1 = ConcurrencyHost::new(
+        trust3.clone(),
+        &pin3,
+        0,
+        BTreeMap::from([
+            (
+                "preceding-call".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+            (
+                "blocking-sibling".into(),
+                JobBehavior::BlockUntilCallCancelled {
+                    max_wait_ms: 30_000,
+                },
+            ),
+            (
+                "cleanup-part-1".into(),
+                JobBehavior::CancelHostAfterBarrier { hold_ms: 0 },
+            ),
+        ]),
+    )
+    .with_unavailable_providers(BTreeSet::from(["flaky_live".into()]));
+    let admitted3 = AdmittedExecution {
+        run: &ctx3,
+        inputs: &inputs3,
+        policy: &json!({}),
+        env: &env3,
+        execution: &pin3,
+    };
+    let err3_run1 = prog3
+        .execute_admitted(&mut store3, admitted3, &host3_run1)
+        .unwrap_err();
+    assert!(
+        matches!(err3_run1, ReduceError::Deadline),
+        "host cancel after cleanup-part-1 must interrupt teardown with Deadline, got: {err3_run1:?}"
+    );
+    assert_eq!(
+        host3_run1.dispatched(),
+        vec!["cleanup-part-1".to_string()],
+        "only cleanup-part-1 may run before teardown interruption (zero body/sibling calls)"
+    );
+    drop(store3);
+
+    // Reopen Store and resume with `flaky_live` now AVAILABLE and cancellation cleared:
+    // teardown must replay the saved body failure and restore the lane cleanup, skipping
+    // checkpointed `cleanup-part-1` and running `cleanup-part-2` with zero body dispatches.
+    let mut store3_resumed = Store::open(dir3.path().join("store.sqlite")).unwrap();
+    let host3_run2 = ConcurrencyHost::new(trust3, &pin3, 0, BTreeMap::new());
+    let err3_run2 = prog3
+        .execute_admitted(&mut store3_resumed, admitted3, &host3_run2)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err3_run2,
+            ReduceError::TeardownFailure { ref message, .. }
+                if message.contains("required AFL adapter unavailable")
+        ),
+        "resumed teardown must preserve original preflight body failure, got: {err3_run2:?}"
+    );
+    assert_eq!(
+        host3_run2.dispatched(),
+        vec!["cleanup-part-2".to_string()],
+        "resumed teardown must finish cleanup-part-2 without re-running cleanup-part-1 or body calls"
+    );
+}
+
+#[test]
+fn independent_run_deadline_and_timeout_are_not_discarded_as_sibling_cancellation() {
+    const PARALLEL_SOURCE: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 1m, max_wall: 1m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 30s
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_a { include: ["arm-a"], max_tokens: 4, on_overflow: fail }
+  context ctx_b { include: ["arm-b"], max_tokens: 4, on_overflow: fail }
+  step fan = parallel(max_concurrency: 2, fail_fast: true) {
+    a: agent.run(agent: worker, context: ctx_a)
+    b: agent.run(agent: worker, context: ctx_b)
+  }
+  outputs { a: fan.a.summary, b: fan.b.summary }
+}
+"#;
+    const FOREACH_SOURCE: &str = r#"afl 1
+workflow provider_call {
+  inputs { jobs: List<Text> }
+  limits { max_active_wall: 1m, max_wall: 1m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 30s
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  step results = for_each j in in.jobs with (max_items: 2, parallel: 2) {
+    context ctx { include: [j], max_tokens: 4, on_overflow: fail }
+    step r = agent.run(agent: worker, context: ctx)
+    yield r.summary
+  }
+  outputs { ordered: results }
+}
+"#;
+
+    let run_case = |label: &str, is_foreach: bool, b_behavior: JobBehavior| -> ReduceError {
+        let dir = tempdir().unwrap();
+        let (source, inputs) = if is_foreach {
+            (FOREACH_SOURCE, json!({"jobs": ["arm-a", "arm-b"]}))
+        } else {
+            (PARALLEL_SOURCE, json!({}))
+        };
+        let (prog, mut store, ctx, pin, trust) = setup_concurrency_run(
+            dir.path(),
+            source,
+            &inputs,
+            &json!({}),
+            Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            Allowance {
+                cost_microusd: 10,
+                tokens: 10,
+            },
+        );
+        // arm-a fails pre-launch with ordinary Error::Invalid (prio 2) after a brief delay
+        // so arm-b is already running, setting batch_cancel = true.
+        let behaviors = BTreeMap::from([
+            (
+                "arm-a".into(),
+                JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms: 40 },
+            ),
+            ("arm-b".into(), b_behavior),
+        ]);
+        let host = ConcurrencyHost::new(trust, &pin, 0, behaviors);
+        prog.execute(&mut store, &ctx.run_id, &inputs, &json!({}), &pin, &host)
+            .expect_err(label)
+    };
+
+    for (mode, is_foreach) in [("parallel", false), ("for_each", true)] {
+        // 1. Independent run deadline observed right AFTER sibling sets batch_cancel:
+        //    Error::Deadline (prio 4) MUST win over sibling's ordinary Error::Invalid (prio 2)!
+        let err_deadline = run_case(
+            &format!("{mode}_independent_deadline"),
+            is_foreach,
+            JobBehavior::AdvanceClockPastDeadlineAfterCallCancelled {
+                advance_ms: 120_000,
+                timeout_ms: 3_000,
+            },
+        );
+        assert!(
+            matches!(err_deadline, ReduceError::Deadline),
+            "{mode}: independent run deadline must NOT be discarded as sibling cancellation, got: {err_deadline:?}"
+        );
+
+        // 2. Independent call timeout (`Connector::TimedOut`) observed AFTER sibling sets
+        //    batch_cancel: UncertainDispatch(TimedOut) (prio 5) MUST NOT be discarded!
+        let err_timeout = run_case(
+            &format!("{mode}_independent_timeout"),
+            is_foreach,
+            JobBehavior::FailWithTimedOutAfterCallCancelled { timeout_ms: 3_000 },
+        );
+        assert!(
+            matches!(
+                err_timeout,
+                ReduceError::UncertainDispatch { ref source, .. }
+                    if matches!(source.as_ref(), ReduceError::Connector(af_connector::Error::TimedOut))
+            ),
+            "{mode}: independent call timeout must NOT be discarded as sibling cancellation, got: {err_timeout:?}"
+        );
+
+        // 3. Negative control: when the run clock is NOT expired and arm-b cancels purely
+        //    because of sibling batch_cancel (`Connector::Cancelled`), arm-a's ordinary
+        //    Error::Invalid MUST remain the primary returned error.
+        let err_consequential = run_case(
+            &format!("{mode}_genuine_sibling_cancel"),
+            is_foreach,
+            JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+        );
+        assert!(
+            matches!(
+                err_consequential,
+                ReduceError::Invalid("injected delayed pre-launch failure")
+            ),
+            "{mode}: genuine sibling cancellation must still preserve primary Error::Invalid, got: {err_consequential:?}"
+        );
+    }
+}
+
+#[test]
+fn preflight_checks_live_adapter_and_pin_for_granted_and_endorsed_remote_mutations() {
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let mismatched_pin = OperationPin {
+        adapter_digest: digest('f'),
+        authority_instance_id: "concurrency-git-drifted".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let list_effect_frames = |db: &Path| -> Vec<String> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT frame_key FROM effects ORDER BY frame_key")
+            .unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    };
+
+    // 1. Endorsed remote mutation (`endorse_with: approve`) in a concurrent `parallel`
+    //    arm following a preceding available call, AND as a direct `parallel` arm alongside
+    //    a blocking sibling: preflight MUST reject both unavailable AND pin-mismatched live
+    //    adapters with ZERO preceding or sibling dispatches!
+    const ENDORSED_PARALLEL_PRECEDING: &str = r#"afl 1
+import "@af/git@1" as git
+workflow tag_release {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    target_sha: git.Sha
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_first { include: ["job-1"], max_tokens: 4, on_overflow: fail }
+  context ctx_sib { include: ["blocking-sibling"], max_tokens: 4, on_overflow: fail }
+  step approve = decide(choice: ["ok", "no"], authorized_choices: ["ok"], quorum: 1 of policy.maintainers, expires: 2m, bind: [in.repo, in.target_sha])
+  require approve is "ok" else cancel("declined")
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    sib: agent.run(agent: worker, context: ctx_sib)
+    tag: branch true {
+      true => {
+        step first = agent.run(agent: worker, context: ctx_first)
+        step push_tag = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 1m)
+        emit push_tag.commit_sha
+      }
+      else => { emit in.target_sha }
+    }
+  }
+  outputs { commit_sha: fan.tag }
+}
+"#;
+    const ENDORSED_PARALLEL: &str = r#"afl 1
+import "@af/git@1" as git
+workflow tag_release {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    target_sha: git.Sha
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_sib { include: ["blocking-sibling"], max_tokens: 4, on_overflow: fail }
+  step approve = decide(choice: ["ok", "no"], authorized_choices: ["ok"], quorum: 1 of policy.maintainers, expires: 2m, bind: [in.repo, in.target_sha])
+  require approve is "ok" else cancel("declined")
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    sib: agent.run(agent: worker, context: ctx_sib)
+    tag: call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approve, timeout: 1m)
+  }
+  outputs { commit_sha: fan.tag.commit_sha }
+}
+"#;
+
+    // 2. Grant-authorized remote mutation (`grant: tag_grant`) in concurrent `for_each`
+    //    following a preceding available call, AND in concurrent `parallel` alongside a
+    //    blocking sibling.
+    const GRANTED_FOREACH: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    job_names: List<Text>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 2
+    expires: 2m
+  }
+  step results = for_each j in policy.job_names with (max_items: 2, parallel: 2) {
+    step first = call notify.send@1(recipient: policy.maintainers, message: j, timeout: 1m)
+    step tag = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    yield tag.commit_sha
+  }
+  outputs { tags: results }
+}
+"#;
+    const GRANTED_PARALLEL: &str = r#"afl 1
+import "@af/git@1" as git
+workflow tag_release {
+  policy { allowed_repos: List<git.RepoSlug> }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_sib { include: ["blocking-sibling"], max_tokens: 4, on_overflow: fail }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    sib: agent.run(agent: worker, context: ctx_sib)
+    tag: call git.tag@1(repo: in.repo, sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", grant: tag_grant, timeout: 1m)
+  }
+  outputs { commit_sha: fan.tag.commit_sha }
+}
+"#;
+
+    let cases = [
+        (
+            "endorsed_parallel_preceding",
+            ENDORSED_PARALLEL_PRECEDING,
+            json!({"repo": REPO, "target_sha": SHA}),
+            "fk1:fan/",
+        ),
+        (
+            "endorsed_parallel",
+            ENDORSED_PARALLEL,
+            json!({"repo": REPO, "target_sha": SHA}),
+            "fk1:fan/",
+        ),
+        (
+            "granted_foreach",
+            GRANTED_FOREACH,
+            json!({"repo": REPO}),
+            "fk1:results@",
+        ),
+        (
+            "granted_parallel",
+            GRANTED_PARALLEL,
+            json!({"repo": REPO}),
+            "fk1:fan/",
+        ),
+    ];
+
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "job_names": ["job-1", "job-2"],
+        "target_sha": SHA,
+    });
+    let env = json!({"local": "local"});
+
+    for (label, source, inputs, barrier_prefix) in cases {
+        for mismatch in [false, true] {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let scope_keys = if label == "granted_foreach" {
+                r#"["repo", "sha"]"#
+            } else {
+                r#"["repo"]"#
+            };
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/agent@1.run@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + &format!(
+                    r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 2
+scope_keys = {scope_keys}
+"#
+                );
+            let trust_doc = fixture.sign_trust(&body);
+            let trust = VerifiedTrust::verify(&trust_doc, &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::from([(
+                    "local".into(),
+                    OperationPin {
+                        adapter_digest: digest('3'),
+                        authority_instance_id: "concurrency-provider".into(),
+                        kind: DispatchKind::Provider,
+                        ceiling: Allowance {
+                            cost_microusd: 10,
+                            tokens: 10,
+                        },
+                    },
+                )]),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let mut store = Store::create(dir.path().join("store_pinned.sqlite")).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            let behaviors = BTreeMap::from([
+                (
+                    "job-1".into(),
+                    JobBehavior::BlockUntilCallCancelled {
+                        max_wait_ms: 30_000,
+                    },
+                ),
+                (
+                    "job-2".into(),
+                    JobBehavior::BlockUntilCallCancelled {
+                        max_wait_ms: 30_000,
+                    },
+                ),
+                (
+                    "blocking-sibling".into(),
+                    JobBehavior::BlockUntilCallCancelled {
+                        max_wait_ms: 30_000,
+                    },
+                ),
+            ]);
+            let host = if mismatch {
+                ConcurrencyHost::new(trust, &pin, 0, behaviors).with_mismatched_operations(
+                    BTreeMap::from([(REMOTE.into(), mismatched_pin.clone())]),
+                )
+            } else {
+                ConcurrencyHost::new(trust, &pin, 0, behaviors)
+                    .with_unavailable_operations(BTreeSet::from([REMOTE.into()]))
+            };
+            let started = Instant::now();
+            let err = prog
+                .execute_admitted(
+                    &mut store,
+                    AdmittedExecution {
+                        run: &ctx,
+                        inputs: &inputs,
+                        policy: &policy,
+                        env: &env,
+                        execution: &pin,
+                    },
+                    &host,
+                )
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{label} mismatch={mismatch}: preflight must fail fast without blocking"
+            );
+            if mismatch {
+                assert!(
+                    matches!(
+                        err,
+                        ReduceError::Invalid("live adapter differs from pinned declaration")
+                    ),
+                    "{label}: expected pin-mismatch Invalid, got: {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, ReduceError::AdapterUnavailable(ref op) if op == REMOTE),
+                    "{label}: expected AdapterUnavailable({REMOTE}), got: {err:?}"
+                );
+            }
+            assert!(
+                host.dispatched().is_empty(),
+                "{label} mismatch={mismatch}: zero preceding or sibling calls may dispatch, got: {:?}",
+                host.dispatched()
+            );
+            let frames = list_effect_frames(&dir.path().join("store_pinned.sqlite"));
+            assert!(
+                !frames.iter().any(|f| f.starts_with(barrier_prefix)),
+                "{label} mismatch={mismatch}: zero barrier effect rows may be written, got: {frames:?}"
+            );
+        }
+    }
+
+    // 3. Publication sink negative control: when `Host::publication(&call)` handles the
+    //    remote mutation, preflight must NOT call `Host::adapter(&call)` even if `REMOTE`
+    //    is marked unavailable on `Host::adapter`.
+    let pub_dir = tempdir().unwrap();
+    let pub_inputs = json!({"repo": REPO, "target_sha": SHA});
+    let pub_fixture = Fixture::new();
+    let pub_body = pub_fixture.trust_body_with_pr_read(false).replace(
+        r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+        r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/agent@1.run@1"]"#,
+    );
+    let pub_trust = VerifiedTrust::verify(
+        &pub_fixture.sign_trust(&pub_body),
+        &pub_fixture.anchor(),
+        NOW,
+    )
+    .unwrap();
+    let pub_prog = pinned(pub_dir.path(), Some(ENDORSED_PARALLEL));
+    let pub_pin = ExecutionPolicy {
+        origin: ClockEvidence {
+            boot_id: "concurrency-boot".into(),
+            boot_ms: 0,
+            utc_lower_ms: NOW,
+            utc_upper_ms: NOW,
+        },
+        max_slew_ppm: 100_500,
+        run_ceiling: Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        operations: BTreeMap::from([(REMOTE.into(), remote_pin)]),
+        providers: BTreeMap::from([(
+            "local".into(),
+            OperationPin {
+                adapter_digest: digest('3'),
+                authority_instance_id: "concurrency-provider".into(),
+                kind: DispatchKind::Provider,
+                ceiling: Allowance {
+                    cost_microusd: 10,
+                    tokens: 10,
+                },
+            },
+        )]),
+    };
+    let pub_ctx = pub_prog
+        .execution_context(
+            {
+                let mut base = run(&pub_trust, false);
+                base.workflow = pub_prog.ir().workflow_id.clone();
+                base
+            },
+            &pub_inputs,
+            &policy,
+            &pub_pin,
+        )
+        .unwrap();
+    let mut pub_store = Store::create(pub_dir.path().join("store_pub.sqlite")).unwrap();
+    start(
+        &mut pub_store,
+        &pub_fixture,
+        &pub_ctx,
+        &Admission {
+            trust: &pub_trust,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let pub_host = ConcurrencyHost::new(pub_trust, &pub_pin, 0, BTreeMap::new())
+        .with_unavailable_operations(BTreeSet::from([REMOTE.into()]))
+        .with_publication_operations(BTreeSet::from([REMOTE.into()]));
+    let pub_out = pub_prog
+        .execute_admitted(
+            &mut pub_store,
+            AdmittedExecution {
+                run: &pub_ctx,
+                inputs: &pub_inputs,
+                policy: &policy,
+                env: &env,
+                execution: &pub_pin,
+            },
+            &pub_host,
+        )
+        .unwrap();
+    assert_eq!(pub_out, RunOutcome::Succeeded(json!({"commit_sha": SHA})));
+    assert_eq!(pub_host.dispatched(), vec!["blocking-sibling".to_string()]);
+}
+
+#[test]
+fn checkpointed_barrier_reads_are_restored_across_resume_and_reject_sibling_writes() {
+    use afl_engine::storage::MemoryScopeKey;
+
+    // 1. Direct `kv.get` arm checkpoints on Run 1 while sibling arm `b` fails BEFORE its
+    //    deferred `kv.put` (barrier does not join). On Run 2 (reopened Store), arm `a`
+    //    replays from its structural checkpoint and arm `b` executes `kv.put` on the same
+    //    KV memory -> MUST STILL fail closed with the exact cross-lane conflict error!
+    const DIRECT_KV_RESUME: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 15m, max_wall: 15m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 30s
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  memory kv_write : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory kv_read : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  context ctx_gate { include: ["gate-b"], max_tokens: 4, on_overflow: fail }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    a: call kv_read.get(key: frame_key(), timeout: 1m)
+    b: branch true {
+      true => {
+        let k = frame_key()
+        step gate = agent.run(agent: worker, context: ctx_gate)
+        step w = call kv_write.put(key: k, value: "from-b", timeout: 1m)
+        emit gate.summary
+      }
+      else => { emit "skip" }
+    }
+  }
+  outputs { ok: fan.b }
+}
+"#;
+    let dir1 = tempdir().unwrap();
+    let (mut prog1, mut store1, ctx1, pin1, trust1) = setup_concurrency_run(
+        dir1.path(),
+        DIRECT_KV_RESUME,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let get_op1 = prog1
+        .ir_mut()
+        .opcodes
+        .iter_mut()
+        .find(|op| op.operands["operation"] == "@std/memory@1.kv.get@1")
+        .expect("direct kv.get");
+    get_op1.operands["memory"] = json!("kv_write");
+
+    let host1_run1 = ConcurrencyHost::new(
+        trust1.clone(),
+        &pin1,
+        0,
+        BTreeMap::from([(
+            "gate-b".into(),
+            JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms: 80 },
+        )]),
+    );
+    let err1_run1 = prog1
+        .execute(
+            &mut store1,
+            &ctx1.run_id,
+            &json!({}),
+            &json!({}),
+            &pin1,
+            &host1_run1,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err1_run1,
+            ReduceError::Invalid("injected delayed pre-launch failure")
+        ),
+        "Run 1 must stop before arm b writes, got: {err1_run1:?}"
+    );
+    assert!(
+        store1
+            .checkpoint(&ctx1.run_id, &FrameKey::new("fk1:fan/a").unwrap())
+            .unwrap()
+            .is_some(),
+        "arm a direct kv.get must be checkpointed after Run 1"
+    );
+    assert!(
+        store1
+            .checkpoint(&ctx1.run_id, &FrameKey::new("fk1:fan").unwrap())
+            .unwrap()
+            .is_none(),
+        "parallel barrier must NOT be checkpointed after Run 1"
+    );
+    drop(store1);
+
+    // Reopen Store on Run 2: arm `a` replays `fk1:fan/a` via `checkpointed_frame`,
+    // arm `b` completes `gate-b` and writes `kv_write` -> MUST reject!
+    let mut store1_run2 = Store::open(dir1.path().join("store.sqlite")).unwrap();
+    let host1_run2 = ConcurrencyHost::new(trust1, &pin1, 0, BTreeMap::new());
+    let err1_run2 = prog1
+        .execute(
+            &mut store1_run2,
+            &ctx1.run_id,
+            &json!({}),
+            &json!({}),
+            &pin1,
+            &host1_run2,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err1_run2,
+            ReduceError::Invalid(msg)
+                if msg.contains("cannot read memory inside a concurrent barrier with uncommitted deferred writes")
+        ),
+        "Run 2 resume must still reject cross-lane KV read vs write conflict, got: {err1_run2:?}"
+    );
+    let scope1 = MemoryScopeKey::for_run(&ctx1.run_id).unwrap();
+    assert!(
+        store1_run2
+            .memory_kv_entries(&scope1, "kv_write")
+            .unwrap()
+            .is_empty(),
+        "deferred KV put must NOT commit on resumed cross-lane conflict"
+    );
+
+    // 2. Composite branch/subflow arm containing `kv.get`, `event_log.recent`, AND agent
+    //    `memory` snapshot checkpoints on Run 1 while sibling fails pre-write; reopened
+    //    Store Run 2 replays the composite arm from checkpoint (zero re-dispatch) and STILL
+    //    rejects sibling writes across all three read categories!
+    for (case_label, use_event_log, use_snapshot) in [
+        ("composite_kv_read_resume", false, false),
+        ("composite_event_read_resume", true, false),
+        ("composite_agent_snapshot_resume", false, true),
+    ] {
+        let source = if use_snapshot {
+            r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 15m, max_wall: 15m, max_cost_usd: 1 }
+  memory mem_write : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory mem_read : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  agent snap_agent {
+    provider: env.local
+    read_only: true
+    timeout: 30s
+    memory: [mem_read]
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 30s
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_a { include: ["arm-a-done"], max_tokens: 4, on_overflow: fail }
+  context ctx_b { include: ["gate-b"], max_tokens: 4, on_overflow: fail }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    a: branch true {
+      true => {
+        step snap = agent.run(agent: snap_agent, context: ctx_a)
+        emit snap.summary
+      }
+      else => { emit "skip" }
+    }
+    b: branch true {
+      true => {
+        let k = frame_key()
+        step gate = agent.run(agent: worker, context: ctx_b)
+        step w = call mem_write.put(key: k, value: "v", timeout: 1m)
+        emit gate.summary
+      }
+      else => { emit "skip" }
+    }
+  }
+  outputs { ok: fan.b }
+}
+"#
+        } else if use_event_log {
+            r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 15m, max_wall: 15m, max_cost_usd: 1 }
+  memory mem_write : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory mem_read : EventLog<Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 30s
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_a { include: ["arm-a-done"], max_tokens: 4, on_overflow: fail }
+  context ctx_b { include: ["gate-b"], max_tokens: 4, on_overflow: fail }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    a: branch true {
+      true => {
+        step r = call mem_read.recent(limit: 5, timeout: 1m)
+        step done = agent.run(agent: worker, context: ctx_a)
+        emit done.summary
+      }
+      else => { emit "skip" }
+    }
+    b: branch true {
+      true => {
+        step gate = agent.run(agent: worker, context: ctx_b)
+        step w = call mem_write.append_entry(idempotency_key: frame_key(), entry: "e", timeout: 1m)
+        emit gate.summary
+      }
+      else => { emit "skip" }
+    }
+  }
+  outputs { ok: fan.b }
+}
+"#
+        } else {
+            r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 15m, max_wall: 15m, max_cost_usd: 1 }
+  memory mem_write : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory mem_read : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 30s
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_a { include: ["arm-a-done"], max_tokens: 4, on_overflow: fail }
+  context ctx_b { include: ["gate-b"], max_tokens: 4, on_overflow: fail }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    a: branch true {
+      true => {
+        let k = frame_key()
+        step r = call mem_read.get(key: k, timeout: 1m)
+        step done = agent.run(agent: worker, context: ctx_a)
+        emit done.summary
+      }
+      else => { emit "skip" }
+    }
+    b: branch true {
+      true => {
+        let k = frame_key()
+        step gate = agent.run(agent: worker, context: ctx_b)
+        step w = call mem_write.put(key: k, value: "v", timeout: 1m)
+        emit gate.summary
+      }
+      else => { emit "skip" }
+    }
+  }
+  outputs { ok: fan.b }
+}
+"#
+        };
+        let dir = tempdir().unwrap();
+        let (mut prog, mut store, ctx, pin, trust) = setup_concurrency_run(
+            dir.path(),
+            source,
+            &json!({}),
+            &json!({}),
+            Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            Allowance {
+                cost_microusd: 10,
+                tokens: 10,
+            },
+        );
+        if use_snapshot {
+            for op in &mut prog.ir_mut().opcodes {
+                if let Some(mems) = op.operands.get_mut("memory").and_then(Value::as_array_mut) {
+                    for binding in mems {
+                        if binding["path"] == "mem_read" {
+                            binding["path"] = json!("mem_write");
+                            binding["name"] = json!("mem_write");
+                        }
+                    }
+                }
+            }
+        } else {
+            let target_op = if use_event_log {
+                "@std/memory@1.event_log.recent@1"
+            } else {
+                "@std/memory@1.kv.get@1"
+            };
+            let read_op = prog
+                .ir_mut()
+                .opcodes
+                .iter_mut()
+                .find(|op| op.operands["operation"] == target_op)
+                .expect("read op");
+            read_op.operands["memory"] = json!("mem_write");
+        }
+
+        let host_run1 = ConcurrencyHost::new(
+            trust.clone(),
+            &pin,
+            0,
+            BTreeMap::from([(
+                "gate-b".into(),
+                JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                    other_job: "arm-a-done".into(),
+                    timeout_ms: 3_000,
+                },
+            )]),
+        );
+        let err_run1 = prog
+            .execute(
+                &mut store,
+                &ctx.run_id,
+                &json!({}),
+                &json!({}),
+                &pin,
+                &host_run1,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err_run1,
+                ReduceError::Invalid("injected pre-launch failure")
+            ),
+            "{case_label}: Run 1 must stop before arm b writes, got: {err_run1:?}"
+        );
+        assert!(
+            store
+                .checkpoint(&ctx.run_id, &FrameKey::new("fk1:fan/a").unwrap())
+                .unwrap()
+                .is_some(),
+            "{case_label}: arm a must be checkpointed after Run 1"
+        );
+        drop(store);
+
+        // Reopen Store and resume: arm `a` replays from `fk1:fan/a` with ZERO re-dispatch
+        // of `arm-a-done`, and arm `b` executes its deferred write -> MUST fail closed!
+        let mut store_run2 = Store::open(dir.path().join("store.sqlite")).unwrap();
+        let host_run2 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new());
+        let err_run2 = prog
+            .execute(
+                &mut store_run2,
+                &ctx.run_id,
+                &json!({}),
+                &json!({}),
+                &pin,
+                &host_run2,
+            )
+            .unwrap_err();
+        let expected_substr = if use_snapshot {
+            "cannot snapshot memory inside a concurrent barrier with uncommitted deferred writes"
+        } else {
+            "cannot read memory inside a concurrent barrier with uncommitted deferred writes"
+        };
+        assert!(
+            matches!(err_run2, ReduceError::Invalid(msg) if msg.contains(expected_substr)),
+            "{case_label}: resumed Run 2 must fail closed with `{expected_substr}`, got: {err_run2:?}"
+        );
+        assert!(
+            !host_run2.dispatched().contains(&"arm-a-done".to_string()),
+            "{case_label}: arm a must replay from checkpoint without re-dispatching, got: {:?}",
+            host_run2.dispatched()
+        );
+        let scope = MemoryScopeKey::for_run(&ctx.run_id).unwrap();
+        if use_event_log {
+            assert!(
+                store_run2
+                    .memory_event_log_ordered(&scope, "mem_write")
+                    .unwrap()
+                    .is_empty(),
+                "{case_label}: deferred event_log append must not commit on resumed conflict"
+            );
+        } else {
+            assert!(
+                store_run2
+                    .memory_kv_entries(&scope, "mem_write")
+                    .unwrap()
+                    .is_empty(),
+                "{case_label}: deferred kv put must not commit on resumed conflict"
+            );
+        }
+    }
+
+    // 3. Positive control: same-lane read-then-write checkpointed across crash/resume with
+    //    NO sibling write to that memory replays cleanly without a false self-conflict!
+    const SAME_LANE_RESUME_OK: &str = r#"afl 1
+workflow provider_call {
+  limits { max_active_wall: 15m, max_wall: 15m, max_cost_usd: 1 }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  agent worker {
+    provider: env.local
+    read_only: true
+    timeout: 30s
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx_a { include: ["arm-a-done"], max_tokens: 4, on_overflow: fail }
+  context ctx_b { include: ["gate-b"], max_tokens: 4, on_overflow: fail }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    a: branch true {
+      true => {
+        let k = frame_key()
+        step r = call kv.get(key: k, timeout: 1m)
+        step w = call kv.put(key: k, value: "self-ok", timeout: 1m)
+        step done = agent.run(agent: worker, context: ctx_a)
+        emit done.summary
+      }
+      else => { emit "skip" }
+    }
+    b: branch true {
+      true => {
+        step gate = agent.run(agent: worker, context: ctx_b)
+        emit gate.summary
+      }
+      else => { emit "skip" }
+    }
+  }
+  outputs { a: fan.a, b: fan.b }
+}
+"#;
+    let dir_ok = tempdir().unwrap();
+    let (prog_ok, mut store_ok, ctx_ok, pin_ok, trust_ok) = setup_concurrency_run(
+        dir_ok.path(),
+        SAME_LANE_RESUME_OK,
+        &json!({}),
+        &json!({}),
+        Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    );
+    let host_ok_1 = ConcurrencyHost::new(
+        trust_ok.clone(),
+        &pin_ok,
+        0,
+        BTreeMap::from([(
+            "gate-b".into(),
+            JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                other_job: "arm-a-done".into(),
+                timeout_ms: 3_000,
+            },
+        )]),
+    );
+    assert!(
+        prog_ok
+            .execute(
+                &mut store_ok,
+                &ctx_ok.run_id,
+                &json!({}),
+                &json!({}),
+                &pin_ok,
+                &host_ok_1
+            )
+            .is_err()
+    );
+    drop(store_ok);
+
+    let mut store_ok_2 = Store::open(dir_ok.path().join("store.sqlite")).unwrap();
+    let host_ok_2 = ConcurrencyHost::new(trust_ok, &pin_ok, 0, BTreeMap::new());
+    let out_ok = prog_ok
+        .execute(
+            &mut store_ok_2,
+            &ctx_ok.run_id,
+            &json!({}),
+            &json!({}),
+            &pin_ok,
+            &host_ok_2,
+        )
+        .unwrap();
+    assert_eq!(
+        out_ok,
+        RunOutcome::Succeeded(json!({"a": "arm-a-done", "b": "gate-b"}))
+    );
+    let scope_ok = MemoryScopeKey::for_run(&ctx_ok.run_id).unwrap();
+    assert_eq!(
+        store_ok_2.memory_kv_entries(&scope_ok, "kv").unwrap().len(),
+        1,
+        "same-lane read-then-write must commit cleanly across resume"
+    );
 }
