@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -84,7 +85,9 @@ class NegativeDrillsContractTests(unittest.TestCase):
             wf_dir = root / '.github' / 'workflows'
             wf_dir.mkdir(parents=True)
             for name in ('validate.yml', 'release.yml', 'afl-native-reference.yml'):
-                shutil.copy2(REPO_ROOT / '.github' / 'workflows' / name, wf_dir / name)
+                dst = wf_dir / name
+                shutil.copy2(REPO_ROOT / '.github' / 'workflows' / name, dst)
+                dst.chmod(stat.S_IMODE(dst.stat().st_mode) | stat.S_IWUSR)
 
             # Baseline copy passes.
             ok = DRILLS.verify_macos_workflow_failover_contract(root)
@@ -944,16 +947,46 @@ class NegativeDrillsContractTests(unittest.TestCase):
         self.assertTrue(bdata['drills']['untrusted_pr_trust_boundary']['passed'])
 
         with tempfile.TemporaryDirectory() as td:
+            # Build a minimal committed fixture repo so the worktree round-trip remains hermetic
+            # inside AF's sealed read-only check sandbox (which omits .git/).
+            fixture_repo = Path(td) / 'repo'
+            wf_rels = [
+                str(Path('.github/workflows') / wf.name)
+                for wf in sorted((REPO_ROOT / '.github' / 'workflows').glob('*.yml'))
+            ]
+            for rel in (
+                *wf_rels,
+                'scripts/ci-negative-drills.py',
+                'scripts/test-ci-negative-drills.py',
+                'docs/ci-cutover-checklist.md',
+            ):
+                dst = fixture_repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+                dst.chmod(stat.S_IMODE(dst.stat().st_mode) | stat.S_IWUSR)
+            git_env = {
+                **env,
+                'GIT_CONFIG_GLOBAL': '/dev/null',
+                'GIT_CONFIG_NOSYSTEM': '1',
+                'GIT_AUTHOR_NAME': 'Fixture',
+                'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
+                'GIT_COMMITTER_NAME': 'Fixture',
+                'GIT_COMMITTER_EMAIL': 'fixture@example.invalid',
+            }
+            for git_args in (['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-qm', 'fixture']):
+                subprocess.run(['git', *git_args], cwd=str(fixture_repo), env=git_env, check=True)
+
             out_json = Path(td) / 'nt13.json'
             out_md = Path(td) / 'nt13.md'
             p_verify = subprocess.run(
                 [
-                    sys.executable, '-I', '-B', str(SCRIPT_PATH),
+                    sys.executable, '-I', '-B', str(fixture_repo / 'scripts' / 'ci-negative-drills.py'),
                     'verify', '--mode', 'worktree', '--only', 'NT-13',
+                    '--repo-root', str(fixture_repo),
                     '--scratch-dir', str(Path(td) / 'scratch'),
                     '--output', str(out_json), '--markdown', str(out_md),
                 ],
-                cwd=str(REPO_ROOT),
+                cwd=str(fixture_repo),
                 env=env,
                 capture_output=True,
                 text=True,
