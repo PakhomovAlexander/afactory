@@ -1710,7 +1710,7 @@ impl Reducer<'_> {
                 entry.record_barrier_snapshot_read(&scope, &binding.name);
             }
         }
-        check_call_cancellation(exec, store, call.cancellation, journal)?;
+        check_call_cancellation_for_call(exec, store, &call, journal)?;
         exec.authorize(&call)?;
         let publication = exec.host.publication(&call);
         let saved = publication
@@ -1960,7 +1960,7 @@ impl Reducer<'_> {
         };
         let store = *store;
         let exec = *exec;
-        check_call_cancellation(exec, store, call.cancellation, journal)?;
+        check_call_cancellation_for_call(exec, store, &call, journal)?;
         let reserve = store.with(|store| {
             exec.with_admission(store, |store, admission, _| {
                 let Some((key, response)) = &endorsement else {
@@ -2033,7 +2033,7 @@ impl Reducer<'_> {
             }
             Some(adapter)
         };
-        check_call_cancellation(exec, store, call.cancellation, journal)?;
+        check_call_cancellation_for_call(exec, store, &call, journal)?;
         exec.authorize(&call)?;
         let already_launched = store.with(|store| store.launch_recorded(&effect.key))?;
         let pool_lease = if let Some(placement) = call.placement
@@ -2058,6 +2058,8 @@ impl Reducer<'_> {
             None
         };
         let mut launch_batch_cancelled = false;
+        let mut launch_parent_batch_cancelled = false;
+        let mut launch_uncertain_remote = false;
         let has_batch_cancel = journal.as_ref().is_some_and(|j| j.batch_cancel.is_some());
         let parent_batch_cancelled = journal
             .as_ref()
@@ -2065,11 +2067,17 @@ impl Reducer<'_> {
         let launch = store.with(|store| {
             exec.with_admission(store, |store, admission, remaining| {
                 if call.cancellation.load(Ordering::Acquire) {
-                    if has_batch_cancel
-                        && !parent_batch_cancelled
-                        && !exec.host.cancellation().load(Ordering::Acquire)
+                    if call.pin.kind == DispatchKind::RemoteMutation
+                        && store.launch_recorded(&effect.key)?
                     {
-                        launch_batch_cancelled = true;
+                        launch_uncertain_remote = true;
+                    } else if has_batch_cancel && !exec.host.cancellation().load(Ordering::Acquire)
+                    {
+                        if parent_batch_cancelled {
+                            launch_parent_batch_cancelled = true;
+                        } else {
+                            launch_batch_cancelled = true;
+                        }
                     }
                     return Err(Error::Deadline);
                 }
@@ -2088,8 +2096,16 @@ impl Reducer<'_> {
                 )?)
             })
         });
-        if launch_batch_cancelled && let Some(entry) = journal.as_mut() {
-            entry.batch_cancel_triggered = true;
+        if let Some(entry) = journal.as_mut() {
+            if launch_uncertain_remote {
+                entry.uncertain_remote_mutation = true;
+            }
+            if launch_batch_cancelled {
+                entry.batch_cancel_triggered = true;
+            }
+            if launch_parent_batch_cancelled {
+                entry.parent_batch_cancel_triggered = true;
+            }
         }
         let launch = match launch {
             Err(Error::Store(crate::storage::Error::GrantExpired)) => {
@@ -2115,14 +2131,21 @@ impl Reducer<'_> {
             (Some(adapter), true) => {
                 if !has_grant {
                     let mut pre_dispatch_batch_cancelled = false;
+                    let mut pre_dispatch_parent_batch_cancelled = false;
+                    let mut pre_dispatch_uncertain_remote = false;
                     let pre_dispatch = store.with(|store| {
                         exec.with_admission(store, |store, admission, remaining| {
                             if call.cancellation.load(Ordering::Acquire) {
-                                if has_batch_cancel
-                                    && !parent_batch_cancelled
+                                if call.pin.kind == DispatchKind::RemoteMutation {
+                                    pre_dispatch_uncertain_remote = true;
+                                } else if has_batch_cancel
                                     && !exec.host.cancellation().load(Ordering::Acquire)
                                 {
-                                    pre_dispatch_batch_cancelled = true;
+                                    if parent_batch_cancelled {
+                                        pre_dispatch_parent_batch_cancelled = true;
+                                    } else {
+                                        pre_dispatch_batch_cancelled = true;
+                                    }
                                 }
                                 return Err(Error::Deadline);
                             }
@@ -2152,12 +2175,20 @@ impl Reducer<'_> {
                             Ok(())
                         })
                     });
-                    if pre_dispatch_batch_cancelled && let Some(entry) = journal.as_mut() {
-                        entry.batch_cancel_triggered = true;
+                    if let Some(entry) = journal.as_mut() {
+                        if pre_dispatch_uncertain_remote {
+                            entry.uncertain_remote_mutation = true;
+                        }
+                        if pre_dispatch_batch_cancelled {
+                            entry.batch_cancel_triggered = true;
+                        }
+                        if pre_dispatch_parent_batch_cancelled {
+                            entry.parent_batch_cancel_triggered = true;
+                        }
                     }
                     pre_dispatch?;
                 }
-                check_call_cancellation(exec, store, call.cancellation, journal)?;
+                check_call_cancellation_for_call(exec, store, &call, journal)?;
                 call.local_launch_lock = pool_lease
                     .as_ref()
                     .and_then(|lease| lease.local_launch_lock());
@@ -2165,13 +2196,14 @@ impl Reducer<'_> {
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(source) => {
-                        if call.pin.kind == DispatchKind::RemoteMutation
-                            && !matches!(source, Error::NotDispatched(_))
-                            && let Some(entry) = journal.as_mut()
-                        {
-                            entry.uncertain_remote_mutation = true;
-                        }
-                        if super::is_consequential_cancel_error(&source)
+                        let uncertain_remote = call.pin.kind == DispatchKind::RemoteMutation
+                            && (!matches!(source, Error::NotDispatched(_))
+                                || matches!(&source, Error::NotDispatched(inner) if inner.stops_teardown()));
+                        if uncertain_remote {
+                            if let Some(entry) = journal.as_mut() {
+                                entry.uncertain_remote_mutation = true;
+                            }
+                        } else if super::is_adapter_cancel_error(&source)
                             && dispatch_started.elapsed() < call.timeout
                         {
                             note_batch_cancel_if_active(exec, store, call.cancellation, journal);
@@ -2215,10 +2247,19 @@ impl Reducer<'_> {
                         if let Some(bytes) = completed {
                             return result(step, &call, serde_json::from_slice(&bytes)?);
                         }
+                        if call.pin.kind == DispatchKind::RemoteMutation
+                            && let Some(entry) = journal.as_mut()
+                        {
+                            entry.uncertain_remote_mutation = true;
+                        }
                         return Err(Error::UnknownOutcome(frame.as_str().into()));
                     }
                     Err(source) => {
-                        if super::is_consequential_cancel_error(&source)
+                        if call.pin.kind == DispatchKind::RemoteMutation {
+                            if let Some(entry) = journal.as_mut() {
+                                entry.uncertain_remote_mutation = true;
+                            }
+                        } else if super::is_adapter_cancel_error(&source)
                             && reconcile_started.elapsed() < call.timeout
                         {
                             note_batch_cancel_if_active(exec, store, call.cancellation, journal);
@@ -2254,15 +2295,19 @@ impl Reducer<'_> {
                 // These deterministic reads can be recomputed after a crash
                 // between claiming the launch and recording completion.
                 let mut builtin_batch_cancelled = false;
+                let mut builtin_parent_batch_cancelled = false;
                 if builtin_bench(operation).is_some() {
                     let value = store.with(|store| {
                         exec.with_admission(store, |store, _, _| {
                             if call.cancellation.load(Ordering::Acquire) {
                                 if has_batch_cancel
-                                    && !parent_batch_cancelled
                                     && !exec.host.cancellation().load(Ordering::Acquire)
                                 {
-                                    builtin_batch_cancelled = true;
+                                    if parent_batch_cancelled {
+                                        builtin_parent_batch_cancelled = true;
+                                    } else {
+                                        builtin_batch_cancelled = true;
+                                    }
                                 }
                                 return Err(Error::Deadline);
                             }
@@ -2270,8 +2315,13 @@ impl Reducer<'_> {
                             super::bench::dispatch(ops, state, store, exec, &call)
                         })
                     });
-                    if builtin_batch_cancelled && let Some(entry) = journal.as_mut() {
-                        entry.batch_cancel_triggered = true;
+                    if let Some(entry) = journal.as_mut() {
+                        if builtin_batch_cancelled {
+                            entry.batch_cancel_triggered = true;
+                        }
+                        if builtin_parent_batch_cancelled {
+                            entry.parent_batch_cancel_triggered = true;
+                        }
                     }
                     (value?, None)
                 } else {
@@ -2279,10 +2329,13 @@ impl Reducer<'_> {
                         let (value, evidence) = exec.with_admission(store, |store, _, _| {
                             if call.cancellation.load(Ordering::Acquire) {
                                 if has_batch_cancel
-                                    && !parent_batch_cancelled
                                     && !exec.host.cancellation().load(Ordering::Acquire)
                                 {
-                                    builtin_batch_cancelled = true;
+                                    if parent_batch_cancelled {
+                                        builtin_parent_batch_cancelled = true;
+                                    } else {
+                                        builtin_batch_cancelled = true;
+                                    }
                                 }
                                 return Err(Error::Deadline);
                             }
@@ -2301,8 +2354,13 @@ impl Reducer<'_> {
                         }
                         Ok::<_, Error>(value)
                     });
-                    if builtin_batch_cancelled && let Some(entry) = journal.as_mut() {
-                        entry.batch_cancel_triggered = true;
+                    if let Some(entry) = journal.as_mut() {
+                        if builtin_batch_cancelled {
+                            entry.batch_cancel_triggered = true;
+                        }
+                        if builtin_parent_batch_cancelled {
+                            entry.parent_batch_cancel_triggered = true;
+                        }
                     }
                     (value?, None)
                 }
@@ -2350,6 +2408,11 @@ impl Reducer<'_> {
                     if !launch
                         || in_teardown && matches!(recorded, Some((_, EffectState::Ambiguous)))
                     {
+                        if call.pin.kind == DispatchKind::RemoteMutation
+                            && let Some(entry) = journal.as_mut()
+                        {
+                            entry.uncertain_remote_mutation = true;
+                        }
                         return Err(Error::UncertainDispatch {
                             frame: frame.as_str().into(),
                             source: Box::new(err),
@@ -2675,11 +2738,15 @@ fn note_batch_cancel_if_active(
     let Some(entry) = journal.as_mut() else {
         return;
     };
-    if entry.batch_cancel.is_none() || entry.parent_batch_cancelled() {
+    if entry.batch_cancel.is_none() {
         return;
     }
     if !matches!(store.with(|store| exec.time(store)), Err(Error::Deadline)) {
-        entry.batch_cancel_triggered = true;
+        if entry.parent_batch_cancelled() {
+            entry.parent_batch_cancel_triggered = true;
+        } else {
+            entry.batch_cancel_triggered = true;
+        }
     }
 }
 
@@ -2693,6 +2760,30 @@ fn check_call_cancellation(
         return Ok(());
     }
     note_batch_cancel_if_active(exec, store, call_cancellation, journal);
+    Err(Error::Deadline)
+}
+
+fn check_call_cancellation_for_call(
+    exec: &Execution<'_>,
+    store: &SharedStore<'_>,
+    call: &Call<'_>,
+    journal: &mut Option<Journal<'_, '_, '_>>,
+) -> Result<()> {
+    if !call.cancellation.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if call.pin.kind == DispatchKind::RemoteMutation
+        && let Ok(key) = operation_key(exec, call.frame, call.operation, call.pin)
+        && store
+            .with(|store| store.launch_recorded(&key))
+            .unwrap_or(false)
+    {
+        if let Some(entry) = journal.as_mut() {
+            entry.uncertain_remote_mutation = true;
+        }
+        return Err(Error::Deadline);
+    }
+    note_batch_cancel_if_active(exec, store, call.cancellation, journal);
     Err(Error::Deadline)
 }
 
@@ -3072,14 +3163,16 @@ fn dispatch_watch_attempts(
         let has_batch_cancel = journal.batch_cancel.is_some();
         let parent_batch_cancelled = journal.parent_batch_cancelled();
         let watch_batch_cancelled = AtomicBool::new(false);
+        let watch_parent_batch_cancelled = AtomicBool::new(false);
         let admit = |admission: &approval::Admission<'_>, remaining| -> Result<Duration> {
             check_retention(admission.now_ms, retries - attempt)?;
             if call.cancellation.load(Ordering::Acquire) {
-                if has_batch_cancel
-                    && !parent_batch_cancelled
-                    && !exec.host.cancellation().load(Ordering::Acquire)
-                {
-                    watch_batch_cancelled.store(true, Ordering::Release);
+                if has_batch_cancel && !exec.host.cancellation().load(Ordering::Acquire) {
+                    if parent_batch_cancelled {
+                        watch_parent_batch_cancelled.store(true, Ordering::Release);
+                    } else {
+                        watch_batch_cancelled.store(true, Ordering::Release);
+                    }
                 }
                 return Err(Error::Deadline);
             }
@@ -3096,6 +3189,9 @@ fn dispatch_watch_attempts(
             });
             if watch_batch_cancelled.load(Ordering::Acquire) {
                 journal.batch_cancel_triggered = true;
+            }
+            if watch_parent_batch_cancelled.load(Ordering::Acquire) {
+                journal.parent_batch_cancel_triggered = true;
             }
             if prepared? {
                 adapter.watch_prepared();
@@ -3132,6 +3228,9 @@ fn dispatch_watch_attempts(
             if watch_batch_cancelled.load(Ordering::Acquire) {
                 journal.batch_cancel_triggered = true;
             }
+            if watch_parent_batch_cancelled.load(Ordering::Acquire) {
+                journal.parent_batch_cancel_triggered = true;
+            }
             let (timeout, dispatch) = dispatch_admit?;
             call.timeout = timeout;
             let watch_started = Instant::now();
@@ -3154,15 +3253,18 @@ fn dispatch_watch_attempts(
                     completed_at: None,
                 },
                 Err(source) => {
-                    if super::is_consequential_cancel_error(&source)
+                    if super::is_adapter_cancel_error(&source)
                         && watch_started.elapsed() < call.timeout
                         && call.cancellation.load(Ordering::Acquire)
                         && has_batch_cancel
-                        && !parent_batch_cancelled
                         && !exec.host.cancellation().load(Ordering::Acquire)
                         && !matches!(store.with(|s| exec.time(s)), Err(Error::Deadline))
                     {
-                        journal.batch_cancel_triggered = true;
+                        if parent_batch_cancelled {
+                            journal.parent_batch_cancel_triggered = true;
+                        } else {
+                            journal.batch_cancel_triggered = true;
+                        }
                     }
                     store.with(|store| store.note_unknown(&effect.key))?;
                     return Err(source.into_dispatch_error(&poll_frame, dispatch));

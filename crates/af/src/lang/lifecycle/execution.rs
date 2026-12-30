@@ -95,6 +95,45 @@ pub(super) struct Configuration {
     local_worker: Option<LocalWorkerConfiguration>,
 }
 
+#[derive(Default)]
+pub(super) struct AdmittedRepositories {
+    pub(super) all: bool,
+    pub(super) specific_lower: BTreeSet<String>,
+}
+
+impl AdmittedRepositories {
+    pub(super) fn insert(&mut self, repo: &str) {
+        self.specific_lower.insert(repo.to_ascii_lowercase());
+    }
+
+    pub(super) fn record_subscription_scope(
+        &mut self,
+        repository: Option<&str>,
+        allowed_repositories: &BTreeSet<String>,
+    ) {
+        match repository {
+            Some(repo) => {
+                if allowed_repositories.is_empty()
+                    || allowed_repositories
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(repo))
+                {
+                    self.insert(repo);
+                }
+            }
+            None => {
+                if allowed_repositories.is_empty() {
+                    self.all = true;
+                } else {
+                    for repo in allowed_repositories {
+                        self.insert(repo);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LocalWorkerConfiguration {
@@ -177,49 +216,47 @@ impl Configuration {
         &self.local_repositories
     }
 
-    pub(super) fn admitted_repositories_lower(&self) -> BTreeSet<String> {
-        let mut repos = BTreeSet::new();
-        let mut insert = |repo: &str| {
-            repos.insert(repo.to_ascii_lowercase());
-        };
+    pub(super) fn admitted_repositories(&self) -> AdmittedRepositories {
+        let mut admitted = AdmittedRepositories::default();
         for repo in self.github_publication.keys() {
-            insert(repo);
+            admitted.insert(repo);
         }
         for repo in self.local_repositories.keys() {
-            insert(repo);
+            admitted.insert(repo);
         }
         for repo in &self.readonly_github_repositories {
-            insert(repo);
+            admitted.insert(repo);
         }
         for repo in self.settlement_sources.keys() {
-            insert(repo);
+            admitted.insert(repo);
         }
         for connector in self.connectors.values() {
             for repo in &connector.repositories {
-                insert(repo);
+                admitted.insert(repo);
             }
         }
         for provider in self.providers.values() {
             for repo in provider.repositories() {
-                insert(repo);
+                admitted.insert(repo);
             }
         }
         if let Some(harness) = &self.bench_harness {
             for repo in &harness.repositories {
-                insert(repo);
+                admitted.insert(repo);
             }
         }
         for sub in self.codex_subscriptions.values() {
-            for repo in &sub.allowed_repositories {
-                insert(repo);
-            }
+            admitted
+                .record_subscription_scope(sub.repository.as_deref(), &sub.allowed_repositories);
         }
         for agy in self.antigravity.values() {
-            for repo in &agy.allowed_repositories {
-                insert(repo);
-            }
+            admitted
+                .record_subscription_scope(agy.repository.as_deref(), &agy.allowed_repositories);
         }
-        repos
+        for claude in self.claude_subscriptions.values() {
+            admitted.insert(claude.repository());
+        }
+        admitted
     }
 
     fn clock_contract_for(

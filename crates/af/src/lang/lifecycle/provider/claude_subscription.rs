@@ -79,6 +79,10 @@ pub(in crate::lang::lifecycle) struct Configuration {
 }
 
 impl Configuration {
+    pub(in crate::lang::lifecycle) fn repository(&self) -> &str {
+        &self.repository
+    }
+
     pub(in crate::lang::lifecycle) fn declaration(
         &self,
         id: &str,

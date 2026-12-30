@@ -771,6 +771,13 @@ impl Reducer<'_> {
                     }
                     Ok(SuspendInitiateOutcome::Suspended) => {}
                     Err(source) => {
+                        if call.pin.kind == super::execution::DispatchKind::RemoteMutation
+                            && (!matches!(source, Error::NotDispatched(_))
+                                || matches!(&source, Error::NotDispatched(inner) if inner.stops_teardown()))
+                            && let Some(entry) = journal.as_mut()
+                        {
+                            entry.uncertain_remote_mutation = true;
+                        }
                         store.with(|store| store.note_unknown(&effect.key))?;
                         return Err(source.into_dispatch_error(call.frame, true));
                     }
@@ -778,7 +785,7 @@ impl Reducer<'_> {
             } else if identity.reconcile_timeout_ms > 0 {
                 // A claimed send can have escaped before a crash. Reconcile it and
                 // retain its original wait identity even when the outcome is unknown.
-                if let Some(Observation::Completed(value)) = reconcile_suspend_wait(
+                match reconcile_suspend_wait(
                     store,
                     exec,
                     call,
@@ -786,8 +793,19 @@ impl Reducer<'_> {
                     adapter,
                     &record,
                     SuspendProbePhase::Initiating,
-                )? {
-                    return self.complete_suspend_wait_value(step, effect, value, journal);
+                ) {
+                    Ok(Some(Observation::Completed(value))) => {
+                        return self.complete_suspend_wait_value(step, effect, value, journal);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if call.pin.kind == super::execution::DispatchKind::RemoteMutation
+                            && let Some(entry) = journal.as_mut()
+                        {
+                            entry.uncertain_remote_mutation = true;
+                        }
+                        return Err(err);
+                    }
                 }
             }
             call.timeout = initiate_timeout;

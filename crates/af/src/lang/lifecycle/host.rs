@@ -279,18 +279,16 @@ impl Host {
         !unsafe_local || self.allow_unsafe_local_trust
     }
 
-    fn admitted_repositories_lower(&self) -> BTreeSet<String> {
-        let mut repos = self
+    fn admitted_repositories(&self) -> super::execution::AdmittedRepositories {
+        let mut admitted = self
             .execution
             .as_ref()
-            .map(super::execution::Configuration::admitted_repositories_lower)
+            .map(super::execution::Configuration::admitted_repositories)
             .unwrap_or_default();
         for profile in &self.system_profiles {
-            for repo in &profile.allowed_repositories {
-                repos.insert(repo.to_ascii_lowercase());
-            }
+            admitted.record_subscription_scope(None, &profile.allowed_repositories);
         }
-        repos
+        admitted
     }
 
     fn verify_dev_trust(&self, value: toml::Table, now: i64) -> Result<(VerifiedTrust, bool)> {
@@ -298,9 +296,15 @@ impl Host {
         let verified = VerifiedTrust::verify(&dev.trust, &dev.anchor, now)
             .map_err(trust_verification_failure)?;
         if !self.allow_unsafe_local_trust {
+            let admitted = self.admitted_repositories();
             verified
-                .check_grant_scoped_local_dev(DEV_PRINCIPAL, &self.admitted_repositories_lower())
+                .check_grant_scoped_local_dev(DEV_PRINCIPAL, &admitted.specific_lower)
                 .map_err(refused)?;
+            if admitted.all {
+                return Err(refused(
+                    "grant-scoped unsafe local trust cannot target a host-admitted repository without host allow_unsafe_local_trust = true",
+                ));
+            }
         }
         Ok((verified, true))
     }
@@ -1119,6 +1123,309 @@ protected_paths = []
         assert!(
             root_opted_in
                 .verify(&no_self_approval, true, now_ms)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn subscription_repository_bindings_and_unrestricted_scopes_exclude_dev_trust() {
+        let now_ms = 1_700_000_000_000;
+        let dev_key = SigningKey::from_bytes(&[19u8; 32]);
+        let dev_pub = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(dev_key.verifying_key().as_bytes())
+        );
+        let sign_dev_trust_for_repo = |repo: &str| -> String {
+            let body = format!(
+                r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+packages = {{}}
+
+[principals."{DEV_PRINCIPAL}"]
+pubkey = "{dev_pub}"
+
+[owners]
+local_dev = ["{DEV_PRINCIPAL}"]
+
+[workflows.local_demo]
+repositories = ["{repo}"]
+allowed_ops = ["structural"]
+allow_self_approval = true
+sole_operator = "{DEV_PRINCIPAL}"
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+            );
+            let preimage = VerifiedTrust::signing_bytes(&body).unwrap();
+            let proof = Proof {
+                signer: "local-dev".into(),
+                signature: format!(
+                    "ed25519:{}",
+                    URL_SAFE_NO_PAD.encode(dev_key.sign(&preimage).to_bytes())
+                ),
+            };
+            let mut table: toml::Table = toml::from_str(&body).unwrap();
+            for field in ["root_signatures", "policy_admin_signatures"] {
+                table.insert(field.into(), toml::Value::try_from([&proof]).unwrap());
+            }
+            let signed = toml::to_string(&table).unwrap();
+            let quorum = || KeyQuorum {
+                threshold: 1,
+                keys: BTreeMap::from([("local-dev".into(), dev_pub.clone())]),
+            };
+            let dev = DevTrust {
+                schema: DEV_SCHEMA.into(),
+                anchor: TrustAnchor {
+                    minimum_serial: 1,
+                    roots: quorum(),
+                    policy_admins: quorum(),
+                },
+                trust: signed,
+            };
+            toml::to_string(&dev).unwrap()
+        };
+
+        let make_host = |exec_json: serde_json::Value| -> Host {
+            let exec: super::super::execution::Configuration =
+                serde_json::from_value(exec_json).unwrap();
+            Host {
+                allow_unsafe_local_trust: false,
+                execution: Some(exec),
+                bound_grant: Some(crate::auth::BoundUserGrant {
+                    grant_id: "grant-user".into(),
+                    run_id: "run-1".into(),
+                    reserved_tokens: 1_000,
+                    reserved_cost_microusd: None,
+                    strict_token_ceiling: false,
+                    mode: crate::auth::GrantMode::ReadOnly,
+                    providers: vec!["*".into()],
+                    repositories: Vec::new(),
+                    expires_at_ms: None,
+                }),
+                ..Host::default()
+            }
+        };
+
+        let assert_refused = |host: &Host, doc: &str, label: &str| {
+            let Err(err) = host.verify(doc, true, now_ms) else {
+                panic!("{label}: expected verify refusal");
+            };
+            assert!(
+                err.message.contains("host-admitted repository"),
+                "{label} verify: {}",
+                err.message
+            );
+            let Err(pre_err) = host.verify_for_preflight(doc, true, now_ms) else {
+                panic!("{label}: expected preflight refusal");
+            };
+            assert!(
+                pre_err.message.contains("host-admitted repository"),
+                "{label} preflight: {}",
+                pre_err.message
+            );
+        };
+
+        let zero_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let bound_doc = sign_dev_trust_for_repo("bound/repo");
+        let bound_case_doc = sign_dev_trust_for_repo("Bound/Repo");
+        let disjoint_doc = sign_dev_trust_for_repo("other/local");
+
+        // 1. Codex subscription with explicit `repository` and empty `allowed_repositories`:
+        //    excludes `bound/repo` (case-insensitively) while allowing disjoint `other/local`.
+        let codex_explicit = make_host(json!({
+            "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+            "run_ceiling": { "cost_microusd": 0, "tokens": 20000000 },
+            "codex_subscriptions": {
+                "codex_personal": {
+                    "repository": "Bound/Repo",
+                    "authority_instance_id": "codex-1",
+                    "executable": "/tmp/codex",
+                    "executable_digest": zero_digest,
+                    "codex_home": "/tmp/codex-home",
+                    "credential_ref": "codex-personal",
+                    "model": "gpt-6.3-astra",
+                    "effort": "medium",
+                    "max_attempts": 2,
+                    "max_attempt_ms": 60000,
+                    "max_input_tokens": 10000,
+                    "max_output_tokens": 4000,
+                    "max_stream_bytes": 1048576,
+                    "max_result_bytes": 65536
+                }
+            }
+        }));
+        assert_refused(&codex_explicit, &bound_doc, "codex_explicit_lower");
+        assert_refused(&codex_explicit, &bound_case_doc, "codex_explicit_case");
+        assert!(codex_explicit.verify(&disjoint_doc, true, now_ms).is_ok());
+
+        // 2. Antigravity subscription with explicit `repository` and empty `allowed_repositories`:
+        let agy_explicit = make_host(json!({
+            "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+            "run_ceiling": { "cost_microusd": 0, "tokens": 20000000 },
+            "antigravity": {
+                "agy_personal": {
+                    "repository": "Bound/Repo",
+                    "authority_instance_id": "agy-1",
+                    "executable": "/tmp/agy",
+                    "executable_digest": zero_digest,
+                    "antigravity_home": "/tmp/agy-home",
+                    "credential_ref": "agy-personal",
+                    "model": "gemini-4-neon",
+                    "effort": "medium",
+                    "max_attempts": 2,
+                    "max_attempt_ms": 60000,
+                    "max_input_tokens": 10000,
+                    "max_output_tokens": 4000,
+                    "max_stream_bytes": 1048576,
+                    "max_result_bytes": 65536
+                }
+            }
+        }));
+        assert_refused(&agy_explicit, &bound_doc, "agy_explicit");
+        assert!(agy_explicit.verify(&disjoint_doc, true, now_ms).is_ok());
+
+        // 3. Claude subscription with explicit `repository`:
+        let claude_explicit = make_host(json!({
+            "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+            "run_ceiling": { "cost_microusd": 0, "tokens": 20000000 },
+            "claude_subscriptions": {
+                "claude_personal": {
+                    "pin_digest": zero_digest,
+                    "repository": "Bound/Repo",
+                    "authority_instance_id": "claude-1",
+                    "executable": "/tmp/claude",
+                    "executable_digest": zero_digest,
+                    "claude_config_dir": "/tmp/claude-home",
+                    "credential_ref": "claude-personal",
+                    "model": "claude-sonnet-4-5",
+                    "effort": "medium",
+                    "max_attempts": 2,
+                    "max_attempt_ms": 60000,
+                    "max_input_tokens": 10000,
+                    "max_output_tokens": 4000,
+                    "max_stream_bytes": 1048576,
+                    "max_result_bytes": 65536,
+                    "result_schema": { "type": "object" }
+                }
+            }
+        }));
+        assert_refused(&claude_explicit, &bound_doc, "claude_explicit");
+        assert!(claude_explicit.verify(&disjoint_doc, true, now_ms).is_ok());
+
+        // 4. Unrestricted Codex subscription (no `repository` + empty `allowed_repositories`):
+        //    admits every repository, so grant-scoped dev trust MUST be refused for ANY repo.
+        let codex_unrestricted = make_host(json!({
+            "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+            "run_ceiling": { "cost_microusd": 0, "tokens": 20000000 },
+            "codex_subscriptions": {
+                "codex_any": {
+                    "authority_instance_id": "codex-any",
+                    "executable": "/tmp/codex",
+                    "executable_digest": zero_digest,
+                    "codex_home": "/tmp/codex-home",
+                    "credential_ref": "*",
+                    "model": "gpt-6.3-astra",
+                    "effort": "medium",
+                    "max_attempts": 2,
+                    "max_attempt_ms": 60000,
+                    "max_input_tokens": 10000,
+                    "max_output_tokens": 4000,
+                    "max_stream_bytes": 1048576,
+                    "max_result_bytes": 65536
+                }
+            }
+        }));
+        assert_refused(&codex_unrestricted, &bound_doc, "codex_unrestricted_bound");
+        assert_refused(
+            &codex_unrestricted,
+            &disjoint_doc,
+            "codex_unrestricted_disjoint",
+        );
+
+        // 5. Unrestricted Antigravity subscription: refuses ANY grant-scoped dev trust repo.
+        let agy_unrestricted = make_host(json!({
+            "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+            "run_ceiling": { "cost_microusd": 0, "tokens": 20000000 },
+            "antigravity": {
+                "agy_any": {
+                    "authority_instance_id": "agy-any",
+                    "executable": "/tmp/agy",
+                    "executable_digest": zero_digest,
+                    "antigravity_home": "/tmp/agy-home",
+                    "credential_ref": "*",
+                    "model": "gemini-4-neon",
+                    "effort": "medium",
+                    "max_attempts": 2,
+                    "max_attempt_ms": 60000,
+                    "max_input_tokens": 10000,
+                    "max_output_tokens": 4000,
+                    "max_stream_bytes": 1048576,
+                    "max_result_bytes": 65536
+                }
+            }
+        }));
+        assert_refused(&agy_unrestricted, &disjoint_doc, "agy_unrestricted");
+
+        // 6. Unrestricted system profile refuses ANY repo, while user-local profiles remain
+        //    outside host admission and still permit grant-scoped local dev trust.
+        let mut sys_profile = sample_user_profile(afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND);
+        sys_profile.user_local = false;
+        let host_with_unrestricted_sys = Host {
+            allow_unsafe_local_trust: false,
+            system_profiles: vec![sys_profile],
+            bound_grant: codex_explicit.bound_grant.clone(),
+            ..Host::default()
+        };
+        assert_refused(
+            &host_with_unrestricted_sys,
+            &disjoint_doc,
+            "unrestricted_system_profile",
+        );
+        let host_with_user_profile_only = Host {
+            allow_unsafe_local_trust: false,
+            user_profiles: vec![sample_user_profile(
+                afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND,
+            )],
+            bound_grant: codex_explicit.bound_grant.clone(),
+            ..Host::default()
+        };
+        assert!(
+            host_with_user_profile_only
+                .verify(&disjoint_doc, true, now_ms)
+                .is_ok()
+        );
+
+        // 7. Explicit `repository` combined with intersecting vs disjoint `allowed_repositories`:
+        let codex_intersect = make_host(json!({
+            "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+            "run_ceiling": { "cost_microusd": 0, "tokens": 20000000 },
+            "codex_subscriptions": {
+                "codex_narrow": {
+                    "repository": "Bound/Repo",
+                    "allowed_repositories": ["Bound/Repo", "Extra/Repo"],
+                    "authority_instance_id": "codex-2",
+                    "executable": "/tmp/codex",
+                    "executable_digest": zero_digest,
+                    "codex_home": "/tmp/codex-home",
+                    "credential_ref": "codex-personal",
+                    "model": "gpt-6.3-astra",
+                    "effort": "medium",
+                    "max_attempts": 2,
+                    "max_attempt_ms": 60000,
+                    "max_input_tokens": 10000,
+                    "max_output_tokens": 4000,
+                    "max_stream_bytes": 1048576,
+                    "max_result_bytes": 65536
+                }
+            }
+        }));
+        assert_refused(&codex_intersect, &bound_doc, "codex_intersect_bound");
+        assert!(
+            codex_intersect
+                .verify(&sign_dev_trust_for_repo("extra/repo"), true, now_ms)
                 .is_ok()
         );
     }
