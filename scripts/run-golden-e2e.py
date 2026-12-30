@@ -1172,12 +1172,18 @@ def validate_simulation_report(
     expected_suite: ExpectedSuite | None,
     seeds: int,
     expected_ir_digest: str | None,
+    *,
+    seed_start: int = 1,
+    seed_end: int | None = None,
 ) -> dict[str, Any]:
     """Fail-closed validation of `af lang test ... --json` (`afl/sim-test-report@2`)."""
+    expected_seed_start = seed_start
+    expected_seed_end = seeds if seed_end is None else seed_end
+    seed_count = max(0, expected_seed_end - expected_seed_start + 1)
     expected_unique = (
-        len(expected_suite.cases) * seeds
+        len(expected_suite.cases) * seed_count
         if expected_suite is not None
-        else sc.expected_cases * seeds
+        else sc.expected_cases * seed_count
     )
     summary: dict[str, Any] = {
         "passed": False,
@@ -1275,10 +1281,14 @@ def validate_simulation_report(
         )
     if faults is not True:
         errors.append(f"simulation: expected faults=true, got {faults!r}")
-    if not _is_strict_int(seed_start) or seed_start != 1:
-        errors.append(f"simulation: expected seed_start=1, got {seed_start!r}")
-    if not _is_strict_int(seed_end) or seed_end != seeds:
-        errors.append(f"simulation: expected seed_end={seeds}, got {seed_end!r}")
+    if not _is_strict_int(seed_start) or seed_start != expected_seed_start:
+        errors.append(
+            f"simulation: expected seed_start={expected_seed_start}, got {seed_start!r}"
+        )
+    if not _is_strict_int(seed_end) or seed_end != expected_seed_end:
+        errors.append(
+            f"simulation: expected seed_end={expected_seed_end}, got {seed_end!r}"
+        )
     if not _is_strict_int(reported_failed) or reported_failed != 0:
         errors.append(f"simulation: expected failed=0, got {reported_failed!r}")
     if not _is_strict_int(reported_passed) or reported_passed != expected_unique:
@@ -1352,7 +1362,7 @@ def validate_simulation_report(
     expected_pairs = {
         (expected_suite.sim_file, c.name, seed)
         for c in expected_suite.cases
-        for seed in range(1, seeds + 1)
+        for seed in range(expected_seed_start, expected_seed_end + 1)
     }
 
     seen_pairs: set[tuple[str, str, int]] = set()
@@ -1384,9 +1394,9 @@ def validate_simulation_report(
         if not isinstance(name, str) or name not in expected_by_name:
             errors.append(f"simulation: cases[{idx}] unexpected case name {name!r}")
             continue
-        if not _is_strict_int(seed) or not (1 <= seed <= seeds):
+        if not _is_strict_int(seed) or not (expected_seed_start <= seed <= expected_seed_end):
             errors.append(
-                f"{ctx}: seed {seed!r} out of expected range 1..={seeds}"
+                f"{ctx}: seed {seed!r} out of expected range {expected_seed_start}..={expected_seed_end}"
             )
             continue
 
@@ -1570,7 +1580,11 @@ def validate_simulation_report(
             f"simulation: expected {expected_unique} unique passing pairs, got {len(passed_unique_pairs)}"
         )
 
-    if sc.id == RECOVERY_SCENARIO_ID and seeds >= RECOVERY_SEED and recovery_seed_8 is None:
+    if (
+        sc.id == RECOVERY_SCENARIO_ID
+        and expected_seed_start <= RECOVERY_SEED <= expected_seed_end
+        and recovery_seed_8 is None
+    ):
         errors.append(
             f"simulation: missing seed {RECOVERY_SEED} recovery case {RECOVERY_CASE_NAME!r}"
         )
@@ -1642,6 +1656,83 @@ def redact_value(value: Any) -> Any:
     return value
 
 
+def validate_offline_trust(af_bin: str) -> dict[str, Any]:
+    """Verify offline trust initialization, RFC 8032 Ed25519 signatures, deep trust values,
+    and canonical trust-preimage digest using isolated temporary state (safe in read-only checkouts).
+    """
+    summary: dict[str, Any] = {
+        "passed": False,
+        "exit_code": None,
+        "preimage_exit_code": None,
+        "trust_document_digest": None,
+        "trust_digest": None,
+        "preimage_digest": None,
+        "error": None,
+    }
+    with tempfile.TemporaryDirectory(prefix="af-golden-trust-") as tmp:
+        tmp_path = Path(tmp)
+        state_dir = tmp_path / "state"
+        state_dir.mkdir(mode=0o700)
+        trust_env = dict(os.environ, XDG_STATE_HOME=str(state_dir))
+        trust_file = tmp_path / "dev-trust.toml"
+        init_res = run_cmd(
+            [
+                af_bin,
+                "lang",
+                "trust-dev-init",
+                "--unsafe-local-dev",
+                "--out",
+                str(trust_file),
+                "--json",
+            ],
+            tmp_path,
+            env=trust_env,
+        )
+        summary["exit_code"] = init_res["exit_code"]
+        init_ok, init_err, trust_doc_digest, trust_digest = validate_trust_dev_init_output(
+            init_res, trust_file
+        )
+        summary["trust_document_digest"] = trust_doc_digest
+        summary["trust_digest"] = trust_digest
+        if not init_ok:
+            summary["error"] = init_err
+            return summary
+
+        try:
+            doc = tomllib.loads(_read_regular_bytes(trust_file).decode("utf-8"))
+            inner_raw = doc["trust"]
+            inner_file = tmp_path / "embedded-trust.toml"
+            inner_file.write_text(inner_raw, encoding="utf-8")
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError) as exc:
+            summary["error"] = f"trust-preimage setup failed: {exc}"
+            return summary
+
+        preimage_res = run_cmd(
+            [af_bin, "lang", "trust-preimage", str(inner_file)],
+            tmp_path,
+            env=trust_env,
+        )
+        summary["preimage_exit_code"] = preimage_res["exit_code"]
+        if preimage_res["exit_code"] != 0:
+            detail = (preimage_res["stderr"] or preimage_res["stdout"] or "nonzero exit").strip()[:300]
+            summary["error"] = f"trust-preimage exited {preimage_res['exit_code']}: {detail}"
+            return summary
+        preimage_out = preimage_res["stdout"]
+        if not preimage_out:
+            summary["error"] = "trust-preimage returned empty stdout"
+            return summary
+        preimage_digest = sha256_bytes(preimage_out.encode("utf-8"))
+        summary["preimage_digest"] = preimage_digest
+        if preimage_digest != trust_digest:
+            summary["error"] = (
+                f"trust-preimage digest {preimage_digest} != verified trust_digest {trust_digest}"
+            )
+            return summary
+
+        summary["passed"] = True
+        return summary
+
+
 def run_offline(
     af_bin: str,
     suite_dir: Path,
@@ -1664,6 +1755,12 @@ def run_offline(
     if not version_ok and version_error:
         top_errors.append(version_error)
 
+    trust_verification = validate_offline_trust(af_bin)
+    if not trust_verification["passed"]:
+        top_errors.append(
+            f"trust_verification: {trust_verification['error'] or 'failed'}"
+        )
+
     results: dict[str, Any] = {
         "mode": "offline",
         "passed": False,
@@ -1676,6 +1773,7 @@ def run_offline(
         "seeds": seeds,
         "expected_total_unique_passes": sum(sc.expected_cases for sc in SCENARIOS) * seeds,
         "actual_total_unique_passes": 0,
+        "trust_verification": trust_verification,
         "errors": top_errors,
         "summary": {},
         "scenarios": [],
@@ -1737,18 +1835,56 @@ def run_offline(
             sim, sc, expected_suite, seeds, compiled_ir_digest
         )
 
+        # 5. Always exercise and validate recovery seed 8 even when --seeds < 8.
+        recovery_probe_passed = True
+        if sc.id == RECOVERY_SCENARIO_ID:
+            if seeds >= RECOVERY_SEED:
+                recovery_seed_8 = entry["simulation"]["recovery_seed_8"]
+                recovery_probe_passed = recovery_seed_8 is not None
+            else:
+                rec_sim = run_cmd(
+                    [
+                        af_bin,
+                        "lang",
+                        "test",
+                        sc.sim,
+                        "--faults",
+                        "--seed",
+                        f"{RECOVERY_SEED}..{RECOVERY_SEED}",
+                        "--env",
+                        env_file,
+                        "--policy",
+                        sc.policy,
+                        "--json",
+                    ],
+                    suite_dir,
+                    timeout=180,
+                )
+                entry["recovery_seed_8_probe"] = validate_simulation_report(
+                    rec_sim,
+                    sc,
+                    expected_suite,
+                    1,
+                    compiled_ir_digest,
+                    seed_start=RECOVERY_SEED,
+                    seed_end=RECOVERY_SEED,
+                )
+                recovery_seed_8 = entry["recovery_seed_8_probe"]["recovery_seed_8"]
+                recovery_probe_passed = bool(
+                    entry["recovery_seed_8_probe"]["passed"]
+                    and recovery_seed_8 is not None
+                )
+
         entry["passed"] = bool(
             entry["fixture"]["passed"]
             and entry["check"]["passed"]
             and entry["compile"]["passed"]
             and entry["scaffold_mocks"]["passed"]
             and entry["simulation"]["passed"]
+            and recovery_probe_passed
         )
 
         unique_passes_by_scenario[sc.id] = entry["simulation"]["unique_passes"]
-        if sc.id == RECOVERY_SCENARIO_ID:
-            recovery_seed_8 = entry["simulation"]["recovery_seed_8"]
-
         results["scenarios"].append(entry)
 
     total_unique_passes = sum(unique_passes_by_scenario.values())
@@ -1758,11 +1894,16 @@ def run_offline(
             f"total unique passes mismatch: expected {results['expected_total_unique_passes']}, "
             f"got {total_unique_passes}"
         )
+    if recovery_seed_8 is None:
+        top_errors.append(
+            f"missing required recovery reconciliation evidence for {RECOVERY_SCENARIO_ID} seed {RECOVERY_SEED}"
+        )
 
     scenarios_passed = sum(1 for s in results["scenarios"] if s["passed"])
     results["summary"] = {
         "scenarios_total": len(SCENARIOS),
         "scenarios_passed": scenarios_passed,
+        "trust_verification_passed": trust_verification["passed"],
         "unique_passes_by_scenario": unique_passes_by_scenario,
         "total_unique_passes": total_unique_passes,
         "expected_total_unique_passes": results["expected_total_unique_passes"],
@@ -1770,6 +1911,8 @@ def run_offline(
     }
     results["passed"] = bool(
         version_ok
+        and trust_verification["passed"]
+        and recovery_seed_8 is not None
         and len(results["scenarios"]) == len(SCENARIOS)
         and scenarios_passed == len(SCENARIOS)
         and total_unique_passes == results["expected_total_unique_passes"]
@@ -2196,59 +2339,70 @@ def _canonical_json_bytes(value: Any) -> bytes:
 
 
 def _validate_glob_pattern(pattern: Any, label: str) -> str:
-    """Validate a protected-path glob matching `globset::GlobBuilder` (`literal_separator(true)`,
-    `backslash_escape(false)`), including character-class ranges, empty/unclosed classes,
-    unbalanced braces, and trailing unescaped backslashes.
+    """Validate a protected-path glob faithfully mirroring `globset 0.4.18`
+    (`GlobBuilder::new(pat).literal_separator(true).backslash_escape(false).build()`).
     """
     if not isinstance(pattern, str) or not pattern or "\x00" in pattern:
         raise ValueError(f"{label}: invalid protected path pattern {pattern!r}")
-    # Reject trailing unescaped backslash (odd count of trailing '\').
-    trailing_bs = len(pattern) - len(pattern.rstrip("\\"))
-    if trailing_bs % 2 == 1:
-        raise ValueError(f"{label}: trailing unescaped backslash in glob pattern {pattern!r}")
     n = len(pattern)
     brace_depth = 0
     idx = 0
     while idx < n:
         ch = pattern[idx]
+        idx += 1
         if ch == "[":
-            idx += 1
+            # Exact mirror of globset-0.4.18/src/glob.rs Parser::parse_class
+            # with allow_unclosed_class=false and backslash_escape=false.
             if idx < n and pattern[idx] in ("!", "^"):
                 idx += 1
-            has_item = False
+            ranges: list[list[str]] = []
+            first = True
+            in_range = False
             closed = False
             while idx < n:
                 c = pattern[idx]
-                if c == "]" and has_item:
-                    idx += 1
-                    closed = True
-                    break
-                c1 = c
                 idx += 1
-                has_item = True
-                if idx < n and pattern[idx] == "-":
-                    if idx + 1 >= n:
-                        raise ValueError(
-                            f"{label}: unclosed character class in glob pattern {pattern!r}"
-                        )
-                    if pattern[idx + 1] != "]":
-                        c2 = pattern[idx + 1]
-                        idx += 2
-                        if ord(c1) > ord(c2):
+                if c == "]":
+                    if first:
+                        ranges.append(["]", "]"])
+                    else:
+                        closed = True
+                        break
+                elif c == "-":
+                    if first:
+                        ranges.append(["-", "-"])
+                    elif in_range:
+                        start = ranges[-1][0]
+                        if ord("-") < ord(start):
                             raise ValueError(
-                                f"{label}: invalid descending character range [{c1}-{c2}] "
+                                f"{label}: invalid descending character range [{start}--] "
                                 f"in glob pattern {pattern!r}"
                             )
+                        ranges[-1][1] = "-"
+                        in_range = False
+                    else:
+                        in_range = True
+                else:
+                    if in_range:
+                        start = ranges[-1][0]
+                        if ord(c) < ord(start):
+                            raise ValueError(
+                                f"{label}: invalid descending character range [{start}-{c}] "
+                                f"in glob pattern {pattern!r}"
+                            )
+                        ranges[-1][1] = c
+                    else:
+                        ranges.append([c, c])
+                    in_range = False
+                first = False
             if not closed:
                 raise ValueError(f"{label}: unclosed character class in glob pattern {pattern!r}")
-            continue
-        if ch == "{":
+        elif ch == "{":
             brace_depth += 1
         elif ch == "}":
             if brace_depth == 0:
                 raise ValueError(f"{label}: unmatched '}}' in glob pattern {pattern!r}")
             brace_depth -= 1
-        idx += 1
     if brace_depth != 0:
         raise ValueError(f"{label}: unclosed brace alternation in glob pattern {pattern!r}")
     return pattern
@@ -3088,9 +3242,16 @@ def main(argv: list[str] | None = None) -> int:
         failure_reasons: list[str] = list(result.get("errors") or [])
         for sc in result.get("scenarios", []):
             if not sc.get("passed"):
-                for step in ("fixture", "check", "compile", "scaffold_mocks", "simulation"):
-                    step_res = sc.get(step, {})
-                    if not step_res.get("passed"):
+                for step in (
+                    "fixture",
+                    "check",
+                    "compile",
+                    "scaffold_mocks",
+                    "simulation",
+                    "recovery_seed_8_probe",
+                ):
+                    step_res = sc.get(step)
+                    if isinstance(step_res, dict) and not step_res.get("passed"):
                         failure_reasons.append(
                             f"{sc['id']}.{step}: {step_res.get('error') or 'failed'}"
                         )

@@ -348,6 +348,36 @@ def _make_cmd_result(stdout: str = "", stderr: str = "", exit_code: int = 0) -> 
 def _write_fake_af_script(path: Path) -> None:
     """Create a standalone fake `af` binary that emits valid JSON for all 5 golden suites."""
     signed_dev_trust_toml, signed_trust_digest = _make_valid_dev_trust_toml()
+    pub_bytes, _, _ = _ed25519_pubkey_from_seed(TEST_ED25519_SEED)
+    pub_str = "ed25519:" + pub_bytes.hex()
+    signed_trust_preimage = HARNESS._canonical_json_bytes(
+        {
+            "schema": "afl-trust/1",
+            "serial": 1,
+            "expires_at": "2100-01-01T00:00:00Z",
+            "principals": {"principal:afl-local-dev": {"pubkey": pub_str}},
+            "owners": {"local_dev": ["principal:afl-local-dev"]},
+            "workflows": {
+                "local_dev": {
+                    "repositories": ["local/dev"],
+                    "allowed_ops": ["structural"],
+                    "allow_self_approval": True,
+                    "sole_operator": "principal:afl-local-dev",
+                    "quorum_group": "local_dev",
+                    "minimum_quorum": 1,
+                    "required_groups": [],
+                    "all_of_groups": [],
+                    "protected_group": None,
+                    "protected_paths": [],
+                }
+            },
+            "packages": {},
+            "identity_directory": {},
+            "payee_directory": {},
+            "requester_delegates": {},
+        }
+    ).decode("utf-8")
+    assert HARNESS.sha256_bytes(signed_trust_preimage.encode("utf-8")) == signed_trust_digest
     body = f"""#!{sys.executable}
 import hashlib
 import json
@@ -436,6 +466,10 @@ if len(args) >= 4 and args[0] == "lang" and args[1] == "trust-dev-init":
     out_path = Path(args[args.index("--out") + 1])
     out_path.write_text({signed_dev_trust_toml!r}, encoding="utf-8")
     print(json.dumps({{"trust": str(out_path)}}))
+    sys.exit(0)
+
+if len(args) >= 3 and args[0] == "lang" and args[1] == "trust-preimage":
+    sys.stdout.write({signed_trust_preimage!r})
     sys.exit(0)
 
 if len(args) >= 4 and args[0] == "lang" and args[1] == "pkg" and args[2] == "lock":
@@ -2569,7 +2603,8 @@ sys.exit(proc.returncode)
             self.assertIn("ir_digest", rep["scenarios"][0]["compile"]["error"] or "")
 
     def test_live_admission_probe_rejects_invalid_glob_ranges_in_signed_trust(self):
-        # Direct unit checks on _validate_glob_pattern matching globset (literal_separator=true, backslash_escape=false).
+        # Direct unit checks on _validate_glob_pattern faithfully mirroring globset 0.4.18
+        # (GlobBuilder::new(pat).literal_separator(true).backslash_escape(false).build()).
         for valid_pat in (
             ".github/**",
             "crates/{foo,bar}/[a-z]*.rs",
@@ -2577,16 +2612,28 @@ sys.exit(proc.returncode)
             "[!]]",
             "[^]]",
             "[-a]",
+            "[-a-z]",
             "[a-]",
-            "[a-z-0]",
+            "[a-z-]",
+            "[-]",
+            "[!-]",
+            "[!-0]",
+            "[--0]",
+            "[---]",
             "[!a-z]",
+            "[^a-z]",
             "[]-a]",
+            "[0-9-a]",
+            "[a-z-~]",
+            "foo\\",
             "foo\\\\",
         ):
             with self.subTest(valid_glob=valid_pat):
                 self.assertEqual(HARNESS._validate_glob_pattern(valid_pat, "test"), valid_pat)
 
         for bad_pat, needle in (
+            ("[a-z-0]", "invalid descending character range [a-0]"),
+            ("[a-z-A]", "invalid descending character range [a-A]"),
             ("[z-a]", "invalid descending character range [z-a]"),
             ("[9-0]", "invalid descending character range [9-0]"),
             ("[!z-a]", "invalid descending character range [z-a]"),
@@ -2597,17 +2644,17 @@ sys.exit(proc.returncode)
             ("[^]", "unclosed character class"),
             ("[unclosed", "unclosed character class"),
             ("{[z-a],foo}", "invalid descending character range [z-a]"),
+            ("{[a-z-0],foo}", "invalid descending character range [a-0]"),
             ("\\[z-a]", "invalid descending character range [z-a]"),
             ("{a,b", "unclosed brace alternation"),
             ("a,b}", "unmatched '}'"),
-            ("foo\\", "trailing unescaped backslash"),
         ):
             with self.subTest(invalid_glob=bad_pat):
                 with self.assertRaisesRegex(ValueError, re.escape(needle)):
                     HARNESS._validate_glob_pattern(bad_pat, "test")
 
-        # Properly Ed25519-signed DevTrust documents containing [z-a] in package.protected_paths
-        # AND in workflow.protected_paths MUST fail both unit validation and live-admission-probe.
+        # Properly Ed25519-signed DevTrust documents containing [z-a] AND [a-z-0] in
+        # package.protected_paths and workflow.protected_paths MUST fail closed.
         signed_bad_pkg_toml, _ = _make_valid_dev_trust_toml(
             omit_empty_packages=True,
             extra_body={
@@ -2626,6 +2673,26 @@ sys.exit(proc.returncode)
                 'allowed_ops = ["open_pr"]\n'
                 'allowed_effect_classes = ["reconcilable_mutation"]\n'
                 'protected_paths = ["[z-a]"]\n'
+            ),
+        )
+        signed_chained_range_pkg_toml, _ = _make_valid_dev_trust_toml(
+            omit_empty_packages=True,
+            extra_body={
+                "packages": {
+                    "@af/git": {
+                        "allowed_ops": ["open_pr"],
+                        "allowed_effect_classes": ["reconcilable_mutation"],
+                        "protected_paths": ["[a-z-0]"],
+                        "max_output_trust": None,
+                        "allowed_attestations": [],
+                    }
+                }
+            },
+            extra_inner_toml=(
+                '\n[packages."@af/git"]\n'
+                'allowed_ops = ["open_pr"]\n'
+                'allowed_effect_classes = ["reconcilable_mutation"]\n'
+                'protected_paths = ["[a-z-0]"]\n'
             ),
         )
         # Properly Ed25519-signed DevTrust with [z-a] in workflow.protected_paths (with protected_group).
@@ -2695,9 +2762,22 @@ sys.exit(proc.returncode)
             f'[anchor.policy_admins.keys]\nlocal-dev = "{pub_str}"\n'
         )
 
-        for label, signed_toml in (
-            ("signed_package_descending_glob", signed_bad_pkg_toml),
-            ("signed_workflow_descending_glob", signed_bad_wf_toml),
+        for label, signed_toml, expected_err in (
+            (
+                "signed_package_descending_glob",
+                signed_bad_pkg_toml,
+                "invalid descending character range [z-a]",
+            ),
+            (
+                "signed_package_globset_chained_range",
+                signed_chained_range_pkg_toml,
+                "invalid descending character range [a-0]",
+            ),
+            (
+                "signed_workflow_descending_glob",
+                signed_bad_wf_toml,
+                "invalid descending character range [z-a]",
+            ),
         ):
             with self.subTest(case=label):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -2740,10 +2820,7 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                     rep = json.loads(res.stdout)
                     self.assertFalse(rep["passed"])
                     self.assertFalse(rep["trust_dev_init"]["ok"])
-                    self.assertIn(
-                        "invalid descending character range [z-a]",
-                        rep["trust_dev_init"]["error"],
-                    )
+                    self.assertIn(expected_err, rep["trust_dev_init"]["error"])
                     self.assertTrue(all(not p["admitted"] for p in rep["probes"]))
 
     def test_compile_and_offline_run_reject_fabricated_or_abbreviated_ir_digest(self):
@@ -2948,6 +3025,253 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                     self.assertFalse(rep["passed"])
                     raw_rep = json.dumps(rep)
                     self.assertIn("non-UTF-8", raw_rep)
+
+    def test_offline_mode_verifies_trust_proofs_and_fails_on_tampered_sig_or_digest(self):
+        # 1. Positive offline run validates trust proofs & canonical trust-preimage digest.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "offline",
+                    "--af-bin",
+                    str(fake_af),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            rep = json.loads(res.stdout)
+            self.assertTrue(rep["passed"])
+            self.assertTrue(rep["trust_verification"]["passed"])
+            self.assertTrue(rep["summary"]["trust_verification_passed"])
+            self.assertEqual(
+                rep["trust_verification"]["trust_digest"],
+                rep["trust_verification"]["preimage_digest"],
+            )
+
+        # 2. Offline negative controls: tampered signature, tampered trust-preimage digest,
+        # malformed PackagePolicy, and signed [a-z-0] glob MUST ALL FAIL offline mode!
+        valid_toml, _ = _make_valid_dev_trust_toml()
+        real_inner = tomllib.loads(valid_toml)["trust"]
+        real_sig = tomllib.loads(real_inner)["root_signatures"][0]["signature"]
+        sig_bytes = bytearray(base64.urlsafe_b64decode(real_sig[8:] + "=="))
+        sig_bytes[0] ^= 0x01
+        flipped_sig = "ed25519:" + base64.urlsafe_b64encode(bytes(sig_bytes)).rstrip(b"=").decode("ascii")
+        anchor_tail = valid_toml.split("\n[anchor]", 1)[1]
+        tampered_sig_toml = (
+            'schema = "afl/unsafe-local-trust@1"\n'
+            f"trust = {json.dumps(real_inner.replace(real_sig, flipped_sig, 1))}\n\n"
+            f"[anchor]{anchor_tail}"
+        )
+        signed_bad_glob_toml, _ = _make_valid_dev_trust_toml(
+            omit_empty_packages=True,
+            extra_body={
+                "packages": {
+                    "@af/git": {
+                        "allowed_ops": ["open_pr"],
+                        "allowed_effect_classes": ["reconcilable_mutation"],
+                        "protected_paths": ["[a-z-0]"],
+                        "max_output_trust": None,
+                        "allowed_attestations": [],
+                    }
+                }
+            },
+            extra_inner_toml=(
+                '\n[packages."@af/git"]\n'
+                'allowed_ops = ["open_pr"]\n'
+                'allowed_effect_classes = ["reconcilable_mutation"]\n'
+                'protected_paths = ["[a-z-0]"]\n'
+            ),
+        )
+        mutated_pkg_inner = real_inner.replace(
+            "packages = {}\n",
+            '[packages."@af/git"]\nallowed_ops = 1\nallowed_effect_classes = ["unknown"]\n',
+            1,
+        )
+        self.assertNotEqual(mutated_pkg_inner, real_inner)
+        bad_pkg_toml = (
+            'schema = "afl/unsafe-local-trust@1"\n'
+            f"trust = {json.dumps(mutated_pkg_inner)}\n\n"
+            f"[anchor]{anchor_tail}"
+        )
+
+        for label, mode_name, override_toml, needle in (
+            ("offline_tampered_ed25519_sig", "bad_trust", tampered_sig_toml, "signature verification failed"),
+            ("offline_tampered_preimage_digest", "bad_preimage", "", "trust-preimage digest"),
+            ("offline_signed_bad_glob_a_z_0", "bad_trust", signed_bad_glob_toml, "invalid descending character range [a-0]"),
+            ("offline_malformed_package_policy", "bad_trust", bad_pkg_toml, "allowed_ops must be list"),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake_af = Path(tmp) / "fake-af"
+                    _write_fake_af_script(fake_af)
+                    bad_af = Path(tmp) / f"af-{label}"
+                    bad_af.write_text(
+                        f"""#!{sys.executable}
+import json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+mode_name = {mode_name!r}
+if mode_name == "bad_trust" and len(args) >= 4 and args[0] == "lang" and args[1] == "trust-dev-init":
+    out_path = Path(args[args.index("--out") + 1])
+    out_path.write_text({override_toml!r}, encoding="utf-8")
+    print(json.dumps({{"trust": str(out_path)}}))
+    sys.exit(0)
+if mode_name == "bad_preimage" and len(args) >= 3 and args[0] == "lang" and args[1] == "trust-preimage":
+    sys.stdout.write('{{"tampered":"preimage"}}')
+    sys.exit(0)
+sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
+""",
+                        encoding="utf-8",
+                    )
+                    bad_af.chmod(0o755)
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(SCRIPT),
+                            "--mode",
+                            "offline",
+                            "--af-bin",
+                            str(bad_af),
+                            "--seeds",
+                            "1",
+                            "--redact",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    rep = json.loads(res.stdout)
+                    self.assertFalse(rep["passed"])
+                    self.assertFalse(rep["trust_verification"]["passed"])
+                    self.assertFalse(rep["summary"]["trust_verification_passed"])
+                    self.assertIn(needle, rep["trust_verification"]["error"] or "")
+
+    def test_short_seed_range_still_validates_recovery_seed_8_and_fails_closed(self):
+        # 1. --seeds 1 MUST still run and validate recovery seed 8 on 05-dev-issue-to-pr.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "offline",
+                    "--af-bin",
+                    str(fake_af),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            rep = json.loads(res.stdout)
+            self.assertTrue(rep["passed"])
+            self.assertEqual(rep["summary"]["total_unique_passes"], 11)
+            self.assertEqual(
+                rep["summary"]["recovery_seed_8"],
+                {
+                    "effect_calls": 19,
+                    "remote_mutations": 1,
+                    "receipts_consumed": 1,
+                    "agent_attempts": 7,
+                    "fault_reconciliations": 1,
+                },
+            )
+            sc05 = [s for s in rep["scenarios"] if s["id"] == HARNESS.RECOVERY_SCENARIO_ID][0]
+            self.assertTrue(sc05["recovery_seed_8_probe"]["passed"])
+            self.assertEqual(sc05["recovery_seed_8_probe"]["seed_start"], 8)
+            self.assertEqual(sc05["recovery_seed_8_probe"]["seed_end"], 8)
+
+        # 2. Tampering with or failing the seed-8 recovery probe during --seeds 1 MUST FAIL CLOSED.
+        for label, mode_name, needle in (
+            ("seed8_zero_reconciliations", "zero_reconcile", "1 reconciliation"),
+            ("seed8_probe_nonzero_exit", "fail_probe", "missing required recovery"),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake_af = Path(tmp) / "fake-af"
+                    _write_fake_af_script(fake_af)
+                    bad_af = Path(tmp) / f"af-{label}"
+                    bad_af.write_text(
+                        f"""#!{sys.executable}
+import json, subprocess, sys
+args = sys.argv[1:]
+mode_name = {mode_name!r}
+is_seed8_probe = (
+    len(args) >= 3
+    and args[:2] == ["lang", "test"]
+    and "--seed" in args
+    and args[args.index("--seed") + 1] == "8..8"
+)
+if is_seed8_probe and mode_name == "fail_probe":
+    sys.stderr.write("recovery probe failed\\n")
+    sys.exit(2)
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
+if is_seed8_probe and mode_name == "zero_reconcile" and proc.returncode == 0:
+    d = json.loads(proc.stdout)
+    for c in d["suites"][0]["cases"]:
+        if c["name"] == {HARNESS.RECOVERY_CASE_NAME!r} and c["seed"] == 8:
+            c["counts"]["fault_reconciliations"] = 0
+            c["events"] = [e for e in c["events"] if e["kind"] not in ("completion_lost", "reconcile_started", "remote_reconciled")]
+    print(json.dumps(d))
+    sys.exit(0)
+sys.stdout.write(proc.stdout)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+""",
+                        encoding="utf-8",
+                    )
+                    bad_af.chmod(0o755)
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(SCRIPT),
+                            "--mode",
+                            "offline",
+                            "--af-bin",
+                            str(bad_af),
+                            "--seeds",
+                            "1",
+                            "--redact",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    rep = json.loads(res.stdout)
+                    self.assertFalse(rep["passed"])
+                    sc05 = [s for s in rep["scenarios"] if s["id"] == HARNESS.RECOVERY_SCENARIO_ID][0]
+                    self.assertFalse(sc05["passed"])
+                    self.assertFalse(sc05["recovery_seed_8_probe"]["passed"])
+                    combined = json.dumps(rep)
+                    self.assertIn(needle, combined)
 
 
 if __name__ == "__main__":
