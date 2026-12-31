@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -1329,8 +1330,15 @@ class SubprocessCLITests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 1, proc.stderr)
-            self.assertIn("golden e2e harness failed", proc.stderr)
-            report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertTrue(proc.stderr.isascii(), "stderr must be pure ASCII JSON")
+            stderr_doc = HARNESS.parse_json_strict(proc.stderr, "stderr")
+            self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+            self.assertIsInstance(stderr_doc["errors"], list)
+            self.assertGreaterEqual(len(stderr_doc["errors"]), 1)
+            out_raw = out_file.read_text(encoding="ascii")
+            self.assertTrue(proc.stdout.isascii(), "stdout must be pure ASCII JSON")
+            report = HARNESS.parse_json_strict(out_raw, "out-report")
+            self.assertEqual(HARNESS.parse_json_strict(proc.stdout, "stdout-report"), report)
             self.assertFalse(report["passed"])
             self.assertFalse(report["af_version_ok"])
             self.assertEqual(report["host"], "<redacted>")
@@ -1364,12 +1372,18 @@ class SubprocessCLITests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        report = json.loads(proc.stdout)
+        self.assertTrue(proc.stdout.isascii(), "stdout must be pure ASCII JSON")
+        self.assertTrue(proc.stderr.isascii(), "stderr must be pure ASCII JSON")
+        report = HARNESS.parse_json_strict(proc.stdout, "stdout-report")
+        stderr_doc = HARNESS.parse_json_strict(proc.stderr, "stderr-report")
+        self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+        self.assertIsInstance(stderr_doc["errors"], list)
         self.assertFalse(report["passed"])
         self.assertFalse(report["trust_dev_init"]["ok"])
-        self.assertIn("trust_dev_init:", proc.stderr)
-        self.assertIn("01-parallel-research.lock:", proc.stderr)
-        self.assertIn("01-parallel-research.pin:", proc.stderr)
+        joined_errs = "\n".join(stderr_doc["errors"])
+        self.assertIn("trust_dev_init:", joined_errs)
+        self.assertIn("01-parallel-research.lock:", joined_errs)
+        self.assertIn("01-parallel-research.pin:", joined_errs)
 
     def test_valid_fake_af_passes_all_five_suites_at_100_seeds(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1626,10 +1640,12 @@ sys.exit(1)
                 ("stdout", proc.stdout),
                 ("stderr", proc.stderr),
             ]:
+                self.assertTrue(text.isascii(), f"expected pure ASCII JSON in {stream_name}")
+                HARNESS.parse_json_strict(text, stream_name)
                 self.assertNotIn("/Users/alice", text, f"leaked macOS user path in {stream_name}")
                 self.assertNotIn("/home/bob", text, f"leaked Linux user path in {stream_name}")
                 self.assertIn("$HOME/private-repo/secret.afl", text, f"expected redacted path in {stream_name}")
-            report = json.loads(raw_out_file)
+            report = HARNESS.parse_json_strict(raw_out_file, "--out")
             self.assertEqual(report["host"], "<redacted>")
 
     def test_cli_refuses_retired_compile_schema_flag(self):
@@ -3389,9 +3405,39 @@ sys.exit(proc.returncode)
                 file_rep["scenarios"][0]["compile"]["error"] or "",
             )
 
+    def _make_verified_ascii_stdio_env(self) -> dict[str, str]:
+        """Build a clean environment where Python (invoked without -I) genuinely uses ASCII stdio."""
+        ascii_env = dict(os.environ)
+        ascii_env.pop("PYTHONPATH", None)
+        ascii_env.pop("PYTHONUTF8", None)
+        ascii_env["PYTHONNOUSERSITE"] = "1"
+        ascii_env["PYTHONIOENCODING"] = "ascii"
+        ascii_env["LC_ALL"] = "C"
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "import json, sys; print(json.dumps([sys.stdout.encoding, sys.stderr.encoding]))",
+            ],
+            capture_output=True,
+            text=True,
+            env=ascii_env,
+            timeout=15,
+            check=True,
+        )
+        self.assertEqual(
+            json.loads(probe.stdout),
+            ["ascii", "ascii"],
+            "subprocess probe must actively use ASCII encoding for both stdout and stderr",
+        )
+        return ascii_env
+
     def test_ascii_io_encoding_handles_non_utf8_subprocess_output_without_unicode_error(self):
-        # Under PYTHONIOENCODING=ascii, non-UTF-8 subprocess output produces U+FFFD in captured
-        # stdout/stderr; main() must emit valid ASCII JSON on stdout & --out and ASCII-safe stderr.
+        # Under PYTHONIOENCODING=ascii (launched WITHOUT -I so PYTHONIOENCODING takes effect!),
+        # non-UTF-8 subprocess output produces U+FFFD in captured stdout/stderr; main() must emit
+        # valid pure-ASCII RFC 8259 JSON on stdout, --out, AND stderr without UnicodeEncodeError.
+        ascii_env = self._make_verified_ascii_stdio_env()
         for mode in ("bad_stdout", "bad_stderr"):
             with self.subTest(mode=mode):
                 with tempfile.TemporaryDirectory() as tmp:
@@ -3417,11 +3463,9 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                         encoding="utf-8",
                     )
                     bad_af.chmod(0o755)
-                    ascii_env = dict(os.environ, PYTHONIOENCODING="ascii", LC_ALL="C")
                     res = subprocess.run(
                         [
                             sys.executable,
-                            "-I",
                             "-B",
                             str(SCRIPT),
                             "--mode",
@@ -3436,6 +3480,8 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                         ],
                         capture_output=True,
                         text=True,
+                        encoding="ascii",
+                        errors="strict",
                         env=ascii_env,
                         timeout=60,
                         check=False,
@@ -3443,14 +3489,29 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                     self.assertEqual(res.returncode, 1, res.stderr)
                     self.assertNotIn("Traceback", res.stderr)
                     self.assertNotIn("UnicodeEncodeError", res.stderr)
-                    # Output on both stdout and --out must be pure ASCII and strict RFC 8259 JSON.
-                    res.stdout.encode("ascii")
+                    # ALL THREE outputs (stdout, --out, and stderr) must be pure ASCII strict RFC 8259 JSON.
                     out_raw = out_file.read_text(encoding="ascii")
+                    for stream_name, raw_text in (
+                        ("stdout", res.stdout),
+                        ("--out", out_raw),
+                        ("stderr", res.stderr),
+                    ):
+                        self.assertTrue(raw_text.isascii(), f"{stream_name} must be pure ASCII")
                     stdout_rep = HARNESS.parse_json_strict(res.stdout, "stdout-report")
                     file_rep = HARNESS.parse_json_strict(out_raw, "file-report")
+                    stderr_rep = HARNESS.parse_json_strict(res.stderr, "stderr-report")
                     self.assertEqual(stdout_rep, file_rep)
                     self.assertFalse(file_rep["passed"])
+                    self.assertEqual(stderr_rep["error"], "golden e2e harness failed")
+                    self.assertIsInstance(stderr_rep["errors"], list)
+                    self.assertGreaterEqual(len(stderr_rep["errors"]), 1)
                     self.assertIn("non-UTF-8", json.dumps(file_rep))
+                    self.assertIn("non-UTF-8", json.dumps(stderr_rep))
+                    if mode == "bad_stderr":
+                        # Prove U+FFFD actually flowed into both stdout report and stderr JSON as \\ufffd!
+                        self.assertIn("\\ufffd", res.stdout)
+                        self.assertIn("\\ufffd", res.stderr)
+                        self.assertIn("\ufffd", "\n".join(stderr_rep["errors"]))
 
     def test_overflowing_json_float_1e400_rejected_and_emits_strict_rfc8259_report(self):
         # 1. parse_json_strict rejects overflowing floats (1e400, -1e400, 1e309) and -0.0,
@@ -3475,7 +3536,9 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
         self.assertNotIn("NaN", dumped)
 
         # 3. End-to-end subprocess check: af lang test emits {"seed_start": 1e400, ...} under
-        # PYTHONIOENCODING=ascii -> fails closed and BOTH stdout & --out parse with strict JSON!
+        # genuine PYTHONIOENCODING=ascii (no -I) -> fails closed and stdout, --out, AND stderr
+        # ALL parse as pure-ASCII strict RFC 8259 JSON!
+        ascii_env = self._make_verified_ascii_stdio_env()
         with tempfile.TemporaryDirectory() as tmp:
             fake_af = Path(tmp) / "fake-af"
             _write_fake_af_script(fake_af)
@@ -3496,11 +3559,9 @@ sys.exit(proc.returncode)
                 encoding="utf-8",
             )
             inf_af.chmod(0o755)
-            ascii_env = dict(os.environ, PYTHONIOENCODING="ascii", LC_ALL="C")
             res = subprocess.run(
                 [
                     sys.executable,
-                    "-I",
                     "-B",
                     str(SCRIPT),
                     "--mode",
@@ -3515,6 +3576,8 @@ sys.exit(proc.returncode)
                 ],
                 capture_output=True,
                 text=True,
+                encoding="ascii",
+                errors="strict",
                 env=ascii_env,
                 timeout=60,
                 check=False,
@@ -3523,16 +3586,166 @@ sys.exit(proc.returncode)
             self.assertNotIn("Traceback", res.stderr)
             self.assertTrue(out_file.is_file())
             out_raw = out_file.read_text(encoding="ascii")
-            self.assertNotIn("Infinity", res.stdout)
-            self.assertNotIn("Infinity", out_raw)
+            for stream_name, raw_text in (
+                ("stdout", res.stdout),
+                ("--out", out_raw),
+                ("stderr", res.stderr),
+            ):
+                self.assertTrue(raw_text.isascii(), f"{stream_name} must be pure ASCII")
+                self.assertNotIn("Infinity", raw_text)
+                self.assertNotIn("NaN", raw_text)
             stdout_rep = HARNESS.parse_json_strict(res.stdout, "stdout-strict")
             file_rep = HARNESS.parse_json_strict(out_raw, "file-strict")
+            stderr_rep = HARNESS.parse_json_strict(res.stderr, "stderr-strict")
             self.assertEqual(stdout_rep, file_rep)
             self.assertFalse(file_rep["passed"])
+            self.assertEqual(stderr_rep["error"], "golden e2e harness failed")
+            self.assertIsInstance(stderr_rep["errors"], list)
             self.assertIn(
                 "non-finite JSON float literal",
                 file_rep["scenarios"][0]["simulation"]["error"] or "",
             )
+
+    def test_u64_max_seeds_short_cases_fails_closed_without_oom(self):
+        # Round-8 regression: --seeds 18446744073709551615 (u64::MAX) with empty or short cases
+        # must NEVER materialize range(1, u64::MAX + 1); it must validate completeness in
+        # O(|observed_cases|) time & memory and emit bounded missing-pair diagnostics!
+        u64_max = (1 << 64) - 1  # 18446744073709551615
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, u64_max)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+        expected_total = len(exp_suite.cases) * u64_max
+
+        # 1a. Direct validate_simulation_report with empty cases (even with spoofed passed==expected_total)
+        empty_rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        empty_rep["seed_end"] = u64_max
+        empty_rep["passed"] = expected_total
+        empty_rep["suites"][0]["cases"] = []
+        t0 = time.monotonic()
+        res_empty = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(empty_rep)), sc, exp_suite, u64_max, valid_ir_digest
+        )
+        elapsed_empty = time.monotonic() - t0
+        self.assertLess(elapsed_empty, 1.0, f"expected O(|cases|) validation, took {elapsed_empty:.3f}s")
+        self.assertFalse(res_empty["passed"])
+        self.assertEqual(res_empty["expected_unique_passes"], expected_total)
+        self.assertEqual(res_empty["unique_passes"], 0)
+        self.assertEqual(res_empty["missing_pairs"], expected_total)
+        self.assertIn(f"missing {expected_total} expected", res_empty["error"] or "")
+
+        # 1b. Direct validate_simulation_report with short cases (only seed=1 returned)
+        short_rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        short_rep["seed_end"] = u64_max
+        short_rep["passed"] = expected_total
+        t1 = time.monotonic()
+        res_short = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(short_rep)), sc, exp_suite, u64_max, valid_ir_digest
+        )
+        elapsed_short = time.monotonic() - t1
+        self.assertLess(elapsed_short, 1.0, f"expected O(|cases|) validation, took {elapsed_short:.3f}s")
+        self.assertFalse(res_short["passed"])
+        self.assertEqual(res_short["unique_passes"], len(exp_suite.cases))
+        self.assertEqual(res_short["missing_pairs"], expected_total - len(exp_suite.cases))
+        first_case = sorted(c.name for c in exp_suite.cases)[0]
+        self.assertIn(f"{sc.sim}:{first_case}@2", res_short["error"] or "")
+
+        # 1c. Invalid expected seed ranges fail closed cleanly without allocating or raising.
+        for bad_start, bad_end in ((0, 1), (5, 2), (1, u64_max + 1)):
+            with self.subTest(seed_range=(bad_start, bad_end)):
+                bad_rng = HARNESS.validate_simulation_report(
+                    _make_cmd_result(json.dumps(short_rep)),
+                    sc,
+                    exp_suite,
+                    bad_end,
+                    valid_ir_digest,
+                    seed_start=bad_start,
+                    seed_end=bad_end,
+                )
+                self.assertFalse(bad_rng["passed"])
+                self.assertIn("invalid expected seed range", bad_rng["error"] or "")
+
+        # 2. End-to-end CLI check with --seeds 18446744073709551615 under verified ASCII stdio:
+        # fake af returns valid envelope with seed_end=u64::MAX and empty cases=[] -> finishes fast,
+        # exits 1, and emits valid pure-ASCII strict RFC 8259 JSON on stdout, --out, AND stderr!
+        ascii_env = self._make_verified_ascii_stdio_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_af = Path(tmp) / "fake-af"
+            _write_fake_af_script(fake_af)
+            short_u64_af = Path(tmp) / "short-u64-af"
+            out_file = Path(tmp) / "u64-report.json"
+            short_u64_af.write_text(
+                f"""#!{sys.executable}
+import json, subprocess, sys
+args = sys.argv[1:]
+if len(args) >= 3 and args[:2] == ["lang", "test"] and "--scaffold-mocks" not in args:
+    # Delegate with --seed 1..1 to build valid envelope, then rewrite seed_end=u64::MAX & empty cases.
+    delegated = list(args)
+    if "--seed" in delegated:
+        s_idx = delegated.index("--seed") + 1
+        delegated[s_idx] = "1..1"
+    proc = subprocess.run([{str(fake_af)!r}, *delegated], capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stdout.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        sys.exit(proc.returncode)
+    doc = json.loads(proc.stdout)
+    doc["seed_end"] = {u64_max}
+    doc["passed"] = 0
+    doc["failed"] = 0
+    doc["suites"][0]["cases"] = []
+    sys.stdout.write(json.dumps(doc))
+    sys.exit(0)
+sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
+""",
+                encoding="utf-8",
+            )
+            short_u64_af.chmod(0o755)
+            t2 = time.monotonic()
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT),
+                    "--mode",
+                    "offline",
+                    "--af-bin",
+                    str(short_u64_af),
+                    "--seeds",
+                    str(u64_max),
+                    "--redact",
+                    "--out",
+                    str(out_file),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="ascii",
+                errors="strict",
+                env=ascii_env,
+                timeout=30,
+                check=False,
+            )
+            elapsed_cli = time.monotonic() - t2
+            self.assertLess(elapsed_cli, 20.0, f"CLI --seeds u64::MAX took {elapsed_cli:.2f}s")
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertNotIn("Traceback", res.stderr)
+            out_raw = out_file.read_text(encoding="ascii")
+            for stream_name, raw_text in (
+                ("stdout", res.stdout),
+                ("--out", out_raw),
+                ("stderr", res.stderr),
+            ):
+                self.assertTrue(raw_text.isascii(), f"{stream_name} must be pure ASCII")
+            stdout_rep = HARNESS.parse_json_strict(res.stdout, "stdout-u64")
+            file_rep = HARNESS.parse_json_strict(out_raw, "file-u64")
+            stderr_rep = HARNESS.parse_json_strict(res.stderr, "stderr-u64")
+            self.assertEqual(stdout_rep, file_rep)
+            self.assertFalse(file_rep["passed"])
+            self.assertEqual(file_rep["seeds"], u64_max)
+            self.assertEqual(file_rep["scenarios"][0]["simulation"]["missing_pairs"], expected_total)
+            self.assertEqual(stderr_rep["error"], "golden e2e harness failed")
+            self.assertIsInstance(stderr_rep["errors"], list)
+            self.assertTrue(any("missing" in e for e in stderr_rep["errors"]))
 
     def test_rust_u64_and_i64_integer_bounds_on_monitor_ir_and_simulation(self):
         u64_max = (1 << 64) - 1  # 18446744073709551615

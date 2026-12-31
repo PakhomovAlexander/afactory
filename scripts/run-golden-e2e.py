@@ -1287,7 +1287,12 @@ def validate_simulation_report(
     """Fail-closed validation of `af lang test ... --json` (`afl/sim-test-report@2`)."""
     expected_seed_start = seed_start
     expected_seed_end = seeds if seed_end is None else seed_end
-    seed_count = max(0, expected_seed_end - expected_seed_start + 1)
+    valid_seed_range = (
+        _is_pos_u64(expected_seed_start)
+        and _is_pos_u64(expected_seed_end)
+        and expected_seed_start <= expected_seed_end
+    )
+    seed_count = (expected_seed_end - expected_seed_start + 1) if valid_seed_range else 0
     expected_unique = (
         len(expected_suite.cases) * seed_count
         if expected_suite is not None
@@ -1323,6 +1328,15 @@ def validate_simulation_report(
 
     if expected_suite is None:
         errors.append("fixture validation failed; cannot verify simulation expectations")
+
+    if not valid_seed_range:
+        errors.append(
+            f"simulation: invalid expected seed range {expected_seed_start!r}..={expected_seed_end!r} "
+            f"(must satisfy 1 <= seed_start <= seed_end <= {U64_MAX})"
+        )
+        summary["errors"] = errors
+        summary["error"] = "; ".join(errors[:5])
+        return summary
 
     if cmd_res["exit_code"] != 0:
         detail = (cmd_res["stderr"] or cmd_res["stdout"] or "nonzero exit").strip()[:600]
@@ -1467,13 +1481,9 @@ def validate_simulation_report(
         return summary
 
     expected_by_name = {c.name: c for c in expected_suite.cases}
-    expected_pairs = {
-        (expected_suite.sim_file, c.name, seed)
-        for c in expected_suite.cases
-        for seed in range(expected_seed_start, expected_seed_end + 1)
-    }
 
     seen_pairs: set[tuple[str, str, int]] = set()
+    valid_expected_seen: set[tuple[str, str, int]] = set()
     passed_unique_pairs: set[tuple[str, str, int]] = set()
     duplicate_pairs: list[tuple[str, str, int]] = []
     denial_checked = 0
@@ -1515,6 +1525,8 @@ def validate_simulation_report(
             errors.append(f"{ctx}: duplicate (file, case, seed) pair {pair}")
             continue
         seen_pairs.add(pair)
+        if suite_file_is_str and suite_file == expected_suite.sim_file:
+            valid_expected_seen.add(pair)
 
         case_errors: list[str] = []
         if case["passed"] is not True:
@@ -1668,15 +1680,28 @@ def validate_simulation_report(
         elif suite_file_is_str and suite_file == expected_suite.sim_file:
             passed_unique_pairs.add(pair)
 
-    missing_pairs = sorted(expected_pairs - seen_pairs)
-    if missing_pairs:
-        sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in missing_pairs[:5])
+    # Validate completeness and sample missing/extra pairs in O(|observed_cases|) time and memory
+    # (never materialize range(expected_seed_start, expected_seed_end + 1), which OOMs at u64::MAX).
+    missing_count = expected_unique - len(valid_expected_seen)
+    if missing_count > 0:
+        max_missing_sample = 5
+        missing_sample: list[tuple[str, str, int]] = []
+        for cname in sorted(expected_by_name):
+            s = expected_seed_start
+            while len(missing_sample) < max_missing_sample and s <= expected_seed_end:
+                cand = (expected_suite.sim_file, cname, s)
+                if cand not in valid_expected_seen:
+                    missing_sample.append(cand)
+                s += 1
+            if len(missing_sample) >= max_missing_sample:
+                break
+        sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in missing_sample)
         errors.append(
-            f"simulation: missing {len(missing_pairs)} expected (file, case, seed) pairs "
+            f"simulation: missing {missing_count} expected (file, case, seed) pairs "
             f"(e.g. {sample})"
         )
 
-    extra_pairs = sorted(seen_pairs - expected_pairs)
+    extra_pairs = sorted(p for p in seen_pairs if p not in valid_expected_seen)
     if extra_pairs:
         sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in extra_pairs[:5])
         errors.append(
@@ -1710,7 +1735,7 @@ def validate_simulation_report(
 
     summary["unique_passes"] = len(passed_unique_pairs)
     summary["duplicate_pairs"] = len(duplicate_pairs)
-    summary["missing_pairs"] = len(missing_pairs)
+    summary["missing_pairs"] = missing_count
     summary["denial_escalation_cases_checked"] = denial_checked
     summary["denial_escalation_writes"] = denial_writes
     summary["reconciliations_total"] = reconciliations_total
@@ -3392,11 +3417,20 @@ def main(argv: list[str] | None = None) -> int:
                 failure_reasons.append(
                     f"{probe['id']}.pin: {probe.get('error') or 'failed'}"
                 )
-        summary_msg = "; ".join(failure_reasons[:6]) or "golden suite validation failed"
-        summary_msg = _sanitize_surrogate_str(summary_msg)
+        bounded_reasons = [str(r) for r in failure_reasons[:6]] or [
+            "golden suite validation failed"
+        ]
         if args.redact:
-            summary_msg = _redact_text(summary_msg)
-        _write_stderr_line(f"error: golden e2e harness failed: {summary_msg}")
+            bounded_reasons = [_redact_text(r) for r in bounded_reasons]
+        stderr_payload = _sanitize_report_value(
+            {
+                "error": "golden e2e harness failed",
+                "errors": bounded_reasons,
+            }
+        )
+        _write_stderr_line(
+            json.dumps(stderr_payload, ensure_ascii=True, allow_nan=False)
+        )
         return 1
     return 0
 
