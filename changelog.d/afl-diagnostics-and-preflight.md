@@ -1,0 +1,4 @@
+- Upgraded prompt-size and auth-material rejections in `codex_subscription`, `antigravity`, and `claude_subscription` from opaque `InvalidArguments` to typed `Error::AgentDiagnostic` codes (`[E_PROMPT_TOO_LARGE]`, `[E_REDACT_AUTH_MATERIAL]`), and brought `claude_subscription` reply errors to full typed diagnostic parity (`GAP-RC13-09`).
+- Added static prompt pre-flight screening (`E0806` warning) in `af lang check` / `validate` so literal prompt text matching AF's auth-material filter is caught before runtime (`GAP-RC13-09`).
+- Enriched `afl_engine::storage::Error::NotPrivate` with the exact failing ancestor path, uid, and octal mode without weakening `0700`/non-group-writable enforcement, improved `local_git` `dubious ownership` diagnostics, and added `af lang doctor` host/Store preflight checks (`GAP-RC13-11`).
+- Clarified the `codex_subscription` refusal message when remote pool `placement` is requested (`GAP-RC13-03`).

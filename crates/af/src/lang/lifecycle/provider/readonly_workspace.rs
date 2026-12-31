@@ -231,10 +231,10 @@ where
                         .filter(|v| !v.is_null())
                         .cloned()
                         .ok_or(Error::InvalidResult)?;
-                    if let Some(err) = result_validator.iter_errors(&result).next() {
+                    if let Some(detail) = super::format_schema_violation(&result_validator, &result)
+                    {
                         return Err(Error::AgentDiagnostic(format!(
-                            "[E_SCHEMA_MISMATCH] readonly workspace finish result violated schema: {}",
-                            err.to_string().chars().take(200).collect::<String>()
+                            "[E_SCHEMA_MISMATCH] readonly workspace finish result violated schema ({detail})"
                         ))
                         .into());
                     }
@@ -305,8 +305,13 @@ where
                     let approx_len = serde_json::to_vec(&arguments)
                         .map(|v| v.len())
                         .unwrap_or(usize::MAX);
-                    if approx_len.saturating_add(schema_len) > request_limit {
-                        return Err(Error::InvalidArguments.into());
+                    let total_len = approx_len.saturating_add(schema_len);
+                    if total_len > request_limit {
+                        let provider_label = call.provider.unwrap_or("readonly-workspace");
+                        return Err(Error::AgentDiagnostic(format!(
+                            "[E_PROMPT_TOO_LARGE] provider `{provider_label}` readonly inspection prompt+schema ({total_len} bytes) exceeded request_limit ({request_limit} bytes)"
+                        ))
+                        .into());
                     }
                 }
                 _ => return Err(Error::PermitDenied.into()),

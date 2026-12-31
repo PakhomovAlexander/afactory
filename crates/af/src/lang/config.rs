@@ -155,8 +155,8 @@ fn parse_policy(
     Ok(policy)
 }
 
-pub(super) fn environment(path: &Path) -> Result<(), String> {
-    parse_environment(&read_text(path)?).map(drop)
+pub(super) fn environment(path: &Path) -> Result<Environment, String> {
+    parse_environment(&read_text(path)?)
 }
 
 pub(super) fn simulation_costs(

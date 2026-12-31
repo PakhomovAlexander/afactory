@@ -27,12 +27,62 @@ pub(super) fn check_artifact_directory(directory: &Path) -> super::Result<()> {
     crate::lang::lifecycle::host::check_root_directories(&directory.join("artifact"))?;
     Ok(())
 }
+pub(super) enum PrepareError {
+    BudgetExceeded {
+        needed_bytes: u64,
+        limit_bytes: usize,
+    },
+    Connector(Error),
+}
+
+impl PrepareError {
+    fn into_connector_error(self) -> Error {
+        match self {
+            Self::BudgetExceeded { .. } => Error::MountUnavailable,
+            Self::Connector(err) => err,
+        }
+    }
+
+    fn into_subscription_error(self, provider_id: &str) -> Error {
+        match self {
+            Self::BudgetExceeded {
+                needed_bytes,
+                limit_bytes,
+            } => Error::AgentDiagnostic(format!(
+                "[E_PROMPT_TOO_LARGE] provider `{provider_id}` mounted context ({needed_bytes} bytes) exceeded request_limit ({limit_bytes} bytes)"
+            )),
+            Self::Connector(err) => err,
+        }
+    }
+}
+
 pub(super) fn prepare(
     directory: Option<&Path>,
     arguments: &mut Value,
     limit: usize,
     local_git: Option<&LocalGit<'_>>,
 ) -> Result<(), Error> {
+    prepare_checked(directory, arguments, limit, local_git)
+        .map_err(PrepareError::into_connector_error)
+}
+
+pub(super) fn prepare_for_subscription(
+    provider_id: &str,
+    directory: Option<&Path>,
+    arguments: &mut Value,
+    limit: usize,
+    local_git: Option<&LocalGit<'_>>,
+) -> Result<(), Error> {
+    prepare_checked(directory, arguments, limit, local_git)
+        .map_err(|err| err.into_subscription_error(provider_id))
+}
+
+fn prepare_checked(
+    directory: Option<&Path>,
+    arguments: &mut Value,
+    limit: usize,
+    local_git: Option<&LocalGit<'_>>,
+) -> Result<(), PrepareError> {
     let mut include = Vec::new();
     if let Some(fs) = arguments
         .get("context")
@@ -71,10 +121,10 @@ pub(super) fn prepare(
         {
             let header_tokens = (header.len() as u64).div_ceil(4);
             if header_tokens > max_tokens {
-                return Err(Error::AgentDiagnostic(
+                return Err(PrepareError::Connector(Error::AgentDiagnostic(
                     "E_TOKEN_CEILING_EXCEEDED: pinned workspace header exceeds context max_tokens"
                         .into(),
-                ));
+                )));
             }
         }
         include.push(json!(header));
@@ -82,7 +132,8 @@ pub(super) fn prepare(
     if let Some(role) = arguments.get("role") {
         include.push(json!(format!(
             "Reviewer role: {}",
-            role.as_str().ok_or(Error::InvalidDeclaration)?
+            role.as_str()
+                .ok_or(PrepareError::Connector(Error::InvalidDeclaration))?
         )));
     }
     if let Some(input) = arguments.get("input") {
@@ -92,30 +143,43 @@ pub(super) fn prepare(
     include.append(
         context["include"]
             .as_array_mut()
-            .ok_or(Error::InvalidDeclaration)?,
+            .ok_or(PrepareError::Connector(Error::InvalidDeclaration))?,
     );
     let mounts = context["mounts"]
         .as_object()
-        .ok_or(Error::InvalidDeclaration)?;
-    let mut remaining = u64::try_from(limit).map_err(|_| Error::MountUnavailable)?;
+        .ok_or(PrepareError::Connector(Error::InvalidDeclaration))?;
+    let mut remaining =
+        u64::try_from(limit).map_err(|_| PrepareError::Connector(Error::MountUnavailable))?;
+    let mut total_mount_bytes = 0u64;
     for (name, reference) in mounts {
-        let reference = ArtifactRef::parse(reference.as_str().ok_or(Error::MountUnavailable)?)
-            .ok_or(Error::MountUnavailable)?;
+        let reference = ArtifactRef::parse(
+            reference
+                .as_str()
+                .ok_or(PrepareError::Connector(Error::MountUnavailable))?,
+        )
+        .ok_or(PrepareError::Connector(Error::MountUnavailable))?;
+        total_mount_bytes = total_mount_bytes.saturating_add(reference.size);
         remaining = remaining
             .checked_sub(reference.size)
-            .ok_or(Error::MountUnavailable)?;
+            .ok_or(PrepareError::BudgetExceeded {
+                needed_bytes: total_mount_bytes,
+                limit_bytes: limit,
+            })?;
         let local = match local_git {
-            Some(repository) => repository.mount(name, &reference)?,
+            Some(repository) => repository
+                .mount(name, &reference)
+                .map_err(PrepareError::Connector)?,
             None => None,
         };
         let bytes = match local {
             Some(bytes) => bytes,
-            None => read_text_artifact(directory, &reference)?,
+            None => read_text_artifact(directory, &reference).map_err(PrepareError::Connector)?,
         };
         if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
-            return Err(Error::MountUnavailable);
+            return Err(PrepareError::Connector(Error::MountUnavailable));
         }
-        let text = String::from_utf8(bytes).map_err(|_| Error::MountUnavailable)?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| PrepareError::Connector(Error::MountUnavailable))?;
         include.push(json!(format!("Context artifact {name}:\n{text}")));
     }
     context["include"] = Value::Array(include);
@@ -154,19 +218,41 @@ pub(super) fn append_captured_memory_snapshots(
     snapshots: &[AgentMemorySnapshot],
     limit: usize,
 ) -> Result<(), Error> {
+    append_captured_memory_snapshots_checked(arguments, bindings, snapshots, limit)
+        .map_err(PrepareError::into_connector_error)
+}
+
+pub(super) fn append_captured_memory_snapshots_for_subscription(
+    provider_id: &str,
+    arguments: &mut Value,
+    bindings: &[AgentMemoryBinding],
+    snapshots: &[AgentMemorySnapshot],
+    limit: usize,
+) -> Result<(), Error> {
+    append_captured_memory_snapshots_checked(arguments, bindings, snapshots, limit)
+        .map_err(|err| err.into_subscription_error(provider_id))
+}
+
+fn append_captured_memory_snapshots_checked(
+    arguments: &mut Value,
+    bindings: &[AgentMemoryBinding],
+    snapshots: &[AgentMemorySnapshot],
+    limit: usize,
+) -> Result<(), PrepareError> {
     if bindings.is_empty() {
         if !snapshots.is_empty() {
-            return Err(Error::InvalidDeclaration);
+            return Err(PrepareError::Connector(Error::InvalidDeclaration));
         }
         return Ok(());
     }
     if bindings.len() != snapshots.len() {
-        return Err(Error::MountUnavailable);
+        return Err(PrepareError::Connector(Error::MountUnavailable));
     }
     let include = arguments["context"]["include"]
         .as_array_mut()
-        .ok_or(Error::InvalidDeclaration)?;
+        .ok_or(PrepareError::Connector(Error::InvalidDeclaration))?;
     let mut remaining = limit;
+    let mut total_bytes = 0u64;
     for (binding, snapshot) in bindings.iter().zip(snapshots.iter()) {
         if !binding.read_only
             || !snapshot.read_only
@@ -177,7 +263,7 @@ pub(super) fn append_captured_memory_snapshots(
             || MemoryScopeKey::parse(&snapshot.scope_key).is_err()
             || !matches!(snapshot.kind.as_str(), "key_value" | "event_log")
         {
-            return Err(Error::InvalidDeclaration);
+            return Err(PrepareError::Connector(Error::InvalidDeclaration));
         }
         let expected_digest = memory_snapshot_digest(
             &snapshot.name,
@@ -187,9 +273,9 @@ pub(super) fn append_captured_memory_snapshots(
             snapshot.read_only,
             &snapshot.entries,
         )
-        .map_err(|_| Error::MountUnavailable)?;
+        .map_err(|_| PrepareError::Connector(Error::MountUnavailable))?;
         if snapshot.digest != expected_digest {
-            return Err(Error::MountUnavailable);
+            return Err(PrepareError::Connector(Error::MountUnavailable));
         }
         let rendered_payload = json!({
             "memory": snapshot.name,
@@ -203,11 +289,16 @@ pub(super) fn append_captured_memory_snapshots(
             snapshot.name,
             snapshot.kind,
             snapshot.min_trust,
-            serde_json::to_string(&rendered_payload).map_err(|_| Error::MountUnavailable)?
+            serde_json::to_string(&rendered_payload)
+                .map_err(|_| PrepareError::Connector(Error::MountUnavailable))?
         );
+        total_bytes = total_bytes.saturating_add(rendered.len() as u64);
         remaining = remaining
             .checked_sub(rendered.len())
-            .ok_or(Error::MountUnavailable)?;
+            .ok_or(PrepareError::BudgetExceeded {
+                needed_bytes: total_bytes,
+                limit_bytes: limit,
+            })?;
         include.push(Value::String(rendered));
     }
     Ok(())

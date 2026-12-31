@@ -189,6 +189,7 @@ impl Configuration {
         let count = bounded_subscription_attempts(
             &pin.program.ir().opcodes,
             id,
+            "AFL Codex subscription",
             self.max_attempt_ms,
             self.codex_implementer.is_some(),
         )?;
@@ -444,10 +445,20 @@ impl Subscription<'_> {
             .or(derived_schema.as_ref())
             .ok_or(Error::InvalidDeclaration)?;
         let schema = serde_json::to_vec(active_schema)?;
-        if prompt.len().saturating_add(schema.len()) > request_limit
-            || af_telemetry::redact::prompt_carries_auth_material(&prompt)
-        {
-            return Err(Error::InvalidArguments.into());
+        let total_request_bytes = prompt.len().saturating_add(schema.len());
+        if total_request_bytes > request_limit {
+            return Err(Error::AgentDiagnostic(format!(
+                "[E_PROMPT_TOO_LARGE] provider `{}` prompt+schema ({total_request_bytes} bytes) exceeded request_limit ({request_limit} bytes)",
+                self.id
+            ))
+            .into());
+        }
+        if af_telemetry::redact::prompt_carries_auth_material(&prompt) {
+            return Err(Error::AgentDiagnostic(format!(
+                "[E_REDACT_AUTH_MATERIAL] provider `{}` prompt matched auth-material redaction filter (content redacted)",
+                self.id
+            ))
+            .into());
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
@@ -851,17 +862,7 @@ impl Subscription<'_> {
                     Ok(status) => format!("exit status {status}"),
                     Err(err) => format!("spawn/wait error: {err:?}"),
                 };
-                let stderr_line = String::from_utf8_lossy(&capture.stderr)
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .map(|l| {
-                        if af_telemetry::redact::carries_auth_material(l.as_bytes()) {
-                            "<stderr omitted: matched auth-material filter>".to_string()
-                        } else {
-                            l.chars().take(240).collect()
-                        }
-                    })
+                let stderr_line = super::sanitize_cli_stderr(&capture.stderr)
                     .unwrap_or_else(|| "no stderr output".into());
                 return Err(Error::AgentDiagnostic(format!(
                     "[E_PROVIDER_CLI_EXIT] provider `{}` (`codex`) failed ({code_desc}): {stderr_line}",
@@ -929,46 +930,13 @@ impl Subscription<'_> {
                 (Some(override_schema), _) => {
                     let validator = jsonschema::validator_for(override_schema)
                         .map_err(|_| Error::InvalidDeclaration)?;
-                    validator.iter_errors(&value).next().map(|err| {
-                        let path = err.instance_path().to_string();
-                        let label = if path.is_empty() {
-                            "<root>"
-                        } else {
-                            path.as_str()
-                        };
-                        format!(
-                            "at `{label}`: {}",
-                            err.to_string().chars().take(200).collect::<String>()
-                        )
-                    })
+                    super::format_schema_violation(&validator, &value)
                 }
-                (None, Some(validator)) => validator.iter_errors(&value).next().map(|err| {
-                    let path = err.instance_path().to_string();
-                    let label = if path.is_empty() {
-                        "<root>"
-                    } else {
-                        path.as_str()
-                    };
-                    format!(
-                        "at `{label}`: {}",
-                        err.to_string().chars().take(200).collect::<String>()
-                    )
-                }),
+                (None, Some(validator)) => super::format_schema_violation(validator, &value),
                 (None, None) => {
                     let validator = jsonschema::validator_for(active_schema)
                         .map_err(|_| Error::InvalidDeclaration)?;
-                    validator.iter_errors(&value).next().map(|err| {
-                        let path = err.instance_path().to_string();
-                        let label = if path.is_empty() {
-                            "<root>"
-                        } else {
-                            path.as_str()
-                        };
-                        format!(
-                            "at `{label}`: {}",
-                            err.to_string().chars().take(200).collect::<String>()
-                        )
-                    })
+                    super::format_schema_violation(&validator, &value)
                 }
             };
             if let Some(detail) = schema_err {
@@ -1071,13 +1039,15 @@ impl Adapter for Subscription<'_> {
             );
         }
         let mut arguments = call.arguments.clone();
-        context::prepare(
+        context::prepare_for_subscription(
+            self.id,
             self.config.artifact_directory.as_deref(),
             &mut arguments,
             request_limit,
             self.local_git.as_ref(),
         )?;
-        context::append_captured_memory_snapshots(
+        context::append_captured_memory_snapshots_for_subscription(
+            self.id,
             &mut arguments,
             &call.memory_bindings,
             &call.memory_snapshots,
@@ -1534,6 +1504,7 @@ impl Transcript {
 pub(super) fn bounded_subscription_attempts(
     opcodes: &[afl_ir::Opcode],
     id: &str,
+    provider_label: &str,
     max_attempt_ms: u64,
     is_implementer: bool,
 ) -> Result<usize> {
@@ -1567,17 +1538,21 @@ pub(super) fn bounded_subscription_attempts(
                     }
                 })
         };
+        if args.get("placement").is_some() {
+            return Err(refused(format!(
+                "{provider_label} (`{id}`) does not support remote pool placement"
+            )));
+        }
         if !scope_ok
             || (is_implementer && args.get("memory").is_some())
-            || args.get("placement").is_some()
             || args["timing"]["retries"] != 0
             || args["timing"]["timeout_ms"]
                 .as_u64()
                 .is_none_or(|ms| ms > max_attempt_ms)
         {
-            return Err(refused(
-                "AFL Codex subscription requires bounded read-only calls",
-            ));
+            return Err(refused(format!(
+                "{provider_label} requires bounded read-only calls"
+            )));
         }
         for parent in opcodes {
             if !op
@@ -1593,16 +1568,16 @@ pub(super) fn bounded_subscription_attempts(
                         .as_u64()
                         .is_none_or(|bound| bound == 0)
                     {
-                        return Err(refused(
-                            "AFL Codex subscription requires bounded read-only calls",
-                        ));
+                        return Err(refused(format!(
+                            "{provider_label} requires bounded read-only calls"
+                        )));
                     }
                 }
                 "branch" | "parallel" => {}
                 _ => {
-                    return Err(refused(
-                        "AFL Codex subscription requires bounded read-only calls",
-                    ));
+                    return Err(refused(format!(
+                        "{provider_label} requires bounded read-only calls"
+                    )));
                 }
             }
         }
@@ -1612,6 +1587,7 @@ pub(super) fn bounded_subscription_attempts(
         opcodes: &[afl_ir::Opcode],
         prefix: &str,
         id: &str,
+        provider_label: &str,
         visited: &mut usize,
     ) -> Result<usize> {
         let mut total = 0usize;
@@ -1636,7 +1612,7 @@ pub(super) fn bounded_subscription_attempts(
                     1usize
                 }
                 "for_each" | "for" | "revise" => {
-                    let body = scope_bound(opcodes, &op.path, id, visited)?;
+                    let body = scope_bound(opcodes, &op.path, id, provider_label, visited)?;
                     if body == 0 {
                         0
                     } else {
@@ -1645,24 +1621,29 @@ pub(super) fn bounded_subscription_attempts(
                             .and_then(|n| usize::try_from(n).ok())
                             .filter(|&n| n > 0)
                             .ok_or_else(|| {
-                                refused("AFL Codex subscription requires bounded read-only calls")
+                                refused(format!(
+                                    "{provider_label} requires bounded read-only calls"
+                                ))
                             })?;
                         body.checked_mul(bound).ok_or_else(|| {
-                            refused("AFL Codex subscription exceeds the admitted attempt count")
+                            refused(format!(
+                                "{provider_label} exceeds the admitted attempt count"
+                            ))
                         })?
                     }
                 }
-                "parallel" => scope_bound(opcodes, &op.path, id, visited)?,
+                "parallel" => scope_bound(opcodes, &op.path, id, provider_label, visited)?,
                 "branch" => {
                     let arms = op.operands["arms"].as_array().ok_or_else(|| {
-                        refused("AFL Codex subscription requires bounded read-only calls")
+                        refused(format!("{provider_label} requires bounded read-only calls"))
                     })?;
                     let mut max_arm = 0usize;
                     for arm in arms {
                         let arm_body = arm["body"].as_str().ok_or_else(|| {
-                            refused("AFL Codex subscription requires bounded read-only calls")
+                            refused(format!("{provider_label} requires bounded read-only calls"))
                         })?;
-                        let arm_calls = scope_bound(opcodes, arm_body, id, visited)?;
+                        let arm_calls =
+                            scope_bound(opcodes, arm_body, id, provider_label, visited)?;
                         max_arm = max_arm.max(arm_calls);
                     }
                     max_arm
@@ -1670,18 +1651,20 @@ pub(super) fn bounded_subscription_attempts(
                 _ => 0,
             };
             total = total.checked_add(contribution).ok_or_else(|| {
-                refused("AFL Codex subscription exceeds the admitted attempt count")
+                refused(format!(
+                    "{provider_label} exceeds the admitted attempt count"
+                ))
             })?;
         }
         Ok(total)
     }
 
     let mut visited = 0usize;
-    let total = scope_bound(opcodes, "", id, &mut visited)?;
+    let total = scope_bound(opcodes, "", id, provider_label, &mut visited)?;
     if visited != matching_calls {
-        return Err(refused(
-            "AFL Codex subscription requires bounded read-only calls",
-        ));
+        return Err(refused(format!(
+            "{provider_label} requires bounded read-only calls"
+        )));
     }
     Ok(total)
 }
@@ -2821,5 +2804,159 @@ fn codex_expiry_while_waiting_on_final_grant_lock_blocks_launch() {
             assert_eq!(usage.tokens, 0);
         }
         other => panic!("expected ObservedProviderUsage(expired, 0), got {other:?}"),
+    }
+}
+
+#[test]
+fn placement_refusal_names_the_actual_subscription_backend() {
+    let opcodes = vec![afl_ir::Opcode {
+        path: "review".into(),
+        op: "call".into(),
+        operands: serde_json::json!({
+            "harness": "afl-harness@1",
+            "read_only": true,
+            "tools": [],
+            "placement": "env.linux_pool",
+            "timing": {"retries": 0, "timeout_ms": 5000},
+            "args": {
+                "provider": {"expression": {"ref": "env.reviewer"}}
+            }
+        }),
+    }];
+    for (label, forbidden) in [
+        ("AFL Codex subscription", "Antigravity"),
+        ("AFL Antigravity", "Codex"),
+        ("AFL Claude subscription", "Codex"),
+    ] {
+        let err = bounded_subscription_attempts(&opcodes, "reviewer", label, 10_000, false)
+            .expect_err("placement must be refused");
+        assert!(
+            err.message.contains(label)
+                && err.message.contains("reviewer")
+                && err.message.contains("remote pool placement")
+                && !err.message.contains(forbidden),
+            "label={label} message={}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn codex_readonly_workspace_near_limit_inspect_overflow_returns_e_prompt_too_large_with_usage() {
+    use afl_engine::storage::FrameKey;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let codex_home = dir.path().join("codex-home");
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("note.txt"), "hello-codex").unwrap();
+
+    let fake_codex = dir.path().join("fake-codex");
+    let script = "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *\" login status \"*) echo 'Logged in using ChatGPT'; exit 0 ;;\nesac\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}'\nprintf '%s\\n' '{\"type\":\"turn.started\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"action\\\":\\\"inspect\\\",\\\"tool\\\":\\\"read_file\\\",\\\"path\\\":\\\"note.txt\\\",\\\"pattern\\\":null,\\\"result\\\":null}\"}}'\nprintf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":31,\"output_tokens\":9}}'\n";
+    fs::write(&fake_codex, script).unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let exe_digest = digest(script.as_bytes());
+
+    let result_type = serde_json::json!({
+        "kind": "record",
+        "value": {"summary": {"kind": "scalar", "value": "Text"}}
+    });
+    // Pick a request_limit that allows turn 1 (protocol directive + filler + turn_schema)
+    // to run, but overflows as soon as the inspect result/omission message is appended.
+    let filler = "x".repeat(900);
+    let args = serde_json::json!({
+        "context": {"max_tokens": 1000, "include": [filler], "mounts": {}}
+    });
+    let config = Configuration {
+        pin_digest: None,
+        repository: None,
+        allowed_repositories: Default::default(),
+        authority_instance_id: "codex-test".into(),
+        executable: fs::canonicalize(&fake_codex).unwrap(),
+        executable_digest: exe_digest,
+        codex_home: fs::canonicalize(&codex_home).unwrap(),
+        credential_ref: "*".into(),
+        model: "gpt-6.2-sol".into(),
+        effort: "low".into(),
+        max_attempts: 4,
+        max_attempt_ms: 30_000,
+        max_input_tokens: 2000,
+        max_output_tokens: 200,
+        max_stream_bytes: 65_536,
+        max_result_bytes: 16_384,
+        result_schema: None,
+        artifact_directory: None,
+        readonly_workspace: Some(fs::canonicalize(&ws).unwrap()),
+        max_readonly_turns: None,
+        max_request_bytes: Some(2050),
+        codex_implementer: None,
+        code_mode_host_digest: None,
+        allow_user_home: true,
+    };
+    let adapter = Subscription {
+        id: "codex_ro",
+        config,
+        local_git: None,
+        schema: None,
+        live_grant: None,
+    };
+    let frame = FrameKey::new("fk1:codex-ro").unwrap();
+    let pin = OperationPin {
+        adapter_digest: "sha256:test".into(),
+        authority_instance_id: "codex-test".into(),
+        kind: DispatchKind::Provider,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 20_000,
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let tools = vec![serde_json::json!(super::readonly_workspace::READ_FILE_TOOL)];
+    let call = Call {
+        frame: &frame,
+        operation: AGENT,
+        provider: Some("codex_ro"),
+        arguments: &args,
+        result_type: &result_type,
+        read_only: true,
+        tools: &tools,
+        workspace_access: Some("readonly"),
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+        timeout: Duration::from_secs(10),
+        pin: &pin,
+        cancellation: &cancel,
+    };
+    let effect = EffectRequest {
+        key: afl_engine::storage::EffectKey {
+            authority_instance_id: "a1".into(),
+            effect_id: "e1".into(),
+        },
+        run_id: "run-1".into(),
+        frame: frame.clone(),
+        idempotency_key: "k1".into(),
+        consumer: afl_engine::storage::ConsumerBinding {
+            op_id: AGENT.into(),
+            args_jcs: b"{}".to_vec(),
+        },
+    };
+    let err = adapter.dispatch_with_usage(&call, &effect).unwrap_err();
+    match err {
+        reducer::Error::ObservedProviderUsage { source, usage } => {
+            assert_eq!(usage.tokens, 40, "prior-turn usage must be retained");
+            assert!(
+                source.to_string().contains("E_PROMPT_TOO_LARGE")
+                    && source.to_string().contains("readonly inspection"),
+                "expected readonly_workspace E_PROMPT_TOO_LARGE, got: {source}"
+            );
+        }
+        other => panic!("expected ObservedProviderUsage with E_PROMPT_TOO_LARGE, got: {other:?}"),
     }
 }

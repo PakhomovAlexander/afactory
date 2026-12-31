@@ -37,6 +37,8 @@ pub(super) struct Host {
     #[serde(default, rename = "simulation_repositories")]
     _simulation_repositories: Vec<afl_ir::trust::RepositoryCapture>,
     #[serde(skip)]
+    pub(super) admission_loaded: bool,
+    #[serde(skip)]
     pub(super) system_profiles: Vec<super::provider_profiles::ProviderProfile>,
     #[serde(skip)]
     pub(super) user_profiles: Vec<super::provider_profiles::ProviderProfile>,
@@ -56,7 +58,11 @@ struct DevTrust {
 
 impl Host {
     pub(super) fn load() -> Result<Self> {
-        let mut host = Self::read()?.unwrap_or_default();
+        let (mut host, admission_loaded) = match Self::read()? {
+            Some(host) => (host, true),
+            None => (Self::default(), false),
+        };
+        host.admission_loaded = admission_loaded;
         host.system_profiles = super::provider_profiles::load_system_profiles()?;
         let drop_in_repos = super::repository_profiles::load_system_repositories()?;
         if host.execution.is_none()
@@ -70,6 +76,18 @@ impl Host {
             execution.merge_local_repositories(drop_in_repos)?;
         }
         Ok(host)
+    }
+
+    pub(super) fn admission_loaded(&self) -> bool {
+        self.admission_loaded
+    }
+
+    pub(super) fn has_trust_anchor(&self) -> bool {
+        self.anchor.is_some()
+    }
+
+    pub(super) fn has_actor_for_euid(&self, euid: u32) -> bool {
+        self.actors.contains_key(&euid.to_string())
     }
 
     pub(super) fn attach_user_grant(&mut self, grant: crate::auth::BoundUserGrant) -> Result<()> {
@@ -208,8 +226,14 @@ impl Host {
     fn read() -> Result<Option<Self>> {
         #[cfg(test)]
         if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {
-            let file = File::open(path).map_err(refused)?;
-            return toml::from_str(&text(file)?).map(Some).map_err(refused);
+            let path = std::path::PathBuf::from(path);
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(refused(error)),
+            };
+            let raw = text(file)?;
+            return parse_host_admission(&path, &raw).map(Some);
         }
         let path = match fs::canonicalize(HOST_ADMISSION) {
             Ok(path) => path,
@@ -218,19 +242,8 @@ impl Host {
             }
             Err(error) => return Err(refused(error)),
         };
-        toml::from_str(&text(root_file(&path)?)?)
-            .map(Some)
-            .map_err(|error| {
-                let message = error.to_string();
-                if message.contains("unknown field `codex_subscription`") {
-                    refused(format!(
-                        "{}: {message} (hint: use plural `[execution.codex_subscriptions.<alias>]`)",
-                        path.display()
-                    ))
-                } else {
-                    refused(format!("{}: {message}", path.display()))
-                }
-            })
+        let raw = text(root_file(&path)?)?;
+        parse_host_admission(&path, &raw).map(Some)
     }
 
     pub(super) fn actor(&self, unsafe_local: bool) -> Result<String> {
@@ -271,6 +284,51 @@ impl Host {
             false,
         ))
     }
+}
+
+pub(super) fn safe_toml_parse_error(
+    kind: &str,
+    path: &Path,
+    raw: &str,
+    error: &toml::de::Error,
+) -> String {
+    let location = error.span().map(|span| {
+        let mut start = span.start.min(raw.len());
+        while start > 0 && !raw.is_char_boundary(start) {
+            start -= 1;
+        }
+        let prefix = &raw[..start];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        format!("line {line}, column {col}")
+    });
+    let message = error.message();
+    let category = if message.contains("unknown field `codex_subscription`") {
+        "unknown field `codex_subscription` (hint: use plural `[execution.codex_subscriptions.<alias>]`)"
+    } else if message.starts_with("unknown field") {
+        "unknown configuration field"
+    } else if message.starts_with("missing field") {
+        "missing required configuration field"
+    } else if message.starts_with("duplicate key") {
+        "duplicate configuration key"
+    } else if message.starts_with("invalid type") {
+        "invalid value type"
+    } else if message.starts_with("invalid value") {
+        "invalid configuration value"
+    } else if message.starts_with("unknown variant") {
+        "unknown configuration variant"
+    } else {
+        "invalid TOML syntax or configuration schema"
+    };
+    match location {
+        Some(loc) => format!("invalid {kind} '{}' at {loc}: {category}", path.display()),
+        None => format!("invalid {kind} '{}': {category}", path.display()),
+    }
+}
+
+fn parse_host_admission(path: &Path, raw: &str) -> Result<Host> {
+    toml::from_str(raw)
+        .map_err(|error| refused(safe_toml_parse_error("host admission", path, raw, &error)))
 }
 
 pub(super) fn root_file(path: &Path) -> Result<File> {
