@@ -5350,7 +5350,8 @@ impl Reducer<'_> {
         let next_pos = AtomicUsize::new(0);
         let remaining_workers = AtomicUsize::new(worker_count);
         let watcher_done = (Mutex::new(false), Condvar::new());
-        let slots: Mutex<Vec<Option<std::result::Result<(), (Error, bool)>>>> =
+        type ReconcileSlot = std::result::Result<(), (Error, bool)>;
+        let slots: Mutex<Vec<Option<ReconcileSlot>>> =
             Mutex::new((0..requests.len()).map(|_| None).collect());
 
         std::thread::scope(|scope| {

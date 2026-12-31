@@ -478,30 +478,6 @@ impl Subscription<'_> {
         config
             .verify_installation()
             .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
-        let allow_filesystem = arguments
-            .get("context")
-            .and_then(|ctx| ctx.get("filesystem"))
-            .is_some();
-        if allow_filesystem {
-            verify_codex_code_mode_host(
-                &config.executable,
-                config.code_mode_host_digest.as_deref(),
-            )
-            .map_err(|error| {
-                context::not_dispatched(if error.unavailable {
-                    crate::lang::lifecycle::failure(error)
-                } else {
-                    Error::AgentDiagnostic(error.message).into()
-                })
-            })?;
-        }
-        let workspace = super::filesystem::materialize(
-            arguments,
-            config.artifact_directory.as_deref(),
-            self.local_git.as_ref(),
-            deadline,
-            call.cancellation,
-        )?;
         // Use the enrolled profile's private filesystem location, independent of a
         // caller's TMPDIR or a candidate checkout's project configuration.
         let scratch =
@@ -545,7 +521,7 @@ impl Subscription<'_> {
         }
 
         // Revalidate the exact bound grant after the login probe completes and before
-        // extracting host auth or launching inference.
+        // materializing workspaces, extracting host auth, or launching inference.
         if let Err(err) = self.verify_live_grant(call, preparation) {
             return Err(reducer::Error::ObservedProviderUsage {
                 source: Box::new(err),
@@ -555,6 +531,31 @@ impl Subscription<'_> {
                 },
             });
         }
+
+        let allow_filesystem = arguments
+            .get("context")
+            .and_then(|ctx| ctx.get("filesystem"))
+            .is_some();
+        if allow_filesystem {
+            verify_codex_code_mode_host(
+                &config.executable,
+                config.code_mode_host_digest.as_deref(),
+            )
+            .map_err(|error| {
+                if error.unavailable {
+                    crate::lang::lifecycle::failure(error)
+                } else {
+                    Error::AgentDiagnostic(error.message).into()
+                }
+            })?;
+        }
+        let workspace = super::filesystem::materialize(
+            arguments,
+            config.artifact_directory.as_deref(),
+            self.local_git.as_ref(),
+            deadline,
+            call.cancellation,
+        )?;
         let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
             // Private per-attempt writable CODEX_HOME; real host auth.json is NEVER mounted
@@ -787,7 +788,7 @@ impl Subscription<'_> {
         // confinement probes, immediately before launching Codex inference.
         #[cfg(test)]
         run_before_final_grant_check_hook();
-        if let Err(err) = self.verify_live_grant(call) {
+        if let Err(err) = self.verify_live_grant(call, preparation) {
             if let Some(proxy) = _confined_guard.as_mut() {
                 let _ = proxy.shutdown_and_usage();
             }
@@ -1117,10 +1118,9 @@ impl Adapter for Subscription<'_> {
                         .max_input_tokens
                         .checked_add(self.config.max_output_tokens)
                         .ok_or(afl_engine::storage::Error::Budget)?;
-                    let max_turns = super::readonly_workspace::effective_turns(
-                        self.config.max_readonly_turns,
-                    )
-                    .map_err(|_| Error::InvalidDeclaration)?;
+                    let max_turns =
+                        super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
+                            .map_err(|_| Error::InvalidDeclaration)?;
                     super::antigravity::verify_readonly_workspace(
                         readonly_ws,
                         self.config.allow_user_home,

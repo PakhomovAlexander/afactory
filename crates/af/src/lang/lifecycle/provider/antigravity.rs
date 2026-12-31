@@ -1210,10 +1210,9 @@ impl Adapter for Antigravity<'_> {
                         .max_input_tokens
                         .checked_add(self.config.max_output_tokens)
                         .ok_or(afl_engine::storage::Error::Budget)?;
-                    let max_turns = super::readonly_workspace::effective_turns(
-                        self.config.max_readonly_turns,
-                    )
-                    .map_err(|_| Error::InvalidDeclaration)?;
+                    let max_turns =
+                        super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
+                            .map_err(|_| Error::InvalidDeclaration)?;
                     verify_readonly_workspace(readonly_ws, self.config.allow_user_home)
                         .map_err(crate::lang::lifecycle::failure)?;
                     super::readonly_workspace::dispatch_turns_with_limit(

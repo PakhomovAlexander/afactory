@@ -276,7 +276,11 @@ impl ClaudeSubscription<'_> {
         self
     }
 
-    fn verify_live_grant(&self, call: &Call<'_>) -> reducer::Result<()> {
+    fn verify_live_grant(
+        &self,
+        call: &Call<'_>,
+        preparation: &context::Preparation,
+    ) -> reducer::Result<()> {
         if let Some(grant) = &self.live_grant {
             if grant.strict_token_ceiling {
                 return Err(Error::AgentDiagnostic(format!(
@@ -288,7 +292,7 @@ impl ClaudeSubscription<'_> {
             if call.pin.ceiling.tokens == 0 {
                 return Err(afl_engine::storage::Error::Budget.into());
             }
-            grant.verify_active(call)?;
+            preparation.authority(grant.verify_active(call))?;
         }
         Ok(())
     }
@@ -356,7 +360,7 @@ impl ClaudeSubscription<'_> {
         preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = self.config;
-        self.verify_live_grant(call)?;
+        self.verify_live_grant(call, preparation)?;
         let prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
@@ -428,7 +432,7 @@ impl ClaudeSubscription<'_> {
         // Revalidate the exact bound grant after the login probe completes and immediately
         // before launching `-p` inference with the private prompt. Return zero observed usage
         // for this unlaunched turn so multi-turn callers preserve usage from earlier turns.
-        if let Err(err) = self.verify_live_grant(call) {
+        if let Err(err) = self.verify_live_grant(call, preparation) {
             return Err(reducer::Error::ObservedProviderUsage {
                 source: Box::new(err),
                 usage: Allowance {
@@ -1551,7 +1555,7 @@ mod tests {
                 request_limit,
                 per_turn_ceiling,
                 max_turns,
-                || adapter.verify_live_grant(call),
+                || adapter.verify_live_grant(call, preparation),
                 |turn_args, schema| {
                     adapter.run_cli_turn(
                         call,

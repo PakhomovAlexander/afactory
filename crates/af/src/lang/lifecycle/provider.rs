@@ -1122,9 +1122,34 @@ impl Adapter for ProviderAdapter<'_> {
                 if self.config.model_route().is_some() {
                     arguments["max_output_tokens"] = Value::from(output);
                 }
-                self.preflight(call, &arguments, &self.config.harness.result_schema, 1)?;
-                self.connector.validate_arguments(AGENT, &arguments)?;
-                self.connector.check_call_size(AGENT, &arguments)?;
+                let derived_schema = match &self.config.harness.result_schema {
+                    Some(_) => None,
+                    None => Some(json_schema_from_ir_type(call.result_type).map_err(|msg| {
+                        Error::AgentDiagnostic(format!(
+                            "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
+                            self.id
+                        ))
+                    })?),
+                };
+                let schema = self
+                    .config
+                    .harness
+                    .result_schema
+                    .as_ref()
+                    .or(derived_schema.as_ref())
+                    .ok_or(Error::InvalidDeclaration)?;
+                self.preflight(call, &arguments, schema, 1)?;
+                let scoped_connector = derived_schema
+                    .as_ref()
+                    .map(|schema| self.config.harness.connector_with_result(schema))
+                    .transpose()
+                    .map_err(|error| context::not_dispatched(super::failure(error)))?;
+                let active_connector = scoped_connector
+                    .as_ref()
+                    .or(self.connector.as_ref())
+                    .ok_or(Error::InvalidDeclaration)?;
+                active_connector.validate_arguments(AGENT, &arguments)?;
+                active_connector.check_call_size(AGENT, &arguments)?;
                 preparation.finish();
                 let (value, usage) = afl_engine::pool::dispatch_remote_pool_call_with_usage(
                     target,
