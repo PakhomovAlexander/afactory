@@ -1535,7 +1535,7 @@ impl Reducer<'_> {
             Some(provider)
         } else {
             if !exec.pin.operations.contains_key(operation) {
-                return Err(Error::AdapterUnavailable(operation.into()));
+                return Err(wrap_unresolved(Error::AdapterUnavailable(operation.into())));
             }
             None
         };
@@ -3237,79 +3237,18 @@ pub(super) fn reconcile_unresolved_remote_launch(
     exec.authorize(&call).map_err(wrap_uncertain)?;
 
     if step.operands["timing"]["execution_mode"] == "suspend_wait" {
-        let Some(record) = store
-            .with(|store| store.suspend_wait(&effect.key))
-            .map_err(|err| wrap_uncertain(err.into()))?
-        else {
-            return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
+        return match super::grant::reconcile_launched_suspend_wait(
+            step, &mut call, effect, adapter, store, exec,
+        ) {
+            Ok(super::grant::SuspendWaitRecovery::Completed(_)) => Ok(()),
+            Ok(super::grant::SuspendWaitRecovery::Suspended(key)) => {
+                Err(Error::Suspended(Box::new(key)))
+            }
+            Ok(super::grant::SuspendWaitRecovery::TimedOut(_)) => {
+                Err(Error::UnknownOutcome(effect.frame.as_str().into()))
+            }
+            Err(err) => Err(wrap_uncertain(err)),
         };
-        if record.phase == crate::storage::SuspendWaitPhase::Completed {
-            let bytes = record
-                .result
-                .as_deref()
-                .ok_or_else(|| wrap_uncertain(Error::Invalid(super::RECORDED_SHAPE)))?;
-            let value: Value =
-                serde_json::from_slice(bytes).map_err(|err| wrap_uncertain(err.into()))?;
-            result(step, &call, value).map_err(wrap_uncertain)?;
-            store
-                .with(|store| {
-                    if !matches!(
-                        store.effect(&effect.key)?,
-                        Some((_, EffectState::Completed(_)))
-                    ) {
-                        store.complete_operation(effect, bytes.to_vec(), None)?;
-                    }
-                    Ok::<_, Error>(())
-                })
-                .map_err(wrap_uncertain)?;
-            return Ok(());
-        }
-        if record.phase == crate::storage::SuspendWaitPhase::TimedOut {
-            return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
-        }
-        match adapter
-            .poll_suspend_wait(&call, effect, &record)
-            .map_err(wrap_uncertain)?
-        {
-            super::execution::SuspendResumeOutcome::Completed(value) => {
-                let bytes = canonical(&value).map_err(|err| wrap_uncertain(err.into()))?;
-                result(step, &call, value).map_err(wrap_uncertain)?;
-                store
-                    .with(|store| {
-                        store.complete_suspend_wait(&effect.key, bytes.clone())?;
-                        store.complete_operation(effect, bytes, None)?;
-                        Ok::<_, Error>(())
-                    })
-                    .map_err(wrap_uncertain)?;
-                return Ok(());
-            }
-            super::execution::SuspendResumeOutcome::Pending => {
-                let (now, _) = store
-                    .with(|store| exec.clock(store))
-                    .map_err(wrap_uncertain)?;
-                if record.phase == crate::storage::SuspendWaitPhase::Suspended
-                    && record.timeout_reconciliation.attempts == 0
-                    && !record.remaining(&now).is_zero()
-                {
-                    let suspend_deadline_boot_ms = record
-                        .suspend_deadline_boot_ms
-                        .unwrap_or(record.deadline_anchor_boot_ms);
-                    let suspend_deadline_utc_hi_ms = record
-                        .suspend_deadline_utc_hi_ms
-                        .unwrap_or(record.deadline_anchor_utc_hi_ms);
-                    return Err(Error::Suspended(Box::new(crate::storage::SuspendWaitKey {
-                        authority_instance_id: effect.key.authority_instance_id.clone(),
-                        effect_id: effect.key.effect_id.clone(),
-                        run_id: exec.run.run_id.clone(),
-                        frame: effect.frame.clone(),
-                        host_wait_token: record.host_wait_token,
-                        suspend_deadline_boot_ms,
-                        suspend_deadline_utc_hi_ms,
-                    })));
-                }
-                return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
-            }
-        }
     }
 
     let remaining = store
@@ -3476,7 +3415,7 @@ pub(super) fn replay_result(step: Step<'_>, bytes: &[u8]) -> Result<Control> {
     bind_result(step, value)
 }
 
-fn result(step: Step<'_>, call: &Call<'_>, value: Value) -> Result<Control> {
+pub(super) fn result(step: Step<'_>, call: &Call<'_>, value: Value) -> Result<Control> {
     if call.operation == afl_ir::INSPECT_CANDIDATE
         && !afl_ir::candidate_observation_matches(call.arguments, &value)
     {

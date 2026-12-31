@@ -1,7 +1,7 @@
 //! Stage 5B bounded grant issuance, obligation/hook dispatch helpers,
 //! and two-phase `suspend_wait` clock & deadline accounting.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use serde_json::{Value, json};
 
@@ -611,95 +611,31 @@ impl Reducer<'_> {
         approval: Option<&DecisionKey>,
         journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
-        let host = journal
-            .as_ref()
-            .and_then(|entry| entry.execution.as_ref())
-            .ok_or(Error::Invalid("suspend_wait execution"))?
-            .host;
-        let (adapter, declaration) = host.adapter(call)?;
-        if declaration != call.pin {
-            return Err(Error::Invalid(
-                "live adapter differs from pinned declaration",
-            ));
-        }
-        let timing = &step.operands["timing"];
-        let suspend_timeout_ms = timing["suspend_timeout_ms"]
-            .as_u64()
-            .filter(|ms| *ms > 0)
-            .ok_or(Error::Invalid("suspend_timeout_ms"))?;
-        let identity = suspend_wait_identity(step, effect)?;
-        let initiate_active_ms = initiate_active_bound_ms(timing);
-        let total_d_ms = initiate_active_ms
-            .checked_add(suspend_timeout_ms)
-            .ok_or(Error::Deadline)?;
-
-        let (clock, max_slew_ppm) = {
+        let (store, exec) = {
             let entry = journal
                 .as_mut()
                 .ok_or(Error::Invalid("suspend_wait journal"))?;
             let exec = entry
                 .execution
-                .as_ref()
                 .ok_or(Error::Invalid("suspend_wait execution"))?;
-            let clock = entry.store.with(|store| exec.clock(store))?.0;
-            (clock, exec.pin.max_slew_ppm)
+            (entry.store, exec)
         };
-
-        let d_err_ms = err_local_ms(total_d_ms, max_slew_ppm)?;
-        let deadline_anchor_boot_ms = clock
-            .boot_ms
-            .checked_add(total_d_ms)
-            .ok_or(Error::Deadline)?;
-        let anchor_utc_delta =
-            i64::try_from(total_d_ms.checked_add(d_err_ms).ok_or(Error::Deadline)?)
-                .map_err(|_| Error::Deadline)?;
-        let deadline_anchor_utc_hi_ms = clock
-            .utc_upper_ms
-            .checked_add(anchor_utc_delta)
-            .ok_or(Error::Deadline)?;
-
-        // Phase 1: Persist Initiating BEFORE RPC dispatch. On crash recovery,
-        // returns the existing durable row with original anchors and token.
-        let mut record = journal
-            .as_mut()
-            .ok_or(Error::Invalid("suspend_wait journal"))?
-            .store
-            .with(|store| {
-                store.initiate_suspend_wait(&InitiateSuspendWait {
-                    key: &effect.key,
-                    run_id: identity.run_id,
-                    frame: identity.frame,
-                    op_id: identity.op_id,
-                    host_wait_token: &identity.host_wait_token,
-                    boot_id: &clock.boot_id,
-                    deadline_anchor_boot_ms,
-                    deadline_anchor_utc_hi_ms,
-                    reconcile_active_bound_ms: identity.reconcile_active_bound_ms,
-                    reconcile_timeout_ms: identity.reconcile_timeout_ms,
-                    reconcile_cancel_grace_ms: identity.reconcile_cancel_grace_ms,
-                })
-            })?;
+        let (adapter, declaration) = exec.host.adapter(call)?;
+        if declaration != call.pin {
+            return Err(Error::Invalid(
+                "live adapter differs from pinned declaration",
+            ));
+        }
+        let LoadedSuspendWait {
+            mut record,
+            identity,
+            clock,
+            suspend_timeout_ms,
+            max_slew_ppm,
+        } = load_or_initiate_suspend_wait(step, effect, store, exec)?;
 
         if record.phase == SuspendWaitPhase::Completed {
-            let bytes = record
-                .result
-                .as_deref()
-                .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
-            let value: Value = serde_json::from_slice(bytes)?;
-            journal
-                .as_mut()
-                .ok_or(Error::Invalid("suspend_wait journal"))?
-                .store
-                .with(|store| {
-                    if !matches!(
-                        store.effect(&effect.key)?,
-                        Some((_, EffectState::Completed(_)))
-                    ) {
-                        store.complete_operation(effect, bytes.to_vec(), None)?;
-                    }
-                    Ok::<_, Error>(())
-                })?;
-            return super::effects::bind_result(step, value);
+            return complete_persisted_suspend_wait(step, call, effect, &record, store);
         }
 
         if record.phase == SuspendWaitPhase::TimedOut {
@@ -714,21 +650,15 @@ impl Reducer<'_> {
             if let SuspendResumeOutcome::Completed(value) =
                 adapter.poll_suspend_wait(call, effect, &record)?
             {
-                return self.complete_suspend_wait_value(step, effect, value, journal);
+                return complete_suspend_wait_value(step, call, effect, value, store);
             }
 
-            let (store, exec) = {
-                let entry = journal
-                    .as_mut()
-                    .ok_or(Error::Invalid("suspend_wait journal"))?;
-                let exec = entry
-                    .execution
-                    .ok_or(Error::Invalid("suspend_wait execution"))?;
-                (entry.store, exec)
-            };
             let initiate_timeout = call.timeout;
             let launch = store.with(|store| {
                 exec.with_admission(store, |store, _, remaining| {
+                    if call.cancellation.load(Ordering::Acquire) {
+                        return Err(Error::Deadline);
+                    }
                     exec.authorize(call)?;
                     let (launch_clock, launch_remaining) = exec.clock(store)?;
                     call.timeout = initiate_timeout
@@ -767,7 +697,7 @@ impl Reducer<'_> {
             if launch {
                 match adapter.initiate_suspend_wait(call, effect, &record) {
                     Ok(SuspendInitiateOutcome::Completed(value)) => {
-                        return self.complete_suspend_wait_value(step, effect, value, journal);
+                        return complete_suspend_wait_value(step, call, effect, value, store);
                     }
                     Ok(SuspendInitiateOutcome::Suspended) => {}
                     Err(source) => {
@@ -795,7 +725,7 @@ impl Reducer<'_> {
                     SuspendProbePhase::Initiating,
                 ) {
                     Ok(Some(Observation::Completed(value))) => {
-                        return self.complete_suspend_wait_value(step, effect, value, journal);
+                        return complete_suspend_wait_value(step, call, effect, value, store);
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -809,6 +739,9 @@ impl Reducer<'_> {
                 }
             }
             call.timeout = initiate_timeout;
+            if call.cancellation.load(Ordering::Acquire) {
+                return Err(Error::Deadline);
+            }
             let err_susp_ms = err_local_ms(suspend_timeout_ms, max_slew_ppm)?;
             record = store.with(|store| {
                 let (suspended_clock, _) = exec.clock(store)?;
@@ -821,59 +754,27 @@ impl Reducer<'_> {
             })?;
         }
 
-        // Callback reads are replayable and do not launch a connector process.
-        if let SuspendResumeOutcome::Completed(value) =
-            adapter.poll_suspend_wait(call, effect, &record)?
-        {
-            return self.complete_suspend_wait_value(step, effect, value, journal);
-        }
-
-        let (store, exec) = {
-            let entry = journal
-                .as_mut()
-                .ok_or(Error::Invalid("suspend_wait journal"))?;
-            let exec = entry
-                .execution
-                .ok_or(Error::Invalid("suspend_wait execution"))?;
-            (entry.store, exec)
-        };
-        let (now, _) = store.with(|store| exec.clock(store))?;
-        let suspend_deadline_boot_ms = record
-            .suspend_deadline_boot_ms
-            .unwrap_or(record.deadline_anchor_boot_ms);
-        let suspend_deadline_utc_hi_ms = record
-            .suspend_deadline_utc_hi_ms
-            .unwrap_or(record.deadline_anchor_utc_hi_ms);
-        if record.timeout_reconciliation.attempts == 0 && !record.remaining(&now).is_zero() {
-            return Err(Error::Suspended(Box::new(SuspendWaitKey {
-                authority_instance_id: effect.key.authority_instance_id.clone(),
-                effect_id: effect.key.effect_id.clone(),
-                run_id: identity.run_id.to_owned(),
-                frame: call.frame.clone(),
-                host_wait_token: record.host_wait_token,
-                suspend_deadline_boot_ms,
-                suspend_deadline_utc_hi_ms,
-            })));
-        }
-
-        // The final probe is independent of the elapsed suspended span.
-        if record.reconcile_active_bound_ms > 0
-            && store.with(|store| store.launch_recorded(&effect.key))?
-        {
-            if let Some(Observation::Completed(value)) = reconcile_suspend_wait(
-                store,
-                exec,
-                call,
-                effect,
-                adapter,
-                &record,
-                SuspendProbePhase::Timeout,
-            )? {
-                return self.complete_suspend_wait_value(step, effect, value, journal);
+        match finish_suspend_wait_after_initiating(
+            step, call, effect, adapter, store, exec, &identity, record,
+        ) {
+            Ok(SuspendWaitRecovery::Completed(control)) => Ok(control),
+            Ok(SuspendWaitRecovery::Suspended(key)) => Err(Error::Suspended(Box::new(key))),
+            Ok(SuspendWaitRecovery::TimedOut(record)) => {
+                self.suspend_wait_timeout(ops, step, state, call, &record, journal)
+            }
+            Err(err) => {
+                if call.pin.kind == super::execution::DispatchKind::RemoteMutation
+                    && matches!(
+                        err,
+                        Error::UncertainDispatch { .. } | Error::UnknownOutcome(_)
+                    )
+                    && let Some(entry) = journal.as_mut()
+                {
+                    entry.uncertain_remote_mutation = true;
+                }
+                Err(err)
             }
         }
-        store.with(|store| store.timeout_suspend_wait(&effect.key))?;
-        self.suspend_wait_timeout(ops, step, state, call, &record, journal)
     }
 
     fn suspend_wait_timeout(
@@ -892,27 +793,279 @@ impl Reducer<'_> {
         }
         Ok(Control::Escalated("suspend_wait_timeout".into()))
     }
+}
 
-    fn complete_suspend_wait_value(
-        &self,
-        step: Step<'_>,
-        effect: &EffectRequest,
-        value: Value,
-        journal: &mut Option<Journal<'_, '_, '_>>,
-    ) -> Result<Control> {
-        let bytes = canonical(&value)?;
-        let transition = super::effects::bind_result(step, value)?;
-        journal
-            .as_mut()
-            .ok_or(Error::Invalid("suspend_wait journal"))?
-            .store
-            .with(|store| {
-                store.complete_suspend_wait(&effect.key, bytes.clone())?;
-                store.complete_operation(effect, bytes, None)?;
-                Ok::<_, Error>(())
-            })?;
-        Ok(transition)
+pub(super) enum SuspendWaitRecovery {
+    Completed(Control),
+    Suspended(SuspendWaitKey),
+    TimedOut(SuspendWaitRecord),
+}
+
+struct LoadedSuspendWait<'a> {
+    record: SuspendWaitRecord,
+    identity: SuspendWaitIdentity<'a>,
+    clock: super::execution::ClockEvidence,
+    suspend_timeout_ms: u64,
+    max_slew_ppm: u32,
+}
+
+fn load_or_initiate_suspend_wait<'a>(
+    step: Step<'_>,
+    effect: &'a EffectRequest,
+    store: &SharedStore<'_>,
+    exec: &super::execution::Execution<'_>,
+) -> Result<LoadedSuspendWait<'a>> {
+    let timing = &step.operands["timing"];
+    let suspend_timeout_ms = timing["suspend_timeout_ms"]
+        .as_u64()
+        .filter(|ms| *ms > 0)
+        .ok_or(Error::Invalid("suspend_timeout_ms"))?;
+    let identity = suspend_wait_identity(step, effect)?;
+    let initiate_active_ms = initiate_active_bound_ms(timing);
+    let total_d_ms = initiate_active_ms
+        .checked_add(suspend_timeout_ms)
+        .ok_or(Error::Deadline)?;
+    let max_slew_ppm = exec.pin.max_slew_ppm;
+    let clock = store.with(|store| exec.clock(store))?.0;
+    let d_err_ms = err_local_ms(total_d_ms, max_slew_ppm)?;
+    let deadline_anchor_boot_ms = clock
+        .boot_ms
+        .checked_add(total_d_ms)
+        .ok_or(Error::Deadline)?;
+    let anchor_utc_delta = i64::try_from(total_d_ms.checked_add(d_err_ms).ok_or(Error::Deadline)?)
+        .map_err(|_| Error::Deadline)?;
+    let deadline_anchor_utc_hi_ms = clock
+        .utc_upper_ms
+        .checked_add(anchor_utc_delta)
+        .ok_or(Error::Deadline)?;
+
+    // Phase 1: Persist Initiating BEFORE RPC dispatch. On crash recovery,
+    // validates and returns the existing durable row with original anchors and token.
+    let record = store.with(|store| {
+        store.initiate_suspend_wait(&InitiateSuspendWait {
+            key: &effect.key,
+            run_id: identity.run_id,
+            frame: identity.frame,
+            op_id: identity.op_id,
+            host_wait_token: &identity.host_wait_token,
+            boot_id: &clock.boot_id,
+            deadline_anchor_boot_ms,
+            deadline_anchor_utc_hi_ms,
+            reconcile_active_bound_ms: identity.reconcile_active_bound_ms,
+            reconcile_timeout_ms: identity.reconcile_timeout_ms,
+            reconcile_cancel_grace_ms: identity.reconcile_cancel_grace_ms,
+        })
+    })?;
+    Ok(LoadedSuspendWait {
+        record,
+        identity,
+        clock,
+        suspend_timeout_ms,
+        max_slew_ppm,
+    })
+}
+
+fn complete_persisted_suspend_wait(
+    step: Step<'_>,
+    call: &Call<'_>,
+    effect: &EffectRequest,
+    record: &SuspendWaitRecord,
+    store: &SharedStore<'_>,
+) -> Result<Control> {
+    let bytes = record
+        .result
+        .as_deref()
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
+    let value: Value = serde_json::from_slice(bytes)?;
+    let transition = super::effects::result(step, call, value)?;
+    store.with(|store| {
+        if !matches!(
+            store.effect(&effect.key)?,
+            Some((_, EffectState::Completed(_)))
+        ) {
+            store.complete_operation(effect, bytes.to_vec(), None)?;
+        }
+        Ok::<_, Error>(())
+    })?;
+    Ok(transition)
+}
+
+fn complete_suspend_wait_value(
+    step: Step<'_>,
+    call: &Call<'_>,
+    effect: &EffectRequest,
+    value: Value,
+    store: &SharedStore<'_>,
+) -> Result<Control> {
+    let bytes = canonical(&value)?;
+    let transition = super::effects::result(step, call, value)?;
+    store.with(|store| {
+        store.complete_suspend_wait(&effect.key, bytes.clone())?;
+        store.complete_operation(effect, bytes, None)?;
+        Ok::<_, Error>(())
+    })?;
+    Ok(transition)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_suspend_wait_after_initiating(
+    step: Step<'_>,
+    call: &mut Call<'_>,
+    effect: &EffectRequest,
+    adapter: &dyn Adapter,
+    store: &SharedStore<'_>,
+    exec: &super::execution::Execution<'_>,
+    identity: &SuspendWaitIdentity<'_>,
+    mut record: SuspendWaitRecord,
+) -> Result<SuspendWaitRecovery> {
+    // Callback reads are replayable and do not launch a connector process.
+    if let SuspendResumeOutcome::Completed(value) =
+        adapter.poll_suspend_wait(call, effect, &record)?
+    {
+        return complete_suspend_wait_value(step, call, effect, value, store)
+            .map(SuspendWaitRecovery::Completed);
     }
+
+    let (now, _) = store.with(|store| exec.clock(store))?;
+    let suspend_deadline_boot_ms = record
+        .suspend_deadline_boot_ms
+        .unwrap_or(record.deadline_anchor_boot_ms);
+    let suspend_deadline_utc_hi_ms = record
+        .suspend_deadline_utc_hi_ms
+        .unwrap_or(record.deadline_anchor_utc_hi_ms);
+    if record.timeout_reconciliation.attempts == 0 && !record.remaining(&now).is_zero() {
+        return Ok(SuspendWaitRecovery::Suspended(SuspendWaitKey {
+            authority_instance_id: effect.key.authority_instance_id.clone(),
+            effect_id: effect.key.effect_id.clone(),
+            run_id: identity.run_id.to_owned(),
+            frame: call.frame.clone(),
+            host_wait_token: record.host_wait_token,
+            suspend_deadline_boot_ms,
+            suspend_deadline_utc_hi_ms,
+        }));
+    }
+
+    // The final probe is independent of the elapsed suspended span.
+    if record.reconcile_active_bound_ms > 0
+        && store.with(|store| store.launch_recorded(&effect.key))?
+    {
+        if let Some(Observation::Completed(value)) = reconcile_suspend_wait(
+            store,
+            exec,
+            call,
+            effect,
+            adapter,
+            &record,
+            SuspendProbePhase::Timeout,
+        )? {
+            return complete_suspend_wait_value(step, call, effect, value, store)
+                .map(SuspendWaitRecovery::Completed);
+        }
+    }
+    if call.cancellation.load(Ordering::Acquire) {
+        return Err(Error::Deadline);
+    }
+    store.with(|store| store.timeout_suspend_wait(&effect.key))?;
+    record.phase = SuspendWaitPhase::TimedOut;
+    Ok(SuspendWaitRecovery::TimedOut(record))
+}
+
+/// Phase-1 recovery for an already-launched `suspend_wait` remote mutation,
+/// sharing the exact `Initiating -> Suspended -> Timeout` state machine and
+/// bounded reconciliation probe accounting with `execute_suspend_wait` without
+/// claiming any fresh launch or advancing subsequent calls or hooks.
+pub(super) fn reconcile_launched_suspend_wait(
+    step: Step<'_>,
+    call: &mut Call<'_>,
+    effect: &EffectRequest,
+    adapter: &dyn Adapter,
+    store: &SharedStore<'_>,
+    exec: &super::execution::Execution<'_>,
+) -> Result<SuspendWaitRecovery> {
+    let LoadedSuspendWait {
+        mut record,
+        identity,
+        clock,
+        suspend_timeout_ms,
+        max_slew_ppm,
+    } = load_or_initiate_suspend_wait(step, effect, store, exec)?;
+
+    if record.phase == SuspendWaitPhase::Completed {
+        return complete_persisted_suspend_wait(step, call, effect, &record, store)
+            .map(SuspendWaitRecovery::Completed);
+    }
+
+    if record.phase == SuspendWaitPhase::TimedOut {
+        return Ok(SuspendWaitRecovery::TimedOut(record));
+    }
+
+    if record.phase == SuspendWaitPhase::Initiating
+        && record.timeout_reconciliation.attempts == 0
+        && !record.remaining(&clock).is_zero()
+    {
+        adapter.prepare_suspend_wait(call, &record)?;
+        if let SuspendResumeOutcome::Completed(value) =
+            adapter.poll_suspend_wait(call, effect, &record)?
+        {
+            return complete_suspend_wait_value(step, call, effect, value, store)
+                .map(SuspendWaitRecovery::Completed);
+        }
+
+        let initiate_timeout = call.timeout;
+        store.with(|store| {
+            exec.with_admission(store, |store, _, remaining| {
+                if call.cancellation.load(Ordering::Acquire) {
+                    return Err(Error::Deadline);
+                }
+                exec.authorize(call)?;
+                let (launch_clock, launch_remaining) = exec.clock(store)?;
+                call.timeout = initiate_timeout
+                    .min(remaining)
+                    .min(launch_remaining)
+                    .min(record.remaining(&launch_clock));
+                if !store.launch_recorded(&effect.key)? {
+                    return Err(Error::Invalid(
+                        "unlaunched suspend_wait in phase-1 reconciliation",
+                    ));
+                }
+                Ok(())
+            })
+        })?;
+
+        if identity.reconcile_timeout_ms > 0
+            && let Some(Observation::Completed(value)) = reconcile_suspend_wait(
+                store,
+                exec,
+                call,
+                effect,
+                adapter,
+                &record,
+                SuspendProbePhase::Initiating,
+            )?
+        {
+            return complete_suspend_wait_value(step, call, effect, value, store)
+                .map(SuspendWaitRecovery::Completed);
+        }
+
+        call.timeout = initiate_timeout;
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Deadline);
+        }
+        let err_susp_ms = err_local_ms(suspend_timeout_ms, max_slew_ppm)?;
+        record = store.with(|store| {
+            let (suspended_clock, _) = exec.clock(store)?;
+            Ok::<_, Error>(store.mark_suspend_wait_suspended(
+                &effect.key,
+                &suspended_clock,
+                suspend_timeout_ms,
+                err_susp_ms,
+            )?)
+        })?;
+    }
+
+    finish_suspend_wait_after_initiating(
+        step, call, effect, adapter, store, exec, &identity, record,
+    )
 }
 
 fn reconcile_suspend_wait(
@@ -926,6 +1079,9 @@ fn reconcile_suspend_wait(
 ) -> Result<Option<Observation>> {
     let timeout = store.with(|store| {
         exec.with_admission(store, |store, _, remaining| {
+            if call.cancellation.load(Ordering::Acquire) {
+                return Err(Error::Deadline);
+            }
             exec.authorize(call)?;
             let (clock, current_remaining) = exec.clock(store)?;
             let remaining = remaining.min(current_remaining);
@@ -947,7 +1103,7 @@ fn reconcile_suspend_wait(
             let timeout = timeout.min(remaining.saturating_sub(std::time::Duration::from_millis(
                 wait.reconcile_cancel_grace_ms,
             )));
-            if call.cancellation.load(std::sync::atomic::Ordering::Acquire) {
+            if call.cancellation.load(Ordering::Acquire) {
                 return Err(Error::Deadline);
             }
             if timeout.is_zero() {

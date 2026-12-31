@@ -4528,8 +4528,10 @@ impl Reducer<'_> {
             }
         }
         if let Some((fail_idx, mut failure)) = first_failure {
-            if !failure.error.stops_teardown()
-                && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
+            if !matches!(
+                failure.error,
+                Error::UncertainDispatch { .. } | Error::UnknownOutcome(_)
+            ) && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
             {
                 failure.error = Error::UncertainDispatch {
                     frame: unresolved_frame.as_str().into(),
@@ -4681,8 +4683,10 @@ impl Reducer<'_> {
             }
         }
         if let Some((fail_idx, mut failure)) = first_failure {
-            if !failure.error.stops_teardown()
-                && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
+            if !matches!(
+                failure.error,
+                Error::UncertainDispatch { .. } | Error::UnknownOutcome(_)
+            ) && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
             {
                 failure.error = Error::UncertainDispatch {
                     frame: unresolved_frame.as_str().into(),
@@ -5237,8 +5241,10 @@ impl Reducer<'_> {
             }
         }
         if let Some((fail_idx, mut failure)) = first_failure {
-            if !failure.error.stops_teardown()
-                && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
+            if !matches!(
+                failure.error,
+                Error::UncertainDispatch { .. } | Error::UnknownOutcome(_)
+            ) && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
             {
                 failure.error = Error::UncertainDispatch {
                     frame: unresolved_frame.as_str().into(),
@@ -5351,8 +5357,10 @@ impl Reducer<'_> {
             }
         }
         if let Some((fail_idx, mut failure)) = first_failure {
-            if !failure.error.stops_teardown()
-                && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
+            if !matches!(
+                failure.error,
+                Error::UncertainDispatch { .. } | Error::UnknownOutcome(_)
+            ) && let Some(unresolved_frame) = unresolved_remote_launch.as_ref()
             {
                 failure.error = Error::UncertainDispatch {
                     frame: unresolved_frame.as_str().into(),
@@ -5471,7 +5479,9 @@ impl Reducer<'_> {
                                     Some(Ok(()));
                             }
                             Err(err) => {
-                                let consequential = abort.load(Ordering::Acquire)
+                                let is_parked = matches!(err, Error::Suspended(_));
+                                let consequential = !is_parked
+                                    && abort.load(Ordering::Acquire)
                                     && !host_cancelled()
                                     && !parent_batch_cancelled()
                                     && !run_deadline_expired()
@@ -5480,9 +5490,11 @@ impl Reducer<'_> {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
                                     Some(Err((err, consequential)));
-                                abort.store(true, Ordering::Release);
-                                batch_cancel.store(true, Ordering::Release);
-                                break;
+                                if !is_parked {
+                                    abort.store(true, Ordering::Release);
+                                    batch_cancel.store(true, Ordering::Release);
+                                    break;
+                                }
                             }
                         }
                     }

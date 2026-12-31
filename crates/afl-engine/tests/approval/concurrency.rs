@@ -9,6 +9,14 @@ use std::{
 };
 
 const WORKER_OP: &str = LOCAL;
+const FETCH_PR_OP: &str = "@af/git@1.fetch_pr@1";
+const MERGE_OP: &str = "@af/git@1.merge@1";
+
+#[derive(Clone, Copy, Debug)]
+enum SuspendInitiateBehavior {
+    CrashInitiating,
+    Suspend,
+}
 
 #[derive(Clone, Debug)]
 struct Interval {
@@ -113,6 +121,7 @@ struct BarrierTracker {
     intervals: Vec<Interval>,
     dispatched: Vec<String>,
     reconciled: Vec<String>,
+    suspend_initiates: Vec<String>,
     watch_prepared_count: usize,
     dispatch_counts: BTreeMap<String, usize>,
     failed_jobs: BTreeSet<String>,
@@ -136,6 +145,7 @@ impl BarrierTracker {
             intervals: Vec::new(),
             dispatched: Vec::new(),
             reconciled: Vec::new(),
+            suspend_initiates: Vec::new(),
             watch_prepared_count: 0,
             dispatch_counts: BTreeMap::new(),
             failed_jobs: BTreeSet::new(),
@@ -189,8 +199,11 @@ struct ConcurrencyHost<'a> {
     subruns: BTreeMap<String, std::path::PathBuf>,
     unavailable_providers: BTreeSet<String>,
     unavailable_operations: BTreeSet<String>,
+    host_unavailable_operations: BTreeSet<String>,
     mismatched_operations: BTreeMap<String, OperationPin>,
     publication_operations: BTreeSet<String>,
+    suspend_initiate_behaviors: BTreeMap<String, SuspendInitiateBehavior>,
+    suspend_poll_completed: BTreeSet<String>,
     publication_sink: DummyPublicationSink,
     watch_prepared_wait_job: Option<String>,
     state: Mutex<BarrierTracker>,
@@ -213,8 +226,11 @@ impl<'a> ConcurrencyHost<'a> {
             subruns: BTreeMap::new(),
             unavailable_providers: BTreeSet::new(),
             unavailable_operations: BTreeSet::new(),
+            host_unavailable_operations: BTreeSet::new(),
             mismatched_operations: BTreeMap::new(),
             publication_operations: BTreeSet::new(),
+            suspend_initiate_behaviors: BTreeMap::new(),
+            suspend_poll_completed: BTreeSet::new(),
             publication_sink: DummyPublicationSink,
             watch_prepared_wait_job: None,
             state: Mutex::new(BarrierTracker::new(barrier_target)),
@@ -230,6 +246,32 @@ impl<'a> ConcurrencyHost<'a> {
     fn with_unavailable_operations(mut self, operations: BTreeSet<String>) -> Self {
         self.unavailable_operations = operations;
         self
+    }
+
+    fn with_host_unavailable_operations(mut self, operations: BTreeSet<String>) -> Self {
+        self.host_unavailable_operations = operations;
+        self
+    }
+
+    fn with_suspend_initiate_behaviors(
+        mut self,
+        behaviors: BTreeMap<String, SuspendInitiateBehavior>,
+    ) -> Self {
+        self.suspend_initiate_behaviors = behaviors;
+        self
+    }
+
+    fn with_suspend_poll_completed(mut self, frames: BTreeSet<String>) -> Self {
+        self.suspend_poll_completed = frames;
+        self
+    }
+
+    fn set_clock_offset_ms(&self, offset_ms: i64) {
+        self.clock_offset_ms.store(offset_ms, Ordering::Release);
+    }
+
+    fn suspend_initiates(&self) -> Vec<String> {
+        self.state.lock().unwrap().suspend_initiates.clone()
     }
 
     fn with_mismatched_operations(mut self, operations: BTreeMap<String, OperationPin>) -> Self {
@@ -402,6 +444,12 @@ impl Host for ConcurrencyHost<'_> {
         }
         if self.unavailable_operations.contains(call.operation) {
             return Err(ReduceError::AdapterUnavailable(call.operation.into()));
+        }
+        if self.host_unavailable_operations.contains(call.operation) {
+            return Err(ReduceError::HostUnavailable(format!(
+                "host unavailable for {}",
+                call.operation
+            )));
         }
         if let Some(bad_pin) = self.mismatched_operations.get(call.operation) {
             return Ok((self, bad_pin));
@@ -594,6 +642,19 @@ impl Host for ConcurrencyHost<'_> {
                 vec![proof(MAINTAINER, &SigningKey::from_bytes(&[4; 32]), bytes)]
             }),
         }))
+    }
+
+    fn git_subject(&self, call: &Call<'_>) -> Result<approval::GitSubject> {
+        if call.operation != MERGE_OP {
+            return Err(ReduceError::Invalid("live cumulative Git subject"));
+        }
+        Ok(approval::GitSubject {
+            repository: REPO.into(),
+            base: SHA.into(),
+            head: SHA.into(),
+            cumulative_diff_digest: digest('e'),
+            changed_paths: vec!["src/lib.rs".into()],
+        })
     }
 }
 
@@ -796,7 +857,18 @@ impl Adapter for ConcurrencyHost<'_> {
                 "title": job,
                 "requirements_ref": format!("artifact:{}@text/markdown:1", digest('a')),
             }))
-        } else if call.operation == REMOTE {
+        } else if call.operation == FETCH_PR_OP {
+            Ok(json!({
+                "title": "fixture PR",
+                "changed_files_summary": "src/lib.rs",
+                "diff_ref": format!("artifact:{}@text/x-diff:1", digest('e')),
+                "base_branch": "main",
+                "base_sha": SHA,
+                "diff_digest": digest('e'),
+                "contributors": [OWNER],
+                "touches_protected_paths": false,
+            }))
+        } else if call.operation == REMOTE || call.operation == MERGE_OP {
             Ok(json!({ "commit_sha": SHA }))
         } else {
             Ok(json!({}))
@@ -860,7 +932,7 @@ impl Adapter for ConcurrencyHost<'_> {
                 Err(ReduceError::Deadline)
             }
             Some(JobBehavior::ReconcileCompleted) => {
-                if call.operation == REMOTE {
+                if call.operation == REMOTE || call.operation == MERGE_OP {
                     Ok(Observation::Completed(json!({ "commit_sha": SHA })))
                 } else {
                     Ok(Observation::Completed(json!({})))
@@ -880,6 +952,47 @@ impl Adapter for ConcurrencyHost<'_> {
                 }
             }
             _ => Ok(Observation::Unknown),
+        }
+    }
+
+    fn initiate_suspend_wait(
+        &self,
+        call: &Call<'_>,
+        _effect: &EffectRequest,
+        _wait: &afl_engine::storage::SuspendWaitRecord,
+    ) -> Result<afl_engine::reducer::execution::SuspendInitiateOutcome> {
+        let job = job_label(call);
+        {
+            let mut guard = self.state.lock().unwrap();
+            guard.suspend_initiates.push(job.clone());
+            guard.finished_jobs.insert(job.clone());
+            self.cond.notify_all();
+        }
+        match self.suspend_initiate_behaviors.get(&job).copied() {
+            Some(SuspendInitiateBehavior::CrashInitiating) => {
+                Err(ReduceError::Connector(af_connector::Error::TimedOut))
+            }
+            Some(SuspendInitiateBehavior::Suspend) | None => {
+                Ok(afl_engine::reducer::execution::SuspendInitiateOutcome::Suspended)
+            }
+        }
+    }
+
+    fn poll_suspend_wait(
+        &self,
+        call: &Call<'_>,
+        _effect: &EffectRequest,
+        _wait: &afl_engine::storage::SuspendWaitRecord,
+    ) -> Result<afl_engine::reducer::execution::SuspendResumeOutcome> {
+        let job = job_label(call);
+        if self.suspend_poll_completed.contains(&job) {
+            Ok(
+                afl_engine::reducer::execution::SuspendResumeOutcome::Completed(
+                    json!({ "commit_sha": SHA }),
+                ),
+            )
+        } else {
+            Ok(afl_engine::reducer::execution::SuspendResumeOutcome::Pending)
         }
     }
 }
@@ -10898,6 +11011,801 @@ scope_keys = ["repo", "sha"]
                     .contains(&"preflightable-sibling".to_string()),
             "{shape}: Run 3 must dispatch both lane0-next and preflightable-sibling after Phase 1 completes, got: {:?}",
             host3.dispatched()
+        );
+    }
+}
+
+#[test]
+fn concurrent_suspend_wait_initiating_crash_and_elapsed_deadline_recover_through_phase_one() {
+    // Regression for task-2247 Finding 1: Phase-1 recovery of `suspend_wait` remote
+    // mutations inside concurrent `parallel` and `for_each` barriers must share the
+    // `grant.rs` state machine:
+    //  (A) Crash in `Initiating` after launch -> resume runs bounded initiating
+    //      reconciliation probe and advances durably to `Suspended` (or completes if
+    //      initiating reconciliation confirms completion), without advancing subsequent
+    //      lane calls, unlaunched siblings, hooks, or teardown.
+    //  (B) `Suspended` wait whose deadline has elapsed -> resume runs final `Timeout`
+    //      reconciliation probe and either records `TimedOut` durably (returning
+    //      `UnknownOutcome` without re-probing on subsequent resumes) or completes
+    //      cleanly when the final probe confirms completion.
+    const PARALLEL_SUSPEND_WAIT: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step pr = call git.fetch_pr@1(repo: in.repo, pr_number: 1, head_sha: policy.target_sha, timeout: 1m)
+  step approve = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.maintainers,
+    exclude: [pr.contributors],
+    expires: 10m,
+    bind: [in.repo, 1, pr.base_branch, pr.base_sha, policy.target_sha, pr.diff_digest]
+  )
+  require approve is "approve" else cancel("denied")
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: branch true {
+      true => {
+        step wait_merge = call git.merge@1(
+          repo: in.repo
+          pr_number: 1
+          base_branch: pr.base_branch
+          base_sha: pr.base_sha
+          head_sha: policy.target_sha
+          diff_digest: pr.diff_digest
+          endorse_with: approve
+          execution_mode: "suspend_wait"
+          suspend_timeout: 5s
+          reconcile_timeout: 2s
+          retries: 1
+          cancel_grace: 200ms
+          timeout: 10s
+        )
+        step next0 = call notify.send@1(recipient: policy.maintainers, message: "lane0-next", timeout: 1m)
+        emit wait_merge.commit_sha
+      }
+      else => { emit policy.target_sha }
+    }
+    sib_arm: call notify.send@1(recipient: policy.maintainers, message: "unlaunched-sibling", timeout: 1m)
+  }
+  outputs { commit_sha: fan.mut_arm }
+}
+"#;
+
+    const FOREACH_SUSPEND_WAIT: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step pr = call git.fetch_pr@1(repo: in.repo, pr_number: 1, head_sha: policy.target_sha, timeout: 1m)
+  step loop_res = for_each job in policy.jobs with (max_items: 2, parallel: 2) {
+    step item_res = branch job == "mut" {
+      true => {
+        step approve = decide(
+          choice: ["approve", "deny"],
+          authorized_choices: ["approve"],
+          quorum: 1 of policy.maintainers,
+          exclude: [pr.contributors],
+          expires: 10m,
+          bind: [in.repo, 1, pr.base_branch, pr.base_sha, policy.target_sha, pr.diff_digest]
+        )
+        require approve is "approve" else cancel("denied")
+        step wait_merge = call git.merge@1(
+          repo: in.repo
+          pr_number: 1
+          base_branch: pr.base_branch
+          base_sha: pr.base_sha
+          head_sha: policy.target_sha
+          diff_digest: pr.diff_digest
+          endorse_with: approve
+          execution_mode: "suspend_wait"
+          suspend_timeout: 5s
+          reconcile_timeout: 2s
+          retries: 1
+          cancel_grace: 200ms
+          timeout: 10s
+        )
+        step next0 = call notify.send@1(recipient: policy.maintainers, message: "lane0-next", timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step sib = call notify.send@1(recipient: policy.maintainers, message: "unlaunched-sibling", timeout: 1m)
+        emit "sib-done"
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    let setup_suspend_fixture = |source: &str, dir: &Path| {
+        let fixture = Fixture::new();
+        let body = fixture.trust_body_with_pr_read(true).replace(
+            r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+            r#"allowed_ops = ["@af/git@1.fetch_pr@1", "@af/git@1.merge@1", "@std/notify@1.send@1"]"#,
+        );
+        let trust =
+            VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+        let prog = pinned(dir, Some(source));
+        let pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "concurrency-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::from([
+                (
+                    WORKER_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('2'),
+                        authority_instance_id: "concurrency-notify".into(),
+                        kind: DispatchKind::Local,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (
+                    FETCH_PR_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('3'),
+                        authority_instance_id: "concurrency-git-read".into(),
+                        kind: DispatchKind::ReadOnlyObservation,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (
+                    MERGE_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('a'),
+                        authority_instance_id: "concurrency-git".into(),
+                        kind: DispatchKind::RemoteMutation,
+                        ceiling: Allowance {
+                            cost_microusd: 10,
+                            tokens: 2,
+                        },
+                    },
+                ),
+            ]),
+            providers: BTreeMap::new(),
+        };
+        let inputs = json!({"repo": REPO});
+        let policy = json!({
+            "allowed_repos": [REPO],
+            "target_sha": SHA,
+            "jobs": ["mut", "sib"],
+        });
+        let ctx = prog
+            .execution_context(
+                {
+                    let mut base = run(&trust, false);
+                    base.workflow = prog.ir().workflow_id.clone();
+                    base
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let db_path = dir.join("store.sqlite");
+        let mut store = Store::create(&db_path).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+        (prog, store, db_path, ctx, pin, trust, inputs, policy)
+    };
+
+    let find_merge_effect_key = |store: &Store, run_id: &str| {
+        store
+            .effect_requests(run_id, "concurrency-git", true)
+            .unwrap()
+            .into_iter()
+            .find(|req| req.consumer.op_id == MERGE_OP)
+            .expect("expected persisted merge effect")
+            .key
+    };
+
+    for (shape, source, merge_frame) in [
+        (
+            "parallel_suspend_wait",
+            PARALLEL_SUSPEND_WAIT,
+            "fk1:fan/mut_arm/$arm0/wait_merge",
+        ),
+        (
+            "foreach_suspend_wait",
+            FOREACH_SUSPEND_WAIT,
+            "fk1:loop_res@0/item_res/$arm0/wait_merge",
+        ),
+    ] {
+        // --- Case 1: Crash in Initiating -> Phase 1 initiating reconcile returns Unknown
+        //     -> durably advances Initiating -> Suspended (parks cleanly, zero sibling/subsequent
+        //     dispatches) -> callback arrives -> completes cleanly! ---
+        {
+            let dir = tempdir().unwrap();
+            let (prog, mut store, db_path, ctx, pin, trust, inputs, policy) =
+                setup_suspend_fixture(source, dir.path());
+
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([(
+                    "unlaunched-sibling".into(),
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: merge_frame.into(),
+                        timeout_ms: 3_000,
+                    },
+                )]),
+            )
+            .with_suspend_initiate_behaviors(BTreeMap::from([(
+                merge_frame.into(),
+                SuspendInitiateBehavior::CrashInitiating,
+            )]));
+            let err1 = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                .unwrap_err();
+            assert!(
+                matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == merge_frame),
+                "{shape}/init-suspend: Run 1 must stop with UncertainDispatch at {merge_frame}, got: {err1:?}"
+            );
+            let merge_key = find_merge_effect_key(&store, &ctx.run_id);
+            let wait1 = store.suspend_wait(&merge_key).unwrap().unwrap();
+            assert_eq!(
+                wait1.phase,
+                afl_engine::storage::SuspendWaitPhase::Initiating,
+                "{shape}/init-suspend: wait must remain in Initiating after crash"
+            );
+            assert_eq!(wait1.initiate_reconciliation.attempts, 0);
+            drop(store);
+
+            // Run 2: Resume while callback is Pending and initiating reconcile returns Unknown.
+            // Phase 1 MUST perform initiating reconciliation, advance Initiating -> Suspended,
+            // and return Outcome::Suspended (NOT UnknownOutcome!), with ZERO dispatches!
+            let mut store2 = Store::open(&db_path).unwrap();
+            let host2 = ConcurrencyHost::new(trust.clone(), &pin, 0, BTreeMap::new());
+            let out2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap();
+            let RunOutcome::Suspended(parked) = out2 else {
+                panic!("{shape}/init-suspend: Run 2 must park cleanly in Suspended, got: {out2:?}");
+            };
+            assert_eq!(parked.frame.as_str(), merge_frame);
+            assert_eq!(parked.host_wait_token, wait1.host_wait_token);
+            let wait2 = store2.suspend_wait(&merge_key).unwrap().unwrap();
+            assert_eq!(
+                wait2.phase,
+                afl_engine::storage::SuspendWaitPhase::Suspended,
+                "{shape}/init-suspend: Phase 1 must durably transition Initiating -> Suspended"
+            );
+            assert_eq!(wait2.initiate_reconciliation.attempts, 1);
+            assert!(wait2.initiate_reconciliation.reserved_ms > 0);
+            assert_eq!(host2.reconciled(), vec![merge_frame.to_string()]);
+            assert!(host2.suspend_initiates().is_empty());
+            assert!(
+                host2.dispatched().is_empty(),
+                "{shape}/init-suspend: Run 2 must dispatch ZERO siblings, subsequent calls, hooks, or cleanup, got: {:?}",
+                host2.dispatched()
+            );
+            drop(store2);
+
+            // Run 3: Callback completes -> Phase 1 settles Completed and Phase 2 executes
+            // `lane0-next` and `unlaunched-sibling` cleanly!
+            let mut store3 = Store::open(&db_path).unwrap();
+            let host3 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new())
+                .with_suspend_poll_completed(BTreeSet::from([merge_frame.into()]));
+            let out3 = prog
+                .execute(&mut store3, &ctx.run_id, &inputs, &policy, &pin, &host3)
+                .unwrap();
+            assert!(
+                matches!(out3, RunOutcome::Succeeded(_)),
+                "{shape}/init-suspend: Run 3 must succeed after callback completes, got: {out3:?}"
+            );
+            let wait3 = store3.suspend_wait(&merge_key).unwrap().unwrap();
+            assert_eq!(
+                wait3.phase,
+                afl_engine::storage::SuspendWaitPhase::Completed
+            );
+            assert!(host3.suspend_initiates().is_empty());
+            assert!(
+                host3.dispatched().contains(&"lane0-next".to_string())
+                    && host3
+                        .dispatched()
+                        .contains(&"unlaunched-sibling".to_string()),
+                "{shape}/init-suspend: Run 3 must dispatch lane0-next and unlaunched-sibling, got: {:?}",
+                host3.dispatched()
+            );
+        }
+
+        // --- Case 2: Crash in Initiating -> Phase 1 initiating reconcile observes Completed
+        //     -> settles directly and completes workflow cleanly! ---
+        {
+            let dir = tempdir().unwrap();
+            let (prog, mut store, db_path, ctx, pin, trust, inputs, policy) =
+                setup_suspend_fixture(source, dir.path());
+
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([(
+                    "unlaunched-sibling".into(),
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: merge_frame.into(),
+                        timeout_ms: 3_000,
+                    },
+                )]),
+            )
+            .with_suspend_initiate_behaviors(BTreeMap::from([(
+                merge_frame.into(),
+                SuspendInitiateBehavior::CrashInitiating,
+            )]));
+            assert!(matches!(
+                prog.execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1),
+                Err(ReduceError::UncertainDispatch { ref frame, .. }) if frame == merge_frame
+            ));
+            let merge_key = find_merge_effect_key(&store, &ctx.run_id);
+            drop(store);
+
+            let mut store2 = Store::open(&db_path).unwrap();
+            let host2 = ConcurrencyHost::new(
+                trust,
+                &pin,
+                0,
+                BTreeMap::from([(merge_frame.into(), JobBehavior::ReconcileCompleted)]),
+            );
+            let out2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap();
+            assert!(
+                matches!(out2, RunOutcome::Succeeded(_)),
+                "{shape}/init-complete: Run 2 must succeed when initiating reconcile confirms completion, got: {out2:?}"
+            );
+            let wait2 = store2.suspend_wait(&merge_key).unwrap().unwrap();
+            assert_eq!(
+                wait2.phase,
+                afl_engine::storage::SuspendWaitPhase::Completed
+            );
+            assert_eq!(wait2.initiate_reconciliation.attempts, 1);
+            assert!(host2.suspend_initiates().is_empty());
+            assert!(
+                host2.dispatched().contains(&"lane0-next".to_string())
+                    && host2
+                        .dispatched()
+                        .contains(&"unlaunched-sibling".to_string())
+            );
+        }
+
+        // --- Case 3: Suspended wait whose deadline elapses -> Phase 1 performs final
+        //     Timeout reconciliation probe:
+        //      (3a) Probe returns Unknown -> durably records `TimedOut`, returns `UnknownOutcome`,
+        //           zero dispatches, and subsequent resume does NOT re-probe.
+        //      (3b) Probe returns Completed -> settles `Completed` and finishes cleanly. ---
+        for probe_completes in [false, true] {
+            let dir = tempdir().unwrap();
+            let (prog, mut store, db_path, ctx, pin, trust, inputs, policy) =
+                setup_suspend_fixture(source, dir.path());
+
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([(
+                    "unlaunched-sibling".into(),
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: merge_frame.into(),
+                        timeout_ms: 3_000,
+                    },
+                )]),
+            )
+            .with_suspend_initiate_behaviors(BTreeMap::from([(
+                merge_frame.into(),
+                SuspendInitiateBehavior::Suspend,
+            )]));
+            // Note: sibling fails authorize on Run 1 while `wait_merge` parks in `Suspended`;
+            // let's make sure `wait_merge` cleanly reached `Suspended` in Store!
+            let _run1 = prog.execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1);
+            let merge_key = find_merge_effect_key(&store, &ctx.run_id);
+            let wait1 = store.suspend_wait(&merge_key).unwrap().unwrap();
+            assert_eq!(
+                wait1.phase,
+                afl_engine::storage::SuspendWaitPhase::Suspended,
+                "{shape}/timeout-{probe_completes}: wait must be in Suspended after Run 1"
+            );
+            let deadline_utc = wait1
+                .suspend_deadline_utc_hi_ms
+                .unwrap_or(wait1.deadline_anchor_utc_hi_ms);
+            let past_deadline_offset = (deadline_utc - NOW) + 5_000;
+            drop(store);
+
+            let mut store2 = Store::open(&db_path).unwrap();
+            let mut behaviors2 = BTreeMap::new();
+            if probe_completes {
+                behaviors2.insert(merge_frame.into(), JobBehavior::ReconcileCompleted);
+            }
+            let host2 = ConcurrencyHost::new(trust.clone(), &pin, 0, behaviors2);
+            host2.set_clock_offset_ms(past_deadline_offset);
+            let res2 = prog.execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2);
+
+            if probe_completes {
+                assert!(
+                    matches!(res2, Ok(RunOutcome::Succeeded(_))),
+                    "{shape}/timeout-complete: final timeout reconcile Completed must recover run, got: {res2:?}"
+                );
+                let wait2 = store2.suspend_wait(&merge_key).unwrap().unwrap();
+                assert_eq!(
+                    wait2.phase,
+                    afl_engine::storage::SuspendWaitPhase::Completed
+                );
+                assert_eq!(wait2.timeout_reconciliation.attempts, 1);
+                assert_eq!(host2.reconciled(), vec![merge_frame.to_string()]);
+                assert!(host2.suspend_initiates().is_empty());
+                assert!(
+                    host2.dispatched().contains(&"lane0-next".to_string())
+                        && host2
+                            .dispatched()
+                            .contains(&"unlaunched-sibling".to_string())
+                );
+            } else {
+                let err2 = res2.unwrap_err();
+                assert!(
+                    matches!(err2, ReduceError::UnknownOutcome(ref frame) if frame == merge_frame),
+                    "{shape}/timeout-unknown: elapsed wait must return UnknownOutcome({merge_frame}), got: {err2:?}"
+                );
+                let wait2 = store2.suspend_wait(&merge_key).unwrap().unwrap();
+                assert_eq!(
+                    wait2.phase,
+                    afl_engine::storage::SuspendWaitPhase::TimedOut,
+                    "{shape}/timeout-unknown: Phase 1 must durably record TimedOut after final probe"
+                );
+                assert_eq!(wait2.timeout_reconciliation.attempts, 1);
+                assert!(wait2.timeout_reconciliation.reserved_ms > 0);
+                assert_eq!(
+                    store2.effect(&merge_key).unwrap().unwrap().1,
+                    EffectState::Ambiguous
+                );
+                assert_eq!(host2.reconciled(), vec![merge_frame.to_string()]);
+                assert!(host2.suspend_initiates().is_empty());
+                assert!(
+                    host2.dispatched().is_empty(),
+                    "{shape}/timeout-unknown: ZERO dispatches allowed on timeout, got: {:?}",
+                    host2.dispatched()
+                );
+                drop(store2);
+
+                // Run 3: Resuming an already-TimedOut wait must NOT re-probe or dispatch siblings.
+                let mut store3 = Store::open(&db_path).unwrap();
+                let host3 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new());
+                host3.set_clock_offset_ms(past_deadline_offset + 1_000);
+                let err3 = prog
+                    .execute(&mut store3, &ctx.run_id, &inputs, &policy, &pin, &host3)
+                    .unwrap_err();
+                assert!(
+                    matches!(err3, ReduceError::UnknownOutcome(ref frame) if frame == merge_frame),
+                    "{shape}/timeout-unknown: Run 3 must still return UnknownOutcome, got: {err3:?}"
+                );
+                assert!(
+                    host3.reconciled().is_empty(),
+                    "{shape}/timeout-unknown: already-TimedOut wait must not re-probe, got: {:?}",
+                    host3.reconciled()
+                );
+                assert!(host3.dispatched().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn stopping_sibling_preflight_error_does_not_mask_unresolved_remote_launch_in_parallel_and_for_each()
+ {
+    // Regression for task-2247 Finding 2: when a concurrent `parallel` or `for_each`
+    // barrier has a persisted unresolved `RemoteMutation` launch and a sibling preflight
+    // returns a stopping error (`HostUnavailable`), preflight MUST wrap that error in
+    // `Error::UncertainDispatch { frame: unresolved_frame, source: HostUnavailable(..) }`
+    // instead of returning the raw stopping error and masking the unresolved launch.
+    const PARALLEL_STOPPING_SIBLING: &str = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as gh
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    host_err_arm: call notify.send@1(recipient: policy.maintainers, message: "host-err-sibling", timeout: 1m)
+    read_arm: call gh.fetch_issue@2(repo: in.repo, issue_number: 7, timeout: 1m)
+  }
+  outputs { commit_sha: fan.mut_arm.commit_sha }
+}
+"#;
+
+    const FOREACH_STOPPING_SIBLING: &str = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as gh
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step loop_res = for_each job in policy.jobs with (max_items: 3, parallel: 2) {
+    step item_res = branch job == "mut" {
+      true => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step sub = branch job == "host_err" {
+          true => {
+            step bad = call notify.send@1(recipient: policy.maintainers, message: "host-err-sibling", timeout: 1m)
+            emit "host-err"
+          }
+          else => {
+            step read = call gh.fetch_issue@2(repo: in.repo, issue_number: 7, timeout: 1m)
+            emit read.title
+          }
+        }
+        emit sub
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let inputs = json!({"repo": REPO});
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "target_sha": SHA,
+        "jobs": ["mut", "host_err", "read"],
+    });
+
+    for (shape, source, mut0_frame) in [
+        (
+            "parallel_stopping_sibling",
+            PARALLEL_STOPPING_SIBLING,
+            "fk1:fan/mut_arm",
+        ),
+        (
+            "foreach_stopping_sibling",
+            FOREACH_STOPPING_SIBLING,
+            "fk1:loop_res@0/item_res/$arm0/mut0",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let fixture = Fixture::new();
+        let body = fixture
+            .trust_body_with_pr_read(false)
+            .replace(
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                r#"allowed_ops = ["@af/git@1.tag@1", "@af/github@2.fetch_issue@2", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+            )
+            + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+        let trust =
+            VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+        let prog = pinned(dir.path(), Some(source));
+        let pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "concurrency-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::from([
+                (
+                    WORKER_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('2'),
+                        authority_instance_id: "concurrency-notify".into(),
+                        kind: DispatchKind::Local,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (
+                    ISSUE_READ.into(),
+                    OperationPin {
+                        adapter_digest: digest('4'),
+                        authority_instance_id: "concurrency-gh".into(),
+                        kind: DispatchKind::ReadOnlyObservation,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (REMOTE.into(), remote_pin.clone()),
+            ]),
+            providers: BTreeMap::new(),
+        };
+        let ctx = prog
+            .execution_context(
+                {
+                    let mut base = run(&trust, false);
+                    base.workflow = prog.ir().workflow_id.clone();
+                    base
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&db_path).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+
+        // Run 1: RemoteMutation launches and times out (`UncertainDispatch`), while
+        // `host-err-sibling` fails authorize once so neither sibling completes.
+        let host1 = ConcurrencyHost::new(
+            trust.clone(),
+            &pin,
+            0,
+            BTreeMap::from([
+                (
+                    mut0_frame.into(),
+                    JobBehavior::FailDispatch {
+                        hold_ms: 0,
+                        timeout: true,
+                    },
+                ),
+                (
+                    "host-err-sibling".into(),
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: mut0_frame.into(),
+                        timeout_ms: 3_000,
+                    },
+                ),
+                ("issue-7".into(), JobBehavior::FailAuthorizeOnce),
+            ]),
+        );
+        let err1 = prog
+            .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+            .unwrap_err();
+        assert!(
+            matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == mut0_frame),
+            "{shape}: Run 1 must stop with UncertainDispatch at {mut0_frame}, got: {err1:?}"
+        );
+        drop(store);
+
+        // Run 2: On resume, `WORKER_OP` (`host_err_arm` / `host_err` item) returns
+        // `ReduceError::HostUnavailable` (which has `stops_teardown() == true`).
+        // Preflight MUST wrap that stopping error in `UncertainDispatch` pointing at
+        // `mut0_frame` (preserving `HostUnavailable` as `source`), with ZERO dispatches!
+        let mut store2 = Store::open(&db_path).unwrap();
+        let host2 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new())
+            .with_host_unavailable_operations(BTreeSet::from([WORKER_OP.into()]));
+        let err2 = prog
+            .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                ReduceError::UncertainDispatch { ref frame, ref source }
+                    if frame == mut0_frame
+                        && matches!(source.as_ref(), ReduceError::HostUnavailable(_))
+            ),
+            "{shape}: Run 2 must wrap stopping sibling error in UncertainDispatch({mut0_frame}, HostUnavailable), got: {err2:?}"
+        );
+        assert!(
+            host2.dispatched().is_empty(),
+            "{shape}: Run 2 must dispatch ZERO siblings, hooks, or cleanup, got: {:?}",
+            host2.dispatched()
+        );
+        assert!(
+            host2.reconciled().is_empty(),
+            "{shape}: Run 2 must fail closed in preflight without launching Phase 1 or Phase 2, got: {:?}",
+            host2.reconciled()
         );
     }
 }
