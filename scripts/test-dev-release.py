@@ -4648,6 +4648,45 @@ class B7JobNameConsumerTests(unittest.TestCase):
         self.assertFalse(self.mod._matches_release_pr_validation_roster(
             sharded - {'validation / class functional shard 2/2 (ubuntu-latest)'}, selected, hosted))
 
+        # Linux-only archive-mode topology: 0-indexed shards (0/N..N-1/N) and ubuntu-24.04 base-smoke.
+        sharded_zero_indexed = {
+            'validation / resolve',
+            'validation / lint',
+            'validation / check (ubuntu-latest)',
+            'validation / base-lint-policy (ubuntu-latest)',
+            'validation / base-smoke (ubuntu-24.04)',
+            'validation / build-test-archive (ubuntu-latest)',
+            'validation / class functional shard 0/3 (ubuntu-latest)',
+            'validation / class functional shard 1/3 (ubuntu-latest)',
+            'validation / class functional shard 2/3 (ubuntu-latest)',
+            'validation / class e2e shard 0/6 (ubuntu-latest)',
+            'validation / class e2e shard 1/6 (ubuntu-latest)',
+            'validation / class e2e shard 2/6 (ubuntu-latest)',
+            'validation / class e2e shard 3/6 (ubuntu-latest)',
+            'validation / class e2e shard 4/6 (ubuntu-latest)',
+            'validation / class e2e shard 5/6 (ubuntu-latest)',
+            'validation / class uix shard 0/1 (ubuntu-latest)',
+            'validation / container-probes',
+            'validation / telemetry-build-smoke',
+            'validation / telemetry-runtime-smoke',
+        }
+        self.assertTrue(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed, selected, hosted))
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed - {'validation / class e2e shard 0/6 (ubuntu-latest)'}, selected, hosted))
+        self.assertTrue(self.mod._is_afl_native_reference_job('classify AFL native reference scope'))
+        self.assertTrue(self.mod._is_afl_native_reference_job('AFL native reference gate'))
+        self.assertTrue(self.mod._is_conditional_skipped_validation_job({
+            'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }))
+        self.assertFalse(self.mod._is_conditional_skipped_validation_job({
+            'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
+            'status': 'completed',
+            'conclusion': 'failure',
+        }))
+
     def test_required_verdict_mode_distinguishes_legacy_shadow_and_cutover(self):
         self.assertEqual(self.mod._required_verdict_mode([
             {'name': 'lint', 'bucket': 'pass'},
