@@ -27,7 +27,29 @@ HAND = json.loads((STAGED / 'hand-triage-2026-10-30.json').read_text(encoding='u
 
 
 def candidate_af():
-    """Use the normal gate build, including Cargo's configured target directory, never PATH af."""
+    """Resolve verified AF_TEST_BIN/AF_TEST_BIN_SHA256 when set; otherwise use Cargo's built af."""
+    bin_env = os.environ.get('AF_TEST_BIN')
+    sha_env = os.environ.get('AF_TEST_BIN_SHA256')
+    if bin_env is not None or sha_env is not None:
+        if not bin_env or not sha_env:
+            raise ValueError('AF_TEST_BIN and AF_TEST_BIN_SHA256 must both be set and non-empty')
+        path = Path(bin_env)
+        if not path.is_absolute():
+            raise ValueError(f'AF_TEST_BIN must be an absolute path: {bin_env!r}')
+        expected = sha_env.removeprefix('sha256:')
+        if not re.fullmatch(r'[0-9a-f]{64}', expected):
+            raise ValueError(f'AF_TEST_BIN_SHA256 is not a lowercase 64-hex SHA-256: {sha_env!r}')
+        resolved = path.resolve(strict=True)
+        if not resolved.is_file():
+            raise ValueError(f'AF_TEST_BIN is not a regular file: {resolved}')
+        digest = hashlib.sha256()
+        with resolved.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(65536), b''):
+                digest.update(chunk)
+        actual = digest.hexdigest()
+        if actual != expected:
+            raise ValueError(f'AF_TEST_BIN digest mismatch for {resolved}: expected {expected}, actual {actual}')
+        return resolved
     metadata = subprocess.run(['cargo', 'metadata', '--format-version', '1', '--no-deps',
                                '--locked', '--offline'], cwd=ROOT, capture_output=True,
                               text=True, check=True)
@@ -945,20 +967,26 @@ class Staged(unittest.TestCase):
             binary = target / 'debug' / 'af'
             binary.parent.mkdir(parents=True)
             binary.touch()
-            with mock.patch.dict(os.environ, CARGO_TARGET_DIR=str(target)):
+            env = {k: v for k, v in os.environ.items() if k not in ('AF_TEST_BIN', 'AF_TEST_BIN_SHA256')}
+            env['CARGO_TARGET_DIR'] = str(target)
+            with mock.patch.dict(os.environ, env, clear=True):
                 self.assertEqual(candidate_af(), binary)
 
     def test_missing_candidate_binary_fails_without_an_installed_binary_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             metadata = subprocess.CompletedProcess([], 0, json.dumps({'target_directory': tmp}), '')
-            with mock.patch.object(subprocess, 'run', return_value=metadata), \
+            env = {k: v for k, v in os.environ.items() if k not in ('AF_TEST_BIN', 'AF_TEST_BIN_SHA256')}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(subprocess, 'run', return_value=metadata), \
                     mock.patch.object(shutil, 'which') as installed:
                 with self.assertRaisesRegex(FileNotFoundError, 'build the candidate first'):
                     candidate_af()
                 installed.assert_not_called()
 
     def test_candidate_metadata_failure_is_not_replaced_by_an_installed_binary(self):
-        with mock.patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(101, 'cargo')), \
+        env = {k: v for k, v in os.environ.items() if k not in ('AF_TEST_BIN', 'AF_TEST_BIN_SHA256')}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(subprocess, 'run', side_effect=subprocess.CalledProcessError(101, 'cargo')), \
                 mock.patch.object(shutil, 'which') as installed:
             with self.assertRaises(subprocess.CalledProcessError):
                 candidate_af()

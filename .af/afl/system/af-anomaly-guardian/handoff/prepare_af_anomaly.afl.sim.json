@@ -1,0 +1,36 @@
+{
+  "schema": "afl/sim-suite@2",
+  "mocks_mode": "strict",
+  "scenario": "prepare_af_anomaly.afl",
+  "policy": {},
+  "trust": {
+    "owners": {}
+  },
+  "cases": [
+    {
+      "name": "a1_handoff_preserves_exact_inputs",
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "detector": "evaluator_evidence_gap",
+        "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+      },
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "base_sha": "sha1:0000000000000000000000000000000000000001",
+          "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+          "detector": "evaluator_evidence_gap",
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+        }
+      }
+    }
+  ]
+}

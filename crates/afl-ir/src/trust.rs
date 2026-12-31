@@ -85,6 +85,10 @@ pub fn effect_class(id: &str) -> Option<EffectClass> {
         | "@af/git@1.snapshot_repo@1"
         | "@af/git@1.checkout_worktree@1"
         | "@af/git@1.release_worktree@1"
+        | "@af/report@1.seal@1"
+        | "@af/report@1.check@1"
+        | "@af/report@1.validate@1"
+        | "@af/report@1.accept@1"
         | "@af/review@1.summarize_reviews@1"
         | "@af/review@1.evaluate_gate@1"
         | "@af/review@1.verify_goal@1"
@@ -92,6 +96,7 @@ pub fn effect_class(id: &str) -> Option<EffectClass> {
         | "@af/ledger@1.lookup_tx@1"
         | "@af/release@1.prepare@1"
         | "@af/release@1.verify_artifacts@1"
+        | "@ext/af_anomaly_obs@1.scan@1"
         | "@ext/issue_sync_ref@1.fetch_status@1" => EffectClass::ReadOnly,
         "@af/git@1.apply_patch@1"
         | "@af/git@1.seal_snapshot@1"

@@ -166,13 +166,21 @@ impl Configuration {
         deadline: Instant,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = adapter.config;
-        let operation = Operation::new(
-            config.harness.operation.clone(),
-            &config.harness.result_schema,
-        )?;
         let patch = (!call.read_only)
             .then(|| source_binding(call))
             .transpose()?;
+        let derived_schema = if config.harness.result_schema.is_none() {
+            Some(read_only_schema(call.result_type)?)
+        } else {
+            None
+        };
+        let operation = Operation::new(
+            config.harness.operation.clone(),
+            derived_schema
+                .as_ref()
+                .or(config.harness.result_schema.as_ref())
+                .ok_or(Error::InvalidDeclaration)?,
+        )?;
         let repository = adapter.local_git;
         if let Some(binding) = &patch {
             let source = repository.ok_or(Error::PermitDenied)?.implementer_source(
@@ -358,11 +366,28 @@ impl Configuration {
                     repo.implementer_patch(binding.tree, diff.as_bytes(), deadline, call)?;
                 // The workflow owns the pass/fail decision. The broker runs only the declared check.
                 repo.check(&tree, PROFILE, deadline, call)?;
-                json!({"patch_ref": patch_ref})
+                let candidate = json!({"patch_ref": patch_ref});
+                operation.validate_result(&candidate)?;
+                candidate
             } else {
-                value
+                // Validate the wire payload against the effective operation schema and byte bound
+                // BEFORE converting Optional<T> into AFL's {"some": T} internal representation.
+                operation.validate_result(&value)?;
+                let normalized = super::normalize_optional_fields(
+                    call.result_type,
+                    value,
+                    super::OptionalWireFormat::BareNullable,
+                )
+                .map_err(|_| Error::InvalidResult)?;
+                if serde_json::to_vec(&normalized)
+                    .map_err(|_| Error::InvalidResult)?
+                    .len()
+                    > config.harness.operation.max_result_bytes
+                {
+                    return Err(Error::InvalidResult.into());
+                }
+                normalized
             };
-            operation.validate_result(&value)?;
             Ok(value)
         })();
         super::with_observed_usage(result, usage)
@@ -530,28 +555,13 @@ fn source_binding<'a>(call: &'a Call<'_>) -> Result<SourceBinding<'a>, Error> {
 }
 
 fn read_only_schema(result_type: &Value) -> Result<Value, Error> {
-    let fields = result_type["value"][1]
-        .as_object()
-        .filter(|_| result_type["kind"] == "schema")
-        .ok_or(Error::InvalidResult)?;
-    let properties = fields
-        .iter()
-        .map(|(name, ty)| {
-            let kind = match (ty["kind"].as_str(), ty["value"].as_str()) {
-                (Some("scalar"), Some("Text" | "ArtifactRef")) => "string",
-                (Some("scalar"), Some("Bool")) => "boolean",
-                (Some("scalar"), Some("Int")) => "integer",
-                _ => return Err(Error::InvalidResult),
-            };
-            Ok((name.clone(), json!({"type": kind})))
-        })
-        .collect::<Result<serde_json::Map<_, _>, _>>()?;
-    Ok(json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": fields.keys().collect::<Vec<_>>(),
-        "properties": properties
-    }))
+    if !matches!(
+        result_type.get("kind").and_then(Value::as_str),
+        Some("schema" | "record")
+    ) {
+        return Err(Error::InvalidResult);
+    }
+    super::json_schema_from_ir_type(result_type).map_err(|_| Error::InvalidResult)
 }
 
 #[derive(Deserialize)]
@@ -1151,5 +1161,35 @@ fi"#,
         capture.push_line(conflicting, true, &route);
         assert!(capture.turn.malformed);
         assert_eq!(capture.observed.unwrap().1.tokens, 20);
+    }
+
+    #[test]
+    fn read_only_schema_derives_complex_custom_schemas_from_ir() {
+        let ir_schema = json!({
+            "kind": "schema",
+            "value": [
+                "local/ResearchSummary",
+                {
+                    "findings": {"kind": "list", "value": {"kind": "scalar", "value": "Text"}},
+                    "confidence": {"kind": "optional", "value": {"kind": "scalar", "value": "Int"}},
+                    "meta": {
+                        "kind": "record",
+                        "value": {
+                            "approved": {"kind": "scalar", "value": "Bool"}
+                        }
+                    }
+                }
+            ]
+        });
+        let derived = read_only_schema(&ir_schema).expect("complex custom schema must derive");
+        assert_eq!(derived["type"], "object");
+        assert_eq!(derived["additionalProperties"], false);
+        assert_eq!(derived["properties"]["findings"]["type"], "array");
+        assert_eq!(derived["properties"]["findings"]["items"]["type"], "string");
+        assert!(derived["properties"]["confidence"]["anyOf"].is_array());
+        assert_eq!(
+            derived["properties"]["meta"]["properties"]["approved"]["type"],
+            "boolean"
+        );
     }
 }

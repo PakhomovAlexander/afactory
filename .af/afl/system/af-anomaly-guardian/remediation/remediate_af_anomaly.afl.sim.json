@@ -1,0 +1,307 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "remediate_af_anomaly.afl",
+  "mocks_mode": "strict",
+  "policy": {
+    "unprotected_paths": [
+      "crates/af-runtime/src/task/evaluator.rs"
+    ]
+  },
+  "trust": {
+    "owners": {
+      "maintainers": [
+        "principal:maintainer@afactory.example"
+      ],
+      "protected_owners": [
+        "principal:protected@afactory.example"
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "a1_catch_22_repair_with_signed_decision",
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "detector": "evaluator_evidence_gap",
+        "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+      },
+      "mocks": {
+        "diagnosis": {
+          "supported": true,
+          "hypothesis": "Evaluator requires a receipt produced only after evaluator approval.",
+          "reproduction": "Submit a candidate requiring the receipt and observe the producer never becomes eligible.",
+          "expect_mounts": {
+            "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "receipt": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+          }
+        },
+        "challenged": {
+          "accepted": true,
+          "reason": "The original task receipts confirm the circular prerequisite.",
+          "expect_input": {
+            "input": {
+              "diagnosis": {
+                "supported": true,
+                "hypothesis": "Evaluator requires a receipt produced only after evaluator approval.",
+                "reproduction": "Submit a candidate requiring the receipt and observe the producer never becomes eligible."
+              }
+            }
+          }
+        },
+        "patch": {
+          "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+        },
+        "sealed": {
+          "commit_sha": "sha1:0000000000000000000000000000000000000002",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "changed_paths": [
+            "crates/af-runtime/src/task/evaluator.rs"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+          }
+        },
+        "checked": {
+          "passed": true,
+          "summary": "A1 regression and task gate pass.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "verified": {
+          "accepted": true,
+          "reason": "Regression covers the corrected dependency and preserves the gate."
+        },
+        "decision/standard": {
+          "decision": "approve",
+          "signers": [
+            "principal:maintainer@afactory.example"
+          ]
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "events_observed": [
+          "decision_authorized"
+        ],
+        "outputs": {
+          "status": "approved",
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "candidate_sha": "sha1:0000000000000000000000000000000000000002",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064"
+        }
+      }
+    },
+    {
+      "name": "challenge_rejection_stops_before_repair",
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "detector": "evaluator_evidence_gap",
+        "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+      },
+      "mocks": {
+        "diagnosis": {
+          "supported": true,
+          "hypothesis": "Evaluator requires a receipt produced only after evaluator approval.",
+          "reproduction": "Submit a candidate requiring the receipt and observe the producer never becomes eligible.",
+          "expect_mounts": {
+            "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "receipt": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+          }
+        },
+        "challenged": {
+          "accepted": false,
+          "reason": "The evidence is for another Snapshot."
+        }
+      },
+      "expect": {
+        "status": "cancelled"
+      }
+    },
+    {
+      "name": "protected_path_requires_both_groups",
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "detector": "evaluator_evidence_gap",
+        "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+      },
+      "mocks": {
+        "diagnosis": {
+          "supported": true,
+          "hypothesis": "Evaluator requires a receipt produced only after evaluator approval.",
+          "reproduction": "Submit a candidate requiring the receipt and observe the producer never becomes eligible.",
+          "expect_mounts": {
+            "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "receipt": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+          }
+        },
+        "challenged": {
+          "accepted": true,
+          "reason": "The original task receipts confirm the circular prerequisite.",
+          "expect_input": {
+            "input": {
+              "diagnosis": {
+                "supported": true,
+                "hypothesis": "Evaluator requires a receipt produced only after evaluator approval.",
+                "reproduction": "Submit a candidate requiring the receipt and observe the producer never becomes eligible."
+              }
+            }
+          }
+        },
+        "patch": {
+          "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+        },
+        "sealed": {
+          "commit_sha": "sha1:0000000000000000000000000000000000000002",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "changed_paths": [
+            ".github/workflows/ci.yml"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+          }
+        },
+        "checked": {
+          "passed": true,
+          "summary": "A1 regression and task gate pass.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "verified": {
+          "accepted": true,
+          "reason": "Regression covers the corrected dependency and preserves the gate."
+        },
+        "decision/protected": {
+          "decision": "approve",
+          "signers": [
+            "principal:maintainer@afactory.example",
+            "principal:protected@afactory.example"
+          ]
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "events_observed": [
+          "decision_authorized"
+        ],
+        "outputs": {
+          "status": "approved_protected",
+          "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "candidate_sha": "sha1:0000000000000000000000000000000000000002",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064"
+        }
+      }
+    },
+    {
+      "name": "protected_path_maintainer_alone_cannot_approve",
+      "run_meta": {
+        "started_by": "principal:guardian@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "base_sha": "sha1:0000000000000000000000000000000000000001",
+        "base_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "detector": "evaluator_evidence_gap",
+        "fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        "evidence": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+      },
+      "mocks": {
+        "diagnosis": {
+          "supported": true,
+          "hypothesis": "Evaluator requires a receipt produced only after evaluator approval.",
+          "reproduction": "Submit a candidate requiring the receipt and observe the producer never becomes eligible.",
+          "expect_mounts": {
+            "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "receipt": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@application/json:256"
+          }
+        },
+        "challenged": {
+          "accepted": true,
+          "reason": "The original task receipts confirm the circular prerequisite.",
+          "expect_input": {
+            "input": {
+              "diagnosis": {
+                "supported": true,
+                "hypothesis": "Evaluator requires a receipt produced only after evaluator approval.",
+                "reproduction": "Submit a candidate requiring the receipt and observe the producer never becomes eligible."
+              }
+            }
+          }
+        },
+        "patch": {
+          "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+        },
+        "sealed": {
+          "commit_sha": "sha1:0000000000000000000000000000000000000002",
+          "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+          "diff_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000b@text/x-patch:160",
+          "diff_digest": "sha256:000000000000000000000000000000000000000000000000000000000000000b",
+          "changed_paths": [
+            ".github/workflows/ci.yml"
+          ],
+          "expect_input": {
+            "base_sha": "sha1:0000000000000000000000000000000000000001",
+            "base_tree_ref": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "patch_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000c@text/x-patch:160"
+          }
+        },
+        "checked": {
+          "passed": true,
+          "summary": "A1 regression and task gate pass.",
+          "checks_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000064",
+          "expect_input": {
+            "tree_ref": "artifact:sha256:000000000000000000000000000000000000000000000000000000000000000a@application/vnd.afl.local-tree+json:1024",
+            "profile": "task"
+          }
+        },
+        "verified": {
+          "accepted": true,
+          "reason": "Regression covers the corrected dependency and preserves the gate."
+        },
+        "decision/protected": {
+          "decision": "approve",
+          "signers": [
+            "principal:maintainer@afactory.example"
+          ]
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "reason": "decide_expired_short_quorum"
+      }
+    }
+  ]
+}

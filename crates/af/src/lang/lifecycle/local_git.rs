@@ -60,6 +60,24 @@ pub(super) struct Configuration {
 }
 
 impl Configuration {
+    pub(super) fn from_parts(
+        repository: PathBuf,
+        git: PathBuf,
+        branches: BTreeSet<String>,
+        changed_paths: BTreeSet<String>,
+        patch_directory: Option<PathBuf>,
+        profiles: BTreeMap<String, CheckProfile>,
+    ) -> Self {
+        Self {
+            repository,
+            git,
+            branches,
+            changed_paths,
+            patch_directory,
+            profiles,
+        }
+    }
+
     /// Repository-independent read-only Git configuration used strictly for materializing
     /// already-captured, Store-attested `RepoTree` inputs when a workflow has no local Git
     /// operations or host repository mapping.
@@ -129,6 +147,26 @@ pub(super) struct SourceBinding<'a> {
     pub(super) base: &'a str,
     pub(super) prior: &'a str,
     pub(super) diff: &'a str,
+}
+
+pub(super) enum ImplementerPatchError {
+    /// `git apply` itself rejected the submitted candidate patch on `source_tree`.
+    /// Eligible for a single corrective model turn even when `diagnostic` is `None`.
+    Rejected {
+        error: reducer::Error,
+        diagnostic: Option<String>,
+    },
+    /// Any non-apply failure (patch size, tree load, git verification, overlay setup,
+    /// parent restoration, supervision, scope check, no-op patch, sealing, or persistence).
+    Other(reducer::Error),
+}
+
+impl ImplementerPatchError {
+    pub(super) fn into_error(self) -> reducer::Error {
+        match self {
+            Self::Rejected { error, .. } | Self::Other(error) => error,
+        }
+    }
 }
 
 impl LocalGit<'_> {
@@ -221,11 +259,9 @@ impl LocalGit<'_> {
         Ok(())
     }
 
-    /// Resolve the Store-attested originating run ID for `tree_ref`, accepting either the
-    /// current run's own capture or an authorized parent/sibling run's Store-recorded origin
-    /// attestation for the exact `tree_ref` and admitted `self.repository`.
-    fn resolve_attested_origin(&self, tree_ref: &str) -> reducer::Result<(String, String, String)> {
-        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+    /// Resolve the Store-attested originating run ID for `tree_ref`, distinguishing valid
+    /// attestation, genuine absence, and present-but-invalid attestation/delegation evidence.
+    fn lookup_attested_origin(&self, tree_ref: &str, digest_id: &str) -> OriginLookup {
         let expected_issuer = format!("local-git:{}", self.repository);
         let validate =
             |bytes: &[u8], expected_run_hash: &str| -> Option<(String, String, String)> {
@@ -255,51 +291,110 @@ impl LocalGit<'_> {
         // 1. Check current run's own origin attestation first.
         let own_hash = digest(self.run.as_bytes());
         let own_hash_hex = own_hash.trim_start_matches("sha256:");
-        let own_path = self
+        let Ok(own_path) = self
             .state
-            .object(&self.artifacts().kind("origin"), parsed.digest)
-            .map_err(binding_error)?;
-        if let Ok(bytes) = read(&own_path, MAX_TREE)
-            && let Some(found) = validate(&bytes, own_hash_hex)
-        {
-            return Ok(found);
+            .object(&self.artifacts().kind("origin"), digest_id)
+        else {
+            return OriginLookup::Invalid;
+        };
+        match fs::symlink_metadata(&own_path) {
+            Ok(_) => {
+                if parse(tree_ref, TREE, MAX_TREE).is_err() {
+                    return OriginLookup::Invalid;
+                }
+                return match read(&own_path, MAX_TREE)
+                    .ok()
+                    .and_then(|bytes| validate(&bytes, own_hash_hex))
+                {
+                    Some((run_id, repo_slug, origin_issuer)) => OriginLookup::Attested {
+                        run_id,
+                        repo_slug,
+                        origin_issuer,
+                    },
+                    None => OriginLookup::Invalid,
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return OriginLookup::Invalid,
         }
         // 2. Check explicit run-scoped parent delegation record (NEVER scan unrelated runs).
-        let delegation_path = self
+        let Ok(delegation_path) = self
             .state
-            .object(&self.artifacts().kind("delegation"), parsed.digest)
-            .map_err(binding_error)?;
-        if let Ok(del_bytes) = read(&delegation_path, MAX_TREE)
-            && let Ok(del) = serde_json::from_slice::<Value>(&del_bytes)
-            && del.get("schema").and_then(Value::as_str) == Some("afl/repo-origin-delegation@1")
-            && del.get("child_run_id").and_then(Value::as_str) == Some(self.run)
-            && del.get("tree_ref").and_then(Value::as_str) == Some(tree_ref)
-            && del.get("repo_slug").and_then(Value::as_str) == Some(self.repository)
-            && del.get("origin_issuer").and_then(Value::as_str) == Some(expected_issuer.as_str())
-            && let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str)
-        {
-            let origin_run_id = del
-                .get("origin_run_id")
-                .and_then(Value::as_str)
-                .unwrap_or(parent_run_id);
-            let origin_artifacts = LocalArtifacts {
-                state: self.state,
-                run: origin_run_id,
-            };
-            let origin_hash = digest(origin_run_id.as_bytes());
-            let origin_hash_hex = origin_hash.trim_start_matches("sha256:");
-            if let Ok(origin_path) = self
-                .state
-                .object(&origin_artifacts.kind("origin"), parsed.digest)
-                && let Ok(origin_bytes) = read(&origin_path, MAX_TREE)
-                && let Some(found) = validate(&origin_bytes, origin_hash_hex)
-            {
-                return Ok(found);
+            .object(&self.artifacts().kind("delegation"), digest_id)
+        else {
+            return OriginLookup::Invalid;
+        };
+        match fs::symlink_metadata(&delegation_path) {
+            Ok(_) => {
+                if parse(tree_ref, TREE, MAX_TREE).is_err() {
+                    return OriginLookup::Invalid;
+                }
+                let Ok(del_bytes) = read(&delegation_path, MAX_TREE) else {
+                    return OriginLookup::Invalid;
+                };
+                let Ok(del) = serde_json::from_slice::<Value>(&del_bytes) else {
+                    return OriginLookup::Invalid;
+                };
+                if del.get("schema").and_then(Value::as_str) != Some("afl/repo-origin-delegation@1")
+                    || del.get("child_run_id").and_then(Value::as_str) != Some(self.run)
+                    || del.get("tree_ref").and_then(Value::as_str) != Some(tree_ref)
+                    || del.get("repo_slug").and_then(Value::as_str) != Some(self.repository)
+                    || del.get("origin_issuer").and_then(Value::as_str)
+                        != Some(expected_issuer.as_str())
+                {
+                    return OriginLookup::Invalid;
+                }
+                let Some(parent_run_id) = del.get("parent_run_id").and_then(Value::as_str) else {
+                    return OriginLookup::Invalid;
+                };
+                let origin_run_id = del
+                    .get("origin_run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(parent_run_id);
+                let origin_artifacts = LocalArtifacts {
+                    state: self.state,
+                    run: origin_run_id,
+                };
+                let origin_hash = digest(origin_run_id.as_bytes());
+                let origin_hash_hex = origin_hash.trim_start_matches("sha256:");
+                let Ok(origin_path) = self
+                    .state
+                    .object(&origin_artifacts.kind("origin"), digest_id)
+                else {
+                    return OriginLookup::Invalid;
+                };
+                match read(&origin_path, MAX_TREE)
+                    .ok()
+                    .and_then(|bytes| validate(&bytes, origin_hash_hex))
+                {
+                    Some((run_id, repo_slug, origin_issuer)) => OriginLookup::Attested {
+                        run_id,
+                        repo_slug,
+                        origin_issuer,
+                    },
+                    None => OriginLookup::Invalid,
+                }
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => OriginLookup::Absent,
+            Err(_) => OriginLookup::Invalid,
         }
-        Err(reducer::Error::Invalid(
-            "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid run-owned or explicitly delegated origin attestation",
-        ))
+    }
+
+    /// Resolve the Store-attested originating run ID for `tree_ref`, accepting either the
+    /// current run's own capture or an authorized parent/sibling run's Store-recorded origin
+    /// attestation for the exact `tree_ref` and admitted `self.repository`.
+    fn resolve_attested_origin(&self, tree_ref: &str) -> reducer::Result<(String, String, String)> {
+        let parsed = parse(tree_ref, TREE, MAX_TREE).map_err(binding_error)?;
+        match self.lookup_attested_origin(tree_ref, parsed.digest) {
+            OriginLookup::Attested {
+                run_id,
+                repo_slug,
+                origin_issuer,
+            } => Ok((run_id, repo_slug, origin_issuer)),
+            OriginLookup::Absent | OriginLookup::Invalid => Err(reducer::Error::Invalid(
+                "E_FILESYSTEM_MOUNT_ERROR: RepoTree lacks valid run-owned or explicitly delegated origin attestation",
+            )),
+        }
     }
 
     /// Persist a child-run-scoped `afl/repo-origin-delegation@1` record binding `tree_ref`
@@ -355,37 +450,161 @@ impl LocalGit<'_> {
         Ok(())
     }
 
+    pub(super) fn report_source(&self, tree_ref: &str) -> reducer::Result<()> {
+        self.resolve_attested_origin(tree_ref).map(|_| ())
+    }
+
+    pub(super) fn report_citations(
+        &self,
+        deadline: Instant,
+        cancellation: &std::sync::atomic::AtomicBool,
+        tree_ref: &str,
+        citations: &[af_contracts::task::document::RepositoryCitationV1],
+    ) -> reducer::Result<(
+        String,
+        Vec<af_contracts::task::report_domain::ReportCitationFailureV1>,
+    )> {
+        use af_contracts::task::report_domain::ReportCitationFailureV1;
+        let scratch = tempfile::tempdir_in(&self.state.0).map_err(|e| binding_error(refused(e)))?;
+        let repo = scratch.path().join("source");
+        self.materialize_repo_tree(tree_ref, &repo, deadline, cancellation)?;
+        let cas = af_store::cas::Cas::open(scratch.path().join("cas"))
+            .map_err(|e| binding_error(refused(e)))?;
+        let repo = af_source_git::git::Repo::open(repo, scratch.path())
+            .with_program(&self.config.git)
+            .with_deadline(deadline);
+        let snapshot = af_source_git::capture::Capture::new(&repo, &cas)
+            .committed("HEAD")
+            .map_err(|e| binding_error(refused(e)))?;
+        let mut failures = Vec::new();
+        for citation in citations {
+            if Instant::now() >= deadline || cancellation.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(reducer::Error::Deadline);
+            }
+            if let Some(reason) = af_runtime::task::report_domain::resolve_citation(
+                &cas,
+                &snapshot.manifest,
+                citation,
+            )
+            .map_err(|e| binding_error(refused(e)))?
+            {
+                failures.push(ReportCitationFailureV1 {
+                    citation: citation.clone(),
+                    reason,
+                });
+            }
+        }
+        let manifest =
+            serde_json::to_value(&snapshot.manifest).map_err(|e| binding_error(refused(e)))?;
+        let manifest_id = cas
+            .put_json(&manifest)
+            .map_err(|e| binding_error(refused(e)))?;
+        Ok((manifest_id, failures))
+    }
+
+    // Use a distinct host-owned namespace for each report artifact type. A generic provider
+    // mount-directory blob cannot become a kernel report merely by claiming its media type.
+    fn report_artifacts(&self) -> LocalArtifacts<'_> {
+        LocalArtifacts {
+            state: self.state,
+            run: self.repository,
+        }
+    }
+
+    pub(super) fn put_report_artifact(&self, media: &str, bytes: &[u8]) -> reducer::Result<String> {
+        let kind =
+            report_artifact_kind(media).ok_or(reducer::Error::Invalid("report media type"))?;
+        if bytes.len() > MAX_TREE {
+            return Err(reducer::Error::Invalid("report artifact size"));
+        }
+        self.report_artifacts()
+            .reference(kind, media, bytes)
+            .map_err(binding_error)
+    }
+
+    pub(super) fn read_report_artifact(
+        &self,
+        media: &str,
+        reference: &str,
+    ) -> reducer::Result<Vec<u8>> {
+        let kind =
+            report_artifact_kind(media).ok_or(reducer::Error::Invalid("report media type"))?;
+        self.report_artifacts()
+            .read_reference(kind, media, reference)
+            .map_err(binding_error)
+    }
+
     pub(super) fn mount(
         &self,
-        name: &str,
+        _name: &str,
         reference: &ArtifactRef<'_>,
     ) -> std::result::Result<Option<Vec<u8>>, af_connector::Error> {
-        let kind = match (name, reference.media_type) {
-            ("candidate_tree", TREE) => "tree",
-            ("diff_patch" | "candidate_diff", PATCH) => "diff",
-            _ => return Ok(None),
-        };
         let unavailable = |_| af_connector::Error::MountUnavailable;
-        let path = self
-            .state
-            .object(&self.artifacts().kind(kind), reference.digest)
-            .map_err(unavailable)?;
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound && kind == "diff" => {
-                return Ok(None);
+        let try_read = |artifacts: LocalArtifacts<'_>,
+                        kind: &str,
+                        max_bytes: usize|
+         -> std::result::Result<Option<Vec<u8>>, af_connector::Error> {
+            let path = self
+                .state
+                .object(&artifacts.kind(kind), reference.digest)
+                .map_err(unavailable)?;
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(af_connector::Error::MountUnavailable),
+                Ok(_) => {
+                    let limit = usize::try_from(reference.size)
+                        .ok()
+                        .filter(|&limit| limit <= max_bytes)
+                        .ok_or(af_connector::Error::MountUnavailable)?;
+                    let bytes = read(&path, limit).map_err(unavailable)?;
+                    if bytes.len() != limit || digest(&bytes) != reference.digest {
+                        return Err(af_connector::Error::MountUnavailable);
+                    }
+                    Ok(Some(bytes))
+                }
             }
-            Err(_) => return Err(af_connector::Error::MountUnavailable),
-            Ok(_) => {}
+        };
+        match reference.media_type {
+            TREE => {
+                let tree_ref = reference.to_string();
+                match self.lookup_attested_origin(&tree_ref, reference.digest) {
+                    OriginLookup::Attested { run_id, .. } => {
+                        let owner = LocalArtifacts {
+                            state: self.state,
+                            run: &run_id,
+                        };
+                        match try_read(owner, "tree", MAX_TREE)? {
+                            Some(bytes) => Ok(Some(bytes)),
+                            None => Err(af_connector::Error::MountUnavailable),
+                        }
+                    }
+                    OriginLookup::Invalid => Err(af_connector::Error::MountUnavailable),
+                    OriginLookup::Absent => {
+                        // A same-run tree blob without a valid origin attestation (such as a
+                        // benchmark snapshot or a tree whose origin record was removed) must
+                        // fail closed rather than silently falling through.
+                        let own_tree = self
+                            .state
+                            .object(&self.artifacts().kind("tree"), reference.digest)
+                            .map_err(unavailable)?;
+                        match fs::symlink_metadata(&own_tree) {
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                            Ok(_) | Err(_) => Err(af_connector::Error::MountUnavailable),
+                        }
+                    }
+                }
+            }
+            PATCH => {
+                for kind in ["diff", "patch"] {
+                    if let Some(bytes) = try_read(self.artifacts(), kind, MAX_DIFF)? {
+                        return Ok(Some(bytes));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
         }
-        let limit = usize::try_from(reference.size)
-            .ok()
-            .filter(|&limit| limit <= MAX_TREE)
-            .ok_or(af_connector::Error::MountUnavailable)?;
-        let bytes = read(&path, limit).map_err(unavailable)?;
-        if bytes.len() != limit || digest(&bytes) != reference.digest {
-            return Err(af_connector::Error::MountUnavailable);
-        }
-        Ok(Some(bytes))
     }
 
     fn load_tree(
@@ -476,7 +695,11 @@ impl LocalGit<'_> {
     }
 
     pub(super) fn admits_task_profile(&self) -> bool {
-        self.config.profiles.contains_key("task")
+        self.admits_profile("task")
+    }
+
+    pub(super) fn admits_profile(&self, profile: &str) -> bool {
+        self.config.profiles.contains_key(profile)
     }
 
     pub(super) fn implementer_source(
@@ -497,15 +720,16 @@ impl LocalGit<'_> {
         }
         let diff_text =
             std::str::from_utf8(&diff).map_err(|_| af_connector::Error::MountUnavailable)?;
-        let remaining = limit
-            .checked_sub(diff.len())
-            .ok_or(af_connector::Error::MountUnavailable)?;
         verify_program(&self.config.git).map_err(binding_error)?;
-        let files =
-            overlay.source_text(pack, &tree, &diff, remaining, deadline, call.cancellation)?;
+        let files = overlay.source_text(pack, &tree, &diff, limit, deadline, call.cancellation)?;
+        let files_bytes: usize = files.iter().map(|(k, v)| k.len() + v.len()).sum();
+        let compact_diff = compact_prior_diff(diff_text, &files);
+        if files_bytes.saturating_add(compact_diff.len()) > limit {
+            return Err(af_connector::Error::MountUnavailable.into());
+        }
         Ok(json!({
             "source_tree": {"editable_paths": self.config.changed_paths, "files": files},
-            "prior_diff": diff_text,
+            "prior_diff": compact_diff,
         }))
     }
 
@@ -516,37 +740,68 @@ impl LocalGit<'_> {
         deadline: Instant,
         call: &Call<'_>,
     ) -> reducer::Result<(String, String)> {
+        self.implementer_patch_diagnosed(tree_ref, patch, deadline, call)
+            .map_err(ImplementerPatchError::into_error)
+    }
+
+    pub(super) fn implementer_patch_diagnosed(
+        &self,
+        tree_ref: &str,
+        patch: &[u8],
+        deadline: Instant,
+        call: &Call<'_>,
+    ) -> std::result::Result<(String, String), ImplementerPatchError> {
         if patch.is_empty() || patch.len() > MAX_DIFF {
-            return Err(reducer::Error::Invalid("AFL implementer patch size"));
+            return Err(ImplementerPatchError::Other(reducer::Error::Invalid(
+                "AFL implementer patch size",
+            )));
         }
-        let (parent, diff, pack, overlay) = self.load_tree(tree_ref)?;
-        verify_program(&self.config.git).map_err(binding_error)?;
-        let (mut tree, diff) = overlay.snapshot(
-            pack,
-            Some((&parent, &diff)),
-            Some(patch),
-            deadline,
-            call.cancellation,
-        )?;
+        let (parent, diff, pack, overlay) = self
+            .load_tree(tree_ref)
+            .map_err(ImplementerPatchError::Other)?;
+        verify_program(&self.config.git)
+            .map_err(binding_error)
+            .map_err(ImplementerPatchError::Other)?;
+        let (mut tree, diff) = overlay
+            .snapshot_diagnosed(
+                pack,
+                Some((&parent, &diff)),
+                Some(patch),
+                deadline,
+                call.cancellation,
+            )
+            .map_err(|failure| {
+                if failure.is_patch_rejected() {
+                    ImplementerPatchError::Rejected {
+                        error: reducer::Error::from(failure.error),
+                        diagnostic: failure.diagnostic,
+                    }
+                } else {
+                    ImplementerPatchError::Other(reducer::Error::from(failure.error))
+                }
+            })?;
         tree.history_mode = parent.history_mode.clone();
         tree.shallow_roots = parent.shallow_roots.clone();
         tree.repo_slug = parent.repo_slug.clone();
         tree.origin_issuer = parent.origin_issuer.clone();
         if tree.git_tree_sha == parent.git_tree_sha {
-            return Err(reducer::Error::Invalid(
+            return Err(ImplementerPatchError::Other(reducer::Error::Invalid(
                 "AFL implementer patch changes no files",
-            ));
+            )));
         }
         let (tree_ref, _) = self
             .artifacts()
             .save_tree(&tree, &diff)
-            .map_err(binding_error)?;
+            .map_err(binding_error)
+            .map_err(ImplementerPatchError::Other)?;
         self.record_origin_attestation(&tree_ref, &tree)
-            .map_err(binding_error)?;
+            .map_err(binding_error)
+            .map_err(ImplementerPatchError::Other)?;
         let patch_ref = self
             .artifacts()
             .reference("patch", PATCH, patch)
-            .map_err(binding_error)?;
+            .map_err(binding_error)
+            .map_err(ImplementerPatchError::Other)?;
         Ok((tree_ref, patch_ref))
     }
 
@@ -1221,6 +1476,22 @@ impl LocalGit<'_> {
     }
 }
 
+pub(super) enum RunArtifactLookup {
+    Present(Vec<u8>),
+    Absent,
+    UnsupportedMedia,
+}
+
+enum OriginLookup {
+    Attested {
+        run_id: String,
+        repo_slug: String,
+        origin_issuer: String,
+    },
+    Absent,
+    Invalid,
+}
+
 pub(super) struct LocalArtifacts<'a> {
     pub(super) state: &'a State,
     pub(super) run: &'a str,
@@ -1293,6 +1564,84 @@ impl LocalArtifacts<'_> {
             self.reference("tree", TREE, &bytes)?,
             self.reference("diff", PATCH, diff)?,
         ))
+    }
+
+    pub(super) fn lookup_run_artifact(
+        &self,
+        reference: &ArtifactRef<'_>,
+    ) -> Result<RunArtifactLookup> {
+        let (kinds, max_bytes): (&[&str], usize) = match reference.media_type {
+            TREE => (&["tree"], MAX_TREE),
+            PATCH => (&["diff", "patch"], MAX_DIFF),
+            _ => return Ok(RunArtifactLookup::UnsupportedMedia),
+        };
+        let mut found_bytes: Option<Vec<u8>> = None;
+        for kind in kinds {
+            let path = self.state.object(&self.kind(kind), reference.digest)?;
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    return Err(refused(format!(
+                        "cannot inspect sealed artifact '{}' in the local Store",
+                        reference.digest
+                    )));
+                }
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(refused(format!(
+                            "sealed artifact '{}' in the local Store is not a regular file",
+                            reference.digest
+                        )));
+                    }
+                    let limit = usize::try_from(reference.size)
+                        .ok()
+                        .filter(|&size| size <= max_bytes)
+                        .ok_or_else(|| refused("AFL local artifact exceeds its size limit"))?;
+                    let bytes = read(&path, limit).map_err(|_| {
+                        refused(format!(
+                            "AFL local artifact '{}' failed verification in the local Store",
+                            reference.digest
+                        ))
+                    })?;
+                    if bytes.len() != limit || digest(&bytes) != reference.digest {
+                        return Err(refused(
+                            "AFL local artifact bytes do not match the requested ArtifactRef",
+                        ));
+                    }
+                    if found_bytes.is_none() {
+                        found_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+        match found_bytes {
+            Some(bytes) => Ok(RunArtifactLookup::Present(bytes)),
+            None => Ok(RunArtifactLookup::Absent),
+        }
+    }
+
+    pub(super) fn resolve_run_artifact(&self, reference: &ArtifactRef<'_>) -> Result<Vec<u8>> {
+        match self.lookup_run_artifact(reference)? {
+            RunArtifactLookup::Present(bytes) => Ok(bytes),
+            RunArtifactLookup::UnsupportedMedia => Err(refused(format!(
+                "sealed artifact media type '{}' is not exportable from the local Store",
+                reference.media_type
+            ))),
+            RunArtifactLookup::Absent => Err(refused(format!(
+                "sealed artifact '{reference}' is not stored for run '{}'",
+                self.run
+            ))),
+        }
+    }
+}
+
+pub(super) fn report_artifact_kind(media: &str) -> Option<&'static str> {
+    use afl_engine::reducer::report::{CHECK_MEDIA, REPORT_MEDIA, VERIFICATION_MEDIA};
+    match media {
+        REPORT_MEDIA => Some("sealed-report-v1"),
+        CHECK_MEDIA => Some("report-check-v1"),
+        VERIFICATION_MEDIA => Some("report-verification-v1"),
+        _ => None,
     }
 }
 
@@ -1400,6 +1749,283 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
 
 fn canonical(path: &Path) -> Result<()> {
     host::require_canonical(path, "AFL local Git path")
+}
+
+/// Split a canonical Git diff strictly at column-0 `diff --git ` line boundaries so
+/// embedded `"diff --git "` substrings inside hunk context/added/removed lines can never
+/// create phantom sections.
+fn split_git_diff_sections(diff_text: &str) -> Vec<&str> {
+    let bytes = diff_text.as_bytes();
+    let mut sections = Vec::new();
+    let mut start = 0usize;
+    for (idx, _) in diff_text.match_indices("diff --git ") {
+        if idx == 0 || bytes[idx - 1] == b'\n' {
+            if idx > start {
+                sections.push(&diff_text[start..idx]);
+            }
+            start = idx;
+        }
+    }
+    if start < diff_text.len() {
+        sections.push(&diff_text[start..]);
+    }
+    sections
+}
+
+/// Decode a Git C-quoted path (`"..."` with optional trailing `\t` delimiter) per Git's
+/// `core.quotePath=true` encoding.
+fn unquote_git_c_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let tail = &bytes[i + 1..];
+                if tail.is_empty() || tail == b"\t" {
+                    return String::from_utf8(out).ok();
+                }
+                return None;
+            }
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                match bytes[i] {
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'n' => out.push(0x0a),
+                    b'r' => out.push(0x0d),
+                    b't' => out.push(0x09),
+                    b'v' => out.push(0x0b),
+                    b'0'..=b'3' => {
+                        if i + 2 >= bytes.len() {
+                            return None;
+                        }
+                        let d0 = bytes[i] - b'0';
+                        let d1 = bytes[i + 1];
+                        let d2 = bytes[i + 2];
+                        if !(b'0'..=b'7').contains(&d1) || !(b'0'..=b'7').contains(&d2) {
+                            return None;
+                        }
+                        out.push((d0 << 6) | ((d1 - b'0') << 3) | (d2 - b'0'));
+                        i += 2;
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Decode a canonical Git `--- ` or `+++ ` patch path (either C-quoted or unquoted with
+/// optional trailing `\t`) and strip `expected_prefix` (`"a/"` or `"b/"`).
+fn decode_git_patch_path(raw: &str, expected_prefix: &str) -> Option<String> {
+    let decoded = if raw.starts_with('"') {
+        unquote_git_c_path(raw)?
+    } else {
+        let trimmed = raw.strip_suffix('\t').unwrap_or(raw);
+        if trimmed.contains('\t') {
+            return None;
+        }
+        trimmed.to_owned()
+    };
+    decoded.strip_prefix(expected_prefix).map(ToOwned::to_owned)
+}
+
+/// Parse a pure new-file hunk header `@@ -0,0 +1[,N] @@...`, returning the expected number
+/// of added lines `N` (defaulting to `1` when `,N` is omitted).
+fn parse_new_file_hunk_count(header: &str) -> Option<usize> {
+    let rest = header.strip_prefix("@@ -0,0 +1")?;
+    let (count, after_range) = if let Some(after_comma) = rest.strip_prefix(',') {
+        let digits_len = after_comma
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            return None;
+        }
+        let n: usize = after_comma[..digits_len].parse().ok()?;
+        (n, &after_comma[digits_len..])
+    } else {
+        (1usize, rest)
+    };
+    if count == 0 || !after_range.starts_with(" @@") {
+        return None;
+    }
+    Some(count)
+}
+
+/// Collect paths that appear in multiple sections or in any non-pure-addition section
+/// (e.g. type-changes emitted as `deleted file mode` + `new file mode` for the same path)
+/// so they are always retained verbatim.
+fn collect_protected_diff_paths(sections: &[&str]) -> BTreeSet<String> {
+    let mut seen_once = BTreeSet::new();
+    let mut protected = BTreeSet::new();
+    for &section in sections {
+        if !section.starts_with("diff --git ") {
+            continue;
+        }
+        let mut src_path: Option<String> = None;
+        let mut dst_path: Option<String> = None;
+        let mut non_pure_add = false;
+        for line in section.split_inclusive('\n').skip(1) {
+            let trimmed = line.strip_suffix('\n').unwrap_or(line);
+            if trimmed.starts_with("@@ ")
+                || trimmed == "GIT binary patch"
+                || trimmed.starts_with("Binary files ")
+            {
+                break;
+            }
+            if trimmed.starts_with("deleted file mode ")
+                || trimmed.starts_with("old mode ")
+                || trimmed.starts_with("new mode ")
+                || trimmed.starts_with("rename from ")
+                || trimmed.starts_with("copy from ")
+            {
+                non_pure_add = true;
+            } else if let Some(rest) = trimmed.strip_prefix("--- ") {
+                if rest != "/dev/null" {
+                    non_pure_add = true;
+                    src_path = decode_git_patch_path(rest, "a/");
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("+++ ")
+                && rest != "/dev/null"
+            {
+                dst_path = decode_git_patch_path(rest, "b/");
+            }
+        }
+        for path in src_path.into_iter().chain(dst_path) {
+            if non_pure_add || !seen_once.insert(path.clone()) {
+                protected.insert(path);
+            }
+        }
+    }
+    protected
+}
+
+/// Attempt to compact a single verified pure `100644` new-file section whose reconstructed
+/// added bytes exactly match `files.get(&path)`. Returns `None` to preserve the section
+/// verbatim for any non-100644 mode (`100755`, `120000`), type-change, modification,
+/// binary patch, undecodable path, or byte mismatch.
+fn try_compact_new_file_section(
+    section: &str,
+    files: &BTreeMap<String, String>,
+    protected_paths: &BTreeSet<String>,
+) -> Option<String> {
+    let mut lines = section.split_inclusive('\n');
+    let first = lines.next()?;
+    let header_line = first.strip_suffix('\n').unwrap_or(first);
+    if !header_line.starts_with("diff --git ") {
+        return None;
+    }
+    let mut saw_new_file_mode_100644 = false;
+    let mut saw_dev_null = false;
+    let mut new_path: Option<String> = None;
+    let mut hunk_header: Option<&str> = None;
+    for line in &mut lines {
+        let trimmed = line.strip_suffix('\n').unwrap_or(line);
+        if trimmed == "new file mode 100644" {
+            if saw_new_file_mode_100644 {
+                return None;
+            }
+            saw_new_file_mode_100644 = true;
+        } else if trimmed.starts_with("index ") {
+            // Canonical new-file index header (e.g. `index 0000000..abcdef0`).
+            continue;
+        } else if trimmed == "--- /dev/null" {
+            if saw_dev_null {
+                return None;
+            }
+            saw_dev_null = true;
+        } else if let Some(rest) = trimmed.strip_prefix("+++ ") {
+            if new_path.is_some() {
+                return None;
+            }
+            new_path = Some(decode_git_patch_path(rest, "b/")?);
+        } else if trimmed.starts_with("@@ ") {
+            hunk_header = Some(trimmed);
+            break;
+        } else {
+            // Any other header (`new file mode 100755`, `new file mode 120000`,
+            // `deleted file mode`, `old mode`, `new mode`, `rename from`, `copy from`,
+            // `Binary files`, `GIT binary patch`, or unknown metadata) stays verbatim.
+            return None;
+        }
+    }
+    if !saw_new_file_mode_100644 || !saw_dev_null {
+        return None;
+    }
+    let path = new_path?;
+    if protected_paths.contains(&path) {
+        return None;
+    }
+    let expected_content = files.get(&path)?;
+    let expected_line_count = parse_new_file_hunk_count(hunk_header?)?;
+
+    let mut reconstructed = String::with_capacity(expected_content.len());
+    let mut added_lines = 0usize;
+    let mut saw_no_newline = false;
+    for line in lines {
+        if saw_no_newline {
+            return None;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            reconstructed.push_str(added);
+            added_lines += 1;
+        } else if line == "\\ No newline at end of file\n" || line == "\\ No newline at end of file"
+        {
+            if added_lines == 0 || !reconstructed.ends_with('\n') {
+                return None;
+            }
+            reconstructed.pop();
+            saw_no_newline = true;
+        } else {
+            return None;
+        }
+    }
+    if added_lines != expected_line_count || reconstructed != *expected_content {
+        return None;
+    }
+    let line_count = expected_content.lines().count();
+    Some(format!(
+        "{header_line}\nnew file mode 100644\nnew file: {path} ({line_count} lines, {} bytes; full content already provided in source_tree.files)\n",
+        expected_content.len()
+    ))
+}
+
+/// Compact pure `100644` new-file additions inside `prior_diff` when the reconstructed
+/// added bytes exactly equal the file text already present in `source_tree.files`,
+/// preventing 2x token duplication while preserving modifications, deletions, executable
+/// (`100755`), symlink (`120000`), and type-change sections byte-for-byte.
+fn compact_prior_diff(diff_text: &str, files: &BTreeMap<String, String>) -> String {
+    if diff_text.is_empty() || !diff_text.contains("diff --git ") {
+        return diff_text.to_owned();
+    }
+    let sections = split_git_diff_sections(diff_text);
+    let protected_paths = collect_protected_diff_paths(&sections);
+    let mut out = String::with_capacity(diff_text.len().min(4096));
+    for section in sections {
+        if let Some(compacted) = try_compact_new_file_section(section, files, &protected_paths) {
+            out.push_str(&compacted);
+        } else {
+            out.push_str(section);
+        }
+    }
+    out
 }
 
 pub(super) fn verify_program(program: &Path) -> Result<()> {
@@ -1750,9 +2376,543 @@ mod symlink_graph_tests {
             "after\n"
         );
         assert!(!target.join("del.txt").exists());
+        let citation = |path: &str, line| af_contracts::task::document::RepositoryCitationV1 {
+            path: path.into(),
+            line: Some(line),
+        };
+        let absent = citation("del.txt", 1);
+        let past_end = citation("mod.txt", 2);
+        let (manifest, failures) = lg
+            .report_citations(
+                Instant::now() + std::time::Duration::from_secs(30),
+                &std::sync::atomic::AtomicBool::new(false),
+                &tree_ref,
+                &[citation("mod.txt", 1), absent.clone(), past_end.clone()],
+            )
+            .unwrap();
+        assert!(afl_ir::value::is_sha256_digest(&manifest));
+        use af_contracts::task::report_domain::{
+            ReportCitationFailureReasonV1, ReportCitationFailureV1,
+        };
+        assert_eq!(
+            failures,
+            [
+                ReportCitationFailureV1 {
+                    citation: absent,
+                    reason: ReportCitationFailureReasonV1::Absent
+                },
+                ReportCitationFailureV1 {
+                    citation: past_end,
+                    reason: ReportCitationFailureReasonV1::LineOutOfRange
+                },
+            ]
+        );
         assert_eq!(
             fs::read_to_string(target.join(quoted_rel)).unwrap(),
             "quoted content\n"
+        );
+    }
+
+    #[test]
+    fn compact_prior_diff_deduplicates_new_files_while_preserving_modifications() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "design.md".to_owned(),
+            "line 1\nline 2\nline 3\n".to_owned(),
+        );
+        files.insert(
+            "existing.rs".to_owned(),
+            "fn main() { new(); }\n".to_owned(),
+        );
+        let raw_diff = concat!(
+            "diff --git a/design.md b/design.md\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/design.md\n",
+            "@@ -0,0 +1,3 @@\n",
+            "+line 1\n",
+            "+line 2\n",
+            "+line 3\n",
+            "diff --git a/existing.rs b/existing.rs\n",
+            "--- a/existing.rs\n",
+            "+++ b/existing.rs\n",
+            "@@ -1 +1 @@\n",
+            "-fn main() { old(); }\n",
+            "+fn main() { new(); }\n",
+        );
+        let compacted = compact_prior_diff(raw_diff, &files);
+        assert!(
+            compacted.contains("new file mode 100644\nnew file: design.md (3 lines, 21 bytes; full content already provided in source_tree.files)"),
+            "{compacted}"
+        );
+        assert!(!compacted.contains("+line 1\n"), "{compacted}");
+        assert!(compacted.contains("-fn main() { old(); }\n"), "{compacted}");
+        assert!(compacted.contains("+fn main() { new(); }\n"), "{compacted}");
+    }
+
+    #[test]
+    fn compact_prior_diff_preserves_embedded_diff_text_and_non_100644_modes_and_decodes_quoted_paths()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_ok = |args: &[&str]| -> Vec<u8> {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "AFL")
+                .env("GIT_AUTHOR_EMAIL", "afl@example.invalid")
+                .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+                .env("GIT_COMMITTER_NAME", "AFL")
+                .env("GIT_COMMITTER_EMAIL", "afl@example.invalid")
+                .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+                .output()
+                .expect("git should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        git_ok(&["init", "-q"]);
+        fs::write(
+            repo.join("mod.txt"),
+            "diff --git a/x b/x\n-- /dev/null\nkeep\n",
+        )
+        .unwrap();
+        fs::write(repo.join("typechg_reg_to_link"), "regular\n").unwrap();
+        std::os::unix::fs::symlink("mod.txt", repo.join("typechg_link_to_reg")).unwrap();
+        git_ok(&["add", "-A"]);
+        git_ok(&["commit", "-q", "-m", "base"]);
+        let base = String::from_utf8(git_ok(&["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        // 1. Modified file whose hunk contains embedded `diff --git `, `--- /dev/null`, `+++ b/doc.md`.
+        fs::write(
+            repo.join("mod.txt"),
+            "diff --git a/x b/x\n++ b/doc.md\nkeep\n",
+        )
+        .unwrap();
+        // 2. Pure 100644 new file whose body itself contains embedded diff text.
+        let doc_body = "# Example\ndiff --git a/x b/x\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n";
+        fs::write(repo.join("doc.md"), doc_body).unwrap();
+        // 3. New 100755 executable file.
+        let exec_path = repo.join("run.sh");
+        fs::write(&exec_path, "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o755)).unwrap();
+        // 4. New 120000 symlink.
+        std::os::unix::fs::symlink("doc.md", repo.join("link.md")).unwrap();
+        // 5. Type-changes (regular -> symlink AND symlink -> regular).
+        fs::remove_file(repo.join("typechg_reg_to_link")).unwrap();
+        std::os::unix::fs::symlink("doc.md", repo.join("typechg_reg_to_link")).unwrap();
+        fs::remove_file(repo.join("typechg_link_to_reg")).unwrap();
+        fs::write(repo.join("typechg_link_to_reg"), "now regular\n").unwrap();
+        // 6. Canonical Git-quoted UTF-8, space-containing, quote+space, and no-trailing-newline paths.
+        fs::write(repo.join("café.md"), "coffee\n").unwrap();
+        fs::write(repo.join("résumé.md"), "cv").unwrap();
+        fs::write(repo.join("my file.md"), "spaced\n").unwrap();
+        fs::write(repo.join("q \"name\".md"), "quoted\n").unwrap();
+
+        git_ok(&["add", "-A"]);
+        git_ok(&["commit", "-q", "-m", "head"]);
+        let head = String::from_utf8(git_ok(&["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let canonical_args = af_connector::canonical_patch_args(&base, &head);
+        let raw_diff = String::from_utf8(git_ok(&canonical_args)).unwrap();
+
+        let files = BTreeMap::from([
+            (
+                "mod.txt".to_owned(),
+                "diff --git a/x b/x\n++ b/doc.md\nkeep\n".to_owned(),
+            ),
+            ("doc.md".to_owned(), doc_body.to_owned()),
+            ("run.sh".to_owned(), "#!/bin/sh\necho hi\n".to_owned()),
+            ("link.md".to_owned(), "doc.md".to_owned()),
+            ("typechg_reg_to_link".to_owned(), "doc.md".to_owned()),
+            ("typechg_link_to_reg".to_owned(), "now regular\n".to_owned()),
+            ("café.md".to_owned(), "coffee\n".to_owned()),
+            ("résumé.md".to_owned(), "cv".to_owned()),
+            ("my file.md".to_owned(), "spaced\n".to_owned()),
+            ("q \"name\".md".to_owned(), "quoted\n".to_owned()),
+        ]);
+
+        let compacted = compact_prior_diff(&raw_diff, &files);
+
+        // Embedded diff inside modification hunk must be preserved byte-for-byte.
+        assert!(
+            compacted.contains(" diff --git a/x b/x\n--- /dev/null\n+++ b/doc.md\n keep\n"),
+            "modification hunk corrupted:\n{compacted}"
+        );
+        // Pure 100644 new file containing embedded diff text compacts cleanly with zero leftover hunk.
+        assert!(
+            compacted.contains("new file: doc.md ("),
+            "doc.md should be compacted:\n{compacted}"
+        );
+        assert!(
+            !compacted.contains("+# Example\n"),
+            "doc.md hunk body should be omitted:\n{compacted}"
+        );
+        assert!(
+            !compacted.contains("+diff --git a/x b/x\n"),
+            "embedded diff in doc.md must not leak as phantom section:\n{compacted}"
+        );
+        // Executable 100755 and symlink 120000 modes must be preserved verbatim.
+        assert!(
+            compacted.contains("new file mode 100755\n") && compacted.contains("+#!/bin/sh\n"),
+            "100755 mode/body must be preserved:\n{compacted}"
+        );
+        assert!(
+            compacted.contains("diff --git a/link.md b/link.md\nnew file mode 120000\n")
+                && compacted.contains("+doc.md\n\\ No newline at end of file\n"),
+            "120000 symlink mode/target must be preserved:\n{compacted}"
+        );
+        // Both type-change pairs (regular->symlink and symlink->regular) stay verbatim.
+        assert!(
+            compacted.contains("deleted file mode 120000\n")
+                && compacted.contains("+now regular\n"),
+            "symlink->regular type-change must stay verbatim:\n{compacted}"
+        );
+        assert!(
+            compacted.contains("deleted file mode 100644\n")
+                && compacted.contains(
+                    "diff --git a/typechg_reg_to_link b/typechg_reg_to_link\nnew file mode 120000\n"
+                ),
+            "regular->symlink type-change must stay verbatim:\n{compacted}"
+        );
+        // Git-quoted UTF-8, space-delimited, quote+space, and no-EOF-newline 100644 files compact.
+        assert!(
+            compacted.contains("new file: café.md (1 lines, 7 bytes; full content already provided in source_tree.files)"),
+            "UTF-8 quoted path café.md should compact:\n{compacted}"
+        );
+        assert!(!compacted.contains("+coffee\n"), "{compacted}");
+        assert!(
+            compacted.contains("new file: résumé.md (1 lines, 2 bytes; full content already provided in source_tree.files)"),
+            "UTF-8 quoted no-newline path résumé.md should compact:\n{compacted}"
+        );
+        assert!(!compacted.contains("+cv\n"), "{compacted}");
+        assert!(
+            compacted.contains("new file: my file.md (1 lines, 7 bytes; full content already provided in source_tree.files)"),
+            "space path with trailing tab should compact:\n{compacted}"
+        );
+        assert!(!compacted.contains("+spaced\n"), "{compacted}");
+        assert!(
+            compacted.contains("new file: q \"name\".md (1 lines, 7 bytes; full content already provided in source_tree.files)"),
+            "quoted+space path with trailing tab should compact:\n{compacted}"
+        );
+        assert!(!compacted.contains("+quoted\n"), "{compacted}");
+
+        // Byte mismatch or malformed quoted path must leave the section unchanged byte-for-byte.
+        let mismatched = concat!(
+            "diff --git a/doc.md b/doc.md\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/doc.md\n",
+            "@@ -0,0 +1 @@\n",
+            "+different content\n",
+        );
+        assert_eq!(compact_prior_diff(mismatched, &files), mismatched);
+
+        let bad_quote = concat!(
+            "diff --git \"a/bad\\999.md\" \"b/bad\\999.md\"\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ \"b/bad\\999.md\"\n",
+            "@@ -0,0 +1 @@\n",
+            "+x\n",
+        );
+        assert_eq!(compact_prior_diff(bad_quote, &files), bad_quote);
+    }
+
+    #[test]
+    fn mount_resolves_local_git_artifacts_by_media_type_with_origin_attestation() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State(root.path().to_path_buf());
+        let repo_slug = "org/repo";
+        let lg = LocalGit {
+            state: &state,
+            run: "run-custom-mount",
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        let diff_bytes = b"diff --git a/design.md b/design.md\n+hello\n";
+        let patch_bytes = b"diff --git a/notes.md b/notes.md\n+world\n";
+        let diff_ref = lg.artifacts().reference("diff", PATCH, diff_bytes).unwrap();
+        let patch_ref = lg
+            .artifacts()
+            .reference("patch", PATCH, patch_bytes)
+            .unwrap();
+
+        // 1. Custom mount names resolve PATCH from diff and patch namespaces.
+        assert_eq!(
+            lg.mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(diff_bytes.as_slice())
+        );
+        assert_eq!(
+            lg.mount(
+                "incremental_patch",
+                &ArtifactRef::parse(&patch_ref).unwrap()
+            )
+            .unwrap()
+            .as_deref(),
+            Some(patch_bytes.as_slice())
+        );
+
+        // 2. Unattested same-run RepoTree (e.g. benchmark snapshot or missing origin record)
+        // MUST fail closed even when its local blob matches digest and size.
+        let unattested_tree_bytes = br#"{"schema":"afl/repo-tree@2","kind":"benchmark"}"#;
+        let unattested_tree_ref = lg
+            .artifacts()
+            .reference("tree", TREE, unattested_tree_bytes)
+            .unwrap();
+        assert!(matches!(
+            lg.mount(
+                "review_snapshot",
+                &ArtifactRef::parse(&unattested_tree_ref).unwrap()
+            ),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+
+        // 3. Attested same-run RepoTree mounts cleanly under any custom mount name.
+        let tree = OverlayTree {
+            schema: "afl/repo-tree@2".into(),
+            base_tree_ref: digest(b"pack"),
+            base_sha: "1111111111111111111111111111111111111111".into(),
+            commit_sha: "2222222222222222222222222222222222222222".into(),
+            git_tree_sha: "3333333333333333333333333333333333333333".into(),
+            diff_ref: digest(diff_bytes),
+            changed_paths: vec!["design.md".into()],
+            history_mode: "full".into(),
+            shallow_roots: Vec::new(),
+            repo_slug: Some(repo_slug.into()),
+            origin_issuer: Some(format!("local-git:{repo_slug}")),
+        };
+        let (tree_ref, _) = lg.artifacts().save_tree(&tree, diff_bytes).unwrap();
+        let tree_bytes = encode_tree(&tree).unwrap();
+        lg.record_origin_attestation(&tree_ref, &tree).unwrap();
+        assert_eq!(
+            lg.mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some(tree_bytes.as_slice())
+        );
+
+        // 4. Explicitly delegated RepoTree mounts cleanly in the child run under custom name.
+        let child = LocalGit {
+            state: &state,
+            run: "run-child-mount",
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        lg.delegate_origin_to_child(&tree_ref, child.run).unwrap();
+        assert_eq!(
+            child
+                .mount(
+                    "delegated_snapshot",
+                    &ArtifactRef::parse(&tree_ref).unwrap()
+                )
+                .unwrap()
+                .as_deref(),
+            Some(tree_bytes.as_slice())
+        );
+
+        // 5. Mismatched repository attestation fails closed on both same-run and delegated mounts.
+        let wrong_repo = LocalGit {
+            state: &state,
+            run: lg.run,
+            repository: "other/repo",
+            config: Configuration::read_only_git(),
+        };
+        assert!(matches!(
+            wrong_repo.mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap()),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+        let wrong_child_repo = LocalGit {
+            state: &state,
+            run: child.run,
+            repository: "other/repo",
+            config: Configuration::read_only_git(),
+        };
+        assert!(matches!(
+            wrong_child_repo.mount(
+                "delegated_snapshot",
+                &ArtifactRef::parse(&tree_ref).unwrap()
+            ),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+
+        // 6. Missing PATCH or absent/undelegated TREE returns clean Ok(None) lookup miss.
+        let missing_patch = format!("artifact:{}@{PATCH}:5", digest(b"other"));
+        assert_eq!(
+            lg.mount("static_patch", &ArtifactRef::parse(&missing_patch).unwrap())
+                .unwrap(),
+            None
+        );
+        let missing_tree = format!("artifact:{}@{TREE}:12", digest(b"never-stored"));
+        assert_eq!(
+            lg.mount("absent_tree", &ArtifactRef::parse(&missing_tree).unwrap())
+                .unwrap(),
+            None
+        );
+
+        let other = LocalGit {
+            state: &state,
+            run: "run-other",
+            repository: repo_slug,
+            config: Configuration::read_only_git(),
+        };
+        assert_eq!(
+            other
+                .mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap())
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            other
+                .mount("review_snapshot", &ArtifactRef::parse(&tree_ref).unwrap())
+                .unwrap(),
+            None
+        );
+
+        // 7. Non-local-git media types exceeding MAX_TREE return Ok(None) for external fallback
+        // instead of failing the local_git size limit check.
+        let oversized_text_size = MAX_TREE as u64 + 4096;
+        let oversized_text = format!(
+            "artifact:{}@text/plain:{oversized_text_size}",
+            digest(b"large-doc")
+        );
+        assert_eq!(
+            lg.mount("large_notes", &ArtifactRef::parse(&oversized_text).unwrap())
+                .unwrap(),
+            None
+        );
+        let oversized_markdown = format!(
+            "artifact:{}@text/markdown:{oversized_text_size}",
+            digest(b"large-md")
+        );
+        assert_eq!(
+            lg.mount(
+                "large_spec",
+                &ArtifactRef::parse(&oversized_markdown).unwrap()
+            )
+            .unwrap(),
+            None
+        );
+
+        // 8. Tampered origin record or deleted owner origin fails closed.
+        let tree_parsed = ArtifactRef::parse(&tree_ref).unwrap();
+        let origin_path = state
+            .object(&lg.artifacts().kind("origin"), tree_parsed.digest)
+            .unwrap();
+        let mut origin_perms = fs::metadata(&origin_path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut origin_perms, 0o600);
+        fs::set_permissions(&origin_path, origin_perms).unwrap();
+        fs::write(&origin_path, b"not-json").unwrap();
+        assert!(matches!(
+            lg.mount("review_snapshot", &tree_parsed),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+        assert!(matches!(
+            child.mount("delegated_snapshot", &tree_parsed),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+
+        // 9. Tampered PATCH blob fails closed even under custom mount name.
+        let diff_parsed = ArtifactRef::parse(&diff_ref).unwrap();
+        let stored_path = state
+            .object(&lg.artifacts().kind("diff"), diff_parsed.digest)
+            .unwrap();
+        let mut perms = fs::metadata(&stored_path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
+        fs::set_permissions(&stored_path, perms).unwrap();
+        fs::write(&stored_path, vec![b'X'; diff_bytes.len()]).unwrap();
+        assert!(matches!(
+            lg.mount("design_patch", &diff_parsed),
+            Err(af_connector::Error::MountUnavailable)
+        ));
+    }
+
+    #[test]
+    fn lookup_run_artifact_distinguishes_absence_unsupported_media_and_corruption() {
+        let root = tempfile::tempdir().unwrap();
+        let state = State(root.path().to_path_buf());
+        let artifacts = LocalArtifacts {
+            state: &state,
+            run: "run-lookup-test",
+        };
+        let patch_bytes = b"diff --git a/a b/a\n+ok\n";
+        let patch_ref = artifacts.reference("diff", PATCH, patch_bytes).unwrap();
+        let parsed = ArtifactRef::parse(&patch_ref).unwrap();
+
+        // Present valid blob.
+        match artifacts.lookup_run_artifact(&parsed).unwrap() {
+            RunArtifactLookup::Present(bytes) => assert_eq!(bytes, patch_bytes),
+            _ => panic!("expected Present"),
+        }
+
+        // Genuinely absent local-git media type.
+        let missing_ref = format!("artifact:{}@{PATCH}:10", digest(b"absent-patch"));
+        assert!(matches!(
+            artifacts
+                .lookup_run_artifact(&ArtifactRef::parse(&missing_ref).unwrap())
+                .unwrap(),
+            RunArtifactLookup::Absent
+        ));
+
+        // Unsupported media type.
+        let text_ref = format!("artifact:{}@text/plain:10", digest(b"plain-text"));
+        assert!(matches!(
+            artifacts
+                .lookup_run_artifact(&ArtifactRef::parse(&text_ref).unwrap())
+                .unwrap(),
+            RunArtifactLookup::UnsupportedMedia
+        ));
+
+        let stored_path = state
+            .object(&artifacts.kind("diff"), parsed.digest)
+            .unwrap();
+        let root_str = root.path().to_str().unwrap();
+
+        // Digest mismatch fails closed without exposing internal Store path.
+        let mut perms = fs::metadata(&stored_path).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o600);
+        fs::set_permissions(&stored_path, perms).unwrap();
+        fs::write(&stored_path, vec![b'Z'; patch_bytes.len()]).unwrap();
+        let err = artifacts.lookup_run_artifact(&parsed).err().unwrap();
+        assert!(
+            !err.message.contains(root_str),
+            "leaked path: {}",
+            err.message
+        );
+
+        // Size mismatch fails closed without exposing internal Store path.
+        fs::write(&stored_path, b"short").unwrap();
+        let err = artifacts.lookup_run_artifact(&parsed).err().unwrap();
+        assert!(
+            !err.message.contains(root_str),
+            "leaked path: {}",
+            err.message
+        );
+
+        // Symlink replacement fails closed without exposing internal Store path.
+        let outside = root.path().join("outside.patch");
+        fs::write(&outside, patch_bytes).unwrap();
+        fs::remove_file(&stored_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &stored_path).unwrap();
+        let err = artifacts.lookup_run_artifact(&parsed).err().unwrap();
+        assert!(
+            !err.message.contains(root_str),
+            "leaked path: {}",
+            err.message
         );
     }
 }

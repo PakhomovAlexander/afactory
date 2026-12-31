@@ -120,6 +120,8 @@ pub(in crate::lang::lifecycle) struct Configuration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::lang::lifecycle) readonly_workspace: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::lang::lifecycle) max_readonly_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::lang::lifecycle) max_request_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::lang::lifecycle) implementer: Option<implementer::Configuration>,
@@ -192,6 +194,9 @@ impl Configuration {
         if let Some(directory) = &self.artifact_directory {
             context::check_artifact_directory(directory)?;
         }
+        if let Some(turns) = self.max_readonly_turns {
+            super::readonly_workspace::effective_turns(Some(turns))?;
+        }
         let requires_readonly_workspace = pin.program.ir().opcodes.iter().any(|op| {
             op.op == "call"
                 && op.operands["harness"] == "afl-harness@1"
@@ -227,7 +232,7 @@ impl Configuration {
         let turns = if self.implementer.is_some() {
             implementer::TURNS
         } else if requires_readonly_workspace {
-            super::readonly_workspace::TURNS
+            super::readonly_workspace::effective_turns(self.max_readonly_turns)? as u64
         } else {
             1
         };
@@ -336,6 +341,9 @@ impl Configuration {
         if let Some(workspace) = &self.readonly_workspace {
             verify_readonly_workspace(workspace, self.allow_user_home)?;
         }
+        if let Some(turns) = self.max_readonly_turns {
+            super::readonly_workspace::effective_turns(Some(turns))?;
+        }
         Ok(())
     }
 }
@@ -373,12 +381,31 @@ pub(in crate::lang::lifecycle) fn verify_readonly_workspace(
     if !allow_user_home {
         #[cfg(not(test))]
         crate::lang::lifecycle::host::check_root_directories(&canonical)?;
+        #[cfg(test)]
+        if let Some(parent) = canonical.parent() {
+            let parent_meta = fs::symlink_metadata(parent).map_err(refused)?;
+            if parent_meta.mode() & 0o022 != 0 && parent_meta.mode() & 0o1000 == 0 {
+                return Err(refused(format!(
+                    "host readonly_workspace parent `{}` has mode {:04o}; must not be group/world-writable",
+                    parent.display(),
+                    parent_meta.mode() & 0o7777
+                )));
+            }
+        }
         let mode = metadata.mode() & 0o7777;
         if metadata.mode() & 0o022 != 0 {
             return Err(refused(format!(
                 "host readonly_workspace `{}` has mode {:04o}; must not be group/world-writable",
                 canonical.display(),
                 mode
+            )));
+        }
+        let euid = nix::unistd::geteuid().as_raw();
+        if !cfg!(test) && metadata.uid() != 0 && metadata.uid() != euid {
+            return Err(refused(format!(
+                "host readonly_workspace `{}` is owned by uid {}, expected uid 0 or {euid}",
+                canonical.display(),
+                metadata.uid()
             )));
         }
     }
@@ -722,10 +749,12 @@ impl Antigravity<'_> {
                     "cloudcode-pa.googleapis.com",
                     "oauth2.googleapis.com",
                 ],
+                proxy_url_args: &[],
                 credential_mediation: Some(super::filesystem::CredentialMediation {
                     host_secret_path: &host_secret_path,
                     placeholder_token,
                     real_bearer_token,
+                    extra_upstream_headers: Vec::new(),
                     allowed_routes: &[
                         super::filesystem::MediatedRoute {
                             method: "POST",
@@ -1035,7 +1064,30 @@ impl Antigravity<'_> {
                 .into());
             }
             let normalized = if schema_override.is_none() {
-                super::normalize_optional_fields(call.result_type, value)
+                let wire_format = if derived_schema.is_some() {
+                    super::OptionalWireFormat::BareNullable
+                } else {
+                    super::OptionalWireFormat::Configured
+                };
+                let normalized =
+                    super::normalize_optional_fields(call.result_type, value, wire_format)
+                        .map_err(|detail| {
+                            Error::AgentDiagnostic(format!(
+                                "[E_SCHEMA_MISMATCH] provider `{}` output violated result_schema ({detail})",
+                                self.id
+                            ))
+                        })?;
+                let normalized_len = serde_json::to_vec(&normalized)
+                    .map_err(|_| Error::InvalidResult)?
+                    .len();
+                if normalized_len > config.max_result_bytes {
+                    return Err(Error::AgentDiagnostic(format!(
+                        "[E_RESULT_TOO_LARGE] provider `{}` normalized result ({normalized_len} bytes) exceeded max_result_bytes ({})",
+                        self.id, config.max_result_bytes
+                    ))
+                    .into());
+                }
+                normalized
             } else {
                 value
             };
@@ -1129,19 +1181,29 @@ impl Adapter for Antigravity<'_> {
                     .as_ref()
                     .or(derived_schema.as_ref())
                     .ok_or(Error::InvalidDeclaration)?;
+                let optional_wire_format = if derived_schema.is_some() {
+                    super::OptionalWireFormat::BareNullable
+                } else {
+                    super::OptionalWireFormat::Configured
+                };
                 let per_turn_ceiling = self
                     .config
                     .max_input_tokens
                     .checked_add(self.config.max_output_tokens)
                     .ok_or(afl_engine::storage::Error::Budget)?;
-                super::readonly_workspace::dispatch_turns(
+                let max_turns =
+                    super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
+                        .map_err(|_| Error::InvalidDeclaration)?;
+                super::readonly_workspace::dispatch_turns_with_limit(
                     readonly_ws,
                     call,
                     arguments,
                     result_schema,
+                    optional_wire_format,
                     deadline,
                     request_limit,
                     per_turn_ceiling,
+                    max_turns,
                     || self.verify_live_grant(call),
                     |turn_args, schema| {
                         self.run_cli_turn(
@@ -1613,6 +1675,7 @@ mod tests {
             result_schema: None,
             artifact_directory: None,
             readonly_workspace: Some(fs::canonicalize(&ws).unwrap()),
+            max_readonly_turns: None,
             max_request_bytes: Some(65_536),
             implementer: None,
             allow_user_home: true,

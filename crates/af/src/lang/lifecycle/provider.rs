@@ -168,52 +168,125 @@ pub(super) fn json_schema_from_ir_type(ty: &Value) -> std::result::Result<Value,
     }
 }
 
-/// Normalize provider JSON outputs into `afl-engine` bindable representation for `Optional<T>`.
+/// Wire representation used by a provider schema for `Optional<T>` values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OptionalWireFormat {
+    /// Derived schema (`json_schema_from_ir_type`) or Kimi read-only schema:
+    /// `Optional<T>` is always encoded on the wire as `null` or bare `T` (never pre-wrapped
+    /// in `{"some": T}`). A record/schema whose sole field is named `some` is decoded as the
+    /// bare inner record and wrapped once into `{"some": {"some": ...}}`.
+    BareNullable,
+    /// Host-configured explicit `result_schema`: may emit either AFL-wrapped `{"some": T}`
+    /// or bare nullable `T`. Distinguishes bare single-`some`-field records from already-wrapped
+    /// AFL optionals by nesting depth.
+    Configured,
+}
+
+fn single_some_record_depth(ty: &Value) -> usize {
+    let Some(kind) = ty.get("kind").and_then(Value::as_str) else {
+        return 0;
+    };
+    let spec = &ty["value"];
+    match kind {
+        "record" | "schema" => {
+            let fields_val = if kind == "schema" { &spec[1] } else { spec };
+            let Some(fields) = fields_val.as_object() else {
+                return 0;
+            };
+            if fields.len() == 1
+                && let Some(field_ty) = fields.get("some")
+            {
+                1 + single_some_record_depth(field_ty)
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn single_some_object_depth(mut value: &Value) -> usize {
+    let mut depth = 0;
+    while let Some(obj) = value.as_object() {
+        if obj.len() == 1
+            && let Some(inner) = obj.get("some")
+        {
+            depth += 1;
+            value = inner;
+        } else {
+            break;
+        }
+    }
+    depth
+}
+
+/// Normalize provider JSON outputs into `afl-engine` bindable representation for `Optional<T>`,
+/// while enforcing exact AFL tuple arity so extra elements are never silently discarded.
 ///
 /// Providers naturally return `null` or bare `T` for nullable JSON Schema fields, whereas
 /// `afl-engine` represents `Optional<T>` as `null` or `{"some": T}`.
-pub(super) fn normalize_optional_fields(ty: &Value, value: Value) -> Value {
+pub(super) fn normalize_optional_fields(
+    ty: &Value,
+    value: Value,
+    wire_format: OptionalWireFormat,
+) -> std::result::Result<Value, String> {
     let Some(kind) = ty.get("kind").and_then(Value::as_str) else {
-        return value;
+        return Ok(value);
     };
     let spec = &ty["value"];
     match kind {
         "optional" => {
             if value.is_null() {
-                Value::Null
-            } else if let Some(obj) = value.as_object()
+                Ok(Value::Null)
+            } else if wire_format == OptionalWireFormat::Configured
+                && let Some(obj) = value.as_object()
                 && obj.len() == 1
                 && obj.contains_key("some")
+                && single_some_object_depth(&value) > single_some_record_depth(spec)
             {
                 let inner = obj.get("some").cloned().unwrap_or(Value::Null);
-                serde_json::json!({"some": normalize_optional_fields(spec, inner)})
+                Ok(serde_json::json!({
+                    "some": normalize_optional_fields(spec, inner, wire_format)?
+                }))
             } else {
-                serde_json::json!({"some": normalize_optional_fields(spec, value)})
+                Ok(serde_json::json!({
+                    "some": normalize_optional_fields(spec, value, wire_format)?
+                }))
             }
         }
         "list" => match value {
-            Value::Array(items) => Value::Array(
-                items
+            Value::Array(items) => {
+                let normalized = items
                     .into_iter()
-                    .map(|item| normalize_optional_fields(spec, item))
-                    .collect(),
-            ),
-            other => other,
+                    .map(|item| normalize_optional_fields(spec, item, wire_format))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(Value::Array(normalized))
+            }
+            other => Ok(other),
         },
         "tuple" => match (spec.as_array(), value) {
-            (Some(types), Value::Array(items)) => Value::Array(
-                types
+            (Some(types), Value::Array(items)) => {
+                if items.len() != types.len() {
+                    return Err(format!(
+                        "tuple arity mismatch: expected {} element(s), got {}",
+                        types.len(),
+                        items.len()
+                    ));
+                }
+                let normalized = types
                     .iter()
                     .zip(items)
-                    .map(|(item_ty, item)| normalize_optional_fields(item_ty, item))
-                    .collect(),
-            ),
-            (_, other) => other,
+                    .map(|(item_ty, item)| normalize_optional_fields(item_ty, item, wire_format))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(Value::Array(normalized))
+            }
+            (Some(_), _) => Err("tuple value must be a JSON array".to_string()),
+            (None, other) => Ok(other),
         },
         "record" | "schema" => {
             let fields_val = if kind == "schema" { &spec[1] } else { spec };
             let Some(fields) = fields_val.as_object() else {
-                return value;
+                return Ok(value);
             };
             match value {
                 Value::Object(mut obj) => {
@@ -221,16 +294,16 @@ pub(super) fn normalize_optional_fields(ty: &Value, value: Value) -> Value {
                         if let Some(field_val) = obj.remove(field_name) {
                             obj.insert(
                                 field_name.clone(),
-                                normalize_optional_fields(field_ty, field_val),
+                                normalize_optional_fields(field_ty, field_val, wire_format)?,
                             );
                         }
                     }
-                    Value::Object(obj)
+                    Ok(Value::Object(obj))
                 }
-                other => other,
+                other => Ok(other),
             }
         }
-        _ => value,
+        _ => Ok(value),
     }
 }
 
@@ -402,6 +475,14 @@ impl Configuration {
             () if self.harness.operation.effect_class != EffectClass::Inference => {
                 "harness.operation.effect_class"
             }
+            () if self
+                .harness
+                .result_schema
+                .as_ref()
+                .is_some_and(|schema| !schema.is_object()) =>
+            {
+                "harness.result_schema"
+            }
             () if self.harness.authority_instance_id.is_empty() => "harness.authority_instance_id",
             () if expected_route != route => "endpoint route",
             () if concrete.is_none() && !hard => "budget_enforcement",
@@ -451,6 +532,9 @@ impl Configuration {
             let repository =
                 repository.ok_or_else(|| refused("missing AFL implementer repository"))?;
             serde_json::to_vec(&("afl/codex-implementer@1", self, repository)).map_err(refused)?
+        } else if self.harness.result_schema.is_none() {
+            serde_json::to_vec(&("afl/provider-ir-schema@1", self, &pin.pin.ir_digest))
+                .map_err(refused)?
         } else {
             serde_json::to_vec(self).map_err(refused)?
         };
@@ -474,6 +558,7 @@ impl Configuration {
             ProviderWorkerHandler {
                 adapter,
                 declaration,
+                ir: pin.program.ir(),
             },
         ))
     }
@@ -498,7 +583,13 @@ impl Configuration {
         if let Some(directory) = &self.codex_artifact_directory {
             context::check_artifact_directory(directory)?;
         }
-        let connector = self.harness.connector()?;
+        let connector = match &self.harness.result_schema {
+            Some(schema) => Some(self.harness.connector_with_result(schema)?),
+            None => {
+                self.harness.verify_executable_and_descriptor()?;
+                None
+            }
+        };
         check_host_file(&self.minisign_secret_key)?;
 
         let key_bytes = zeroize::Zeroizing::new(super::read_text(&self.minisign_secret_key)?);
@@ -569,7 +660,7 @@ pub(super) struct ProviderAdapter<'a> {
     config: &'a Configuration,
     settings: &'a Provider,
     local_git: Option<LocalGit<'a>>,
-    connector: Connector,
+    connector: Option<Connector>,
     bearer: String,
     signer: minisign::SecretKey,
 }
@@ -577,6 +668,7 @@ pub(super) struct ProviderAdapter<'a> {
 struct ProviderWorkerHandler<'a> {
     adapter: ProviderAdapter<'a>,
     declaration: OperationPin,
+    ir: &'a afl_ir::Ir,
 }
 
 impl WorkerCallHandler for ProviderWorkerHandler<'_> {
@@ -623,6 +715,10 @@ impl WorkerCallHandler for ProviderWorkerHandler<'_> {
 }
 
 impl ProviderWorkerHandler<'_> {
+    fn resolve_result_type(&self, frame: &FrameKey) -> Option<&Value> {
+        resolve_pinned_call_result_type(self.ir, self.adapter.id, frame)
+    }
+
     fn invoke(
         &self,
         request: &RemoteDispatchRequest,
@@ -631,14 +727,20 @@ impl ProviderWorkerHandler<'_> {
         fence: Option<&af_connector::WorkerFence>,
     ) -> std::result::Result<WorkerOutcome, WorkerCallError> {
         let adapter = &self.adapter;
-        if !request.read_only
+        if request.adapter_digest != self.declaration.adapter_digest
+            || !request.read_only
             || !request.tools.is_empty()
+            || request.operation != AGENT
+            || request.provider.as_deref() != Some(adapter.id)
             || request.ceiling != Some(self.declaration.ceiling.into())
             || request.arguments["model"].as_str() != Some(adapter.settings.model.as_str())
         {
             return Err("request outside host provider scope".into());
         }
         let frame = FrameKey::new(&request.frame).map_err(|error| error.to_string())?;
+        let result_type = self
+            .resolve_result_type(&frame)
+            .ok_or_else(|| "request frame does not match an admitted pinned call".to_owned())?;
         let timeout = Duration::from_millis(request.timeout_ms);
         let call = Call {
             frame: &frame,
@@ -651,7 +753,7 @@ impl ProviderWorkerHandler<'_> {
             memory_bindings: vec![],
             memory_snapshots: vec![],
             read_only: true,
-            result_type: &adapter.config.harness.result_schema,
+            result_type,
             cancellation,
             placement: None,
             pool_target: None,
@@ -988,7 +1090,22 @@ impl ProviderAdapter<'_> {
         fence: Option<&af_connector::WorkerFence>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         self.materialize_memory_context(call, &mut arguments)?;
-        let schema = result_schema.unwrap_or(&self.config.harness.result_schema);
+        let derived_schema = match result_schema {
+            Some(_) => None,
+            None if self.config.harness.result_schema.is_none() => {
+                Some(json_schema_from_ir_type(call.result_type).map_err(|msg| {
+                    Error::AgentDiagnostic(format!(
+                        "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
+                        self.id
+                    ))
+                })?)
+            }
+            None => None,
+        };
+        let effective_override = result_schema.or(derived_schema.as_ref());
+        let schema = effective_override
+            .or(self.config.harness.result_schema.as_ref())
+            .ok_or(Error::InvalidDeclaration)?;
         let pi = self.config.pi.is_some();
         let turns = if self.config.codex_implementer.is_some() {
             implementer::TURNS
@@ -1029,10 +1146,36 @@ impl ProviderAdapter<'_> {
                 Ok::<_, reducer::Error>((input_limit, body))
             })
             .transpose()?;
-        let scoped_connector = result_schema
+        let scoped_connector = effective_override
             .map(|schema| self.config.harness.connector_with_result(schema))
             .transpose()
             .map_err(|error| reducer::Error::Reference(error.message))?;
+        let active_connector = scoped_connector
+            .as_ref()
+            .or(self.connector.as_ref())
+            .ok_or(Error::InvalidDeclaration)?;
+        let should_normalize = result_schema.is_none() && derived_schema.is_some();
+        let max_result_bytes = self.config.harness.operation.max_result_bytes;
+        let normalize_if_derived = |val: Value| -> std::result::Result<Value, Error> {
+            if should_normalize {
+                let normalized = normalize_optional_fields(
+                    call.result_type,
+                    val,
+                    OptionalWireFormat::BareNullable,
+                )
+                .map_err(|_| Error::InvalidResult)?;
+                if serde_json::to_vec(&normalized)
+                    .map_err(|_| Error::InvalidResult)?
+                    .len()
+                    > max_result_bytes
+                {
+                    return Err(Error::InvalidResult);
+                }
+                Ok(normalized)
+            } else {
+                Ok(val)
+            }
+        };
         let permit = self.inference_permit(&arguments, deadline, max_output_tokens)?;
         let invocation = Invocation {
             operation: AGENT,
@@ -1058,35 +1201,100 @@ impl ProviderAdapter<'_> {
                 expected_body,
                 usage: None,
             };
-            let result = scoped_connector
-                .as_ref()
-                .unwrap_or(&self.connector)
-                .invoke_inference_fenced(invocation, vec![], permit, &mut transport, fence);
+            let result = active_connector
+                .invoke_inference_fenced(invocation, vec![], permit, &mut transport, fence)
+                .and_then(normalize_if_derived);
             return with_observed_usage(result.map_err(Into::into), transport.usage);
         }
         #[cfg(test)]
         if let Some(socket) = &self.config.fixture_socket {
-            let value = self.connector.invoke_inference_fenced(
-                invocation,
-                vec![],
-                permit,
-                &mut FixtureTransport {
-                    path: socket,
-                    https: &https,
-                },
-                fence,
-            )?;
+            let value = active_connector
+                .invoke_inference_fenced(
+                    invocation,
+                    vec![],
+                    permit,
+                    &mut FixtureTransport {
+                        path: socket,
+                        https: &https,
+                    },
+                    fence,
+                )
+                .and_then(normalize_if_derived)?;
             return Ok((value, None));
         }
-        let value = self.connector.invoke_inference_fenced(
-            invocation,
-            vec![],
-            permit,
-            &mut https,
-            fence,
-        )?;
+        let value = active_connector
+            .invoke_inference_fenced(invocation, vec![], permit, &mut https, fence)
+            .and_then(normalize_if_derived)?;
         Ok((value, None))
     }
+}
+
+fn resolve_pinned_call_result_type<'a>(
+    ir: &'a afl_ir::Ir,
+    provider_id: &str,
+    frame: &FrameKey,
+) -> Option<&'a Value> {
+    let raw = frame.as_str().strip_prefix("fk1:")?;
+    let (is_hook, body_raw) = match raw.split_once("/$hook/") {
+        Some((trigger, body)) => {
+            if trigger.is_empty() || body.is_empty() || body.contains("/$hook/") {
+                return None;
+            }
+            (true, body)
+        }
+        None => (false, raw),
+    };
+    let mut canonical = String::new();
+    let mut segments = body_raw.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        let (component, epoch) = match segment.split_once('@') {
+            Some((name, epoch_str)) => {
+                let idx = epoch_str.parse::<u64>().ok()?;
+                if idx.to_string() != epoch_str {
+                    return None;
+                }
+                (name, Some(idx))
+            }
+            None => (segment, None),
+        };
+        if component.is_empty() || component == "$hook" || component.contains('#') {
+            return None;
+        }
+        if !canonical.is_empty() {
+            canonical.push('/');
+        }
+        canonical.push_str(component);
+        if let Some(idx) = epoch {
+            segments.peek()?;
+            let owner = ir.opcodes.iter().find(|op| {
+                op.path == canonical
+                    && matches!(op.op.as_str(), "revise" | "for_each" | "bench" | "monitor")
+            })?;
+            if let Some(max) = owner.operands["upper_bound"].as_u64()
+                && idx >= max
+            {
+                return None;
+            }
+        }
+    }
+    let in_hook = ir.opcodes.iter().any(|op| {
+        op.op == "hook"
+            && canonical
+                .strip_prefix(&op.path)
+                .is_some_and(|tail| tail.starts_with('/'))
+    });
+    if in_hook != is_hook {
+        return None;
+    }
+    let op = ir.opcodes.iter().find(|op| {
+        op.path == canonical
+            && op.op == "call"
+            && op.operands["harness"] == "afl-harness@1"
+            && alias(&op.operands["args"]["provider"]) == Some(provider_id)
+            && op.operands["read_only"].as_bool().unwrap_or(false)
+            && op.operands["tools"].as_array().is_none_or(Vec::is_empty)
+    })?;
+    op.operands.get("result_type").filter(|v| !v.is_null())
 }
 
 fn with_observed_usage(
@@ -1470,6 +1678,259 @@ fn shared_model_request_checks_both_limits_after_rendering_memory() {
             None,
         )
         .is_err()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn normalize_optional_fields_handles_single_some_field_record_and_tuple_arity() {
+    use serde_json::json;
+
+    // 1. Optional<Record { some: Text }> under BareNullable (derived schema):
+    //    bare {"some": "value"} must wrap once into {"some": {"some": "value"}}.
+    let single_some_record_opt = json!({
+        "kind": "optional",
+        "value": {
+            "kind": "schema",
+            "value": [
+                "local/Wrapper",
+                {"some": {"kind": "scalar", "value": "Text"}}
+            ]
+        }
+    });
+    assert_eq!(
+        normalize_optional_fields(
+            &single_some_record_opt,
+            json!({"some": "value"}),
+            OptionalWireFormat::BareNullable,
+        )
+        .unwrap(),
+        json!({"some": {"some": "value"}})
+    );
+    assert_eq!(
+        normalize_optional_fields(
+            &single_some_record_opt,
+            Value::Null,
+            OptionalWireFormat::BareNullable,
+        )
+        .unwrap(),
+        Value::Null
+    );
+
+    // 2. Under Configured mode: bare {"some": "value"} wraps once, while already-wrapped
+    //    {"some": {"some": "value"}} is preserved without double-wrapping.
+    assert_eq!(
+        normalize_optional_fields(
+            &single_some_record_opt,
+            json!({"some": "value"}),
+            OptionalWireFormat::Configured,
+        )
+        .unwrap(),
+        json!({"some": {"some": "value"}})
+    );
+    assert_eq!(
+        normalize_optional_fields(
+            &single_some_record_opt,
+            json!({"some": {"some": "value"}}),
+            OptionalWireFormat::Configured,
+        )
+        .unwrap(),
+        json!({"some": {"some": "value"}})
+    );
+
+    // 3. Regular Optional<Int> and nested Optional<Optional<Int>>.
+    let opt_int = json!({"kind": "optional", "value": {"kind": "scalar", "value": "Int"}});
+    assert_eq!(
+        normalize_optional_fields(&opt_int, json!(7), OptionalWireFormat::BareNullable).unwrap(),
+        json!({"some": 7})
+    );
+    assert_eq!(
+        normalize_optional_fields(&opt_int, json!({"some": 7}), OptionalWireFormat::Configured)
+            .unwrap(),
+        json!({"some": 7})
+    );
+    let nested_opt = json!({"kind": "optional", "value": opt_int});
+    assert_eq!(
+        normalize_optional_fields(&nested_opt, json!(7), OptionalWireFormat::BareNullable).unwrap(),
+        json!({"some": {"some": 7}})
+    );
+
+    // 4. Tuple arity enforcement: exact length succeeds; extra or missing elements fail.
+    let tuple_ty = json!({
+        "kind": "tuple",
+        "value": [
+            {"kind": "scalar", "value": "Int"},
+            {"kind": "optional", "value": {"kind": "scalar", "value": "Text"}}
+        ]
+    });
+    assert_eq!(
+        normalize_optional_fields(
+            &tuple_ty,
+            json!([1, "ok"]),
+            OptionalWireFormat::BareNullable
+        )
+        .unwrap(),
+        json!([1, {"some": "ok"}])
+    );
+    assert_eq!(
+        normalize_optional_fields(&tuple_ty, json!([1, null]), OptionalWireFormat::Configured)
+            .unwrap(),
+        json!([1, null])
+    );
+    let extra_err = normalize_optional_fields(
+        &tuple_ty,
+        json!([1, "ok", "extra"]),
+        OptionalWireFormat::Configured,
+    )
+    .expect_err("extra tuple elements must not be silently discarded");
+    assert!(extra_err.contains("tuple arity mismatch"), "{extra_err}");
+    assert!(
+        normalize_optional_fields(&tuple_ty, json!([1]), OptionalWireFormat::Configured).is_err()
+    );
+    assert!(
+        normalize_optional_fields(
+            &tuple_ty,
+            json!("not-array"),
+            OptionalWireFormat::Configured
+        )
+        .is_err()
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_pinned_call_result_type_resolves_frames_loops_and_hooks_and_rejects_forged() {
+    use serde_json::json;
+
+    let triage_ty = json!({
+        "kind": "schema",
+        "value": [
+            "local/Triage",
+            {"severity": {"kind": "scalar", "value": "Text"}}
+        ]
+    });
+    let hook_ty = json!({
+        "kind": "record",
+        "value": {"note": {"kind": "optional", "value": {"kind": "scalar", "value": "Text"}}}
+    });
+    let ir: afl_ir::Ir = serde_json::from_value(json!({
+        "schema": "afl/ir@5",
+        "afl_version": 1,
+        "workflow_id": "remote_test",
+        "inputs": [],
+        "outputs": [],
+        "edges": [],
+        "ir_digest": "sha256:test",
+        "opt_mode": "none",
+        "opcodes": [
+            {
+                "path": "triage",
+                "op": "call",
+                "operands": {
+                    "harness": "afl-harness@1",
+                    "args": {"provider": {"expression": {"ref": "env.fixture"}}},
+                    "read_only": true,
+                    "tools": [],
+                    "result_type": triage_ty
+                }
+            },
+            {
+                "path": "loop",
+                "op": "revise",
+                "operands": {"upper_bound": 3}
+            },
+            {
+                "path": "loop/review",
+                "op": "call",
+                "operands": {
+                    "harness": "afl-harness@1",
+                    "args": {"provider": {"expression": {"ref": "env.fixture"}}},
+                    "read_only": true,
+                    "tools": [],
+                    "result_type": triage_ty
+                }
+            },
+            {
+                "path": "on_vote",
+                "op": "hook",
+                "operands": {"event": "on_decision_requested"}
+            },
+            {
+                "path": "on_vote/summarize",
+                "op": "call",
+                "operands": {
+                    "harness": "afl-harness@1",
+                    "args": {"provider": {"expression": {"ref": "env.fixture"}}},
+                    "read_only": true,
+                    "tools": [],
+                    "result_type": hook_ty
+                }
+            },
+            {
+                "path": "writer",
+                "op": "call",
+                "operands": {
+                    "harness": "afl-harness@1",
+                    "args": {"provider": {"expression": {"ref": "env.fixture"}}},
+                    "read_only": false,
+                    "tools": [],
+                    "result_type": triage_ty
+                }
+            }
+        ]
+    }))
+    .unwrap();
+
+    assert_eq!(
+        resolve_pinned_call_result_type(&ir, "fixture", &FrameKey::new("fk1:triage").unwrap()),
+        Some(&triage_ty)
+    );
+    assert_eq!(
+        resolve_pinned_call_result_type(
+            &ir,
+            "fixture",
+            &FrameKey::new("fk1:loop@2/review").unwrap()
+        ),
+        Some(&triage_ty)
+    );
+    // Out-of-bounds loop epoch is rejected.
+    assert!(
+        resolve_pinned_call_result_type(
+            &ir,
+            "fixture",
+            &FrameKey::new("fk1:loop@3/review").unwrap()
+        )
+        .is_none()
+    );
+    // Hook call resolves only with /$hook/ trigger framing.
+    assert_eq!(
+        resolve_pinned_call_result_type(
+            &ir,
+            "fixture",
+            &FrameKey::new("fk1:vote/$hook/on_vote/summarize").unwrap()
+        ),
+        Some(&hook_ty)
+    );
+    assert!(
+        resolve_pinned_call_result_type(
+            &ir,
+            "fixture",
+            &FrameKey::new("fk1:on_vote/summarize").unwrap()
+        )
+        .is_none()
+    );
+    // Different provider, non-read-only call, or unknown frame are rejected.
+    assert!(
+        resolve_pinned_call_result_type(&ir, "other", &FrameKey::new("fk1:triage").unwrap())
+            .is_none()
+    );
+    assert!(
+        resolve_pinned_call_result_type(&ir, "fixture", &FrameKey::new("fk1:writer").unwrap())
+            .is_none()
+    );
+    assert!(
+        resolve_pinned_call_result_type(&ir, "fixture", &FrameKey::new("fk1:missing").unwrap())
+            .is_none()
     );
 }
 

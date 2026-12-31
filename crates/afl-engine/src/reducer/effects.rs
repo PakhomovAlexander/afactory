@@ -1020,7 +1020,10 @@ impl Reducer<'_> {
                 "entries:".to_owned(),
             ];
             for (mount_path, entry) in raw_entries {
-                let source = self.eval(&entry["source"], state)?;
+                let source_expr = entry["source"]
+                    .get("expression")
+                    .unwrap_or(&entry["source"]);
+                let source = self.eval(source_expr, state)?;
                 let kind = string(&entry["kind"])?;
                 let access = string(&entry["access"])?;
                 let source_trust = valid_trust_label(string(&entry["source_trust"])?)?;
@@ -1040,7 +1043,7 @@ impl Reducer<'_> {
                 header_lines.push(format!(
                     "  - {mount_path}: kind={kind} access={access} trust={source_trust} ref={src_str}"
                 ));
-                let producer_ref = expr_producer_ref(&entry["source"]);
+                let producer_ref = expr_producer_ref(source_expr);
                 let (provenance_kind, evidence_digest, max_trust) =
                     authenticate_entry_provenance(&producer_ref, &source, state)?;
                 if trust_rank(source_trust)? > trust_rank(max_trust)? {

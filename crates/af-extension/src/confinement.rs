@@ -187,11 +187,281 @@ pub struct OverlayInvocation<'a> {
     pub output_limit: usize,
 }
 
+/// Maximum UTF-8 byte length of a screened overlay stderr diagnostic, including any
+/// truncation marker.
+#[cfg(unix)]
+pub const MAX_OVERLAY_STDERR_BYTES: usize = 2048;
+
+#[cfg(unix)]
+const OVERLAY_STDERR_TRUNCATION_MARKER: &str = "\n<truncated>";
+
 #[cfg(unix)]
 pub struct OverlayOutput {
     pub status: std::process::ExitStatus,
     pub stdout: Vec<u8>,
+    /// Screened, sanitized, host-path-scrubbed, and byte-bounded stderr diagnostic
+    /// (`<= MAX_OVERLAY_STDERR_BYTES`), populated only when the process exited non-zero,
+    /// stderr was neither held nor truncated by the supervisor, and whole-capture
+    /// `af-redact` screening found no credential or auth material.
+    pub stderr_diagnostic: Option<String>,
     pub complete: bool,
+}
+
+#[cfg(unix)]
+fn strip_ansi_and_controls(text: &str, replace_controls_with_space: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI: ESC '[' ... final byte in '@'..'~'
+                Some('[') => {
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: ESC ']' ... BEL or ST (ESC '\')
+                Some(']') => {
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // DCS / APC / PM / SOS: ESC ('P'|'_'|'^'|'X') ... ST (ESC '\') or BEL
+                Some('P' | '_' | '^' | 'X') => {
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Intermediate bytes + final byte, or single 2-byte ESC sequence.
+                Some(next) if (' '..='/').contains(&next) => {
+                    for ch in chars.by_ref() {
+                        if ('0'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            // 8-bit C1 CSI
+            '\u{009b}' => {
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // 8-bit C1 OSC
+            '\u{009d}' => {
+                while let Some(next) = chars.next() {
+                    if matches!(next, '\u{07}' | '\u{009c}') {
+                        break;
+                    }
+                    if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push(' '),
+            other if other.is_control() => {
+                if replace_controls_with_space {
+                    out.push(' ');
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Strip ANSI escape sequences and non-newline control characters from diagnostic text,
+/// normalizing CRLF/CR to LF and tabs to spaces.
+#[cfg(unix)]
+pub fn sanitize_diagnostic_text(raw: &str) -> String {
+    strip_ansi_and_controls(raw, false)
+}
+
+/// Screen complete diagnostic text against the shared `af-redact` rules before any
+/// truncation. Checks the raw text as well as both control-stripped and control-spaced
+/// views so terminal escapes or control bytes cannot split markers or hide spaced secrets.
+#[cfg(unix)]
+pub fn diagnostic_has_credential_material(raw: &str) -> bool {
+    let stripped = strip_ansi_and_controls(raw, false);
+    let spaced = strip_ansi_and_controls(raw, true);
+    af_redact::carries_auth_material(raw.as_bytes())
+        || af_redact::carries_auth_material(stripped.as_bytes())
+        || af_redact::carries_auth_material(spaced.as_bytes())
+        || af_redact::looks_like_credential(&stripped)
+        || stripped.lines().any(af_redact::looks_like_credential)
+        || af_redact::looks_like_credential(&spaced)
+        || spaced.lines().any(af_redact::looks_like_credential)
+}
+
+#[cfg(unix)]
+fn replace_path_prefix(text: &str, prefix: &str, replacement: &str) -> String {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.len() <= 1 || !text.contains(prefix) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(prefix) {
+        let after = &rest[at + prefix.len()..];
+        let bounded = after.is_empty()
+            || after.starts_with('/')
+            || after.starts_with(|c: char| {
+                c.is_whitespace() || matches!(c, '\'' | '"' | ':' | ';' | ',' | ')' | ']' | '}')
+            });
+        let starts = rest[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')));
+        out.push_str(&rest[..at]);
+        out.push_str(if bounded && starts {
+            replacement
+        } else {
+            prefix
+        });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(unix)]
+fn scrub_host_paths_with_home(
+    text: &str,
+    tree_root: Option<&Path>,
+    home: Option<&std::ffi::OsStr>,
+) -> String {
+    let mut out = text.to_owned();
+    if let Some(root) = tree_root {
+        let mut prefixes = Vec::new();
+        if let Some(raw) = root.to_str() {
+            prefixes.push(raw.trim_end_matches('/').to_owned());
+        }
+        if let Ok(canon) = root.canonicalize()
+            && let Some(raw) = canon.to_str()
+        {
+            let trimmed = raw.trim_end_matches('/').to_owned();
+            if !prefixes.contains(&trimmed) {
+                prefixes.push(trimmed);
+            }
+        }
+        prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        for prefix in prefixes {
+            out = replace_path_prefix(&out, &prefix, "<overlay>");
+        }
+    }
+    if let Some(home_os) = home
+        && let Some(home_str) = home_os.to_str()
+        && home_str.starts_with('/')
+    {
+        let mut prefixes = vec![home_str.trim_end_matches('/').to_owned()];
+        if let Ok(canon) = Path::new(home_str).canonicalize()
+            && let Some(raw) = canon.to_str()
+        {
+            let trimmed = raw.trim_end_matches('/').to_owned();
+            if !prefixes.contains(&trimmed) {
+                prefixes.push(trimmed);
+            }
+        }
+        prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        for prefix in prefixes {
+            out = replace_path_prefix(&out, &prefix, "~");
+        }
+    }
+    out
+}
+
+/// Bound diagnostic text strictly to `<= max_bytes` UTF-8 bytes, reserving space for the
+/// `\n<truncated>` marker when truncation occurs and cutting only on UTF-8 char boundaries.
+#[cfg(unix)]
+pub fn bound_diagnostic_utf8(text: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    if max_bytes <= OVERLAY_STDERR_TRUNCATION_MARKER.len() {
+        let mut end = max_bytes.min(trimmed.len());
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (!trimmed[..end].is_empty()).then(|| trimmed[..end].to_owned());
+    }
+    let prefix_budget = max_bytes - OVERLAY_STDERR_TRUNCATION_MARKER.len();
+    let mut end = prefix_budget.min(trimmed.len());
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + OVERLAY_STDERR_TRUNCATION_MARKER.len());
+    out.push_str(&trimmed[..end]);
+    out.push_str(OVERLAY_STDERR_TRUNCATION_MARKER);
+    debug_assert!(out.len() <= max_bytes);
+    Some(out)
+}
+
+/// Screen a complete overlay child stderr capture before any truncation:
+/// 1. Withhold completely when the supervisor truncated or held stderr (`!stderr_complete`).
+/// 2. Screen the entire stream (raw, control-stripped, and control-spaced) with `af-redact`.
+/// 3. Strip ANSI escapes and non-newline control characters.
+/// 4. Scrub overlay scratch root and `$HOME` host path prefixes.
+/// 5. Bound strictly to `<= MAX_OVERLAY_STDERR_BYTES` UTF-8 bytes including any marker.
+#[cfg(unix)]
+pub fn screen_overlay_stderr(
+    stderr: &[u8],
+    stderr_complete: bool,
+    tree_root: Option<&Path>,
+) -> Option<String> {
+    screen_overlay_stderr_with_home(
+        stderr,
+        stderr_complete,
+        tree_root,
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+#[cfg(unix)]
+fn screen_overlay_stderr_with_home(
+    stderr: &[u8],
+    stderr_complete: bool,
+    tree_root: Option<&Path>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    if !stderr_complete || stderr.is_empty() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(stderr);
+    if af_redact::carries_auth_material(stderr) || diagnostic_has_credential_material(&raw) {
+        return None;
+    }
+    let sanitized = sanitize_diagnostic_text(&raw);
+    let scrubbed = scrub_host_paths_with_home(&sanitized, tree_root, home);
+    bound_diagnostic_utf8(&scrubbed, MAX_OVERLAY_STDERR_BYTES)
 }
 
 #[cfg(unix)]
@@ -239,9 +509,14 @@ impl OverlayInvocation<'_> {
             SupervisedError::TimedOut { .. } => Error::TimedOut,
             _ => Error::AgentFailed,
         })?;
+        let stderr_complete = !output.stderr_held && output.truncation.stderr.is_none();
+        let stderr_diagnostic = (!output.status.success())
+            .then(|| screen_overlay_stderr(&output.stderr, stderr_complete, Some(&tree)))
+            .flatten();
         Ok(OverlayOutput {
             status: output.status,
             stdout: output.stdout,
+            stderr_diagnostic,
             complete: !output.stderr_held && output.truncation.stdout.is_none(),
         })
     }
@@ -866,6 +1141,242 @@ mod tests {
                 ("RW_1".to_owned(), artifact_out_dir.as_path()),
             ]
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod overlay_stderr_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn screen_overlay_stderr_rejects_credentials_crossing_2048_byte_boundary() {
+        // 32-char mixed-case/digit credential straddling byte 2048 (16 chars before, 16 after).
+        // The 2048-byte prefix alone is benign (proving truncation-before-screening would leak it).
+        let mixed_run = format!("{}{}", "x ".repeat(1016), "Zx7Q".repeat(8));
+        assert!(
+            !diagnostic_has_credential_material(&mixed_run[..MAX_OVERLAY_STDERR_BYTES]),
+            "2048-byte prefix alone must not trigger detector"
+        );
+        assert!(
+            screen_overlay_stderr_with_home(mixed_run.as_bytes(), true, None, None).is_none(),
+            "mixed-case credential crossing byte 2048 must be withheld whole"
+        );
+
+        // URL with userinfo straddling byte 2048 so '@' falls past 2048.
+        let url_userinfo = format!("{}https://alice:s3cr3tpass@host/repo", "x ".repeat(1012));
+        assert!(
+            !diagnostic_has_credential_material(&url_userinfo[..MAX_OVERLAY_STDERR_BYTES]),
+            "2048-byte prefix without '@' must not trigger detector"
+        );
+        assert!(
+            screen_overlay_stderr_with_home(url_userinfo.as_bytes(), true, None, None).is_none(),
+            "URL userinfo crossing byte 2048 must be withheld whole"
+        );
+
+        // JWT straddling byte 2048 so the header is <32 chars and dots fall past 2048.
+        let jwt = format!(
+            "{}eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0.sig",
+            "x ".repeat(1010)
+        );
+        assert!(
+            !diagnostic_has_credential_material(&jwt[..MAX_OVERLAY_STDERR_BYTES]),
+            "2048-byte prefix of JWT must not trigger detector"
+        );
+        assert!(
+            screen_overlay_stderr_with_home(jwt.as_bytes(), true, None, None).is_none(),
+            "JWT crossing byte 2048 must be withheld whole"
+        );
+
+        // AWS access key straddling byte 2048.
+        let aws = format!("{}AKIAIOSFODNN7EXAMPLE", "x ".repeat(1018));
+        assert!(
+            !diagnostic_has_credential_material(&aws[..MAX_OVERLAY_STDERR_BYTES]),
+            "2048-byte prefix of AWS key must not trigger detector"
+        );
+        assert!(
+            screen_overlay_stderr_with_home(aws.as_bytes(), true, None, None).is_none(),
+            "AWS key crossing byte 2048 must be withheld whole"
+        );
+    }
+
+    #[test]
+    fn screen_overlay_stderr_withholds_incomplete_or_held_captures() {
+        let benign = b"error: patch failed: answer:1\nerror: answer: patch does not apply\n";
+        assert!(
+            screen_overlay_stderr_with_home(benign, false, None, None).is_none(),
+            "supervisor-truncated or held stderr must be withheld"
+        );
+        let screened = screen_overlay_stderr_with_home(benign, true, None, None)
+            .expect("complete benign stderr should pass");
+        assert!(screened.contains("error: patch failed: answer:1"));
+
+        // Verify real supervisor stderr truncation indicator (`truncation.stderr.is_some()`)
+        // withholds diagnostics through `OverlayInvocation::run` (or directly via supervisor
+        // if nested confinement is unavailable).
+        let dir = tempfile::tempdir().unwrap();
+        let shell = if cfg!(target_os = "macos") {
+            Path::new("/bin/bash")
+        } else {
+            Path::new("/bin/sh")
+        };
+        let args = [
+            "-c",
+            "i=0; while [ $i -lt 20 ]; do printf 'error: patch failed: answer:1\\n' >&2; i=$((i+1)); done; exit 1",
+        ];
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        match (OverlayInvocation {
+            program: shell,
+            tree: dir.path(),
+            vendor: None,
+            git_entropy: false,
+            arguments: &args,
+            environment: &[],
+            input: None,
+            deadline,
+            cancellation: &cancel,
+            output_limit: 64,
+        })
+        .run()
+        {
+            Ok(out) => {
+                assert!(!out.status.success());
+                assert_eq!(
+                    out.stderr_diagnostic, None,
+                    "OverlayInvocation::run must withhold stderr when supervisor truncates stderr"
+                );
+            }
+            Err(Error::ConfinementUnavailable) => {
+                let mut cmd = Command::new(shell);
+                cmd.args(args);
+                let out = af_process::run_supervised_captured_bounded_until(
+                    &mut cmd,
+                    None,
+                    deadline,
+                    af_process::ExitPolicy::KillProcessGroup,
+                    Some(&cancel),
+                    64,
+                )
+                .into_result()
+                .unwrap();
+                assert!(out.truncation.stderr.is_some());
+                assert_eq!(
+                    screen_overlay_stderr(
+                        &out.stderr,
+                        !out.stderr_held && out.truncation.stderr.is_none(),
+                        Some(dir.path()),
+                    ),
+                    None
+                );
+            }
+            Err(other) => panic!("unexpected overlay invocation error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn screen_overlay_stderr_strips_ansi_escapes_and_control_bytes_before_screening() {
+        // ANSI CSI embedded inside an auth marker must still be detected and withheld.
+        assert!(
+            screen_overlay_stderr_with_home(
+                b"error: patch failed near refresh\x1b[0m_token=secret",
+                true,
+                None,
+                None,
+            )
+            .is_none()
+        );
+        // Backspace splitting a marker must still be detected and withheld.
+        assert!(
+            screen_overlay_stderr_with_home(
+                b"error: patch failed near to\x08ken=secret",
+                true,
+                None,
+                None,
+            )
+            .is_none()
+        );
+        // Control byte separating password and value must still be detected and withheld.
+        assert!(
+            screen_overlay_stderr_with_home(b"error: password\x08hunter2", true, None, None,)
+                .is_none()
+        );
+        // Benign ANSI and control bytes are stripped from surfaced output.
+        let cleaned = screen_overlay_stderr_with_home(
+            b"\x1b[31merror:\x1b[0m \x1b]0;title\x07patch failed: answer:1\x07\r\n",
+            true,
+            None,
+            None,
+        )
+        .expect("benign stderr after stripping controls");
+        assert_eq!(cleaned, "error: patch failed: answer:1");
+        assert!(!cleaned.chars().any(|c| c.is_control() && c != '\n'));
+    }
+
+    #[test]
+    fn screen_overlay_stderr_scrubs_overlay_and_home_paths() {
+        let tree = Path::new("/private/var/folders/xx/afl-overlay-123");
+        let home = OsStr::new("/Users/alice");
+        let raw = concat!(
+            "fatal: Unable to create '/private/var/folders/xx/afl-overlay-123/.git/index.lock': File exists\n",
+            "hint: check /Users/alice/work/repo and /Users/alice2/other\n",
+        );
+        let scrubbed =
+            screen_overlay_stderr_with_home(raw.as_bytes(), true, Some(tree), Some(home))
+                .expect("benign scrubbed stderr");
+        assert!(
+            scrubbed.contains("'<overlay>/.git/index.lock'"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("~/work/repo"), "{scrubbed}");
+        assert!(scrubbed.contains("/Users/alice2/other"), "{scrubbed}");
+        assert!(!scrubbed.contains("/Users/alice/work"), "{scrubbed}");
+        assert!(!scrubbed.contains("afl-overlay-123"), "{scrubbed}");
+    }
+
+    #[test]
+    fn bound_diagnostic_utf8_strictly_enforces_2048_byte_cap_with_marker() {
+        // Exact 2048 ASCII bytes fits without truncation marker.
+        let exact_ascii = "x".repeat(MAX_OVERLAY_STDERR_BYTES);
+        let out = bound_diagnostic_utf8(&exact_ascii, MAX_OVERLAY_STDERR_BYTES).unwrap();
+        assert_eq!(out.len(), MAX_OVERLAY_STDERR_BYTES);
+        assert!(!out.ends_with(OVERLAY_STDERR_TRUNCATION_MARKER));
+
+        // 2049 ASCII bytes truncates to strictly <= 2048 bytes including the 12-byte marker.
+        let over_ascii = "x".repeat(MAX_OVERLAY_STDERR_BYTES + 1);
+        let out = bound_diagnostic_utf8(&over_ascii, MAX_OVERLAY_STDERR_BYTES).unwrap();
+        assert_eq!(out.len(), MAX_OVERLAY_STDERR_BYTES);
+        assert!(out.ends_with(OVERLAY_STDERR_TRUNCATION_MARKER));
+
+        // Exact 2048 UTF-8 bytes of 2-byte chars (1024 * 'é') fits without marker.
+        let exact_utf8 = "é".repeat(1024);
+        assert_eq!(exact_utf8.len(), MAX_OVERLAY_STDERR_BYTES);
+        let out = bound_diagnostic_utf8(&exact_utf8, MAX_OVERLAY_STDERR_BYTES).unwrap();
+        assert_eq!(out.len(), MAX_OVERLAY_STDERR_BYTES);
+        assert!(!out.ends_with(OVERLAY_STDERR_TRUNCATION_MARKER));
+
+        // 1025 * 'é' (2050 bytes) truncates cleanly on char boundary to <= 2048 bytes.
+        let over_utf8 = "é".repeat(1025);
+        let out = bound_diagnostic_utf8(&over_utf8, MAX_OVERLAY_STDERR_BYTES).unwrap();
+        assert!(out.len() <= MAX_OVERLAY_STDERR_BYTES, "len={}", out.len());
+        assert!(out.ends_with(OVERLAY_STDERR_TRUNCATION_MARKER));
+
+        // Offset multibyte boundary: 'a' + 1024 * 'é' (2049 bytes) backs up to 2035 + 12 = 2047.
+        let offset_utf8 = format!("a{}", "é".repeat(1024));
+        let out = bound_diagnostic_utf8(&offset_utf8, MAX_OVERLAY_STDERR_BYTES).unwrap();
+        assert_eq!(out.len(), 2047);
+        assert!(out.ends_with(OVERLAY_STDERR_TRUNCATION_MARKER));
+
+        // 3-byte and 4-byte UTF-8 characters.
+        let three_byte = "€".repeat(683);
+        let out = bound_diagnostic_utf8(&three_byte, MAX_OVERLAY_STDERR_BYTES).unwrap();
+        assert!(out.len() <= MAX_OVERLAY_STDERR_BYTES);
+        assert!(out.ends_with(OVERLAY_STDERR_TRUNCATION_MARKER));
+
+        let four_byte = "😀".repeat(513);
+        let out = bound_diagnostic_utf8(&four_byte, MAX_OVERLAY_STDERR_BYTES).unwrap();
+        assert!(out.len() <= MAX_OVERLAY_STDERR_BYTES);
+        assert!(out.ends_with(OVERLAY_STDERR_TRUNCATION_MARKER));
     }
 }
 

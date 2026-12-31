@@ -212,8 +212,34 @@ impl Store {
         project: impl FnOnce(RunSnapshot) -> T,
     ) -> Result<Option<T>> {
         let tx = ReadSnapshotTx::begin(self.connection())?;
-        let Some(header) = read_run(self.connection(), run_id)? else {
+        let Some(snapshot) = self.load_run_snapshot(run_id)? else {
             tx.finish()?;
+            return Ok(None);
+        };
+        let projected = project(snapshot);
+        tx.finish()?;
+        Ok(Some(projected))
+    }
+
+    /// Execute a read-only projection alongside an optional run snapshot inside
+    /// a single SQLite `BEGIN DEFERRED` read transaction so run header, subrun
+    /// handoff, terminal, decision, and checkpoint projections all observe the
+    /// exact same committed database revision (including for unadmitted subruns
+    /// that do not yet have a `runs` row).
+    pub fn with_read_transaction<T>(
+        &self,
+        run_id: &str,
+        project: impl FnOnce(Option<RunSnapshot>) -> T,
+    ) -> Result<T> {
+        let tx = ReadSnapshotTx::begin(self.connection())?;
+        let snapshot = self.load_run_snapshot(run_id)?;
+        let projected = project(snapshot);
+        tx.finish()?;
+        Ok(projected)
+    }
+
+    fn load_run_snapshot(&self, run_id: &str) -> Result<Option<RunSnapshot>> {
+        let Some(header) = read_run(self.connection(), run_id)? else {
             return Ok(None);
         };
 
@@ -234,7 +260,7 @@ impl Store {
         let mut visited = BTreeSet::new();
         visited.insert(run_id.to_string());
         let subruns = self.collect_subruns(run_id, &effects, 1, &mut visited)?;
-        let projected = project(RunSnapshot {
+        Ok(Some(RunSnapshot {
             run_id: run_id.to_string(),
             pin_digest: header.pin_digest,
             header_bytes: header.bytes,
@@ -247,9 +273,7 @@ impl Store {
             grants: Vec::new(),
             monitors: Vec::new(),
             subruns,
-        });
-        tx.finish()?;
-        Ok(Some(projected))
+        }))
     }
 
     fn list_checkpoint_records(&self, run_id: &str) -> Result<Vec<CheckpointRecord>> {

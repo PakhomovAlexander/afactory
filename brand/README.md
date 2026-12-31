@@ -22,7 +22,8 @@ brand/
 │   └── wordmark-one-ink.svg   everything one colour, eyes cut out: stamps, etching
 ├── worker/            the three workers, cropped from the wordmark, exact vectors + 202px PNGs
 ├── mark/              the pixel worker on a 16-cell grid: favicons, app icons, avatars
-└── banner/            README banners (dark, light), the GitHub social preview, the OG card
+├── fonts/             pinned Fira Code 6.2 variable font (FiraCode-VF.ttf) + OFL 1.1 licence for rasterisation
+└── banner/            accessible README banners (dark, light), GitHub social preview (SVG + PNG), OG card (SVG + PNG)
 ```
 
 ## What the mark says
@@ -34,11 +35,13 @@ silhouette (a chimney, a body, a plinth) with two ink eyes; the three differ in 
 in the eyes. Pink has plain eyes, green has lashes along the top, blue has a notch at the
 bottom. Keep all three whenever the wordmark appears; never recolour one to match a page.
 
-Voice: the product is `af` in code and in running text, "afactory" when the full name is
-needed, and "Afactory" only at the start of a sentence. The tagline is *agent pipelines made
-fast*, lowercase, no full stop; on the website's hero it becomes the sentence *Agent pipelines
-made fast.* Nouns of the kernel keep their capitals as `CONTEXT.md` defines them: Worker,
-Task, Snapshot, Finding, Provider.
+Voice: the language is **AFL**, the runtime is **AFactory**, and the CLI command is `af`
+in code and running text. The positioning lead is: *Write autonomous multi-agent workflows in
+AFL. AFactory runs them on your machine or across workers, keeps their state and asks for
+approval when required.* (An optional durability sentence — *Work can resume after an
+interruption.* — may appear once per overview only after release verification; keep recovery
+out of banners and artwork.) Nouns of the kernel keep their capitals as `CONTEXT.md` defines
+them: Worker, Task, Snapshot, Finding, Provider.
 
 ## Colour
 
@@ -178,9 +181,32 @@ pink primary button and a ghost button, then a `meta` line. The header and the f
 with `on-accent` text and lifts to `accent-hover`; a ghost button has a `border` border and
 takes `accent-text` on hover.
 
-Favicons come from `mark/` (16 and 32 transparent, 180 and 512 on the ink tile), the Open Graph
-card from `banner/banner-dark.svg` cut to 1200×630 on ink. The website's `af/scripts/icons.sh`
-regenerates them from its copies.
+Favicons come from `mark/` (16 and 32 transparent, 180 and 512 on the ink tile), and the
+Open Graph card comes from `banner/og.svg` (1200×630 on ink, rasterised to `banner/og.png`).
+All banner and social preview SVGs carry `role="img"`, `aria-labelledby`, `<title>`, and
+`<desc>`, use static markup with no SVG or CSS animation, and reflect the two everyday AFL
+workflows (`Review a PR` and `Issue -> PR`).
+
+### Reproducible asset generation
+
+Regenerate all derived assets with `python3 brand/gen.py` (or `python3 brand/gen.py --banners-only`
+for `banner/*` only). Prerequisites are Python 3 (standard library only, no Pillow),
+`rsvg-convert` (`librsvg` with Fontconfig support), and `fc-match` (`fontconfig`):
+`brew install librsvg fontconfig` on macOS, or `sudo apt install librsvg2-bin fontconfig` on
+Debian/Ubuntu.
+
+To prevent system-font drift when rasterising PNGs (`banner/social-preview.png`, `banner/og.png`,
+`mark/favicon-*.png`, and `worker/worker-*.png`), `brand/gen.py` verifies
+`brand/fonts/FiraCode-VF.ttf` (unmodified Fira Code 6.2 variable font, SIL Open Font License 1.1
+in `brand/fonts/OFL.txt`) against its pinned SHA-256 digest and runs every `rsvg-convert` call
+at 96 DPI with `PANGOCAIRO_BACKEND=fc`, an isolated ephemeral `FONTCONFIG_FILE` containing only
+`brand/fonts/` (`hinting=false`, `autohint=false`, `antialias=true`, `rgba=none`), and isolated
+`HOME` / `XDG_*` paths. Before rasterising any asset, `gen.py` requires `fc-match` to resolve
+Regular, Medium, SemiBold, and `monospace` strictly to `brand/fonts/FiraCode-VF.ttf`, and runs
+an empirical probe confirming `rsvg-convert` honours `PANGOCAIRO_BACKEND=fc` and `FONTCONFIG_FILE`
+(comparing a tiny text SVG rendered against `brand/fonts/` versus an empty font directory),
+failing closed if tools are missing, the font digest mismatches, or `rsvg-convert` ignores the
+isolated Fontconfig environment.
 
 ## The TUI
 
@@ -235,14 +261,15 @@ worker, the mascot, to the left of the name.
 
 ## GitHub
 
-- The README opens with `banner/banner-dark.svg` and `banner/banner-light.svg` in a `<picture>`
-  that follows the reader's theme, then the badges, then the first paragraph. The banner is the
-  title; there is no `# Afactory` heading above it.
+- The README opens with `banner/banner-dark.svg` and `banner/banner-light.svg` (1200×380) in a
+  `<picture>` that follows the reader's theme, then the badges, then the first paragraph. The
+  banner is the title; there is no `# AFactory` heading above it.
 - Badges are shields.io `flat-square` with `labelColor=0F0F0F`; the value colour is the state
   colour of what the badge reports: green for a passing build, blue for a version, pink for
   the licence (the one thing to notice). Never the default blue and green of shields.
-- The social preview is `banner/social-preview.png` (1280×640): upload it by hand in the
-  repository's settings, under Social preview, because GitHub has no API for it.
+- The social preview is `banner/social-preview.png` (1280×640, derived from
+  `banner/social-preview.svg`): upload it by hand in the repository's settings, under Social
+  preview, because GitHub has no API for it.
 - Issue labels take the palette in four groups, `github-labels.sh` applies them: pink for
   something wrong (`bug`, `invalid`), blue for something to do (`enhancement`, `question`,
   `documentation`), green for something settled or welcoming (`help wanted`, `good first

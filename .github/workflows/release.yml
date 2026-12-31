@@ -2,14 +2,15 @@
 #
 #   ./dev release rc --repo OWNER/REPO   →  a "release: vX.Y.Z" PR (version bump + CHANGELOG section)
 #   merge it                   →  this run tags vX.Y.Z, checks the tagged commit on Linux and
-#                                 macOS, builds every target, onboards and plans a fresh
-#                                 repository with each built binary, signs SHA256SUMS, and
-#                                 publishes the release.
+#                                 macOS, builds every target, signs the immutable bundle once
+#                                 (sign-bundle), runs unprivileged Stable exact-payload
+#                                 qualification (qualify-exact-payload + qualify-aggregate),
+#                                 and publishes the release (publish).
 #
 # A manually pushed vX.Y.Z tag takes the same path from the tag onward.
-# Builds run alongside validation; publish joins both required branches.
-# Nothing is published unless the bound selected validation passed on the tagged commit on both operating systems and every archive
-# onboarded and planned a fresh repository; nothing is published unsigned.
+# Builds run alongside validation; signing, qualification, and publication are privilege-separated:
+# only sign-bundle holds MINISIGN_SECRET_KEY (read-only repo/actions), qualification runs
+# unprivileged on the exact signed tarballs, and only publish holds contents: write.
 name: Release
 
 on:
@@ -19,6 +20,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: release-${{ github.sha }}
@@ -26,6 +28,10 @@ concurrency:
 
 env:
   RUST_TOOLCHAIN: 1.88.0
+  CARGO_INCREMENTAL: 0
+  SCCACHE_GHA_ENABLED: "false"
+  AF_ENABLE_SCCACHE: ${{ vars.AF_ENABLE_SCCACHE || 'true' }}
+  AF_ENABLE_OFFLINE_MIRROR: ${{ vars.AF_ENABLE_OFFLINE_MIRROR || 'true' }}
 
 jobs:
   resolve:
@@ -39,7 +45,15 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       test_plan: ${{ steps.resolve.outputs.test_plan }}
+      intent_id: ${{ steps.resolve.outputs.intent_id }}
+      duplicate_intent_trigger: ${{ steps.resolve.outputs.duplicate_intent_trigger }}
+      reuse_attested: ${{ steps.resolve.outputs.reuse_attested }}
+      attested_run_id: ${{ steps.resolve.outputs.attested_run_id }}
+      attested_artifact_run_id: ${{ steps.resolve.outputs.attested_artifact_run_id }}
+      attested_target_digests: ${{ steps.resolve.outputs.attested_target_digests }}
+      resolve_attempt: ${{ github.run_attempt }}
       build_matrix: ${{ steps.platforms.outputs.build_matrix }}
+      qualify_matrix: ${{ steps.platforms.outputs.qualify_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,12 +65,40 @@ jobs:
         id: platforms
         run: |
           matrix="$(python3 -I scripts/release_policy.py --matrix)"
+          qualify="$(python3 -I scripts/release-qualify.py matrix)"
           printf 'build_matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+          printf 'qualify_matrix=%s\n' "$qualify" >> "$GITHUB_OUTPUT"
+      - name: Mint least-privilege release App token (when configured)
+        id: app-token
+        if: vars.AF_RELEASE_APP_ID != ''
+        env:
+          AF_RELEASE_APP_ID: ${{ vars.AF_RELEASE_APP_ID }}
+          AF_RELEASE_APP_PRIVATE_KEY: ${{ secrets.AF_RELEASE_APP_PRIVATE_KEY }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$AF_RELEASE_APP_PRIVATE_KEY" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
+              --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
+          fi
+      - name: Install signature verifier for exact-SHA reuse
+        if: vars.AF_ENABLE_EXACT_SHA_REUSE == 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
       - name: Decide whether this commit is a release, and tag it
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          AF_ENABLE_EXACT_SHA_REUSE: ${{ vars.AF_ENABLE_EXACT_SHA_REUSE || 'false' }}
+          AF_ATTESTATION_REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
+          AF_ATTESTATION_PUBLIC_KEY: ${{ vars.AF_ATTESTATION_PUBLIC_KEY }}
         run: bash scripts/resolve-release.sh
       - name: Retain immutable release test selection
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -69,6 +111,10 @@ jobs:
   # github.sha is the exact commit just tagged by resolve (or the pushed tag commit).
   check:
     needs: resolve
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
+      needs.resolve.outputs.reuse_attested != 'true'
     uses: ./.github/workflows/validate.yml
     with:
       release: ${{ needs.resolve.outputs.tag != '' }}
@@ -78,7 +124,11 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: resolve
-    if: needs.resolve.outputs.tag != ''
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
+      needs.resolve.outputs.reuse_attested != 'true'
     strategy:
       fail-fast: true
       matrix: ${{ fromJSON(needs.resolve.outputs.build_matrix) }}
@@ -87,6 +137,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+      - name: Prepare hosted Linux disk capacity
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: python3 -I scripts/ci-disk.py
       - name: Install the pinned Rust toolchain and target
         # With the components rust-toolchain.toml declares: without them the first cargo
         # invocation makes rustup install them into the toolchain it just wrote, and that
@@ -94,6 +147,25 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --target "$TARGET"
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: env.AF_ENABLE_SCCACHE != 'false'
+        with:
+          version: v0.19.0
+          disable_annotations: true
+      - uses: ./.github/actions/sccache-cache
+        id: sccache-cache
+        with:
+          scope: release-${{ matrix.target }}
+          profile: release
+      - name: Probe optional compiler cache
+        if: env.AF_ENABLE_SCCACHE != 'false'
+        shell: bash
+        run: |
+          if ! sccache rustc -vV; then
+            rustc -vV
+            echo '::warning::sccache probe failed. Using rustc without a compiler cache.'
+            echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
+          fi
       - uses: ./.github/actions/cargo-cache
         id: cargo-cache
         with:
@@ -122,9 +194,17 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$CROSS" == "none" ]]; then
-            python3 scripts/ci-step.py release-build cargo build --release --locked --bin af --target "$TARGET"
+            if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+              export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$PWD/scripts/ci-linker-wrapper.sh"
+            fi
+            python3 -I scripts/worker-admission.py supervise -- \
+              python3 scripts/ci-step.py release-build cargo build --release --locked --bin af --target "$TARGET"
           else
-            python3 scripts/ci-step.py release-build cargo zigbuild --release --locked --bin af --target "$TARGET"
+            # Acquire a portable linker slot around cargo-zigbuild without breaking its internal zig shim.
+            python3 -I scripts/worker-admission.py supervise --no-configure-linker -- \
+              python3 scripts/ci-step.py release-build \
+              python3 -I scripts/ci-linker-wrapper.py --exec -- \
+              cargo zigbuild --release --locked --bin af --target "$TARGET"
           fi
       - name: Prove, plan, and package
         shell: bash
@@ -165,6 +245,15 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Save sccache cache
+        if: always() && !cancelled()
+        uses: ./.github/actions/sccache-cache
+        with:
+          mode: save
+          scope: release-${{ matrix.target }}
+          profile: release
+          primary-key: ${{ steps.sccache-cache.outputs.primary-key }}
+          matched-key: ${{ steps.sccache-cache.outputs.matched-key }}
       - name: Save Cargo cache
         if: always() && !cancelled()
         uses: ./.github/actions/cargo-cache
@@ -182,67 +271,217 @@ jobs:
             ${{ runner.temp }}/cache-metrics.json
           if-no-files-found: warn
 
-  publish:
-    name: sign and publish
+  # Privileged ONLY for signing (MINISIGN_SECRET_KEY). Holds zero write permissions.
+  # Upload-once durable recovery: a restored signed bundle is never re-uploaded.
+  sign-bundle:
+    name: sign release bundle
     needs: [resolve, check, build]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' && (
+        (needs.check.result == 'success' && needs.build.result == 'success') ||
+        (needs.check.result == 'skipped' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true')
+      )
+    concurrency:
+      group: release-executor-singleton
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       actions: read # reconcile the immutable signed bundle across workflow runs
+    outputs:
+      restored: ${{ steps.bundle_meta.outputs.restored }}
+      bundle_name: ${{ steps.bundle_meta.outputs.bundle_name }}
+      bundle_run_id: ${{ steps.bundle_meta.outputs.bundle_run_id }}
+      bundle_artifact_id: ${{ steps.bundle_meta.outputs.bundle_artifact_id }}
+      bundle_digest: ${{ steps.bundle_meta.outputs.bundle_digest }}
+      sha256sums_digest: ${{ steps.bundle_meta.outputs.sha256sums_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Install pinned Rust toolchain for DevRec
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: af-*
-          path: dist
-          merge-multiple: true
-      - name: Install signature verifier
+      - name: Ensure signature verifier is available
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
+          minisign -v
       - name: Restore original signed publication bytes
         id: bundle
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: python3 -I scripts/release-bundle.py "${{ needs.resolve.outputs.tag }}" "${{ github.sha }}"
+          REUSE_ATTESTED: ${{ needs.resolve.outputs.reuse_attested }}
+          ATTESTED_TARGET_DIGESTS: ${{ needs.resolve.outputs.attested_target_digests }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "$REUSE_ATTESTED" == "true" ]]; then
+            [[ -n "$ATTESTED_TARGET_DIGESTS" ]] || {
+              echo "reuse_attested=true requires non-empty attested_target_digests" >&2
+              exit 1
+            }
+            extra_args+=(--require-expected-digests)
+          fi
+          python3 -I scripts/release-bundle.py "${{ needs.resolve.outputs.tag }}" "${{ github.sha }}" \
+            --expected-digests-json "$ATTESTED_TARGET_DIGESTS" \
+            ${extra_args[@]+"${extra_args[@]}"}
+      - name: Download freshly built platform archives
+        if: steps.bundle.outputs.reused != 'true' && needs.build.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: af-${{ needs.resolve.outputs.tag }}-*
+          path: dist
+          merge-multiple: true
+      - name: Require verified attested artifact run ID and digests
+        if: steps.bundle.outputs.reused != 'true' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true'
+        shell: bash
+        env:
+          ATTESTED_RUN_ID: ${{ needs.resolve.outputs.attested_run_id }}
+          ATTESTED_ARTIFACT_RUN_ID: ${{ needs.resolve.outputs.attested_artifact_run_id }}
+          ATTESTED_TARGET_DIGESTS: ${{ needs.resolve.outputs.attested_target_digests }}
+        run: |
+          set -euo pipefail
+          [[ "$ATTESTED_ARTIFACT_RUN_ID" =~ ^[0-9]+$ ]] || {
+            echo "reuse_attested=true requires a numeric attested_artifact_run_id" >&2
+            exit 1
+          }
+          [[ -n "$ATTESTED_RUN_ID" && "$ATTESTED_RUN_ID" == "$ATTESTED_ARTIFACT_RUN_ID" ]] || {
+            echo "reuse_attested=true requires matching attested_run_id and attested_artifact_run_id" >&2
+            exit 1
+          }
+          [[ -n "$ATTESTED_TARGET_DIGESTS" ]] || {
+            echo "reuse_attested=true requires non-empty attested_target_digests" >&2
+            exit 1
+          }
+      - name: Restore verified release attestation bundle (exact-SHA reuse)
+        if: steps.bundle.outputs.reused != 'true' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-test-selection-${{ needs.resolve.outputs.resolve_attempt }}
+          path: target/release-tests
+      - name: Download and verify attested candidate archives (exact-SHA reuse)
+        if: steps.bundle.outputs.reused != 'true' && needs.build.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ATTESTED_RUN_ID: ${{ needs.resolve.outputs.attested_run_id }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
+          AF_ATTESTATION_REVOCATION_EPOCH: ${{ vars.AF_ATTESTATION_REVOCATION_EPOCH || '1' }}
+          AF_ATTESTATION_PUBLIC_KEY: ${{ vars.AF_ATTESTATION_PUBLIC_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$ATTESTED_RUN_ID" ]] || { echo "reuse_attested=true requires attested_run_id" >&2; exit 1; }
+          attest_pubkey=""
+          cleanup_pubkey() {
+            rm -f "$RUNNER_TEMP/attestation.pub"
+          }
+          trap cleanup_pubkey EXIT
+          if [[ -f crates/af/keys/attestation.pub ]]; then
+            attest_pubkey="crates/af/keys/attestation.pub"
+          elif [[ -n "${AF_ATTESTATION_PUBLIC_KEY:-}" ]]; then
+            (umask 077 && printf '%s\n' "$AF_ATTESTATION_PUBLIC_KEY" > "$RUNNER_TEMP/attestation.pub")
+            attest_pubkey="$RUNNER_TEMP/attestation.pub"
+          else
+            echo "reuse_attested=true requires dedicated attestation public key (crates/af/keys/attestation.pub or vars.AF_ATTESTATION_PUBLIC_KEY); refusing release.pub reuse" >&2
+            exit 1
+          fi
+          python3 -I scripts/release-attestation.py download-verified-artifacts \
+            --attestation target/release-tests/attestation.json \
+            --signature target/release-tests/attestation.json.minisig \
+            --public-key "$attest_pubkey" \
+            --repository "$GH_REPO" \
+            --tag "$RELEASE_TAG" \
+            --source-sha "$SOURCE_SHA" \
+            --run-id "$ATTESTED_RUN_ID" \
+            --min-revocation-epoch "$AF_ATTESTATION_REVOCATION_EPOCH" \
+            --output-dir dist
+      - name: Verify downloaded platform archives before signing
+        if: steps.bundle.outputs.reused != 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          REUSE_ATTESTED: ${{ needs.resolve.outputs.reuse_attested }}
+          ATTESTED_TARGET_DIGESTS: ${{ needs.resolve.outputs.attested_target_digests }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ "$REUSE_ATTESTED" == "true" ]]; then
+            [[ -n "$ATTESTED_TARGET_DIGESTS" ]] || {
+              echo "reuse_attested=true requires non-empty attested_target_digests" >&2
+              exit 1
+            }
+            extra_args+=(--require-expected-digests)
+          fi
+          python3 -I scripts/release-bundle.py --verify-dist "$RELEASE_TAG" "$RELEASE_SHA" \
+            --expected-digests-json "$ATTESTED_TARGET_DIGESTS" \
+            ${extra_args[@]+"${extra_args[@]}"}
       - name: Checksum and sign
+        id: sign
         if: steps.bundle.outputs.reused != 'true'
         shell: bash
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_SHA: ${{ github.sha }}
+          REUSE_ATTESTED: ${{ needs.resolve.outputs.reuse_attested }}
+          ATTESTED_TARGET_DIGESTS: ${{ needs.resolve.outputs.attested_target_digests }}
         run: |
           set -euo pipefail
           [[ -f crates/af/keys/release.pub ]] || { echo "crates/af/keys/release.pub is missing; see crates/af/keys/README.md"; exit 1; }
           [[ -n "$MINISIGN_SECRET_KEY" ]] || { echo "the MINISIGN_SECRET_KEY secret is not set; see crates/af/keys/README.md"; exit 1; }
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          extra_args=()
+          if [[ "$REUSE_ATTESTED" == "true" ]]; then
+            [[ -n "$ATTESTED_TARGET_DIGESTS" ]] || {
+              echo "reuse_attested=true requires non-empty attested_target_digests" >&2
+              exit 1
+            }
+            extra_args+=(--require-expected-digests)
+          fi
+          python3 -I scripts/release-bundle.py --verify-dist "$RELEASE_TAG" "$RELEASE_SHA" \
+            --expected-digests-json "$ATTESTED_TARGET_DIGESTS" \
+            ${extra_args[@]+"${extra_args[@]}"}
+          minisign -v >/dev/null
           python3 - <<'PYPROVENANCE'
           import json, os
           from pathlib import Path
           Path('dist/release-provenance.json').write_text(json.dumps({
               'schema': 'af.release-provenance/1',
-              'version': '${{ needs.resolve.outputs.version }}',
-              'source': '${{ github.sha }}',
-              'repository': '${{ github.repository }}',
+              'version': os.environ['RELEASE_VERSION'],
+              'source': os.environ['RELEASE_SHA'],
+              'repository': os.environ['GH_REPO'],
               'run_id': os.environ['GITHUB_RUN_ID'],
           }, sort_keys=True) + '\n')
           PYPROVENANCE
           (cd dist && sha256sum ./*.tar.gz ./release-provenance.json) | sed 's| \./| |' > SHA256SUMS
           key="$RUNNER_TEMP/minisign.key"
+          trap 'rm -f "$key"' EXIT
           umask 077
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
-          minisign -S -W -s "$key" -m SHA256SUMS -t "af ${{ needs.resolve.outputs.tag }}"
+          minisign -S -W -s "$key" -m SHA256SUMS -t "af $RELEASE_TAG"
           rm -f "$key"
-          minisign -V -q -m SHA256SUMS -p crates/af/keys/release.pub
+          minisign -V -q -m SHA256SUMS -x SHA256SUMS.minisig -p crates/af/keys/release.pub
           cat SHA256SUMS
-      # Persist the complete signed set BEFORE any release API effect. A failed
-      # publish can then resume in another run without rebuilding release bytes.
+          python3 -I scripts/release-bundle.py --compute-digest "$RELEASE_TAG" "$RELEASE_SHA" \
+            --expected-run-id "$GITHUB_RUN_ID" \
+            --expected-digests-json "$ATTESTED_TARGET_DIGESTS" \
+            ${extra_args[@]+"${extra_args[@]}"}
+      # Persist the complete signed set ONCE before any qualification or release API effect.
+      # A restored bundle is never re-uploaded so durable recovery never collides or duplicates.
       - name: Retain immutable signed publication bundle
+        id: upload_bundle
         if: steps.bundle.outputs.reused != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -254,6 +493,315 @@ jobs:
             install.sh
           retention-days: 90
           if-no-files-found: error
+      - name: Export signed bundle identity
+        id: bundle_meta
+        shell: bash
+        env:
+          REUSED: ${{ steps.bundle.outputs.reused }}
+          RESTORED_NAME: ${{ steps.bundle.outputs.bundle_name }}
+          RESTORED_RUN_ID: ${{ steps.bundle.outputs.bundle_run_id }}
+          RESTORED_ARTIFACT_ID: ${{ steps.bundle.outputs.bundle_artifact_id }}
+          RESTORED_DIGEST: ${{ steps.bundle.outputs.bundle_digest }}
+          RESTORED_SUMS_DIGEST: ${{ steps.bundle.outputs.sha256sums_digest }}
+          CREATED_NAME: ${{ steps.sign.outputs.bundle_name }}
+          CREATED_RUN_ID: ${{ github.run_id }}
+          CREATED_ARTIFACT_ID: ${{ steps.upload_bundle.outputs.artifact-id }}
+          CREATED_DIGEST: ${{ steps.sign.outputs.bundle_digest }}
+          CREATED_SUMS_DIGEST: ${{ steps.sign.outputs.sha256sums_digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$REUSED" == "true" ]]; then
+            {
+              echo "restored=true"
+              echo "bundle_name=$RESTORED_NAME"
+              echo "bundle_run_id=$RESTORED_RUN_ID"
+              echo "bundle_artifact_id=$RESTORED_ARTIFACT_ID"
+              echo "bundle_digest=$RESTORED_DIGEST"
+              echo "sha256sums_digest=$RESTORED_SUMS_DIGEST"
+            } >> "$GITHUB_OUTPUT"
+          else
+            [[ -n "$CREATED_ARTIFACT_ID" ]] || { echo "missing uploaded signed bundle artifact ID" >&2; exit 1; }
+            {
+              echo "restored=false"
+              echo "bundle_name=$CREATED_NAME"
+              echo "bundle_run_id=$CREATED_RUN_ID"
+              echo "bundle_artifact_id=$CREATED_ARTIFACT_ID"
+              echo "bundle_digest=$CREATED_DIGEST"
+              echo "sha256sums_digest=$CREATED_SUMS_DIGEST"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+  # Unprivileged Stable qualification on the exact signed tarballs (all 3 targets, including
+  # aarch64-unknown-linux-musl via approved qemu-user-static). Mandatory on every Stable
+  # release even when reuse_attested == 'true'. Holds zero signing or publish credentials.
+  qualify-exact-payload:
+    name: qualify ${{ matrix.target }} (${{ matrix.suite }} shard ${{ matrix.shard_id }})
+    needs: [resolve, sign-bundle]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
+      needs.sign-bundle.result == 'success' &&
+      needs.resolve.outputs.prerelease != 'true'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.qualify_matrix) }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Ensure signature verifier is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends minisign
+            else
+              brew install minisign
+            fi
+          fi
+          minisign -v
+      - name: Install Linux smoke dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/prepare-linux-release-smoke.sh
+      - name: Install qemu for cross-target qualification
+        if: matrix.cross == 'zig-qemu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+      - name: Download exact signed publication bundle by artifact ID
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          BUNDLE_RUN_ID: ${{ needs.sign-bundle.outputs.bundle_run_id }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.sign-bundle.outputs.bundle_artifact_id }}
+          BUNDLE_DIGEST: ${{ needs.sign-bundle.outputs.bundle_digest }}
+          BUILD_MATRIX: ${{ needs.resolve.outputs.build_matrix }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/release-bundle.py --download-by-id \
+            "$RELEASE_TAG" "$RELEASE_SHA" \
+            --run-id "$BUNDLE_RUN_ID" \
+            --artifact-id "$BUNDLE_ARTIFACT_ID" \
+            --expected-digest "$BUNDLE_DIGEST" \
+            --expected-targets-json "$BUILD_MATRIX" \
+            --dest signed-bundle
+      - name: Qualify unpacked signed binary
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          TARGET: ${{ matrix.target }}
+          RUNNER_LABEL: ${{ matrix.os }}
+          CROSS: ${{ matrix.cross }}
+          SUITE: ${{ matrix.suite }}
+          SHARD_ID: ${{ matrix.shard_id }}
+          SHARD_COUNT: ${{ matrix.shard_count }}
+          BUNDLE_RUN_ID: ${{ needs.sign-bundle.outputs.bundle_run_id }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.sign-bundle.outputs.bundle_artifact_id }}
+          BUNDLE_DIGEST: ${{ needs.sign-bundle.outputs.bundle_digest }}
+          BUILD_MATRIX: ${{ needs.resolve.outputs.build_matrix }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/release-qualify.py qualify-cell \
+            --tag "$RELEASE_TAG" \
+            --sha "$RELEASE_SHA" \
+            --target "$TARGET" \
+            --runner "$RUNNER_LABEL" \
+            --cross "$CROSS" \
+            --suite "$SUITE" \
+            --shard-id "$SHARD_ID" \
+            --shard-count "$SHARD_COUNT" \
+            --bundle-dir signed-bundle \
+            --bundle-run-id "$BUNDLE_RUN_ID" \
+            --bundle-artifact-id "$BUNDLE_ARTIFACT_ID" \
+            --bundle-digest "$BUNDLE_DIGEST" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --expected-targets-json "$BUILD_MATRIX" \
+            --output target/qualify-receipt/receipt.json
+      - name: Upload immutable per-cell qualification receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualify-receipt-${{ matrix.target }}-${{ matrix.suite }}-${{ matrix.shard_id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/qualify-receipt/receipt.json
+          retention-days: 90
+          if-no-files-found: error
+
+  # Unprivileged complete-set aggregator verifying every target/suite/shard receipt against the
+  # independently derived DevRec target policy and exact unpacked tarball `af` executable digest.
+  qualify-aggregate:
+    name: aggregate exact-payload qualification
+    needs: [resolve, sign-bundle, qualify-exact-payload]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
+      needs.sign-bundle.result == 'success' &&
+      needs.resolve.outputs.prerelease != 'true' &&
+      needs.qualify-exact-payload.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      aggregate_digest: ${{ steps.aggregate.outputs.aggregate_digest }}
+      aggregate_artifact_name: ${{ steps.aggregate.outputs.aggregate_artifact_name }}
+      aggregate_artifact_id: ${{ steps.upload_aggregate.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - name: Ensure signature verifier is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
+          minisign -v
+      - name: Download exact signed publication bundle by artifact ID
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          BUNDLE_RUN_ID: ${{ needs.sign-bundle.outputs.bundle_run_id }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.sign-bundle.outputs.bundle_artifact_id }}
+          BUNDLE_DIGEST: ${{ needs.sign-bundle.outputs.bundle_digest }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/release-bundle.py --download-by-id \
+            "$RELEASE_TAG" "$RELEASE_SHA" \
+            --run-id "$BUNDLE_RUN_ID" \
+            --artifact-id "$BUNDLE_ARTIFACT_ID" \
+            --expected-digest "$BUNDLE_DIGEST" \
+            --dest signed-bundle
+      - name: Download per-cell qualification receipts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: qualify-receipt-*-${{ github.run_id }}-*
+          path: target/qualify-receipts
+      - name: Verify complete-set exact-payload qualification
+        id: aggregate
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          BUNDLE_RUN_ID: ${{ needs.sign-bundle.outputs.bundle_run_id }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.sign-bundle.outputs.bundle_artifact_id }}
+          BUNDLE_DIGEST: ${{ needs.sign-bundle.outputs.bundle_digest }}
+        run: |
+          set -euo pipefail
+          artifact_name="qualify-aggregate-${RELEASE_TAG}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          python3 -I scripts/release-qualify.py aggregate \
+            --tag "$RELEASE_TAG" \
+            --sha "$RELEASE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --bundle-dir signed-bundle \
+            --bundle-run-id "$BUNDLE_RUN_ID" \
+            --bundle-artifact-id "$BUNDLE_ARTIFACT_ID" \
+            --bundle-digest "$BUNDLE_DIGEST" \
+            --receipts-dir target/qualify-receipts \
+            --artifact-name "$artifact_name" \
+            --output target/qualify-aggregate-receipt.json
+      - name: Upload immutable qualification aggregate receipt
+        id: upload_aggregate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualify-aggregate-${{ needs.resolve.outputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/qualify-aggregate-receipt.json
+          retention-days: 90
+          if-no-files-found: error
+
+  # Privileged ONLY for GitHub Release publication (contents: write). Holds ZERO signing secrets.
+  publish:
+    # Stable display identity used by the performance handoff (ADR-0180) and dev-release.py;
+    # signing runs in sign-bundle and Stable exact-payload qualification in qualify-exact-payload.
+    name: sign and publish
+    needs: [resolve, check, sign-bundle, qualify-aggregate]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
+      needs.sign-bundle.result == 'success' && (
+        needs.check.result == 'success' ||
+        (needs.check.result == 'skipped' && needs.resolve.outputs.reuse_attested == 'true')
+      ) && (
+        (needs.resolve.outputs.prerelease == 'true' && needs.qualify-aggregate.result == 'skipped') ||
+        (needs.resolve.outputs.prerelease != 'true' && needs.qualify-aggregate.result == 'success')
+      )
+    concurrency:
+      group: release-executor-singleton
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install pinned Rust toolchain for DevRec
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+      - name: Ensure signature verifier is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
+          minisign -v
+      - name: Download exact signed publication bundle by artifact ID
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ github.sha }}
+          BUNDLE_RUN_ID: ${{ needs.sign-bundle.outputs.bundle_run_id }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.sign-bundle.outputs.bundle_artifact_id }}
+          BUNDLE_DIGEST: ${{ needs.sign-bundle.outputs.bundle_digest }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/release-bundle.py --download-by-id \
+            "$RELEASE_TAG" "$RELEASE_SHA" \
+            --run-id "$BUNDLE_RUN_ID" \
+            --artifact-id "$BUNDLE_ARTIFACT_ID" \
+            --expected-digest "$BUNDLE_DIGEST" \
+            --dest signed-bundle
+          rm -rf dist
+          cp -R signed-bundle/dist dist
+          cp signed-bundle/SHA256SUMS SHA256SUMS
+          cp signed-bundle/SHA256SUMS.minisig SHA256SUMS.minisig
+          cp signed-bundle/install.sh install.sh
+      - name: Download Stable exact-payload qualification aggregate receipt
+        if: needs.resolve.outputs.prerelease != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.qualify-aggregate.outputs.aggregate_artifact_name }}
+          path: target/qualify-aggregate
       - name: Release notes from CHANGELOG.md
         shell: bash
         run: |
@@ -282,16 +830,84 @@ jobs:
               f.write('A fast/custom release does not claim full tests. Published-release measurement is asynchronous, not awaited.\n\n')
               f.write('[Validation plan, per-class JUnit and step evidence](' + os.environ['EVIDENCE_URL'] + ')\n')
           PYNOTES
+      - name: Acquire durable release lease and transition intent to Signing
+        if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" acquire-lease \
+            --holder-id "release-publish-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --intent-id "$INTENT_ID" \
+            --lease-file "$lease_file"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+            --lease-file "$lease_file" \
+            --state Signing \
+            --note "publish job acquired lease"
       - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
+          AGGREGATE_DIGEST: ${{ needs.qualify-aggregate.outputs.aggregate_digest }}
+          BUNDLE_RUN_ID: ${{ needs.sign-bundle.outputs.bundle_run_id }}
+          BUNDLE_ARTIFACT_ID: ${{ needs.sign-bundle.outputs.bundle_artifact_id }}
+          BUNDLE_DIGEST: ${{ needs.sign-bundle.outputs.bundle_digest }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ needs.resolve.outputs.tag }}"
+          [[ -n "$BUNDLE_RUN_ID" && -n "$BUNDLE_ARTIFACT_ID" && -n "$BUNDLE_DIGEST" ]] || {
+            echo "missing signed bundle identity outputs" >&2
+            exit 1
+          }
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" heartbeat --lease-file "$lease_file" >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Publishing --note "publishing $tag" >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect release_publish --status in_progress >/dev/null
+          fi
+          if [[ "$PRERELEASE" != "true" ]]; then
+            [[ -n "$AGGREGATE_DIGEST" ]] || { echo "missing qualify-aggregate digest output" >&2; exit 1; }
+            python3 -I scripts/release-publish.py "$tag" "${{ github.sha }}" \
+              --qualify-aggregate target/qualify-aggregate/qualify-aggregate-receipt.json \
+              --expected-aggregate-digest "$AGGREGATE_DIGEST" \
+              --expected-bundle-run-id "$BUNDLE_RUN_ID" \
+              --expected-bundle-artifact-id "$BUNDLE_ARTIFACT_ID" \
+              --expected-bundle-digest "$BUNDLE_DIGEST" \
+              --expected-run-id "$GITHUB_RUN_ID"
+          else
+            python3 -I scripts/release-publish.py "$tag" "${{ github.sha }}" \
+              --expected-bundle-run-id "$BUNDLE_RUN_ID" \
+              --expected-bundle-digest "$BUNDLE_DIGEST"
+          fi
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect release_publish --status completed >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Published --note "published $tag" >/dev/null
+          fi
+      - name: Release durable queue lease (publish)
+        if: always() && vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="${{ needs.resolve.outputs.tag }}"
-          python3 -I scripts/release-publish.py "$tag" "${{ github.sha }}"
-
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" release-lease --lease-file "$lease_file" || true
+            rm -f "$lease_file"
+          fi
 
   # Publication opens a pin-only PR; CI and a second human merge pin the repository.
   # No deploy key or main-ruleset bypass is used. Missing PAT fails before install.
@@ -299,35 +915,113 @@ jobs:
     # Stable display identity used by the performance handoff; success means PR preparation.
     name: pin the release in .af/af.lock
     needs: [resolve, publish]
-    if: needs.resolve.outputs.tag != ''
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.tag != '' &&
+      needs.resolve.outputs.duplicate_intent_trigger != 'true' &&
+      needs.publish.result == 'success'
+    concurrency:
+      group: release-executor-singleton
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
-      contents: read # branch push and PR use the scoped PAT, never GITHUB_TOKEN
+      contents: read # branch push and PR use least-privilege App token or scoped PAT, never GITHUB_TOKEN
     steps:
-      - name: Require CI-triggering pin credentials
-        env:
-          RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
-        run: |
-          [[ "$RELEASE_PIN_TOKEN" == github_pat_* ]] || { echo "RELEASE_PIN_TOKEN must be a fine-grained PAT for this repository with Contents: write and Pull requests: write; GITHUB_TOKEN cannot trigger PR CI" >&2; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           persist-credentials: false
+      - name: Mint least-privilege release App token (when configured)
+        id: app-token
+        if: vars.AF_RELEASE_APP_ID != ''
+        env:
+          AF_RELEASE_APP_ID: ${{ vars.AF_RELEASE_APP_ID }}
+          AF_RELEASE_APP_PRIVATE_KEY: ${{ secrets.AF_RELEASE_APP_PRIVATE_KEY }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$AF_RELEASE_APP_PRIVATE_KEY" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mint-app-token \
+              --app-id "$AF_RELEASE_APP_ID" --github-output "$GITHUB_OUTPUT"
+          fi
+      - name: Require CI-triggering pin credentials
+        env:
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
+        run: |
+          if [[ -n "$AF_RELEASE_APP_TOKEN" && "$AF_RELEASE_APP_TOKEN" == ghs_* ]]; then
+            echo "pin: using least-privilege GitHub App installation token"
+          elif [[ "$RELEASE_PIN_TOKEN" == github_pat_* ]]; then
+            echo "pin: using fine-grained RELEASE_PIN_TOKEN"
+          else
+            echo "RELEASE_PIN_TOKEN must be a fine-grained PAT (or AF_RELEASE_APP_ID/AF_RELEASE_APP_PRIVATE_KEY GitHub App) for this repository with Contents: write and Pull requests: write; GITHUB_TOKEN cannot trigger PR CI" >&2
+            exit 1
+          fi
       - name: Install pinned Rust toolchain for DevRec
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
       - name: Install signature verifier
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
+          if ! command -v minisign >/dev/null 2>&1 || ! minisign -v >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+          fi
+          minisign -v
+      - name: Acquire durable release lease and transition intent to Pinning
+        if: vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" acquire-lease \
+            --holder-id "release-pin-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --intent-id "$INTENT_ID" \
+            --lease-file "$lease_file"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+            --lease-file "$lease_file" \
+            --state Pinning \
+            --note "pin job acquired lease"
+          python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+            --lease-file "$lease_file" \
+            --effect pin_pr \
+            --status in_progress
       - name: Open the pin-only PR for CI and human merge
         shell: bash
         env:
+          AF_RELEASE_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_PIN_AUTH: ${{ steps.app-token.outputs.token != '' && 'github-app' || 'pat' }}
           RELEASE_PIN_TOKEN: ${{ secrets.RELEASE_PIN_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          AF_ENABLE_DURABLE_RELEASE_QUEUE: ${{ vars.AF_ENABLE_DURABLE_RELEASE_QUEUE || 'false' }}
+          INTENT_ID: ${{ needs.resolve.outputs.intent_id }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           bash scripts/pin-release.sh "${{ needs.resolve.outputs.version }}" --pr
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ "$AF_ENABLE_DURABLE_RELEASE_QUEUE" == "true" && -n "$INTENT_ID" && -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" mark-operation \
+              --lease-file "$lease_file" --effect pin_pr --status completed >/dev/null
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" transition \
+              --lease-file "$lease_file" --state Completed --note "pin PR opened for v${{ needs.resolve.outputs.version }}" >/dev/null
+          fi
+      - name: Release durable queue lease (pin)
+        if: always() && vars.AF_ENABLE_DURABLE_RELEASE_QUEUE == 'true' && needs.resolve.outputs.intent_id != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.RELEASE_PIN_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lease_file="$RUNNER_TEMP/release-lease.json"
+          if [[ -f "$lease_file" ]]; then
+            python3 -I scripts/release-queue.py --repo "$GH_REPO" release-lease --lease-file "$lease_file" || true
+            rm -f "$lease_file"
+          fi

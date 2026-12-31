@@ -20,6 +20,34 @@ fn shipped_domain_effects_match_compiler_and_reference_manifest() {
         "../../../../docs/design/afl-v1/scenarios/ext/issue-sync-ref/afl-ext.toml"
     ))
     .unwrap();
+    assert_eq!(manifest["schema"].as_str(), Some("afl-ext/1"));
+    assert_eq!(manifest["id"].as_str(), Some("@ext/issue_sync_ref"));
+    let schemas = [
+        (
+            "schemas/fetch_status_in.json",
+            include_str!(
+                "../../../../docs/design/afl-v1/scenarios/ext/issue-sync-ref/schemas/fetch_status_in.json"
+            ),
+        ),
+        (
+            "schemas/fetch_status_out.json",
+            include_str!(
+                "../../../../docs/design/afl-v1/scenarios/ext/issue-sync-ref/schemas/fetch_status_out.json"
+            ),
+        ),
+        (
+            "schemas/sync_issue_in.json",
+            include_str!(
+                "../../../../docs/design/afl-v1/scenarios/ext/issue-sync-ref/schemas/sync_issue_in.json"
+            ),
+        ),
+        (
+            "schemas/sync_issue_out.json",
+            include_str!(
+                "../../../../docs/design/afl-v1/scenarios/ext/issue-sync-ref/schemas/sync_issue_out.json"
+            ),
+        ),
+    ];
     let manifest_ops = manifest["ops"].as_table().unwrap();
     let mut reference_ops = std::collections::BTreeSet::new();
     for spec in catalog() {
@@ -45,6 +73,18 @@ fn shipped_domain_effects_match_compiler_and_reference_manifest() {
             );
             assert_eq!(spec.execution_mode, ExecutionMode::Active, "{id}");
             assert_eq!(declared["execution_mode"].as_str(), Some("active"), "{id}");
+            for (field, expected) in [
+                ("input_schema", spec.input_schema),
+                ("output_schema", spec.output_schema),
+            ] {
+                let path = declared[field].as_str().unwrap();
+                let (_, schema) = schemas.iter().find(|(name, _)| *name == path).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(schema).unwrap(),
+                    expected,
+                    "{id} {path}"
+                );
+            }
             reference_ops.insert(spec.name);
         }
     }
@@ -359,6 +399,12 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
             "af lang resume",
             Some(json!([{"state": "store", "when": null}])),
         ),
+        ("af lang artifact", None),
+        ("af lang artifact list", Some(json!([]))),
+        (
+            "af lang artifact export",
+            Some(json!([{"state": "files", "when": "--out path other than -"}])),
+        ),
         (
             "af lang restart",
             Some(json!([{"state": "store", "when": null}])),
@@ -663,6 +709,7 @@ fn init_preserves_occupied_directory_and_lock_reproduces_offline() {
             "@af/media@1",
             "@af/podcast@1",
             "@af/release@1",
+            "@af/report@1",
             "@af/review@1",
             "@af/workspace@1",
             "@ext/issue_sync_ref@1",
@@ -1346,6 +1393,339 @@ fn targeted_repair_template_checks_compiles_and_simulates() {
     for (case, attempts) in cases.iter().zip([2, 4, 4, 3, 3]) {
         assert_eq!(case["counts"]["agent_attempts"], attempts, "{case}");
         assert_eq!(case["counts"]["remote_mutations"], 0, "{case}");
+    }
+}
+
+// The workflow's package closure is rooted at the workflow directory, including
+// when the CLI runs from a different workspace.
+fn copy_triage_reference_package(root: &std::path::Path) {
+    const PACKAGE: &str = "packages/issue_sync_ref/1";
+    macro_rules! copy {
+        ($file:literal) => {
+            std::fs::write(
+                root.join(PACKAGE).join($file),
+                include_bytes!(concat!(
+                    "../../../../.af/afl/backlog/triage/packages/issue_sync_ref/1/",
+                    $file
+                )),
+            )
+            .unwrap();
+        };
+    }
+    std::fs::create_dir_all(root.join(PACKAGE).join("schemas")).unwrap();
+    copy!("afl-package.toml");
+    copy!("afl-ext.toml");
+    copy!("schemas/fetch_status_in.json");
+    copy!("schemas/fetch_status_out.json");
+    copy!("schemas/sync_issue_in.json");
+    copy!("schemas/sync_issue_out.json");
+}
+
+#[test]
+fn backlog_triage_locks_the_reference_read_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    copy_triage_reference_package(root);
+    let reference =
+        crate::common::workspace().join("docs/design/afl-v1/scenarios/ext/issue-sync-ref");
+    let package = root.join("packages/issue_sync_ref/1");
+    for path in [
+        "afl-ext.toml",
+        "schemas/fetch_status_in.json",
+        "schemas/fetch_status_out.json",
+        "schemas/sync_issue_in.json",
+        "schemas/sync_issue_out.json",
+    ] {
+        assert_eq!(
+            std::fs::read(package.join(path)).unwrap(),
+            std::fs::read(reference.join(path)).unwrap(),
+            "{path}"
+        );
+    }
+
+    // Exercise both direct selector resolution and a descriptor dependency.
+    let package_path = package.join("afl-package.toml");
+    let descriptor = std::fs::read_to_string(&package_path).unwrap().replacen(
+        "\n\n[[artifacts]]",
+        "\nimports = [\"@std/types@1\"]\n\n[[artifacts]]",
+        1,
+    );
+    let bytes = b"synthetic target bytes";
+    let hex = sha256_hex(bytes);
+    std::fs::write(
+        &package_path,
+        format!(
+            r#"{descriptor}
+[[targets]]
+kind = "rust"
+os = "linux"
+arch = "aarch64"
+libc = "gnu"
+bin_cas_sha256 = "sha256:{hex}"
+native_deps_cas = []
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir(package.join("cas")).unwrap();
+    let target = package.join("cas").join(&hex);
+    std::fs::write(
+        root.join("wrapper.toml"),
+        r#"schema = "afl-package/1"
+package = "@ext/wrapper@1"
+imports = ["@ext/issue_sync_ref@1"]
+"#,
+    )
+    .unwrap();
+    let manifest = package.join("afl-ext.toml");
+    let manifest_bytes = std::fs::read(&manifest).unwrap();
+    for import in ["@ext/issue_sync_ref@1", "./wrapper.toml"] {
+        std::fs::write(
+            root.join("probe.afl"),
+            format!("afl 1\nimport \"{import}\" as probe\n{}", &QUICKSTART[6..]),
+        )
+        .unwrap();
+        let lock = || run_in_offline_directory(root, &["pkg", "lock", "probe.afl"]);
+        refuses(lock(), 3, "cannot read artifact");
+        std::fs::write(&target, bytes).unwrap();
+        std::fs::write(&manifest, b"changed manifest").unwrap();
+        refuses(lock(), 3, "artifact digest mismatch");
+        std::fs::write(&manifest, &manifest_bytes).unwrap();
+        success(lock());
+        let document: Value =
+            serde_json::from_slice(&std::fs::read(root.join("afl.lock")).unwrap()).unwrap();
+        let packages = document["closure"]["packages"].as_array().unwrap();
+        let entry = packages
+            .iter()
+            .find(|entry| entry["selector"] == "@ext/issue_sync_ref@1")
+            .unwrap();
+        assert_eq!(entry["path"], "packages/issue_sync_ref/1/afl-package.toml");
+        assert_eq!(entry["dependencies"], serde_json::json!(["@std/types@1"]));
+        assert_eq!(entry["artifacts"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            entry["targets"][0]["bin_cas_sha256"],
+            format!("sha256:{hex}")
+        );
+        success(run_in_offline_directory(root, &["check", "probe.afl"]));
+        std::fs::write(&target, b"changed").unwrap();
+        refuses(
+            run_in_offline_directory(root, &["check", "probe.afl"]),
+            3,
+            "artifact digest mismatch",
+        );
+        std::fs::remove_file(&target).unwrap();
+    }
+    std::fs::write(
+        root.join("shadow.toml"),
+        "schema = \"afl-package/1\"\npackage = \"@ext/issue_sync_ref@1\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("probe.afl"),
+        format!(
+            "afl 1\nimport \"./shadow.toml\" as probe\n{}",
+            &QUICKSTART[6..]
+        ),
+    )
+    .unwrap();
+    refuses(
+        run_in_offline_directory(root, &["pkg", "lock", "probe.afl"]),
+        3,
+        "must use its canonical descriptor path",
+    );
+}
+
+#[test]
+fn backlog_triage_workflows_check_compile_and_simulate_deterministically() {
+    let suite_schema = validator("afl-sim-suite-v2.json");
+    let compilation_schema = validator("afl-compilation-v6.json");
+    let lock_schema = validator("afl-lock-v1.json");
+    let report_schema = validator("afl-sim-test-report-v2.json");
+
+    macro_rules! workflow {
+        ($name:literal) => {
+            (
+                concat!($name, ".afl"),
+                include_str!(concat!(
+                    "../../../../.af/afl/backlog/",
+                    $name,
+                    "/",
+                    $name,
+                    ".afl"
+                )),
+                include_str!(concat!(
+                    "../../../../.af/afl/backlog/",
+                    $name,
+                    "/",
+                    $name,
+                    ".afl.sim.json"
+                )),
+                include_str!(concat!("../../../../.af/afl/backlog/", $name, "/afl.lock")),
+            )
+        };
+    }
+
+    for (source, program, suite, lock) in [
+        workflow!("triage"),
+        workflow!("triage-author"),
+        workflow!("triage-kind"),
+        workflow!("triage-verifier"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let suite_document: Value = serde_json::from_str(suite).unwrap();
+        valid(&suite_schema, &suite_document);
+        valid(&lock_schema, &serde_json::from_str(lock).unwrap());
+        assert_eq!(suite_document["mocks_mode"], "strict");
+        if source == "triage.afl" {
+            copy_triage_reference_package(root);
+        }
+        std::fs::write(root.join(source), program).unwrap();
+        std::fs::write(root.join(format!("{source}.sim.json")), suite).unwrap();
+        std::fs::write(root.join("afl.lock"), lock).unwrap();
+
+        success(run_in_offline_directory(root, &["check", source]));
+        let compilation = success(run_in_offline_directory(root, &["compile", source]));
+        valid(
+            &compilation_schema,
+            &serde_json::from_str(&compilation).unwrap(),
+        );
+        success(run_in_offline_directory(root, &["pkg", "lock", source]));
+        assert_eq!(
+            std::fs::read_to_string(root.join("afl.lock")).unwrap(),
+            lock
+        );
+
+        let run = || {
+            let output = success(run_in_offline_directory(root, &["test", "--json", source]));
+            serde_json::from_str::<Value>(&output).unwrap()
+        };
+        let report = run();
+        valid(&report_schema, &report);
+        assert_eq!(report, run(), "{source}");
+        let expected = suite_document["cases"].as_array().unwrap();
+        assert_eq!(report["passed"], expected.len(), "{source}: {report}");
+        assert_eq!(report["failed"], 0, "{source}: {report}");
+        let cases = report["suites"][0]["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), expected.len(), "{source}");
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let attempts = match (source, name) {
+                ("triage-kind.afl", _)
+                | ("triage-verifier.afl", "mismatched_check_lineage")
+                | (
+                    "triage.afl",
+                    "revision_changed" | "untracked_issue" | "captured_issue_closed" | "owner_hold",
+                ) => 0,
+                ("triage.afl", "clean_triage" | "classification_disputed") => 2,
+                _ => 1,
+            };
+            assert_eq!(
+                case["counts"]["agent_attempts"], attempts,
+                "{source}: {name}"
+            );
+            assert_eq!(case["counts"]["remote_mutations"], 0, "{source}: {name}");
+        }
+    }
+}
+
+#[test]
+fn anomaly_guardian_workflows_check_compile_and_simulate() {
+    let dir = tempfile::tempdir().unwrap();
+    macro_rules! stage {
+        ($path:literal) => {{
+            let target = dir.path().join($path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(
+                target,
+                include_bytes!(concat!(
+                    "../../../../.af/afl/system/af-anomaly-guardian/",
+                    $path
+                )),
+            )
+            .unwrap();
+        }};
+    }
+
+    stage!("af_anomaly_guardian.afl");
+    stage!("af_anomaly_guardian.afl.sim.json");
+    stage!("afl.lock");
+    stage!("packages/af_anomaly_obs/1/afl-package.toml");
+    stage!("packages/af_anomaly_obs/1/afl-ext.toml");
+    stage!("packages/af_anomaly_obs/1/observer.rs");
+    stage!("packages/af_anomaly_obs/1/scan-in.json");
+    stage!("packages/af_anomaly_obs/1/scan-out.json");
+    stage!("remediation/remediate_af_anomaly.afl");
+    stage!("remediation/remediate_af_anomaly.afl.sim.json");
+    stage!("remediation/afl.lock");
+    stage!("handoff/prepare_af_anomaly.afl");
+    stage!("handoff/prepare_af_anomaly.afl.sim.json");
+    stage!("handoff/afl.lock");
+
+    let manifest: toml::Table = toml::from_str(
+        &std::fs::read_to_string(dir.path().join("packages/af_anomaly_obs/1/afl-ext.toml"))
+            .unwrap(),
+    )
+    .unwrap();
+    let scan = &manifest["ops"]["scan"];
+    assert_eq!(scan["effect_class"].as_str(), Some("read_only"));
+    for key in ["egress", "secrets", "writable_paths"] {
+        assert!(scan[key].as_array().unwrap().is_empty(), "{key}");
+    }
+    let operation = "@ext/af_anomaly_obs@1.scan@1";
+    assert!(afl_ir::is_monitor_watch(operation));
+    assert_eq!(
+        serde_json::to_value(afl_ir::trust::effect_class(operation).unwrap()).unwrap(),
+        "read_only"
+    );
+
+    for (source, lock, expected_attempts) in [
+        ("af_anomaly_guardian.afl", "afl.lock", &[0, 0, 0, 0][..]),
+        (
+            "handoff/prepare_af_anomaly.afl",
+            "handoff/afl.lock",
+            &[0][..],
+        ),
+        (
+            "remediation/remediate_af_anomaly.afl",
+            "remediation/afl.lock",
+            &[4, 2, 4, 4][..],
+        ),
+    ] {
+        for (schema, artifact) in [
+            ("afl-lock-v1.json", lock.to_owned()),
+            ("afl-sim-suite-v2.json", format!("{source}.sim.json")),
+        ] {
+            valid(
+                &validator(schema),
+                &serde_json::from_slice(&std::fs::read(dir.path().join(artifact)).unwrap())
+                    .unwrap(),
+            );
+        }
+        success(run_in_offline_directory(dir.path(), &["check", source]));
+        let compiled: Value = serde_json::from_str(&success(run_in_offline_directory(
+            dir.path(),
+            &["compile", source],
+        )))
+        .unwrap();
+        valid(&validator("afl-compilation-v6.json"), &compiled);
+
+        let simulate = || {
+            success(run_in_offline_directory(
+                dir.path(),
+                &["test", "--json", "--seed", "17..17", source],
+            ))
+        };
+        let report: Value = serde_json::from_str(&simulate()).unwrap();
+        let replay: Value = serde_json::from_str(&simulate()).unwrap();
+        let cases = report["suites"][0]["cases"].as_array().unwrap();
+        assert_eq!(report["passed"], expected_attempts.len());
+        assert_eq!(report["failed"], 0);
+        assert_eq!(report["suites"][0]["cases"], replay["suites"][0]["cases"]);
+        for (case, attempts) in cases.iter().zip(expected_attempts) {
+            assert_eq!(case["counts"]["agent_attempts"], *attempts, "{case}");
+            assert_eq!(case["counts"]["remote_mutations"], 0, "{case}");
+        }
     }
 }
 

@@ -127,7 +127,7 @@ endif
 	$(if $(filter changelog-notes,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/changelog-notes: NOT RUN ===",$(CI_STEP) --stage release changelog-notes python3 scripts/changelog-notes.py --check)
 	$(if $(filter quarantine-scan-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/quarantine-scan-tests: NOT RUN ===",$(CI_STEP) --stage release quarantine-scan-tests python3 scripts/test-class-python.py test-test-quarantine.py "$(BASE_EVIDENCE)/test-test-quarantine.py.xml")
 	$(if $(filter af-pin-tests,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin-tests: NOT RUN ===",$(CI_STEP) --stage release af-pin-tests python3 scripts/test-class-python.py test-af-pin.py "$(BASE_EVIDENCE)/test-af-pin.py.xml")
-	$(if $(filter af-pin,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin: NOT RUN ===",$(CI_STEP) --stage release af-pin env AF_PIN_TARGET_BASE="$${AF_HARNESS_PR_BASE-}" python3 scripts/af-pin.py --check)
+	$(if $(filter af-pin,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/af-pin: NOT RUN ===",$(CI_STEP) --stage release af-pin env AF_PIN_TARGET_BASE="$${AF_HARNESS_PR_BASE-}" AF_PIN_PUBLISHED_REPO="$${AF_PIN_PUBLISHED_REPO-}" python3 scripts/af-pin.py --check)
 	$(if $(filter telemetry-contract,$(_ACTIVE_SKIP_RELEASE_STEPS)),@echo "=== release/telemetry-contract: NOT RUN ===",$(CI_STEP) --stage release telemetry-contract python3 -I scripts/test-performance.py --module test_telemetry_bench_contracts)
 
 # Offline advisory orchestration checks against the native inspection fixture, the pull
@@ -136,10 +136,14 @@ endif
 # digest against the staged policy and any installed guarded measure (ADR-0185).
 preflight-check: aflip-check
 	$(CI_STEP) --stage preflight ci-disk python3 scripts/test-ci-disk.py
+	$(CI_STEP) --stage preflight ci-rustc-wrapper python3 scripts/test-ci-rustc-wrapper.py
+	$(CI_STEP) --stage preflight cargo-mirror python3 scripts/test-cargo-mirror.py
+	$(CI_STEP) --stage preflight ci-cache-gc python3 scripts/test-ci-cache-gc.py
 	$(CI_STEP) --stage preflight adr-catalog python3 scripts/test-adr.py
 	$(CI_STEP) --stage preflight task-preflight python3 scripts/test-task-preflight.py
 	$(CI_STEP) --stage preflight prereqs python3 scripts/test-prereqs.py
 	$(CI_STEP) --stage preflight gate-owner python3 scripts/test-gate-owner.py
+	$(CI_STEP) --stage preflight worker-admission python3 scripts/test-worker-admission.py
 	$(CI_STEP) --stage preflight nextest-gate python3 scripts/test-nextest-gate.py
 	$(CI_STEP) --stage preflight stress-proof python3 scripts/test-stress-proof.py
 	$(CI_STEP) --stage preflight test-time-report python3 scripts/test-test-time-report.py
@@ -149,6 +153,9 @@ preflight-check: aflip-check
 	$(CI_STEP) --stage preflight pr-report python3 scripts/test-check-pr-report.py
 	$(CI_STEP) --stage preflight pr-lines python3 scripts/test-pr-lines.py
 	$(CI_STEP) --stage preflight test-classes python3 scripts/test-class-python.py test-test-classes.py "$(BASE_EVIDENCE)/test-test-classes.py.xml"
+	$(CI_STEP) --stage preflight release-attestation python3 scripts/test-release-attestation.py
+	$(CI_STEP) --stage preflight bench-build-linker python3 scripts/test-class-python.py test-bench-build-linker.py "$(BASE_EVIDENCE)/test-bench-build-linker.py.xml"
+	$(CI_STEP) --stage preflight ci-negative-drills python3 scripts/test-class-python.py test-ci-negative-drills.py "$(BASE_EVIDENCE)/test-ci-negative-drills.py.xml"
 	$(CI_STEP) --stage preflight test-catalog python3 scripts/test-classes.py audit
 	$(CI_STEP) --stage preflight workspace-fixtures python3 scripts/test-workspace-fixtures.py
 	$(CI_STEP) --stage preflight performance-schemas python3 scripts/performance/schemas.py

@@ -22,7 +22,7 @@ import zipfile
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
-SCHEMA = 'af.dev-release-run/3'
+SCHEMA = 'af.dev-release-run/4'
 AUTHORIZATION = 'normal-release-pr-check-merge-and-signed-publication-v1'
 DRIVER_DEADLINE = None
 
@@ -43,12 +43,228 @@ RELEASE_VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 
 RUN_REQUIRED = ('schema', 'plan', 'identity', 'authorization', 'created', 'updated',
                 'receipts', 'stage', 'status')
-RUN_OPTIONAL = ('candidate', 'candidate_tree', 'merged', 'published', 'pin', 'failure')
+RUN_OPTIONAL = ('candidate', 'candidate_tree', 'merged', 'commit_identities', 'published', 'pin', 'failure')
+COMMIT_IDENTITY_FIELDS = (
+    'pr_head_sha',
+    'synthetic_merge_sha',
+    'merge_group_sha',
+    'landed_sha',
+    'peeled_tag_sha',
+)
+MERGE_METHODS = ('squash', 'merge-queue', 'ff-only')
 PLAN_FIELDS = ('repo', 'remote', 'source', 'version', 'branch', 'policy', 'profile',
                'executor', 'date', 'signing_readiness', 'main_policy')
 STAGES = ('preflight', 'preparation', 'validation', 'branch', 'pr', 'checks', 'merge', 'publication')
 RECEIPT_FIELDS = ('status', 'at', 'source', 'checks', 'planned_paths', 'paths', 'key',
-                  'commit', 'url', 'number', 'next', 'checksums', 'features', 'commands', 'creation')
+                  'commit', 'url', 'number', 'next', 'checksums', 'features', 'commands',
+                  'creation', 'merge_method', 'sha_preserved')
+
+
+PIN_JOB_NAMES = frozenset({'pin the release in .af/af.lock', 'pin'})
+SIGN_BUNDLE_JOB_NAMES = frozenset({'sign release bundle', 'sign-bundle'})
+QUALIFY_AGGREGATE_JOB_NAMES = frozenset({'aggregate exact-payload qualification', 'qualify-aggregate'})
+PUBLISH_JOB_NAMES = frozenset({'publish', 'sign and publish'})
+CANONICAL_VERDICT_CHECK = 'ci / gate-verdict'
+_SHARDED_CLASS_RE = re.compile(
+    r'^validation / class ([a-z0-9_-]+) shard ([1-9][0-9]*)/([1-9][0-9]*) \((ubuntu-latest|macos-latest)\)$'
+)
+_UNSHARDED_CLASS_RE = re.compile(
+    r'^validation / class ([a-z0-9_-]+) \((ubuntu-latest|macos-latest)\)$'
+)
+_VALIDATION_PLACEHOLDER_NAMES = frozenset({
+    'validation / base',
+    'validation / base-smoke',
+    'validation / build-test-archive',
+    'validation / classes',
+    'validation / classes-sharded',
+    'validation / check',
+})
+
+
+def _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted):
+    """Verify exact job roster for Linux-only (#1439), legacy/shadow, Linux-only-check, or split-base cutover."""
+    hosted_names = {'validation / ' + job for job in hosted}
+    linux_check = {'validation / check (ubuntu-latest)'}
+    linux_base = {'validation / base (ubuntu-latest)'}
+    linux_classes = {'validation / class %s (ubuntu-latest)' % c for c in selected_classes}
+    linux_only_unsharded = (
+        {'validation / resolve', 'validation / lint'}
+        | linux_base | linux_check | linux_classes | hosted_names
+    )
+    if observed_names == linux_only_unsharded:
+        upstream_of_gates = tuple(sorted({'validation / resolve'} | linux_base | linux_classes | hosted_names))
+        causal_dependencies = {
+            name: ('validation / resolve',)
+            for name in linux_base | linux_classes | hosted_names
+        }
+        for name in {'validation / lint'} | linux_check:
+            causal_dependencies[name] = upstream_of_gates
+        placeholder_expansions = {
+            'validation / base': linux_base,
+            'validation / classes': linux_classes,
+            'validation / check': linux_check,
+        }
+        return observed_names, causal_dependencies, placeholder_expansions
+
+    expected_pairs = {(os_name, c) for os_name in ('ubuntu-latest', 'macos-latest') for c in selected_classes}
+    unsharded_classes = {'validation / class %s (%s)' % (c, os_name) for os_name, c in expected_pairs}
+    base_jobs = {
+        'validation / base (ubuntu-latest)',
+        'validation / base (macos-latest)',
+    }
+    legacy_checks = {
+        'validation / check (ubuntu-latest)',
+        'validation / check (macos-latest)',
+    }
+    legacy = {'validation / resolve', 'validation / lint'} | base_jobs | legacy_checks | unsharded_classes | hosted_names
+    linux_only_check = legacy - {'validation / check (macos-latest)'}
+    if observed_names == legacy or observed_names == linux_only_check:
+        check_jobs = legacy_checks if observed_names == legacy else linux_check
+        upstream_of_gates = tuple(sorted({'validation / resolve'} | base_jobs | unsharded_classes | hosted_names))
+        causal_dependencies = {
+            name: ('validation / resolve',)
+            for name in base_jobs | unsharded_classes | hosted_names
+        }
+        for name in {'validation / lint'} | check_jobs:
+            causal_dependencies[name] = upstream_of_gates
+        placeholder_expansions = {
+            'validation / base': base_jobs,
+            'validation / classes': unsharded_classes,
+            'validation / check': check_jobs,
+        }
+        return observed_names, causal_dependencies, placeholder_expansions
+
+    base_lint_jobs = {'validation / base-lint-policy (ubuntu-latest)'}
+    macos_split_markers = {
+        'validation / base-smoke (macos-latest)',
+        'validation / build-test-archive (macos-latest)',
+    }
+    has_macos_split = bool(observed_names & macos_split_markers)
+    split_oses = ('ubuntu-latest', 'macos-latest') if has_macos_split else ('ubuntu-latest',)
+    expected_pairs = {(os_name, c) for os_name in split_oses for c in selected_classes}
+    unsharded_classes = {'validation / class %s (%s)' % (c, os_name) for os_name, c in expected_pairs}
+    base_smoke_jobs = {'validation / base-smoke (%s)' % os_name for os_name in split_oses}
+    archive_jobs = {'validation / build-test-archive (%s)' % os_name for os_name in split_oses}
+    split_base_fixed = (
+        {'validation / resolve', 'validation / lint'}
+        | linux_check
+        | base_lint_jobs
+        | base_smoke_jobs
+        | archive_jobs
+        | hosted_names
+    )
+    if not split_base_fixed <= observed_names:
+        return None
+    remainder = observed_names - split_base_fixed
+    class_os_by_name = {}
+    if remainder == unsharded_classes:
+        for os_name, c in expected_pairs:
+            class_os_by_name['validation / class %s (%s)' % (c, os_name)] = os_name
+    else:
+        sharded = {}
+        unsharded_seen = set()
+        for name in remainder:
+            m = _SHARDED_CLASS_RE.fullmatch(name)
+            if m:
+                cls, shard_id, shard_count, os_name = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4)
+                pair = (os_name, cls)
+                if pair not in expected_pairs or shard_id > shard_count:
+                    return None
+                entry = sharded.setdefault(pair, (shard_count, set()))
+                if entry[0] != shard_count or shard_id in entry[1]:
+                    return None
+                entry[1].add(shard_id)
+                class_os_by_name[name] = os_name
+                continue
+            u = _UNSHARDED_CLASS_RE.fullmatch(name)
+            if u:
+                pair = (u.group(2), u.group(1))
+                if pair not in expected_pairs or pair in unsharded_seen:
+                    return None
+                unsharded_seen.add(pair)
+                class_os_by_name[name] = u.group(2)
+                continue
+            return None
+        if set(sharded) & unsharded_seen:
+            return None
+        if set(sharded) | unsharded_seen != expected_pairs:
+            return None
+        if not all(seen == set(range(1, count + 1)) for count, seen in sharded.values()):
+            return None
+    class_jobs = set(remainder)
+    upstream_of_gates = tuple(sorted(
+        {'validation / resolve'} | base_lint_jobs | archive_jobs | base_smoke_jobs | class_jobs | hosted_names
+    ))
+    causal_dependencies = {
+        name: ('validation / resolve',)
+        for name in base_lint_jobs | archive_jobs | hosted_names
+    }
+    for os_name in split_oses:
+        causal_dependencies['validation / base-smoke (%s)' % os_name] = (
+            'validation / resolve',
+            'validation / build-test-archive (%s)' % os_name,
+        )
+    for name, os_name in class_os_by_name.items():
+        causal_dependencies[name] = (
+            'validation / resolve',
+            'validation / build-test-archive (%s)' % os_name,
+        )
+    for name in {'validation / lint'} | linux_check:
+        causal_dependencies[name] = upstream_of_gates
+    placeholder_expansions = {
+        'validation / base-smoke': base_smoke_jobs,
+        'validation / build-test-archive': archive_jobs,
+        'validation / classes': class_jobs,
+        'validation / classes-sharded': class_jobs,
+        'validation / check': linux_check,
+    }
+    return observed_names, causal_dependencies, placeholder_expansions
+
+
+def _matches_release_pr_validation_roster(observed_names, selected_classes, hosted):
+    """Verify exact job roster for legacy/shadow, Linux-only-check, or split-base cutover."""
+    return _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted) is not None
+
+
+def _required_verdict_mode(checks):
+    names = {c.get('name') for c in checks if isinstance(c, dict) and c.get('name')}
+    if CANONICAL_VERDICT_CHECK in names:
+        return 'canonical' if names == {CANONICAL_VERDICT_CHECK} else 'shadow'
+    return 'legacy'
+
+
+def _is_qualify_job_name(name):
+    text = str(name or '')
+    return text in QUALIFY_AGGREGATE_JOB_NAMES or text.startswith(('qualify ', 'qualify-'))
+
+
+def _publication_topology_passed(release_jobs, *, is_prerelease):
+    """Accept legacy single-job publication or separated sign-bundle/qualify/publish topology."""
+    separated = any(
+        j.get('name') in SIGN_BUNDLE_JOB_NAMES
+        or _is_qualify_job_name(j.get('name'))
+        or j.get('name') == 'publish'
+        for j in release_jobs
+    )
+    if not separated:
+        return any(j.get('name') == 'sign and publish' and j.get('conclusion') == 'success'
+                   for j in release_jobs)
+    sign_ok = any(j.get('name') in SIGN_BUNDLE_JOB_NAMES and j.get('conclusion') == 'success'
+                  for j in release_jobs)
+    publish_ok = any(j.get('name') in PUBLISH_JOB_NAMES and j.get('conclusion') == 'success'
+                     for j in release_jobs)
+    if not is_prerelease:
+        skipped_qualify = [
+            j.get('name') for j in release_jobs
+            if _is_qualify_job_name(j.get('name')) and j.get('conclusion') == 'skipped'
+        ]
+        if skipped_qualify:
+            raise Refusal('release_workflow_failed: stable release cannot skip exact-payload qualification: '
+                          + ', '.join(skipped_qualify))
+        qualify_ok = any(j.get('name') in QUALIFY_AGGREGATE_JOB_NAMES and j.get('conclusion') == 'success'
+                         for j in release_jobs)
+        return bool(sign_ok and qualify_ok and publish_ok)
+    return bool(sign_ok and publish_ok)
 
 
 def canonical_workflow(path, expected):
@@ -60,7 +276,10 @@ def canonical_workflow(path, expected):
 
 def state_schema():
     def receipt_schema(stage):
-        fields = {key: {} for key in RECEIPT_FIELDS if key != 'creation'}
+        fields = {
+            key: {} for key in RECEIPT_FIELDS
+            if key not in ('creation', 'merge_method', 'sha_preserved')
+        }
         schema = {'type': 'object', 'additionalProperties': False,
                   'required': ['status', 'at'], 'properties': fields}
         if stage == 'branch':
@@ -68,12 +287,24 @@ def state_schema():
             schema.update({'if': {'properties': {'status': {'const': 'complete'}}},
                            'then': {'required': ['commit', 'creation']},
                            'else': {'not': {'required': ['creation']}}})
+        elif stage == 'merge':
+            fields['merge_method'] = {'enum': list(MERGE_METHODS)}
+            fields['sha_preserved'] = {'type': 'boolean'}
         return schema
 
     properties = {key: {'type': 'string'} for key in (*RUN_REQUIRED, *RUN_OPTIONAL)}
     properties.update({
         'schema': {'const': SCHEMA}, 'authorization': {'enum': [None, AUTHORIZATION]},
         'created': {'type': 'integer'}, 'updated': {'type': 'integer'},
+        'commit_identities': {
+            'type': 'object',
+            'additionalProperties': False,
+            'required': list(COMMIT_IDENTITY_FIELDS),
+            'properties': {
+                field: {'anyOf': [{'type': 'null'}, {'type': 'string', 'pattern': '^[0-9a-f]{40}$'}]}
+                for field in COMMIT_IDENTITY_FIELDS
+            },
+        },
         'published': {'type': 'boolean'}, 'pin': {'type': 'object'},
         'plan': {'type': 'object', 'additionalProperties': False, 'required': list(PLAN_FIELDS),
                  'properties': {key: {'type': 'object' if key == 'policy' else 'string'}
@@ -96,6 +327,13 @@ def validate_state(state):
     policy = state['plan']['policy']
     if not isinstance(policy, dict) or policy.get('schema') != 'af.dev-release-policy/3':
         raise Refusal('foreign_state: unsupported release policy version')
+    if 'commit_identities' in state:
+        identities = state['commit_identities']
+        if (not isinstance(identities, dict)
+                or set(identities) != set(COMMIT_IDENTITY_FIELDS)
+                or any(v is not None and (not isinstance(v, str) or not re.fullmatch('[0-9a-f]{40}', v))
+                       for v in identities.values())):
+            raise Refusal('foreign_state: invalid commit_identities')
     for stage, receipt in state['receipts'].items():
         if (not isinstance(receipt, dict) or set(receipt) - set(RECEIPT_FIELDS)
                 or not {'status', 'at'} <= set(receipt)):
@@ -110,6 +348,13 @@ def validate_state(state):
                 raise Refusal('foreign_state: invalid branch creation receipt')
         elif 'creation' in receipt:
             raise Refusal('foreign_state: unexpected branch creation evidence')
+        if stage == 'merge':
+            if 'merge_method' in receipt and receipt['merge_method'] not in MERGE_METHODS:
+                raise Refusal('foreign_state: invalid merge_method receipt field')
+            if 'sha_preserved' in receipt and type(receipt['sha_preserved']) is not bool:
+                raise Refusal('foreign_state: invalid sha_preserved receipt field')
+        elif 'merge_method' in receipt or 'sha_preserved' in receipt:
+            raise Refusal('foreign_state: unexpected merge receipt evidence')
     if (state['authorization'] not in (None, AUTHORIZATION)
             or not isinstance(state['created'], int) or not isinstance(state['updated'], int)
             or state['stage'] not in STAGES):
@@ -845,34 +1090,99 @@ class Controller:
             raise Refusal('validation_policy: enable the declared CI workflow')
         return workflow
 
-    def validation_plan_artifact(self, selected):
+    def _attempt_ledger(self):
+        spec = importlib.util.spec_from_file_location('release_attempt_ledger', ROOT / 'scripts/attempt-ledger.py')
+        ledger = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ledger)
+        return ledger
+
+    def _resolve_validation_plan_artifact(self, selected):
         artifacts = self.pages('actions/runs/%s/artifacts' % selected['id'], 'artifacts')
-        plans = {}
-        for artifact in artifacts:
-            match = re.fullmatch(r'validation-plan-([1-9][0-9]*)', artifact.get('name', ''))
-            if match and (attempt := int(match[1])) <= selected['run_attempt']:
-                plans.setdefault(attempt, []).append(artifact)
-        if not plans:
-            return None
-        attempt = max(plans)
-        matches = plans[attempt]
+        attempt = selected['run_attempt']
+        if attempt == 1:
+            name = 'validation-plan-%s-%s' % (selected['id'], attempt)
+            matches = [a for a in artifacts if a.get('name') == name]
+            if not matches:
+                return None, None
+            if len(matches) != 1 or matches[0].get('expired'):
+                raise Refusal('checks_rejected: ambiguous or expired validation plan')
+            artifact = matches[0]
+            origin = artifact.get('workflow_run') or {}
+            if origin.get('id') != selected['id'] or origin.get('head_sha') != selected['head_sha']:
+                raise Refusal('checks_rejected: foreign validation plan origin')
+            return artifact, 1
+        ledger = self._attempt_ledger()
+        jobs_by_attempt = {
+            a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
+            for a in range(1, attempt + 1)
+        }
+        try:
+            prov = ledger.resolve_producer_attempt(
+                jobs_by_attempt,
+                artifacts,
+                run_id=selected['id'],
+                current_attempt=attempt,
+                producer_kind='plan',
+                expected_candidate_sha=selected['head_sha'],
+            )
+        except ledger.LedgerError as error:
+            msg = str(error)
+            if 'missing producer artifact' in msg:
+                return None, None
+            if (selected.get('status') != 'completed'
+                    and ("status='queued'" in msg or "status='in_progress'" in msg
+                         or 'missing producer job' in msg)):
+                return None, None
+            raise Refusal('checks_rejected: ' + msg) from error
+        artifact_id = prov.get('artifact_id')
+        producer_attempt = prov.get('producer_attempt')
+        artifact_name = prov.get('artifact_name')
+        if (type(artifact_id) is not int or artifact_id < 1
+                or type(producer_attempt) is not int or not (1 <= producer_attempt <= attempt)
+                or artifact_name != ledger.plan_artifact_name(selected['id'], producer_attempt)):
+            raise Refusal('checks_rejected: invalid validation plan provenance')
+        matches = [
+            a for a in artifacts
+            if a.get('id') == artifact_id and a.get('name') == artifact_name
+        ]
         if len(matches) != 1 or matches[0].get('expired'):
             raise Refusal('checks_rejected: ambiguous or expired validation plan')
         artifact = matches[0]
-        origin = artifact.get('workflow_run', {})
+        origin = artifact.get('workflow_run') or {}
         if origin.get('id') != selected['id'] or origin.get('head_sha') != selected['head_sha']:
             raise Refusal('checks_rejected: foreign validation plan origin')
-        return artifact, attempt
+        return artifact, producer_attempt
+
+    def _has_retained_plan_artifact(self, selected):
+        """Return True if any attempt 1..=run_attempt retained a validation plan artifact."""
+        artifacts = self.pages('actions/runs/%s/artifacts' % selected['id'], 'artifacts')
+        prefix = 'validation-plan-%s-' % selected['id']
+        for artifact in artifacts:
+            name = artifact.get('name', '')
+            if not name.startswith(prefix):
+                continue
+            suffix = name[len(prefix):]
+            if re.fullmatch(r'[1-9][0-9]*', suffix) and int(suffix) <= selected['run_attempt']:
+                return True
+        return False
+
+    def validation_plan_artifact(self, selected):
+        artifact, _ = self._resolve_validation_plan_artifact(selected)
+        return artifact
 
     def validation_plan(self, selected):
-        """Read the newest retained resolver output of this exact run."""
-        retained = self.validation_plan_artifact(selected)
-        if retained is None:
+        """Read the newest verified resolver output of this exact run."""
+        artifact, resolve_attempt = self._resolve_validation_plan_artifact(selected)
+        if artifact is None:
             return None
-        artifact, attempt = retained
-        archive = subprocess.run(['gh', 'api', 'repos/' + self.args.repo +
-                                  '/actions/artifacts/%s/zip' % artifact['id']],
-                                 capture_output=True, timeout=remaining())
+        try:
+            archive = subprocess.run(['gh', 'api', 'repos/' + self.args.repo +
+                                      '/actions/artifacts/%s/zip' % artifact['id']],
+                                     capture_output=True, timeout=remaining())
+        except subprocess.TimeoutExpired:
+            if DRIVER_DEADLINE is not None and time.monotonic() >= DRIVER_DEADLINE:
+                raise DriverTimeout() from None
+            raise
         if (archive.returncode or len(archive.stdout) > 1024 * 1024
                 or artifact.get('digest') != 'sha256:' + hashlib.sha256(archive.stdout).hexdigest()):
             raise Refusal('checks_rejected: validation plan download/digest differs')
@@ -897,7 +1207,7 @@ class Controller:
                 or [x.get('sha') for x in commit.get('parents', [])] != [p['source'], self.state['candidate']]
                 or commit.get('tree', {}).get('sha') != self.state['candidate_tree']):
             raise Refusal('checks_rejected: tested merge source/base/tree differs')
-        return plan, artifact, resolver, attempt
+        return plan, artifact, resolver, resolve_attempt
 
     def latest_pr_run(self, pr, workflow):
         p = self.state['plan']
@@ -918,7 +1228,7 @@ class Controller:
             # A cancelled or skipped run is planless only across all its attempts.
             # Recheck it on the final observation in case a plan or rerun becomes visible.
             if (run['status'] == 'completed' and run.get('conclusion') in ('cancelled', 'skipped')
-                    and self.validation_plan_artifact(run) is None):
+                    and not self._has_retained_plan_artifact(run)):
                 continue
             return run
         return None
@@ -936,7 +1246,7 @@ class Controller:
             return None
         evidence = self.validation_plan(selected)
         if evidence is not None:
-            plan, artifact, resolver, plan_attempt = evidence
+            plan, artifact, resolver, resolve_attempt = evidence
             expected = resolver.resolve(['release:' + p['profile']], 'release_pr', plan['sha'], p['version'])
             if plan['profile'] != expected['profile'] or plan['selected'] != expected['selected']:
                 return None # An older opened event may be fast, even cancelled by labeling.
@@ -945,48 +1255,106 @@ class Controller:
             raise Refusal('checks_rejected: release CI ' + str(conclusion))
         if evidence is None:
             return None
-        # A failed-jobs rerun retains jobs that did not execute again. Results before
-        # the selected resolver output cannot establish completion under that plan.
-        latest_jobs = {}
-        for job_attempt in range(attempt, plan_attempt - 1, -1):
-            batch = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], job_attempt), 'jobs')
-            names = set()
-            for job in batch:
-                # The endpoint binds the attempt. GitHub may omit run_attempt from the job.
-                if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
-                        or job.get('run_attempt', job_attempt) != job_attempt):
-                    raise Refusal('checks_rejected: foreign CI job identity/attempt')
-                name = job['name']
-                if name in names:
-                    raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
-                names.add(name)
-                if name == 'validation / resolve' and job_attempt != plan_attempt:
-                    if not completed:
-                        return None  # A newer resolver may still retain its plan.
-                    raise Refusal('checks_rejected: validation plan predates the latest resolver job')
-                latest_jobs.setdefault(name, job)
-        jobs = list(latest_jobs.values())
-        advisory = [job for job in jobs if job['name'].startswith('afl-native-reference / ')]
-        jobs = [job for job in jobs if not job['name'].startswith('afl-native-reference / ')]
-        if not completed and (not any(job['status'] != 'completed' for job in advisory)
-                              or any(job['status'] != 'completed' for job in jobs)):
-            return None
-        if conclusion == 'failure' and not any(
-                job.get('status') == 'completed' and job.get('conclusion') in
-                ('failure', 'timed_out', 'action_required', 'startup_failure') for job in advisory):
-            raise Refusal('checks_rejected: release CI failure')
-        required = {'validation / resolve', 'validation / lint',
-                    'validation / base (ubuntu-latest)', 'validation / check (ubuntu-latest)'}
-        required.update('validation / class %s (ubuntu-latest)' % kind for kind in plan['selected'])
         hosted = resolver.catalog()['hosted_checks']
-        required.update('validation / ' + job for job in hosted)
-        if required != {j['name'] for j in jobs}:
-            if not completed:
-                return None  # Some matrix jobs may not have started yet.
-            raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
+        if attempt == 1:
+            raw_jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
+            for job in raw_jobs:
+                # The attempt-specific endpoint is authoritative. GitHub's documented
+                # job shape omits run_attempt; check it as well when supplied.
+                if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                        or job.get('run_attempt', attempt) != attempt):
+                    raise Refusal('checks_rejected: foreign CI job identity/attempt')
+            advisory = [j for j in raw_jobs if j['name'].startswith('afl-native-reference / ')]
+            jobs = [j for j in raw_jobs if not j['name'].startswith('afl-native-reference / ')]
+            if not completed and (not any(j['status'] != 'completed' for j in advisory)
+                                  or any(j['status'] != 'completed' for j in jobs)):
+                return None
+            if conclusion == 'failure' and not any(
+                    j.get('status') == 'completed' and j.get('conclusion') in
+                    ('failure', 'timed_out', 'action_required', 'startup_failure') for j in advisory):
+                raise Refusal('checks_rejected: release CI failure')
+            names = [j['name'] for j in jobs]
+            if len(names) != len(set(names)) or not _matches_release_pr_validation_roster(
+                    set(names), plan['selected'], hosted):
+                if not completed:
+                    return None  # Some matrix jobs may not have started yet.
+                raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
+            latest_jobs = [(attempt, job) for job in jobs]
+        else:
+            ledger = self._attempt_ledger()
+            raw_jobs_by_attempt = {
+                a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
+                for a in range(1, attempt + 1)
+            }
+            jobs_by_attempt = {}
+            advisory_by_name = {}
+            for job_att in range(1, attempt + 1):
+                val_batch = []
+                for job in raw_jobs_by_attempt[job_att]:
+                    name = job.get('name', '')
+                    if isinstance(name, str) and name.startswith('afl-native-reference / '):
+                        raw_att = job.get('run_attempt', job_att)
+                        if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                                or type(raw_att) is not int or not (1 <= raw_att <= job_att)):
+                            raise Refusal('checks_rejected: foreign CI job identity/attempt')
+                        prev = advisory_by_name.get(name)
+                        if prev is None or raw_att >= prev[0]:
+                            advisory_by_name[name] = (raw_att, job)
+                    else:
+                        val_batch.append(job)
+                jobs_by_attempt[job_att] = val_batch
+            advisory = [job for _, job in advisory_by_name.values()]
+            if not completed and not any(j.get('status') != 'completed' for j in advisory):
+                return None
+            if conclusion == 'failure' and not any(
+                    j.get('status') == 'completed' and j.get('conclusion') in
+                    ('failure', 'timed_out', 'action_required', 'startup_failure') for j in advisory):
+                raise Refusal('checks_rejected: release CI failure')
+            observed_names = {
+                j['name']
+                for items in jobs_by_attempt.values()
+                for j in items
+                if isinstance(j, dict) and isinstance(j.get('name'), str)
+            }
+            topology = _resolve_release_pr_validation_topology(
+                observed_names - _VALIDATION_PLACEHOLDER_NAMES,
+                plan['selected'],
+                hosted,
+            )
+            if topology is None:
+                if not completed:
+                    return None  # Some matrix jobs may not have started yet.
+                raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
+            required, causal_dependencies, placeholder_expansions = topology
+            try:
+                effective = ledger.resolve_effective_jobs(
+                    jobs_by_attempt,
+                    current_attempt=attempt,
+                    required_jobs=required,
+                    run_id=selected['id'],
+                    expected_head_sha=selected['head_sha'],
+                    producer_attempts={'validation / resolve': resolve_attempt},
+                    causal_dependencies=causal_dependencies,
+                    placeholder_expansions=placeholder_expansions,
+                )
+            except ledger.LedgerError as error:
+                if not completed and 'missing' in str(error):
+                    return None  # Some matrix jobs may not have started yet.
+                raise Refusal('checks_rejected: ' + str(error)) from error
+            latest_jobs = [effective[name] for name in sorted(effective)]
+            jobs = [job for _, job in latest_jobs]
+            if not completed and any(j.get('status') != 'completed' for j in jobs):
+                return None
         needs = {job: {'result': 'success'} for job in ('resolve', 'base', 'classes')}
         needs['resolve']['outputs'] = {'plan': json.dumps(plan)}
-        for job in jobs:
+        for job_att, job in latest_jobs:
+            # The attempt-specific endpoint is authoritative. GitHub's documented
+            # job shape omits run_attempt; check it as well when supplied.
+            if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                    or (attempt == 1 and job.get('run_attempt', attempt) != attempt)
+                    or (attempt > 1 and (type(job.get('run_attempt', job_att)) is not int
+                                         or not (1 <= job.get('run_attempt', job_att) <= attempt)))):
+                raise Refusal('checks_rejected: foreign CI job identity/attempt')
             local_name = job['name'].removeprefix('validation / ')
             expected = ('skipped' if local_name in hosted and hosted[local_name] not in plan['selected']
                         else 'success')
@@ -998,9 +1366,14 @@ class Controller:
         resolver.aggregate(plan, needs)
         # gh exits 1 with no JSON when no checks are formally required. The
         # diagnostic is distinct from an API/permission error; never swallow either.
-        result = subprocess.run(['gh', 'pr', 'checks', str(pr['number']), '--required',
-                                 '--json', 'name,bucket,link', '--repo', self.args.repo],
-                                capture_output=True, text=True, timeout=remaining())
+        try:
+            result = subprocess.run(['gh', 'pr', 'checks', str(pr['number']), '--required',
+                                     '--json', 'name,bucket,link', '--repo', self.args.repo],
+                                    capture_output=True, text=True, timeout=remaining())
+        except subprocess.TimeoutExpired:
+            if DRIVER_DEADLINE is not None and time.monotonic() >= DRIVER_DEADLINE:
+                raise DriverTimeout() from None
+            raise
         if not result.stdout.strip():
             if result.returncode == 1 and result.stderr.strip().startswith('no required checks reported on the'):
                 checks = []
@@ -1014,6 +1387,7 @@ class Controller:
             raise Refusal('checks_rejected: required PR checks failed')
         if any(c['bucket'] != 'pass' for c in checks):
             return None
+        verdict_mode = _required_verdict_mode(checks)
         observed = self.api('actions/runs/' + str(selected['id']))
         if any(observed.get(k) != selected.get(k) for k in
                ('head_sha', 'workflow_id', 'path', 'event', 'head_branch', 'pull_requests',
@@ -1024,7 +1398,8 @@ class Controller:
         if self.latest_pr_run(pr, workflow) != selected:
             return None
         return [{'workflow': policy['workflow'], 'run_id': selected['id'],
-                 'attempt': attempt, 'plan': plan, 'plan_artifact': {k: artifact[k] for k in
+                 'attempt': attempt, 'plan': plan, 'verdict_mode': verdict_mode,
+                 'plan_artifact': {k: artifact[k] for k in
                      ('id', 'name', 'digest')}, 'jobs': [{k: j[k] for k in
                      ('id', 'name', 'status', 'conclusion', 'head_sha', 'run_id')} for j in jobs]}, *checks]
 
@@ -1407,8 +1782,17 @@ class Controller:
             self.unchanged_main()
             self.select_version(p['source'], p['version'])
             self.merge_prerequisite()
-            self.receipt('merge', 'intent', number=pr['number'])
-            self.gh('pr', 'merge', str(pr['number']), '--squash', '--match-head-commit', self.state['candidate'])
+            merge_method = getattr(self.args, 'merge_method', 'squash') or 'squash'
+            self.receipt('merge', 'intent', number=pr['number'], merge_method=merge_method)
+            if merge_method == 'merge-queue':
+                # SHA-preserving merge queue: enqueue with merge-commit method (never squash/rebase).
+                self.gh('pr', 'merge', str(pr['number']), '--auto', '--merge',
+                        '--match-head-commit', self.state['candidate'])
+            elif merge_method == 'ff-only':
+                # SHA-preserving fast-forward promotion while main == source.
+                self.git('push', 'origin', self.state['candidate'] + ':refs/heads/main')
+            else:
+                self.gh('pr', 'merge', str(pr['number']), '--squash', '--match-head-commit', self.state['candidate'])
             pr = self.find_pr()
             if not pr or pr['state'] != 'MERGED':
                 self.receipt('merge', 'waiting', commit=self.state['candidate'],
@@ -1422,7 +1806,15 @@ class Controller:
                 or self.git('show', '-s', '--format=%P', merged).split()[:1] != [p['source']]):
             raise Refusal('merge_source_conflict: merged bytes/lineage differ; evidence cannot be reused')
         self.state['merged'] = merged
-        self.receipt('merge', 'complete', commit=merged, url=pr['url'])
+        self.state['commit_identities'] = {
+            'pr_head_sha': self.state.get('candidate'),
+            'synthetic_merge_sha': None,
+            'merge_group_sha': merged if (getattr(self.args, 'merge_method', 'squash') == 'merge-queue') else None,
+            'landed_sha': merged,
+            'peeled_tag_sha': None,
+        }
+        self.receipt('merge', 'complete', commit=merged, url=pr['url'],
+                     sha_preserved=(merged == self.state.get('candidate')))
         self.artifacts()
 
     def publication_runs(self):
@@ -1432,15 +1824,15 @@ class Controller:
     def publication_jobs_pass(self, release_run):
         jobs = self.api('actions/runs/' + str(release_run['id']) + '/jobs?per_page=100')['jobs']
         # The pin-only job is downstream of publication and has independent policy.
-        release_jobs = [j for j in jobs if j['name'] != 'pin the release in .af/af.lock']
+        release_jobs = [j for j in jobs if j.get('name') not in PIN_JOB_NAMES]
         failed = [j['name'] for j in release_jobs
                   if j.get('conclusion') in ('failure', 'cancelled', 'timed_out',
                                              'action_required', 'startup_failure', 'stale')]
         if failed:
             raise Refusal('release_workflow_failed: ' + ', '.join(failed) +
                           '; inspect release workflow run ' + str(release_run['id']))
-        published = any(j['name'] == 'sign and publish' and j.get('conclusion') == 'success'
-                        for j in release_jobs)
+        is_prerelease = '-rc.' in self.state['plan']['version']
+        published = _publication_topology_passed(release_jobs, is_prerelease=is_prerelease)
         if release_run.get('status') == 'completed' and not published:
             raise Refusal('release_workflow_failed: completed run ' + str(release_run['id']) +
                           ' has no successful publication join; inspect workflow prerequisites')
@@ -1568,6 +1960,8 @@ def main():
     parser.add_argument('--remote', help='credential-free Git URL; defaults to GitHub HTTPS')
     parser.add_argument('--state', type=Path, help='owned private directory outside source')
     parser.add_argument('--profile', choices=('fast', 'full'), help='hosted CI validation profile (default fast)')
+    parser.add_argument('--merge-method', choices=('squash', 'merge-queue', 'ff-only'), default='squash',
+                        help='release PR promotion method (default squash; merge-queue/ff-only preserve exact SHA)')
     parser.add_argument('--source', help='optional required exact fetched main SHA')
     parser.add_argument('--version', help='exact RC version or explicit stable promotion')
     parser.add_argument('--format', choices=('json', 'markdown'), default='markdown')

@@ -58,21 +58,32 @@ labels for people and as a typed document for agents.
 
 ## 3. Capture
 
-### 3.1 The raw template
+### 3.1 Public GitHub issue forms
 
-`.github/ISSUE_TEMPLATE/raw.yml`, "Raw note (triaged automatically)". Three fields:
+Three plain-language issue forms under `.github/ISSUE_TEMPLATE/` capture external submissions
+without internal vocabulary and retire the earlier `raw.yml` and `feature_request.yml` forms:
 
-- **What I saw** (required). One paragraph. The title may be a sentence.
-- **Evidence** (optional). Anything pasteable: af Task ids, an `af task report` block, a commit
-  sha, a command with its stderr, a gate log path, a screenshot.
-- **Repro** (optional). Steps, or "seen in Task X" when that is all that is known.
+- `.github/ISSUE_TEMPLATE/first_run_feedback.yml`, "First-run feedback"
+  (`labels: [triage/pending]`): requires only **How did your first run go?**, with optional
+  step, version, OS/architecture, expected outcome, and short redacted error fields.
+- `.github/ISSUE_TEMPLATE/ask_a_question.yml`, "Ask a question" (`labels: [triage/pending]`):
+  requires only **What is your question?**, with optional version, OS/architecture, expected
+  outcome, and short redacted snippet fields.
+- `.github/ISSUE_TEMPLATE/bug_report.yml`, "Report a reproducible bug"
+  (`labels: [bug, triage/pending]`): requires only **What happened?**, with optional version,
+  OS/architecture, expected result, and short redacted error fields.
 
-The template applies exactly one label, `triage/pending`. It applies no class and no title
-prefix. The bug template keeps its fields but requires only `What happened`, `af version` and
-`Evidence`; the policy, command, platform and expected-behaviour fields become optional. The
-feature template keeps its fields. Both existing templates also apply `triage/pending`, so every new issue enters the same queue.
-The `bug` and `enhancement` labels those templates apply are queue hints that the runner is
-authorized to replace (§6.5).
+Every form opens with a pre-submission notice stating its audience, public visibility (requiring
+GitHub sign-in), private security reporting via GitHub Private Vulnerability Reporting
+(`/security/advisories/new`, documented in `SECURITY.md`), and what to omit (prompts,
+tokens, API keys, private repository names/paths, and raw logs) with concrete redaction
+examples. `.github/ISSUE_TEMPLATE/config.yml` disables blank issues, omits disabled GitHub
+Discussions links, and points security reports directly to GitHub Private Vulnerability
+Reporting (`/security/advisories/new`).
+
+Every form applies `triage/pending` so all new external issues enter the same triage queue.
+The `bug` queue hint on `bug_report.yml` (and any legacy `enhancement` label on existing
+issues) remains a queue hint that the runner is authorized to replace (§6.5).
 
 ### 3.2 Capture from a development session
 

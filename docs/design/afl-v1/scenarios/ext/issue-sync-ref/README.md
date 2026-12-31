@@ -20,6 +20,9 @@ The host starts one confined worker through `af-extension` for each batch of len
 `afl-ext/rpc@1` JSON-RPC requests. The exchange enforces a 1 MiB limit in each direction,
 separate limits on the two private context frames, and a 20-second worker timeout. The host admits
 `fetch_status` as read-only. Status-only batches use a read-only snapshot of the committed database.
+The `external_id` input also accepts `issue-key:<issue_key>` for a lookup bound to the exact
+key supplied to `sync_issue`. The host stores those keys in version 2 of the database and refuses
+earlier database versions.
 A fresh scope returns the unknown status at revision zero and stays empty. Invalid existing
 databases fail the exchange. Both read and write batches require the SQLite rollback-journal
 format for an existing database. The host checks the header before opening the file. SQLite's

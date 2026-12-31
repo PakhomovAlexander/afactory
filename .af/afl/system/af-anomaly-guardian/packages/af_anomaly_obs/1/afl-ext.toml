@@ -1,0 +1,22 @@
+schema = "afl-ext/1"
+id = "@ext/af_anomaly_obs"
+version = "1.0.0"
+kind = "connector"
+runtime = "rust"
+entrypoint = "bin/af-anomaly-observer"
+os_support = ["linux"]
+isolation = "per_tenant_profile"
+pool = { min_workers = 1, max_workers = 1, max_inflight_per_worker = 1 }
+
+[ops.scan]
+input_schema = "scan-in.json"
+output_schema = "scan-out.json"
+execution_mode = "active"
+min_pc_trust = "Untrusted"
+required_in_trust = {}
+output_trust = "TaskOutput"
+pure = false
+effect_class = "read_only"
+secrets = []
+egress = []
+writable_paths = []

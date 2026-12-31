@@ -1,0 +1,336 @@
+{
+  "$id": "urn:af:schema:test-class-receipt:4",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "artifact_digest": {
+      "anyOf": [
+        {
+          "pattern": "^sha256:[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "candidate_sha": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{40,64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "class": {
+      "anyOf": [
+        {
+          "enum": [
+            "functional",
+            "e2e",
+            "uix",
+            "perf"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "harness_digest": {
+      "anyOf": [
+        {
+          "pattern": "^sha256:[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "job_id": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "job_name": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kind": {
+      "enum": [
+        "functional",
+        "e2e",
+        "uix",
+        "perf",
+        "base",
+        "base-lint-policy",
+        "base-smoke",
+        "container-probes",
+        "telemetry-build-smoke",
+        "telemetry-runtime-smoke",
+        "afl-native-reference"
+      ]
+    },
+    "plan": {
+      "additionalProperties": false,
+      "properties": {
+        "catalog_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "classes": {
+          "additionalProperties": false,
+          "properties": {
+            "e2e": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selected": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "SELECTED",
+                    "NOT RUN"
+                  ]
+                }
+              },
+              "required": [
+                "selected",
+                "reason",
+                "state"
+              ],
+              "type": "object"
+            },
+            "functional": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selected": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "SELECTED",
+                    "NOT RUN"
+                  ]
+                }
+              },
+              "required": [
+                "selected",
+                "reason",
+                "state"
+              ],
+              "type": "object"
+            },
+            "perf": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selected": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "SELECTED",
+                    "NOT RUN"
+                  ]
+                }
+              },
+              "required": [
+                "selected",
+                "reason",
+                "state"
+              ],
+              "type": "object"
+            },
+            "uix": {
+              "additionalProperties": false,
+              "properties": {
+                "reason": {
+                  "type": "string"
+                },
+                "selected": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "enum": [
+                    "SELECTED",
+                    "NOT RUN"
+                  ]
+                }
+              },
+              "required": [
+                "selected",
+                "reason",
+                "state"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "functional",
+            "e2e",
+            "uix",
+            "perf"
+          ],
+          "type": "object"
+        },
+        "context": {
+          "enum": [
+            "pr",
+            "gate",
+            "release_pr",
+            "merge_group",
+            "local",
+            "release",
+            "tagged_release",
+            "tagged_release_pr"
+          ]
+        },
+        "labels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "profile": {
+          "enum": [
+            "full",
+            "fast",
+            "custom"
+          ]
+        },
+        "schema": {
+          "const": "af.test-plan/4"
+        },
+        "selected": {
+          "items": {
+            "enum": [
+              "functional",
+              "e2e",
+              "uix",
+              "perf"
+            ]
+          },
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "profile",
+        "context",
+        "sha",
+        "version",
+        "labels",
+        "selected",
+        "catalog_sha256",
+        "classes"
+      ],
+      "type": "object"
+    },
+    "plan_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "type": "string"
+    },
+    "platform": {
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "type": "string"
+    },
+    "run_attempt": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "run_id": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "schema": {
+      "const": "af.test-class-receipt/4"
+    },
+    "shard_id": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "type": "string"
+    },
+    "status": {
+      "const": "success"
+    },
+    "workflow_ref_sha": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{40,64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "plan",
+    "plan_sha256",
+    "platform",
+    "kind",
+    "class",
+    "shard_id",
+    "run_id",
+    "run_attempt",
+    "job_id",
+    "job_name",
+    "candidate_sha",
+    "workflow_ref_sha",
+    "harness_digest",
+    "artifact_digest",
+    "status"
+  ],
+  "type": "object"
+}

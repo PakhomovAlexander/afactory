@@ -6,6 +6,7 @@ pub(crate) const CONTROL: &str = "@std/control@1";
 pub(crate) const BENCH: &str = "@af/bench@1";
 pub(crate) const GIT: &str = "@af/git@1";
 pub(crate) const GITHUB: &str = "@af/github@2";
+pub(crate) const REPORT_PACKAGE: &str = "@af/report@1";
 pub(crate) const REVIEW: &str = "@af/review@1";
 pub(crate) const CALENDAR: &str = "@af/calendar@1";
 pub(crate) const MEDIA: &str = "@af/media@1";
@@ -13,6 +14,7 @@ pub(crate) const LEDGER: &str = "@af/ledger@1";
 pub(crate) const PODCAST: &str = "@af/podcast@1";
 pub(crate) const RELEASE: &str = "@af/release@1";
 pub(crate) const ISSUE_SYNC_REF: &str = "@ext/issue_sync_ref@1";
+pub(crate) const ANOMALY_OBSERVER: &str = "@ext/af_anomaly_obs@1";
 pub(crate) const EXEC: &str = "@std/exec@1";
 pub(crate) const WORKSPACE: &str = "@af/workspace@1";
 pub(crate) const FS: &str = "@std/fs@1";
@@ -33,6 +35,7 @@ pub(crate) const PACKAGES: &[&str] = &[
     GIT,
     GITHUB,
     REVIEW,
+    REPORT_PACKAGE,
     CALENDAR,
     MEDIA,
     LEDGER,
@@ -47,7 +50,7 @@ pub(crate) const PACKAGES: &[&str] = &[
 ];
 
 pub(crate) fn known_package(package: &str) -> bool {
-    PACKAGES.contains(&package) || package == CONTROL
+    PACKAGES.contains(&package) || matches!(package, CONTROL | ANOMALY_OBSERVER)
 }
 
 pub(crate) fn deferred(name: &str) -> bool {
@@ -91,6 +94,7 @@ pub(crate) const SYNC_RECORD: &str = "@ext/issue_sync_ref@1/SyncRecord";
 
 pub(crate) fn schema(id: &str) -> Option<Type> {
     let fields = match id {
+        "@af/report@1/Draft" => &[("body", "Text"), ("citations", "[]Text")][..],
         REPORT => &[("blockers", "Int"), ("summary", "Text")][..],
         EVAL => &[("accepted", "Bool"), ("reason", "Text")],
         PATCH => &[("patch_ref", "ArtifactRef")],
@@ -413,6 +417,53 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
                 ("checks_digest", "Digest"),
             ],
         ),
+        (REPORT_PACKAGE, "seal", "1") => Op::new(
+            &[
+                ("source_tree", REPO_TREE),
+                ("sources", "ArtifactRef"),
+                ("draft", "@af/report@1/Draft"),
+            ],
+            &[("report", "ArtifactRef")],
+        )
+        .observer(&["report"]),
+        (REPORT_PACKAGE, "check", "1") => Op::new(
+            &[
+                ("source_tree", REPO_TREE),
+                ("sources", "ArtifactRef"),
+                ("report", "ArtifactRef"),
+            ],
+            &[("receipt", "ArtifactRef"), ("passed", "Bool")],
+        )
+        .observer(&["receipt", "passed"]),
+        (REPORT_PACKAGE, "validate", "1") => Op::new(
+            &[
+                ("source_tree", REPO_TREE),
+                ("sources", "ArtifactRef"),
+                ("report", "ArtifactRef"),
+                ("receipt", "ArtifactRef"),
+            ],
+            &[
+                ("report", "ArtifactRef"),
+                ("receipt", "ArtifactRef"),
+                ("passed", "Bool"),
+            ],
+        )
+        .observer(&["report", "receipt", "passed"]),
+        (REPORT_PACKAGE, "accept", "1") => Op::new(
+            &[
+                ("source_tree", REPO_TREE),
+                ("sources", "ArtifactRef"),
+                ("report", "ArtifactRef"),
+                ("receipt", "ArtifactRef"),
+                ("evaluation", EVAL),
+            ],
+            &[
+                ("report", "ArtifactRef"),
+                ("verification", "ArtifactRef"),
+                ("accepted", "Bool"),
+            ],
+        )
+        .observer(&["report", "verification", "accepted"]),
         (REVIEW, "summarize_reviews", "1") => Op::new(
             &[
                 ("findings", "[]@std/agent@1/ReviewReport"),
@@ -665,6 +716,17 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
             &[("rolled_back", "Bool")],
         )
         .mutation(false, true),
+        (ANOMALY_OBSERVER, "scan", "1") => Op::new(
+            &[],
+            &[
+                ("fingerprint", "Text"),
+                ("detector", "Text"),
+                ("evidence", "ArtifactRef"),
+                ("state", "Text"),
+                ("cooldown_slot", "Int"),
+            ],
+        )
+        .monitor_watch(),
         (ISSUE_SYNC_REF, "sync_issue", "1") => Op::new(
             &[("issue_key", "Text"), ("title", "Text"), ("state", "Text")],
             &[

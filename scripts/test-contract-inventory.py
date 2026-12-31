@@ -55,6 +55,14 @@ class InventoryTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             INVENTORY.check()
 
+    def test_anomaly_observer_family_owns_both_scan_schemas(self):
+        families = {family['name']: family for family in INVENTORY.declaration()['families']}
+        extension = '.af/afl/system/af-anomaly-guardian/packages/af_anomaly_obs/1'
+        self.assertCountEqual(families['afl-anomaly-observer']['schemas'], [
+            f'{extension}/scan-in.json',
+            f'{extension}/scan-out.json',
+        ])
+
     def test_pool_worker_evidence_has_one_canonical_family(self):
         schema = 'schemas/afl-pool-worker-evidence-v1.json'
         owners = [family for family in INVENTORY.declaration()['families']

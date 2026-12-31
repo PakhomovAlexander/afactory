@@ -135,9 +135,20 @@ fn strict_git(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error>
         SupervisedError::TimedOut { .. } => Error::TimedOut,
         _ => Error::AgentFailed,
     })?;
+    let stderr_complete = !output.stderr_held && output.truncation.stderr.is_none();
+    let stderr_diagnostic = (!output.status.success())
+        .then(|| {
+            af_extension::screen_overlay_stderr(
+                &output.stderr,
+                stderr_complete,
+                Some(invocation.tree),
+            )
+        })
+        .flatten();
     Ok(OverlayOutput {
         status: output.status,
         stdout: output.stdout,
+        stderr_diagnostic,
         complete: !output.stderr_held && output.truncation.stdout.is_none(),
     })
 }

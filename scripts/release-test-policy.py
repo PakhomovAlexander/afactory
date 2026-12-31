@@ -90,13 +90,68 @@ def resolve(sha, version, tag, output):
                          'Published-release performance measurement is asynchronous and does not gate publication.\n')
 
 
+def build_remote_tag_binding(sha, version, tag, *,
+                             harness_digest, devrec_digest, required_targets,
+                             annotation=None, tree_sha=None, peeled_tag_sha=None):
+    """Assemble an authoritative remote tag binding from git and the tag annotation."""
+    ref = f'refs/tags/{tag}'
+    if peeled_tag_sha is None:
+        peeled_tag_sha = git('rev-parse', ref + '^{commit}')
+    if tree_sha is None:
+        tree_sha = git('rev-parse', peeled_tag_sha + '^{tree}')
+    if annotation is None:
+        annotation = ''
+        if git('cat-file', '-t', ref) == 'tag':
+            annotation = git('for-each-ref', '--format=%(contents)', ref)
+    source_pr = None
+    labels = []
+    if 'af.release-tests/' in annotation:
+        parsed = json.loads(annotation.strip())
+        if set(parsed) != {'schema', 'sha', 'version', 'source_pr', 'plan'} or parsed['schema'] != tc.BINDING:
+            raise ValueError('invalid release selection annotation')
+        source_pr = parsed['source_pr']
+        labels = sorted(set(parsed['plan'].get('labels', ())))
+    return {
+        'tag': tag,
+        'version': version,
+        'peeled_tag_sha': peeled_tag_sha,
+        'landed_sha': sha,
+        'tree_sha': tree_sha,
+        'source_pr': source_pr,
+        'labels': labels,
+        'harness_digest': harness_digest,
+        'devrec_digest': devrec_digest,
+        'required_targets': sorted(set(required_targets)),
+    }
+
+
+def verify_candidate_to_tag_transition(candidate_attestation, remote_tag_binding,
+                                       final_tagged_plan, **kwargs):
+    """Checked transition from pre-merge candidate attestation to exact remote tag binding."""
+    return tc.verify_candidate_to_tag_transition(
+        candidate_attestation, remote_tag_binding, final_tagged_plan, **kwargs)
+
+
+def verify_transition_cli(attestation_path, tag_binding_path, plan_path, output=None):
+    attestation = tc.read(attestation_path)
+    tag_binding = tc.read(tag_binding_path)
+    final_plan = tc.read(plan_path)
+    verdict = verify_candidate_to_tag_transition(attestation, tag_binding, final_plan)
+    if output:
+        tc.write(output, verdict)
+    print(json.dumps(verdict, sort_keys=True))
+    return 0 if verdict['reuse_attested'] else 1
+
+
 if __name__ == '__main__':
     try:
         if sys.argv[1] == 'prepare':
             prepare(*sys.argv[2:])
         elif sys.argv[1] == 'resolve':
             resolve(*sys.argv[2:])
+        elif sys.argv[1] == 'verify-transition':
+            sys.exit(verify_transition_cli(*sys.argv[2:]))
         else:
-            raise ValueError('expected prepare or resolve')
+            raise ValueError('expected prepare, resolve, or verify-transition')
     except (ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

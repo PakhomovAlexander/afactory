@@ -1,0 +1,88 @@
+afl 1
+
+import "@ext/af_anomaly_obs@1" as obs
+import "@std/control@1" as control
+import "@af/git@1" as git
+
+schema WatchState {
+  state: Text
+  cooldown_slot: Int
+}
+
+workflow af_anomaly_guardian {
+  inputs {
+    base_sha: git.Sha
+    base_tree: git.RepoTree
+  }
+
+  policy {
+    org_ns: Text
+    max_polls: Int<1..71>
+  }
+
+  limits {
+    max_active_wall: 5m
+    max_wall: 24h
+    max_subrun_depth: 1
+  }
+
+  memory history : KeyValue<Text, WatchState> {
+    scope: entity("af-anomaly-guardian")
+    min_trust: TaskOutput
+  }
+
+  monitor telemetry {
+    watch: obs.scan@1(timeout: 2s, retries: 0)
+    mode: on_diff
+    every: 20m
+    max_polls: policy.max_polls
+    max_events: 4
+    on_exhaust: cancel("Guardian epoch reached its poll or event bound")
+    on_event(ev) {
+      step prior = call history.get(key: ev.fingerprint, timeout: 1s)
+      let eligible = match prior.value {
+        some(saved) => {
+          let stale_active = saved.state == "resolved" && ev.state == "active"
+          let state_change = ev.state != saved.state && ev.cooldown_slot >= saved.cooldown_slot
+          let cooldown_elapsed = ev.state != "resolved" && ev.cooldown_slot > saved.cooldown_slot
+          emit !stale_active && (state_change || cooldown_elapsed)
+        }
+        none => { emit true }
+      }
+
+      step record = branch eligible && ev.state != "quiet" {
+        true => {
+          step saved = call history.put(
+            key: ev.fingerprint
+            value: { state: ev.state, cooldown_slot: ev.cooldown_slot }
+            timeout: 1s
+          )
+          step dispatch = branch ev.state == "active" || ev.state == "regressed" {
+            true => {
+              // The operator sets this literal to the signed handoff Pin before live admission.
+              step child = call control.spawn_subrun@1(
+                target: "prepare_af_anomaly"
+                pin_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                inputs: {
+                  detector: ev.detector
+                  fingerprint: ev.fingerprint
+                  evidence: ev.evidence
+                  base_sha: in.base_sha
+                  base_tree: in.base_tree
+                }
+                child_max_active_wall: 5s
+                child_max_wall: 5s
+                child_admission_wait: 10s
+                parent_slot_reacquire_wait: 10s
+              )
+              emit child.status
+            }
+            else => { emit "resolved" }
+          }
+          emit dispatch
+        }
+        else => { emit "suppressed" }
+      }
+    }
+  }
+}

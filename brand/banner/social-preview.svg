@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="afactory-social-preview-title afactory-social-preview-desc">
+  <title id="afactory-social-preview-title">AFactory and AFL — Write autonomous multi-agent workflows in AFL</title>
+  <desc id="afactory-social-preview-desc">AFactory wordmark with three pixel workers (pink, green, and blue) on an ink background. Write autonomous multi-agent workflows in AFL. AFactory runs them on your machine or across workers, keeps their state and asks for approval when required. Shows two everyday AFL workflows: Review a PR (04-pr-review-gate.afl: pinned diff via git.fetch_pr@1, parallel correctness and security review, structured blocker count and reviewer summaries; read-only with no auto-posted comments) and Issue to PR (05-dev-issue-to-pr.afl: bounded revise loop with pre-publication exec.run@1 checks, parallel bugs and correctness review plus independent goal evaluation, explicit human approval via decide, and opening a PR via git.open_pr@1 returning the PR URL while the workflow outputs the candidate SHA from dev_loop.best_sha, with no automatic merge).</desc>
+  <rect width="1280" height="640" fill="#0F0F0F"/>
+  <g transform="translate(290 48) scale(0.036149)" aria-hidden="true">
+    <path d="M-0 1414.13l299.55 0 0 -290.48 363.09 0 0 -333.78 904.54 0 0 333.78 363.09 0 0 290.48 299.54 0 0 682.78 565.31 0 0 -945.2 0 -361.82 0 -0.02 1573.86 0 0 361.84 -977.63 0 0 945.2 707.78 0 0 361.84 -707.78 0 0 700.76 -596.23 0 0 -700.76 -565.31 0 0 700.76 -596.23 0 0 -700.76 -1037.33 0 0 700.76 -596.23 0 0 -1745.39zm1633.57 682.78l0 -466.19 -1037.33 0 0 466.19 1037.33 0z" fill="#F6EDE4"/>
+    <polygon points="10390.17,0 11045.6,0 11991.89,0 11991.89,484.12 11045.6,484.12 11045.6,3159.52 10390.17,3159.52 10390.17,484.12 9443.89,484.12 9443.89,0" fill="#F6EDE4"/>
+    <path d="M13615.52 1134.56l316.67 0 0 962.35 519.41 0 0 -945.2 0 -361.82 0 -0.02 1930.02 0 0 230.25 310.11 0 0 1149.88 -344.99 0 0 163.29 0 125.47 0 191.16 344.99 0 0 580.02 -630.28 0 0 -435.46 -344.99 0 0 -335.73 -668.62 0 0 771.18 -596.23 0 0 -771.18 -519.41 0 0 421.19 -316.67 0 0 279.57 -1573.86 0 0 -279.57 -316.67 0 0 -1745.39 316.67 0 0 -344.69 1573.86 0 0 344.69zm1432.31 962.35l1047.65 0 0 -945.2 -1047.65 0 0 945.2zm-1711.88 700.76l0 -1645.96 -1014.73 0 0 1645.96 1014.73 0z" fill="#F6EDE4"/>
+    <polygon points="17933.76,1821.83 18529.99,1821.83 18541.27,1821.83 18541.27,1474.75 18720.02,1474.75 18720.02,789.14 19364.22,789.14 19364.22,1508.99 19185.47,1508.99 19185.47,1836.6 18866.76,1836.6 18866.76,2183.67 18529.99,2183.67 18529.99,3229.94 17933.76,3229.94 17933.76,2183.67 17596.98,2183.67 17596.98,1836.6 17278.28,1836.6 17278.28,1508.99 17099.54,1508.99 17099.54,789.14 17743.74,789.14 17743.74,1474.75 17922.48,1474.75 17922.48,1821.83" fill="#F6EDE4"/>
+    <path d="M9192.3 1537.67l630.28 0 0 -461.19 -331.26 0 0 -286.61 -1573.86 0 0 344.69 -316.93 0 0 962.35 -690.23 0 0 -682.78 -307.99 0 0 -290.48 -363.09 0 0 -333.78 -31.53 0 -873 0 -31.53 0 0 333.78 -331.55 0 0 290.48 -286.32 0 0 1745.39 596.23 0 0 -700.76 1032.56 0 0 700.76 596.23 0 0 -700.76 690.23 0 0 421.19 316.93 0 0 279.57 1573.86 0 0 -280.24 331.26 0 0 -461.19 -630.28 0 0 379.59 -995.54 0 0 -1645.96 995.54 0 0 385.96zm-3910.8 559.24l1032.56 0 0 -466.19 -115.4 0 0 -275.8 -257.95 0 0 -99.44 -269.47 0 0 99.44 -268.03 0 0 275.8 -121.7 0 0 466.19z" fill="#F6EDE4"/>
+    <polygon points="14940.53,794.48 15892.68,794.48 15892.68,685.73 15782.61,685.73 15782.61,112.85 15545.24,112.85 15545.24,21.34 15297.25,21.34 15297.25,112.85 15050.6,112.85 15050.6,685.73 14940.53,685.73" fill="#5195F5"/>
+    <polygon points="597.56,2095.63 1632.24,2095.63 1632.24,1977.46 1512.63,1977.46 1512.63,1354.92 1254.68,1354.92 1254.68,1255.49 985.21,1255.49 985.21,1354.92 717.17,1354.92 717.17,1977.46 597.56,1977.46" fill="#EE366A"/>
+    <polygon points="8196.76,2802.46 9192.3,2802.46 9192.3,2688.75 9077.21,2688.75 9077.21,2089.76 8829.02,2089.76 8829.02,1994.09 8569.74,1994.09 8569.74,2089.76 8311.84,2089.76 8311.84,2688.75 8196.76,2688.75" fill="#36EEA8"/>
+    <path d="M15094.03 270.66l186.98 0 0 262.94 -41.55 0 0 -44.61 -106.27 0 0 44.61 -39.15 0 0 -262.94zm458.17 0l186.98 0 0 262.94 -37.06 0 0 -44.61 -106.27 0 0 44.61 -43.65 0 0 -262.94z" fill="#0F0F0F"/>
+    <path d="M1251.05 1567.2l186.98 0 0 319.59 -186.98 0 0 -319.59zm-458.17 0l186.98 0 0 319.59 -186.98 0 0 -319.59z" fill="#0F0F0F"/>
+    <path d="M8424.58 2294.01l30.11 0 0 -64.09 39.9 0 0 64.09 30.12 0 0 -64.09 39.89 0 0 300.11 -179.91 0 -0.01 -300.11 39.9 0 0 64.09zm580.87 -64.09l-39.89 0 0 64.09 -30.12 0 0 -64.09 -39.9 0 0 64.09 -30.11 0 0 -64.09 -39.9 0 0 300.11 179.98 -0.35 -0.06 -299.76z" fill="#0F0F0F"/>
+  </g>
+  <text x="640.0" y="222" text-anchor="middle" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="600" fill="#F6EDE4">Write autonomous multi-agent workflows in AFL.</text>
+  <text x="640.0" y="256" text-anchor="middle" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" font-weight="400" fill="#C3BCB5">AFactory runs them on your machine or across workers,</text>
+  <text x="640.0" y="282" text-anchor="middle" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" font-weight="400" fill="#C3BCB5">keeps their state and asks for approval when required.</text>
+  <rect x="76" y="326" width="548" height="228" rx="8" fill="#181818" stroke="#393735" stroke-width="1"/>
+  <rect x="96" y="344" width="132" height="28" rx="4" fill="#5195F5"/>
+  <text x="162" y="362.5" text-anchor="middle" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" fill="#0F0F0F">REVIEW A PR</text>
+  <text x="604" y="363" text-anchor="end" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#9E9993">04-pr-review-gate.afl</text>
+  <line x1="96" y1="388" x2="604" y2="388" stroke="#2B2A29" stroke-width="1"/>
+  <text x="96" y="420" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#5195F5">01</text>
+  <text x="126" y="420" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="500" fill="#F6EDE4">Pin PR diff</text>
+  <text x="300" y="420" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#C3BCB5">git.fetch_pr@1</text>
+  <text x="96" y="454" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#5195F5">02</text>
+  <text x="126" y="454" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="500" fill="#F6EDE4">Parallel review</text>
+  <text x="300" y="454" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#C3BCB5">correctness + security</text>
+  <text x="96" y="488" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#5195F5">03</text>
+  <text x="126" y="488" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="500" fill="#F6EDE4">Review summary</text>
+  <text x="300" y="488" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#C3BCB5">blocker count + summaries</text>
+  <line x1="96" y1="510" x2="604" y2="510" stroke="#2B2A29" stroke-width="1"/>
+  <text x="96" y="536" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#9E9993">read-only · no auto-posted comments</text>
+  <rect x="656" y="326" width="548" height="228" rx="8" fill="#181818" stroke="#393735" stroke-width="1"/>
+  <rect x="676" y="344" width="124" height="28" rx="4" fill="#36EEA8"/>
+  <text x="738" y="362.5" text-anchor="middle" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" fill="#0F0F0F">ISSUE -&gt; PR</text>
+  <rect x="810" y="344" width="96" height="28" rx="4" fill="#EE366A"/>
+  <text x="858" y="362.5" text-anchor="middle" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600" fill="#0F0F0F">APPROVAL</text>
+  <text x="1184" y="363" text-anchor="end" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#9E9993">05-dev-issue-to-pr.afl</text>
+  <line x1="676" y1="388" x2="1184" y2="388" stroke="#2B2A29" stroke-width="1"/>
+  <text x="676" y="420" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#36EEA8">01</text>
+  <text x="706" y="420" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="500" fill="#F6EDE4">Patch &amp; checks</text>
+  <text x="880" y="420" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#C3BCB5">revise -&gt; exec.run@1</text>
+  <text x="676" y="454" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#36EEA8">02</text>
+  <text x="706" y="454" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="500" fill="#F6EDE4">Review &amp; eval</text>
+  <text x="880" y="454" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#C3BCB5">bugs + correctness + eval</text>
+  <text x="676" y="488" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#EE366A">03</text>
+  <text x="706" y="488" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="500" fill="#F6EDE4">Approve &amp; open</text>
+  <text x="880" y="488" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" fill="#C3BCB5">decide -&gt; git.open_pr@1</text>
+  <line x1="676" y1="510" x2="1184" y2="510" stroke="#2B2A29" stroke-width="1"/>
+  <text x="676" y="536" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#9E9993">pre-PR checks &amp; human approval · no automatic merge</text>
+  <text x="640.0" y="604" text-anchor="middle" font-family="'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#9E9993">AFL language · AFactory runtime · macOS &amp; Linux · Apache-2.0</text>
+</svg>

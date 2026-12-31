@@ -895,6 +895,426 @@ class Evidence(unittest.TestCase):
             self.assertFalse((root / "no-worthwhile").exists())
 
 
+class StaleLockAndNightlyPreemptionRecovery(unittest.TestCase):
+    """B9 host-lock dead-PID reclamation, worker-slot lock safety, and nightly preemption."""
+
+    def _spawn_lock_holder(self, code, *args):
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", code, *args],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        def cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+        self.addCleanup(cleanup_proc)
+        ready = proc.stdout.readline().strip()
+        if not ready.startswith("HELD"):
+            proc.kill()
+            _, err = proc.communicate(timeout=5)
+            self.fail(f"lock holder failed to acquire lock: ready={ready!r}, stderr={err!r}")
+        return proc, ready
+
+    def test_host_lock_reclaims_dead_pid_without_replacing_inode_and_retains_crash_fence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            locks = os.path.realpath(tmp)
+            holder_code = (
+                "import os, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "from perflab import host_lock\n"
+                "lock = host_lock.MachineLock(sys.argv[2])\n"
+                "if sys.argv[3] == 'guard':\n"
+                "    lock.guard()\n"
+                "print('HELD ' + str(os.getpid()) + ' ' + str(os.lstat(lock.path).st_ino), flush=True)\n"
+                "sys.stdin.readline()\n"
+            )
+            # 1. Unguarded holder dies via SIGKILL -> kernel releases flock; successor reclaims same inode.
+            holder, line = self._spawn_lock_holder(holder_code, str(ROOT / "scripts/performance"), locks, "noguard")
+            _, pid_str, inode_str = line.split()
+            with self.assertRaises(host_lock.Refused) as caught:
+                host_lock.MachineLock(locks)
+            self.assertEqual(caught.exception.reason, "concurrent_shard")
+            os.kill(int(pid_str), signal.SIGKILL)
+            holder.wait(timeout=10)
+            with host_lock.MachineLock(locks) as reclaimed:
+                self.assertEqual(str(os.lstat(reclaimed.path).st_ino), inode_str)
+
+            # 2. Guarded holder dies via SIGKILL -> flock releases, but durable .fence refuses until operator cleanup.
+            guarded_holder, line2 = self._spawn_lock_holder(holder_code, str(ROOT / "scripts/performance"), locks, "guard")
+            _, pid2_str, _ = line2.split()
+            os.kill(int(pid2_str), signal.SIGKILL)
+            guarded_holder.wait(timeout=10)
+            with self.assertRaises(host_lock.Refused) as fenced:
+                host_lock.MachineLock(locks)
+            self.assertEqual(fenced.exception.reason, "coordination_unavailable")
+            self.assertIn("unfinished experiment fence", str(fenced.exception))
+            fence_path = os.path.join(locks, host_lock.MACHINE_LOCK_NAME + ".fence")
+            self.assertTrue(os.path.isdir(fence_path))
+            os.rmdir(fence_path)
+            with host_lock.MachineLock(locks) as after_cleanup:
+                self.assertEqual(str(os.lstat(after_cleanup.path).st_ino), inode_str)
+
+    def test_nightly_queue_and_worker_locks_reclaim_dead_pid_and_release_train_preempts(self):
+        import contextlib
+        import importlib.util
+        import stat
+
+        spec = importlib.util.spec_from_file_location("nightly_scenario_b9", ROOT / "scripts/nightly/scenario.py")
+        nightly = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(nightly)
+
+        install_spec = importlib.util.spec_from_file_location("nightly_install_b9", ROOT / "scripts/nightly/install.py")
+        nightly_install = importlib.util.module_from_spec(install_spec)
+        install_spec.loader.exec_module(nightly_install)
+
+        @contextlib.contextmanager
+        def trusted_mounts():
+            original = pathlib.Path.lstat
+            def lstat(path, *args, **kwargs):
+                info = original(path, *args, **kwargs)
+                if str(path) in ("/", "/tmp"):
+                    fields = list(info)
+                    fields[4] = 0
+                    return os.stat_result(fields)
+                return info
+            with mock.patch.object(pathlib.Path, "lstat", lstat):
+                yield
+
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as lock_tmp, trusted_mounts():
+            root = pathlib.Path(tmp).resolve()
+            lock_root = pathlib.Path(lock_tmp).resolve()
+            root.chmod(0o700)
+            (root / "jobs").mkdir(mode=0o700)
+            for name in ("queue.lock", "worker.lock", "nightly.toml", "executor.toml"):
+                p = root / name
+                p.write_bytes(b"")
+                p.chmod(0o600)
+            cfg = dict(
+                schema="af/nightly-service@1",
+                root=str(root),
+                repository="owner/af",
+                nightly_config=str(root / "nightly.toml"),
+                nightly_config_digest=sha256_bytes(b""),
+                executor_config=str(root / "executor.toml"),
+                executor_config_digest=sha256_bytes(b""),
+                max_jobs=2,
+                max_job_wall_ms=72000000,
+                max_bytes=1 << 30,
+            )
+            service_file = root / "service.json"
+            service_file.write_bytes(document_bytes(cfg))
+            service_file.chmod(0o600)
+            service = nightly.Service(service_file)
+
+            tag = "nightly-2026.12.23"
+            request = dict(
+                schema="af/scenario-adapter-request@8",
+                method="execute",
+                intent_id=D,
+                input_digest=D,
+                operation=nightly.OPS[0],
+                destination="github:owner/af",
+                inputs=dict(
+                    subject=datum(tag),
+                    revision=datum(service.digest),
+                    nightly_tag=dict(type="nightly_tag", value=tag),
+                ),
+            )
+
+            # 1. Dead-PID stale queue.lock reclamation through production `nightly.Service.request`:
+            # busy while held, reclaimed immediately after holder crashes via SIGKILL.
+            flock_holder = (
+                "import fcntl, os, sys; "
+                "f = open(sys.argv[1], 'rb'); "
+                "fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                "print('HELD ' + str(os.getpid()), flush=True); "
+                "sys.stdin.readline()"
+            )
+            queue_holder, qline = self._spawn_lock_holder(flock_holder, str(root / "queue.lock"))
+            with self.assertRaises(executor.JournalBusy):
+                service.request(request)
+            os.kill(int(qline.split()[1]), signal.SIGKILL)
+            queue_holder.wait(timeout=10)
+            self.assertEqual(service.request(request)["outcome"], "done")
+
+            # 2. Dead-PID stale worker.lock reclamation through production `nightly.Service.worker`:
+            # busy while held, reclaimed immediately after SIGKILL.
+            worker_holder, wline = self._spawn_lock_holder(flock_holder, str(root / "worker.lock"))
+            with self.assertRaises(executor.JournalBusy):
+                service.worker(backend=mock.Mock())
+            os.kill(int(wline.split()[1]), signal.SIGKILL)
+            worker_holder.wait(timeout=10)
+
+            # 3. Release-train preemption through production `hold_release_train_lock()` and
+            # `Service.worker`: unsafe paths fail closed; live lock preempts nightly without
+            # running heavy work; dead-PID SIGKILL releases flock so nightly resumes.
+            release_lock = lock_root / "release-train.lock"
+            bad_symlink = lock_root / "symlink.lock"
+            os.symlink(release_lock, bad_symlink)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active(str(bad_symlink))
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(bad_symlink)):
+                    pass
+
+            # Predictable lock directly in shared sticky `/tmp`, world/group-readable lock
+            # files, non-0700 parent dirs, directory targets, hardlinks, and foreign UIDs
+            # must all fail closed (never allow local-user flock spoofing or DoS).
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active("/tmp/af-release-train.lock")
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock("/tmp/af-release-train.lock"):
+                    pass
+            wide_lock = lock_root / "world-readable.lock"
+            wide_lock.write_bytes(b"")
+            wide_lock.chmod(0o644)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active(str(wide_lock))
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(wide_lock)):
+                    pass
+            wide_dir = lock_root / "wide-dir"
+            wide_dir.mkdir(mode=0o755)
+            wide_dir.chmod(0o755)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(wide_dir / "release-train.lock")):
+                    pass
+            dir_as_lock = lock_root / "dir-as-lock"
+            dir_as_lock.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active(str(dir_as_lock))
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(dir_as_lock)):
+                    pass
+            hl_a = lock_root / "hardlink-a.lock"
+            hl_b = lock_root / "hardlink-b.lock"
+            hl_a.write_bytes(b"")
+            hl_a.chmod(0o600)
+            os.link(hl_a, hl_b)
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                nightly.release_train_active(str(hl_a))
+            with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                with nightly.hold_release_train_lock(str(hl_a)):
+                    pass
+            # Foreign-owned lock file fails closed on fstat st_uid check.
+            private_lock = lock_root / "foreign-uid.lock"
+            private_lock.write_bytes(b"")
+            private_lock.chmod(0o600)
+            real_fstat = os.fstat
+            def foreign_fstat(fd):
+                st = real_fstat(fd)
+                if stat.S_ISREG(st.st_mode):
+                    fields = list(st)
+                    fields[4] = os.getuid() + 1
+                    return os.stat_result(fields)
+                return st
+            with mock.patch.object(nightly.os, "fstat", side_effect=foreign_fstat):
+                with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                    nightly.release_train_active(str(private_lock))
+                with self.assertRaisesRegex(ContractError, "unsafe release preemption lock path"):
+                    with nightly.hold_release_train_lock(str(private_lock)):
+                        pass
+            # Simulated TOCTOU unlink right before dir_fd open returns False cleanly.
+            real_open = os.open
+            def racing_open(path, flags, *args, **kwargs):
+                if kwargs.get("dir_fd") is not None:
+                    raise FileNotFoundError("vanished during probe")
+                return real_open(path, flags, *args, **kwargs)
+            with mock.patch.object(nightly.os, "open", side_effect=racing_open):
+                self.assertFalse(nightly.release_train_active(str(private_lock)))
+            # Default XDG_STATE_HOME resolution creates a private 0700 dir and 0600 lock file,
+            # never inside `/tmp` directly; relative XDG_STATE_HOME / HOME values are ignored
+            # per XDG Base Directory Specification instead of resolving against CWD.
+            xdg_state = lock_root / "xdg-state"
+            xdg_state.mkdir(mode=0o700)
+            abs_home = lock_root / "abs-home"
+            abs_home.mkdir(mode=0o700)
+            self.assertEqual(
+                nightly.default_preemption_lock_path({"XDG_STATE_HOME": "relative/state", "HOME": str(abs_home)}),
+                os.path.join(os.path.realpath(str(abs_home / ".local" / "state")), "af", "locks",
+                             nightly.RELEASE_PREEMPTION_LOCK_NAME),
+            )
+            self.assertEqual(
+                nightly.default_preemption_lock_path({"XDG_STATE_HOME": "relative/state", "HOME": "relative/home"}),
+                os.path.join(os.path.realpath(str(pathlib.Path.home() / ".local" / "state")), "af", "locks",
+                             nightly.RELEASE_PREEMPTION_LOCK_NAME),
+            )
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_state)}, clear=False):
+                os.environ.pop(nightly.RELEASE_PREEMPTION_LOCK_ENV, None)
+                resolved_default = nightly.preemption_lock_path()
+                self.assertTrue(resolved_default.endswith("/af/locks/af-release-train.lock"))
+                self.assertFalse(nightly.release_train_active())
+                with nightly.hold_release_train_lock() as held_path:
+                    self.assertEqual(str(held_path), resolved_default)
+                    self.assertEqual(stat.S_IMODE(held_path.parent.lstat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(held_path.lstat().st_mode), 0o600)
+
+            # A transient LOCK_SH probe from a passive nightly worker must never abort
+            # release-train lock acquisition with JournalBusy (priority inversion regression).
+            transient_sh_code = (
+                "import fcntl, os, sys, time\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+                "fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)\n"
+                "print('HELD ' + str(os.getpid()), flush=True)\n"
+                "time.sleep(0.05)\n"
+                "fcntl.flock(fd, fcntl.LOCK_UN)\n"
+                "os.close(fd)\n"
+            )
+            sh_probe, _ = self._spawn_lock_holder(transient_sh_code, str(release_lock))
+            with nightly.hold_release_train_lock(str(release_lock), acquire_timeout_s=0.5) as acquired:
+                self.assertEqual(acquired, release_lock)
+            sh_probe.wait(timeout=10)
+
+            release_holder_code = (
+                "import importlib.util, os, sys\n"
+                "spec = importlib.util.spec_from_file_location('n', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                "with m.hold_release_train_lock(sys.argv[2]):\n"
+                "    print('HELD ' + str(os.getpid()), flush=True)\n"
+                "    sys.stdin.readline()\n"
+            )
+            release_holder, rline = self._spawn_lock_holder(
+                release_holder_code, str(ROOT / "scripts/nightly/scenario.py"), str(release_lock)
+            )
+            self.assertEqual(stat.S_IMODE(release_lock.lstat().st_mode), 0o600)
+            self.assertTrue(nightly.release_train_active(str(release_lock)))
+            # A genuine concurrent exclusive holder still raises JournalBusy after bounded retry.
+            with self.assertRaises(executor.JournalBusy):
+                with nightly.hold_release_train_lock(str(release_lock), acquire_timeout_s=0.05):
+                    pass
+            # Also verify default env-var resolution and CLI entry point plumbing.
+            with mock.patch.dict(os.environ, {nightly.RELEASE_PREEMPTION_LOCK_ENV: str(release_lock)}):
+                self.assertTrue(nightly.release_train_active())
+                backend = mock.Mock()
+                backend.run.side_effect = AssertionError("nightly must yield while release train is active")
+                self.assertEqual(service.worker(backend=backend), "preempted")
+            self.assertIn("preempted by active release train", service.job(tag)["phases"][nightly.OPS[0]]["detail"])
+            self.assertEqual(service.job(tag)["phases"][nightly.OPS[0]]["state"], "queued")
+
+            # Historical halted jobs ('failed' or 'uncertain') must stop inspection immediately
+            # without mutating or saving unreachable downstream phases, so preemption still
+            # reaches the active newer nightly job.
+            old_failed_tag = "nightly-2026.12.21"
+            old_uncertain_tag = "nightly-2026.12.22"
+            now_t = nightly.now_ms()
+            old_failed_job = dict(
+                schema="af/nightly-job@1",
+                nightly_tag=old_failed_tag,
+                configuration_digest=service.digest,
+                created_unix_ms=now_t,
+                deadline_unix_ms=now_t + 3600000,
+                phases={
+                    nightly.OPS[0]: dict(
+                        intent_id=D, input_digest=D, inputs_digest=D,
+                        state="failed", started_unix_ms=now_t,
+                        detail="historical build failure", evidence=None,
+                    ),
+                },
+            )
+            old_uncertain_job = dict(
+                schema="af/nightly-job@1",
+                nightly_tag=old_uncertain_tag,
+                configuration_digest=service.digest,
+                created_unix_ms=now_t,
+                deadline_unix_ms=now_t + 3600000,
+                phases={
+                    nightly.OPS[0]: dict(
+                        intent_id=D, input_digest=D, inputs_digest=D,
+                        state="uncertain", started_unix_ms=now_t,
+                        detail="historical uncertain phase", evidence=None,
+                    ),
+                },
+            )
+            nightly.atomic(service.path(old_failed_tag), old_failed_job, "nightly-job-v1.json")
+            nightly.atomic(service.path(old_uncertain_tag), old_uncertain_job, "nightly-job-v1.json")
+            # Reset active job detail to verify preemption still annotates it past halted jobs.
+            active_job = service.job(tag)
+            active_job["phases"][nightly.OPS[0]]["detail"] = "durably queued; awaiting preemption check"
+            service.save(active_job)
+            # Even if a halted job has a synthetic downstream non-terminal phase in memory,
+            # `Service.worker()` must break on 'failed'/'uncertain' and never save/mutate it.
+            real_job_loader = service.job
+            corrupt_downstream_phase = dict(
+                intent_id=D, input_digest=D, inputs_digest=D,
+                state="queued", started_unix_ms=None,
+                detail="unreachable downstream phase", evidence=None,
+            )
+            def load_with_unreachable_downstream(job_tag):
+                loaded = real_job_loader(job_tag)
+                if job_tag in (old_failed_tag, old_uncertain_tag):
+                    loaded["phases"][nightly.OPS[1]] = dict(corrupt_downstream_phase)
+                return loaded
+            saved_tags = []
+            real_save = service.save
+            def record_save(job):
+                saved_tags.append(job["nightly_tag"])
+                return real_save(job)
+            with mock.patch.object(service, "job", side_effect=load_with_unreachable_downstream), \
+                    mock.patch.object(service, "save", side_effect=record_save):
+                self.assertEqual(
+                    service.worker(backend=mock.Mock(), preemption_lock=str(release_lock)),
+                    "preempted",
+                )
+            self.assertEqual(saved_tags, [tag])
+            self.assertIn("preempted by active release train", service.job(tag)["phases"][nightly.OPS[0]]["detail"])
+            self.assertEqual(service.job(old_failed_tag)["phases"][nightly.OPS[0]]["detail"], "historical build failure")
+            self.assertEqual(service.job(old_uncertain_tag)["phases"][nightly.OPS[0]]["detail"], "historical uncertain phase")
+            service.path(old_failed_tag).unlink()
+            service.path(old_uncertain_tag).unlink()
+
+            # Once the release train exits (or crashes via SIGKILL), nightly resumes cleanly.
+            os.kill(int(rline.split()[1]), signal.SIGKILL)
+            release_holder.wait(timeout=10)
+            self.assertFalse(nightly.release_train_active(str(release_lock)))
+            ran = []
+            class ResumeBackend:
+                def run(self, job, op, resumed):
+                    ran.append((job["nightly_tag"], op, resumed))
+                    return {"build": D}, "built after release preemption cleared"
+            self.assertEqual(service.worker(backend=ResumeBackend(), preemption_lock=str(release_lock)), "done")
+            self.assertEqual(ran, [(tag, nightly.OPS[0], False)])
+
+            # Explicit empty or whitespace `--preemption-lock` must fail closed (never fail open
+            # and silently disable release-train preemption), while omitting it with empty
+            # `AF_RELEASE_TRAIN_LOCK=""` still falls back to `default_preemption_lock_path()`.
+            for empty_lock in ("", "   "):
+                with self.subTest(empty_lock=repr(empty_lock)):
+                    with self.assertRaisesRegex(ContractError, "missing release preemption lock path"):
+                        nightly.preemption_lock_path(empty_lock)
+                    with self.assertRaisesRegex(ContractError, "missing release preemption lock path"):
+                        nightly.release_train_active(empty_lock)
+                    with self.assertRaisesRegex(ContractError, "missing release preemption lock path"):
+                        with nightly.hold_release_train_lock(empty_lock):
+                            pass
+                    with self.assertRaisesRegex(ContractError, "missing release preemption lock path"):
+                        service.worker(backend=mock.Mock(), preemption_lock=empty_lock)
+                    cli_empty = subprocess.run(
+                        [
+                            sys.executable, "-I", "-B", str(ROOT / "scripts/nightly/scenario.py"),
+                            "worker", "--service", str(service_file), "--preemption-lock", empty_lock,
+                        ],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    self.assertNotEqual(cli_empty.returncode, 0, cli_empty.stdout + cli_empty.stderr)
+                    self.assertIn("missing release preemption lock path", cli_empty.stderr)
+            with mock.patch.dict(os.environ, {nightly.RELEASE_PREEMPTION_LOCK_ENV: "", "XDG_STATE_HOME": str(xdg_state)}, clear=False):
+                self.assertEqual(nightly.preemption_lock_path(), nightly.default_preemption_lock_path())
+
+            # 4. Systemd nightly worker unit disables PrivateTmp so it shares `/tmp` with
+            # `host_lock.MACHINE_LOCK_NAME`, while `DEFAULT_RELEASE_PREEMPTION_LOCK` stays in
+            # the private per-user state lock directory (never `/tmp/af-release-train.lock`).
+            units = nightly_install.units("/usr/local/bin/af", "/opt/af", "/var/lib/af/state", "/var/lib/af-nightly", "af")
+            self.assertIn("PrivateTmp=no", units["af-nightly-worker.service"])
+            self.assertTrue(nightly.DEFAULT_RELEASE_PREEMPTION_LOCK.endswith("/af/locks/af-release-train.lock"))
+            self.assertNotEqual(os.path.dirname(nightly.DEFAULT_RELEASE_PREEMPTION_LOCK), os.path.realpath("/tmp"))
+
 
 if __name__ == "__main__":
     unittest.main()

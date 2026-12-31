@@ -29,7 +29,7 @@ use crate::lang::{
     },
 };
 
-pub(crate) const PROFILE_SCHEMA: &str = "af/provider-profile@1";
+pub(crate) const PROFILE_SCHEMA: &str = "af/provider-profile@2";
 const SYSTEM_PROVIDERS_DIR: &str = "/etc/af/providers.d";
 
 /// A reusable host- or user-admitted provider profile loaded from `providers.d/*.toml`.
@@ -67,6 +67,8 @@ pub(crate) struct ProviderProfile {
     pub(crate) result_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) readonly_workspace: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_readonly_turns: Option<usize>,
     #[serde(skip)]
     pub(crate) user_local: bool,
     #[serde(skip)]
@@ -146,6 +148,7 @@ impl ProviderProfile {
             result_schema: self.result_schema.clone(),
             artifact_directory: None,
             readonly_workspace,
+            max_readonly_turns: self.max_readonly_turns,
             max_request_bytes: self.max_request_bytes,
             implementer: None,
             allow_user_home: self.user_local && allow_user_grant_local,
@@ -178,6 +181,7 @@ impl ProviderProfile {
             result_schema: self.result_schema.clone(),
             artifact_directory: None,
             readonly_workspace,
+            max_readonly_turns: self.max_readonly_turns,
             max_request_bytes: self.max_request_bytes,
             codex_implementer: None,
             code_mode_host_digest: None,
@@ -301,6 +305,16 @@ fn load_profiles_from_dir(dir: &Path, user_local: bool) -> Result<Vec<ProviderPr
                 path.display(),
                 profile.backend
             )));
+        }
+        if let Some(turns) = profile.max_readonly_turns {
+            crate::lang::lifecycle::provider::readonly_workspace::effective_turns(Some(turns))
+                .map_err(|err| {
+                    refused(format!(
+                        "provider profile `{}` has invalid max_readonly_turns: {}",
+                        path.display(),
+                        err.message
+                    ))
+                })?;
         }
         profile.user_local = user_local;
         profile.source_path = Some(path);
@@ -582,6 +596,7 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
             .map(fs::canonicalize)
             .transpose()
             .map_err(|err| format!("resolving `--readonly-workspace`: {err}"))?,
+        max_readonly_turns: None,
         user_local: !use_system,
         source_path: None,
     };
@@ -825,6 +840,7 @@ fn provider_info_inner(args: &ProviderInfoArgs) -> std::result::Result<(), Strin
                 "max_request_bytes",
                 "result_schema (optional; derived from AFL IR when omitted)",
                 "readonly_workspace (optional; enables workspace_access: readonly)",
+                "max_readonly_turns (optional; 1..=32, default 8)",
                 "artifact_directory (optional)",
             ],
             "enrolled_profiles": profiles,
@@ -889,6 +905,7 @@ fn provider_info_inner(args: &ProviderInfoArgs) -> std::result::Result<(), Strin
                 "max_request_bytes",
                 "result_schema (optional; derived from AFL IR when omitted)",
                 "readonly_workspace (optional; enables workspace_access: readonly)",
+                "max_readonly_turns (optional; 1..=32, default 8)",
                 "artifact_directory (optional)",
             ],
             "enrolled_profiles": profiles,
@@ -926,4 +943,74 @@ fn provider_info_inner(args: &ProviderInfoArgs) -> std::result::Result<(), Strin
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile_toml(schema: &str, max_readonly_turns: Option<usize>) -> String {
+        let mut body = format!(
+            r#"schema = "{schema}"
+name = "fixture-codex"
+backend = "codex-subscription"
+authority_instance_id = "local-codex"
+executable = "/usr/bin/true"
+executable_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+home = "/tmp/codex-home"
+"#
+        );
+        if let Some(turns) = max_readonly_turns {
+            body.push_str(&format!("max_readonly_turns = {turns}\n"));
+        }
+        body
+    }
+
+    #[test]
+    fn profile_schema_v2_round_trip_rejects_v1_and_validates_max_readonly_turns_eagerly() {
+        assert_eq!(PROFILE_SCHEMA, "af/provider-profile@2");
+
+        // 1. Valid @2 profile with max_readonly_turns = 16 and with omitted field loads cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let ok_16 = dir.path().join("codex-16.toml");
+        fs::write(&ok_16, profile_toml(PROFILE_SCHEMA, Some(16))).unwrap();
+        fs::set_permissions(&ok_16, fs::Permissions::from_mode(0o600)).unwrap();
+        let ok_default = dir.path().join("codex-default.toml");
+        fs::write(&ok_default, profile_toml(PROFILE_SCHEMA, None)).unwrap();
+        fs::set_permissions(&ok_default, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let loaded = load_profiles_from_dir(dir.path(), true).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].schema, "af/provider-profile@2");
+        assert_eq!(loaded[0].max_readonly_turns, Some(16));
+        assert_eq!(loaded[1].max_readonly_turns, None);
+
+        // 2. Legacy @1 profile fails closed under ADR-0145.
+        let v1_dir = tempfile::tempdir().unwrap();
+        let v1_path = v1_dir.path().join("legacy.toml");
+        fs::write(&v1_path, profile_toml("af/provider-profile@1", None)).unwrap();
+        fs::set_permissions(&v1_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let v1_err = load_profiles_from_dir(v1_dir.path(), true).unwrap_err();
+        assert!(
+            v1_err.message.contains("unsupported schema")
+                && v1_err.message.contains("af/provider-profile@1")
+                && v1_err.message.contains("af/provider-profile@2"),
+            "{}",
+            v1_err.message
+        );
+
+        // 3. Out-of-range max_readonly_turns (0 and 33) fails eagerly at load time.
+        for bad_turns in [0usize, 33usize, 999usize] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            let bad_path = bad_dir.path().join("bad.toml");
+            fs::write(&bad_path, profile_toml(PROFILE_SCHEMA, Some(bad_turns))).unwrap();
+            fs::set_permissions(&bad_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let err = load_profiles_from_dir(bad_dir.path(), true).unwrap_err();
+            assert!(
+                err.message.contains("invalid max_readonly_turns"),
+                "bad_turns={bad_turns} err={}",
+                err.message
+            );
+        }
+    }
 }

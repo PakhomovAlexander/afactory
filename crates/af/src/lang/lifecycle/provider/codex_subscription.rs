@@ -63,6 +63,8 @@ pub(in crate::lang::lifecycle) struct Configuration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::lang::lifecycle) readonly_workspace: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::lang::lifecycle) max_readonly_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::lang::lifecycle) max_request_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::lang::lifecycle) codex_implementer: Option<implementer::Configuration>,
@@ -130,6 +132,9 @@ impl Configuration {
         if let Some(directory) = &self.artifact_directory {
             context::check_artifact_directory(directory)?;
         }
+        if let Some(turns) = self.max_readonly_turns {
+            super::readonly_workspace::effective_turns(Some(turns))?;
+        }
         let requires_readonly_workspace = pin.program.ir().opcodes.iter().any(|op| {
             op.op == "call"
                 && op.operands["harness"] == "afl-harness@1"
@@ -165,7 +170,7 @@ impl Configuration {
         let turns = if self.codex_implementer.is_some() {
             implementer::TURNS
         } else if requires_readonly_workspace {
-            super::readonly_workspace::TURNS
+            super::readonly_workspace::effective_turns(self.max_readonly_turns)? as u64
         } else {
             1
         };
@@ -279,6 +284,9 @@ impl Configuration {
         if let Some(workspace) = &self.readonly_workspace {
             super::antigravity::verify_readonly_workspace(workspace, self.allow_user_home)?;
         }
+        if let Some(turns) = self.max_readonly_turns {
+            super::readonly_workspace::effective_turns(Some(turns))?;
+        }
         Ok(())
     }
 }
@@ -363,7 +371,13 @@ impl Subscription<'_> {
             return Err(Error::PermitDenied.into());
         }
         if let Some(implementer) = &self.config.codex_implementer {
-            implementer.authorize_scope(self.local_git, trust, run, call)?;
+            implementer.authorize_scope_for_model(
+                self.local_git,
+                trust,
+                run,
+                call,
+                &self.config.model,
+            )?;
         } else {
             let tools_ok = if call.workspace_access == Some("readonly") {
                 call.tools.iter().all(|tool| {
@@ -480,6 +494,18 @@ impl Subscription<'_> {
             .into());
         }
 
+        // Revalidate the exact bound grant after the login probe completes and before
+        // materializing workspaces, extracting host auth, or launching inference.
+        if let Err(err) = self.verify_live_grant(call) {
+            return Err(reducer::Error::ObservedProviderUsage {
+                source: Box::new(err),
+                usage: Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                },
+            });
+        }
+
         let allow_filesystem = arguments
             .get("context")
             .and_then(|ctx| ctx.get("filesystem"))
@@ -507,17 +533,14 @@ impl Subscription<'_> {
             fs::create_dir_all(&attempt_codex_home).map_err(|_| Error::ConfinementUnavailable)?;
             let mut ro_bind_mappings = Vec::new();
             let host_auth_path = config.codex_home.join("auth.json");
-            let real_bearer_token = fs::read_to_string(&host_auth_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| {
-                    v.get("tokens")
-                        .and_then(|t| t.get("access_token"))
-                        .and_then(|t| t.as_str())
-                        .or_else(|| v.get("OPENAI_API_KEY").and_then(|t| t.as_str()))
-                        .map(ToOwned::to_owned)
-                });
+            let (real_bearer_token, account_id) = extract_codex_chatgpt_auth(&host_auth_path)?;
+            let extra_upstream_headers = vec![super::filesystem::ScopedUpstreamHeader {
+                upstream_host: "chatgpt.com".to_owned(),
+                name: "chatgpt-account-id".to_owned(),
+                value: account_id,
+            }];
             let placeholder_token = super::filesystem::generate_attempt_broker_token()?;
+            let placeholder_id_token = placeholder_id_token_jwt();
             let redacted_auth_src = scratch.path().join("redacted-codex-auth.json");
             fs::write(
                 &redacted_auth_src,
@@ -525,7 +548,8 @@ impl Subscription<'_> {
                     "tokens": {
                         "access_token": placeholder_token,
                         "refresh_token": "",
-                        "id_token": ""
+                        "id_token": placeholder_id_token,
+                        "account_id": "00000000-0000-0000-0000-000000000000"
                     },
                     "OPENAI_API_KEY": serde_json::Value::Null
                 })
@@ -551,9 +575,11 @@ impl Subscription<'_> {
                 ro_binds.push(helper);
             }
             let rw_binds = [attempt_codex_home.as_path()];
+            let placeholder_os = std::ffi::OsString::from(&placeholder_token);
             let env_vars = [
                 ("HOME", scratch.path().as_os_str()),
                 ("CODEX_HOME", attempt_codex_home.as_os_str()),
+                ("AF_MEDIATED_TOKEN", placeholder_os.as_os_str()),
             ];
             let confinement = super::filesystem::NativeCliConfinement {
                 ro_binds: &ro_binds,
@@ -561,10 +587,15 @@ impl Subscription<'_> {
                 rw_binds: &rw_binds,
                 env_vars: &env_vars,
                 allowed_egress_hosts: &["api.openai.com", "chatgpt.com", "auth.openai.com"],
+                proxy_url_args: &[(
+                    "-c",
+                    "model_providers.af_broker.base_url=\"{proxy_url}/backend-api/codex\"",
+                )],
                 credential_mediation: Some(super::filesystem::CredentialMediation {
                     host_secret_path: &host_auth_path,
                     placeholder_token,
-                    real_bearer_token,
+                    real_bearer_token: Some(real_bearer_token),
+                    extra_upstream_headers,
                     allowed_routes: &[
                         super::filesystem::MediatedRoute {
                             method: "POST",
@@ -609,6 +640,16 @@ impl Subscription<'_> {
                 "cli_auth_credentials_store=\"file\"",
                 "-c",
                 "forced_login_method=\"chatgpt\"",
+                "-c",
+                "model_provider=\"af_broker\"",
+                "-c",
+                "model_providers.af_broker.name=\"AF\"",
+                "-c",
+                "model_providers.af_broker.wire_api=\"responses\"",
+                "-c",
+                "model_providers.af_broker.env_key=\"AF_MEDIATED_TOKEN\"",
+                "-c",
+                "model_providers.af_broker.requires_openai_auth=false",
             ]);
             _confined_guard = Some(confined._egress_proxy);
             confined.command
@@ -616,12 +657,13 @@ impl Subscription<'_> {
             self.command(scratch.path())
         };
         let active_schema_path = schema_path;
+        if !allow_filesystem {
+            command.args(["-c", "model_provider=\"openai\""]);
+        }
         command
             .args([
                 "--ask-for-approval",
                 "never",
-                "-c",
-                "model_provider=\"openai\"",
                 "-c",
                 "web_search=\"disabled\"",
                 "-c",
@@ -710,6 +752,22 @@ impl Subscription<'_> {
             .arg("--output-schema")
             .arg(&active_schema_path)
             .arg("-");
+        // Revalidate the exact bound grant again after filesystem materialization and
+        // confinement probes, immediately before launching Codex inference.
+        #[cfg(test)]
+        run_before_final_grant_check_hook();
+        if let Err(err) = self.verify_live_grant(call) {
+            if let Some(proxy) = _confined_guard.as_mut() {
+                let _ = proxy.shutdown_and_usage();
+            }
+            return Err(reducer::Error::ObservedProviderUsage {
+                source: Box::new(err),
+                usage: Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                },
+            });
+        }
         let capture = run_supervised_captured_bounded_until(
             &mut command,
             Some(prompt.into_bytes()),
@@ -921,7 +979,30 @@ impl Subscription<'_> {
                 .into());
             }
             let normalized = if schema_override.is_none() {
-                super::normalize_optional_fields(call.result_type, value)
+                let wire_format = if derived_schema.is_some() {
+                    super::OptionalWireFormat::BareNullable
+                } else {
+                    super::OptionalWireFormat::Configured
+                };
+                let normalized =
+                    super::normalize_optional_fields(call.result_type, value, wire_format)
+                        .map_err(|detail| {
+                            Error::AgentDiagnostic(format!(
+                                "[E_SCHEMA_MISMATCH] provider `{}` output violated result_schema ({detail})",
+                                self.id
+                            ))
+                        })?;
+                let normalized_len = serde_json::to_vec(&normalized)
+                    .map_err(|_| Error::InvalidResult)?
+                    .len();
+                if normalized_len > config.max_result_bytes {
+                    return Err(Error::AgentDiagnostic(format!(
+                        "[E_RESULT_TOO_LARGE] provider `{}` normalized result ({normalized_len} bytes) exceeded max_result_bytes ({})",
+                        self.id, config.max_result_bytes
+                    ))
+                    .into());
+                }
+                normalized
             } else {
                 value
             };
@@ -1033,19 +1114,29 @@ impl Adapter for Subscription<'_> {
                     .as_ref()
                     .or(derived_schema.as_ref())
                     .ok_or(Error::InvalidDeclaration)?;
+                let optional_wire_format = if derived_schema.is_some() {
+                    super::OptionalWireFormat::BareNullable
+                } else {
+                    super::OptionalWireFormat::Configured
+                };
                 let per_turn_ceiling = self
                     .config
                     .max_input_tokens
                     .checked_add(self.config.max_output_tokens)
                     .ok_or(afl_engine::storage::Error::Budget)?;
-                super::readonly_workspace::dispatch_turns(
+                let max_turns =
+                    super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
+                        .map_err(|_| Error::InvalidDeclaration)?;
+                super::readonly_workspace::dispatch_turns_with_limit(
                     readonly_ws,
                     call,
                     arguments,
                     result_schema,
+                    optional_wire_format,
                     deadline,
                     request_limit,
                     per_turn_ceiling,
+                    max_turns,
                     || self.verify_live_grant(call),
                     |turn_args, schema| {
                         self.run_cli_turn(
@@ -1065,6 +1156,57 @@ impl Adapter for Subscription<'_> {
             Some(_) => Err(Error::InvalidDeclaration.into()),
         }
     }
+}
+
+fn extract_codex_chatgpt_auth(
+    host_auth_path: &Path,
+) -> std::result::Result<(String, String), Error> {
+    let raw = fs::read_to_string(host_auth_path).map_err(|_| {
+        Error::AgentDiagnostic(
+            "Codex confined ChatGPT route requires readable host auth.json with tokens.access_token and tokens.account_id"
+                .into(),
+        )
+    })?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|_| {
+        Error::AgentDiagnostic(
+            "Codex confined ChatGPT route requires valid JSON in host auth.json".into(),
+        )
+    })?;
+    let access_token = parsed
+        .get("tokens")
+        .and_then(|t| t.get("access_token"))
+        .and_then(Value::as_str)
+        .filter(|s| super::filesystem::is_valid_header_value(s))
+        .ok_or_else(|| {
+            Error::AgentDiagnostic(
+                "Codex confined ChatGPT route requires valid non-empty host auth.json tokens.access_token"
+                    .into(),
+            )
+        })?
+        .to_owned();
+    let account_id = parsed
+        .get("tokens")
+        .and_then(|t| t.get("account_id"))
+        .and_then(Value::as_str)
+        .filter(|s| super::filesystem::is_valid_header_value(s))
+        .ok_or_else(|| {
+            Error::AgentDiagnostic(
+                "Codex confined ChatGPT route requires valid non-empty host auth.json tokens.account_id"
+                    .into(),
+            )
+        })?
+        .to_owned();
+    Ok((access_token, account_id))
+}
+
+fn placeholder_id_token_jwt() -> String {
+    use base64::Engine as _;
+    let hdr =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        r#"{"sub":"af-confined-placeholder","email":"confined@example.invalid","https://api.openai.com/auth":{"chatgpt_account_id":"00000000-0000-0000-0000-000000000000","chatgpt_plan_type":"plus"}}"#,
+    );
+    format!("{hdr}.{payload}.placeholder")
 }
 
 fn verify_codex_code_mode_host(
@@ -1865,6 +2007,7 @@ fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_re
         result_schema: None,
         artifact_directory: None,
         readonly_workspace: Some(fs::canonicalize(&ws).unwrap()),
+        max_readonly_turns: None,
         max_request_bytes: Some(65_536),
         codex_implementer: None,
         code_mode_host_digest: None,
@@ -2156,4 +2299,527 @@ fn transcript_classifies_disallowed_items_and_code_mode_writes_and_preserves_usa
     assert!(parsed_ro.completed);
     assert_eq!(parsed_ro.disallowed_tool, None);
     assert_eq!(parsed_ro.usage, Some((50, 10)));
+}
+
+#[test]
+fn placeholder_id_token_jwt_is_well_formed_and_secret_free() {
+    use base64::Engine as _;
+
+    let token = placeholder_id_token_jwt();
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3, "expected 3-segment JWT: {token}");
+    let header_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[0])
+        .unwrap();
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .unwrap();
+    let header: Value = serde_json::from_slice(&header_bytes).unwrap();
+    let payload: Value = serde_json::from_slice(&payload_bytes).unwrap();
+    assert_eq!(header["alg"], "none");
+    assert_eq!(payload["sub"], "af-confined-placeholder");
+    assert_eq!(
+        payload["https://api.openai.com/auth"]["chatgpt_account_id"],
+        "00000000-0000-0000-0000-000000000000"
+    );
+    assert_eq!(parts[2], "placeholder");
+    assert_eq!(token, placeholder_id_token_jwt());
+}
+
+#[cfg(test)]
+#[test]
+fn extract_codex_chatgpt_auth_requires_valid_access_token_and_account_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.json");
+    assert!(extract_codex_chatgpt_auth(&missing).is_err());
+
+    let auth = dir.path().join("auth.json");
+    // Valid access_token + account_id succeeds.
+    fs::write(
+        &auth,
+        serde_json::json!({
+            "tokens": {
+                "access_token": "tok-valid-123",
+                "account_id": "acct-valid-456"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        extract_codex_chatgpt_auth(&auth).unwrap(),
+        ("tok-valid-123".to_owned(), "acct-valid-456".to_owned())
+    );
+
+    // Missing or empty account_id is refused before launch.
+    for bad in [
+        serde_json::json!({"tokens": {"access_token": "tok-valid-123"}}),
+        serde_json::json!({"tokens": {"access_token": "tok-valid-123", "account_id": ""}}),
+        serde_json::json!({"tokens": {"access_token": "tok-valid-123", "account_id": "acct\r\nX-Inject: 1"}}),
+        serde_json::json!({"tokens": {"access_token": "", "account_id": "acct-valid-456"}}),
+        serde_json::json!({"tokens": {"access_token": "tok\nbad", "account_id": "acct-valid-456"}}),
+        serde_json::json!({"OPENAI_API_KEY": "sk-only"}),
+    ] {
+        fs::write(&auth, bad.to_string()).unwrap();
+        assert!(
+            extract_codex_chatgpt_auth(&auth).is_err(),
+            "expected refusal for {bad}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn codex_revocation_during_login_probe_blocks_launch_and_preserves_prior_turn_usage() {
+    use afl_engine::storage::FrameKey;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let codex_home = dir.path().join("codex-home");
+    fs::create_dir(&codex_home).unwrap();
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ws = dir.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    fs::set_permissions(&ws, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(ws.join("note.txt"), "hello-codex").unwrap();
+
+    let auth_root = dir.path().join("auth-probe");
+    fs::create_dir(&auth_root).unwrap();
+    fs::set_permissions(&auth_root, fs::Permissions::from_mode(0o700)).unwrap();
+    let ledger_path = auth_root.join("grants.json");
+
+    let launch_log = dir.path().join("launches.log");
+    let probe_counter = dir.path().join("probe-count");
+    let revoke_on_count = dir.path().join("revoke-on-count");
+    let ledger_target = dir.path().join("ledger-target");
+    fs::write(&ledger_target, ledger_path.to_str().unwrap()).unwrap();
+    let fake_codex = dir.path().join("fake-codex-probe-revoke");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+  *" login status "*)
+    count=0
+    if [ -f '{counter}' ]; then
+        count=$(cat '{counter}')
+    fi
+    count=$((count + 1))
+    echo "$count" > '{counter}'
+    target=$(cat '{target}')
+    ledger=$(cat '{ledger_target}')
+    if [ "$count" -ge "$target" ] && [ -f "$ledger" ]; then
+        python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); d["grants"][0]["revoked"] = True; json.dump(d, open(p, "w"))' "$ledger"
+    fi
+    echo 'Logged in using ChatGPT'
+    exit 0
+    ;;
+esac
+echo launched >> '{launches}'
+cat >/dev/null
+printf '%s\n' '{{"type":"turn.started"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"{{\"action\":\"inspect\",\"tool\":\"read_file\",\"path\":\"note.txt\",\"pattern\":null,\"result\":null}}"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tokens":10}}}}'
+"#,
+        counter = probe_counter.display(),
+        target = revoke_on_count.display(),
+        ledger_target = ledger_target.display(),
+        launches = launch_log.display(),
+    );
+    fs::write(&fake_codex, &script).unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let canon_exe = fs::canonicalize(&fake_codex).unwrap();
+    let exe_digest = digest(&fs::read(&canon_exe).unwrap());
+
+    let config = Configuration {
+        pin_digest: Some("sha256:pin".into()),
+        repository: Some("local/dev".into()),
+        allowed_repositories: Default::default(),
+        authority_instance_id: "codex-test".into(),
+        executable: canon_exe,
+        executable_digest: exe_digest,
+        codex_home: fs::canonicalize(&codex_home).unwrap(),
+        credential_ref: "*".into(),
+        model: "gpt-5.4".into(),
+        effort: "medium".into(),
+        max_attempts: 4,
+        max_attempt_ms: 30_000,
+        max_input_tokens: 2000,
+        max_output_tokens: 100,
+        max_stream_bytes: 65_536,
+        max_result_bytes: 16_384,
+        result_schema: None,
+        artifact_directory: None,
+        readonly_workspace: Some(fs::canonicalize(&ws).unwrap()),
+        max_readonly_turns: Some(4),
+        max_request_bytes: Some(65_536),
+        codex_implementer: None,
+        code_mode_host_digest: None,
+        allow_user_home: true,
+    };
+
+    let frame = FrameKey::new("fk1:codex-probe").unwrap();
+    let result_type =
+        json!({"kind": "record", "value": {"summary": {"kind": "scalar", "value": "Text"}}});
+    let pin = OperationPin {
+        adapter_digest: "sha256:test".into(),
+        authority_instance_id: "codex-test".into(),
+        kind: DispatchKind::Provider,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 20_000,
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let effect = EffectRequest {
+        key: afl_engine::storage::EffectKey {
+            authority_instance_id: "a1".into(),
+            effect_id: "e1".into(),
+        },
+        run_id: "run-codex-probe".into(),
+        frame: frame.clone(),
+        idempotency_key: "k1".into(),
+        consumer: afl_engine::storage::ConsumerBinding {
+            op_id: AGENT.into(),
+            args_jcs: b"{}".to_vec(),
+        },
+    };
+
+    // 1. Filesystem-route call revoked during `codex login status` probe on turn 1:
+    //    must fail before reading host auth.json, starting broker, or launching `codex exec`.
+    fs::write(&revoke_on_count, "1").unwrap();
+    crate::auth::test_issue_and_reserve_unlimited_grant(
+        &auth_root,
+        "grant-codex-fs",
+        "run-codex-probe",
+        CODEX_SUBSCRIPTION_BACKEND,
+        "local/dev",
+    );
+    let fs_args = json!({
+        "context": {
+            "max_tokens": 2000,
+            "include": ["private workspace prompt"],
+            "mounts": {},
+            "filesystem": {"mode": "read_only", "mounts": {}}
+        }
+    });
+    let empty_tools: Vec<Value> = Vec::new();
+    let fs_call = Call {
+        frame: &frame,
+        operation: AGENT,
+        provider: Some("codex"),
+        arguments: &fs_args,
+        result_type: &result_type,
+        read_only: true,
+        tools: &empty_tools,
+        workspace_access: None,
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+        timeout: Duration::from_secs(10),
+        pin: &pin,
+        cancellation: &cancel,
+    };
+    let fs_adapter = Subscription {
+        id: "codex",
+        config: config.clone(),
+        local_git: None,
+        schema: None,
+        live_grant: Some(super::LiveGrantBinding {
+            grant_id: "grant-codex-fs".into(),
+            run_id: "run-codex-probe".into(),
+            repository: "local/dev".into(),
+            provider_backend: CODEX_SUBSCRIPTION_BACKEND.into(),
+            strict_token_ceiling: false,
+        }),
+    };
+    let fs_err = crate::auth::with_test_auth_dir(&auth_root, || {
+        fs_adapter.dispatch_with_usage(&fs_call, &effect)
+    })
+    .unwrap_err();
+    assert!(
+        !launch_log.exists(),
+        "codex exec must not launch when grant is revoked during `codex login status`"
+    );
+    match fs_err {
+        reducer::Error::ObservedProviderUsage { source, usage } => {
+            assert!(
+                source.to_string().contains("has been revoked"),
+                "expected revoked grant refusal, got: {source}"
+            );
+            assert_eq!(usage.tokens, 0);
+        }
+        other => panic!("expected ObservedProviderUsage(revoked, 0), got {other:?}"),
+    }
+
+    // 2. Multi-turn readonly_workspace call revoked during turn 2's `codex login status`:
+    //    turn 2 `codex exec` must not launch AND turn 1's 25 observed tokens must be preserved.
+    let _ = fs::remove_file(&probe_counter);
+    fs::write(&revoke_on_count, "2").unwrap();
+    let auth_root_ws = dir.path().join("auth-probe-ws");
+    fs::create_dir(&auth_root_ws).unwrap();
+    fs::set_permissions(&auth_root_ws, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::auth::test_issue_and_reserve_unlimited_grant(
+        &auth_root_ws,
+        "grant-codex-ws",
+        "run-codex-probe",
+        CODEX_SUBSCRIPTION_BACKEND,
+        "local/dev",
+    );
+    fs::write(
+        &ledger_target,
+        auth_root_ws.join("grants.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let ws_args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
+    let tools = vec![Value::String(
+        super::readonly_workspace::READ_FILE_TOOL.to_owned(),
+    )];
+    let ws_call = Call {
+        frame: &frame,
+        operation: AGENT,
+        provider: Some("codex"),
+        arguments: &ws_args,
+        result_type: &result_type,
+        read_only: true,
+        tools: &tools,
+        workspace_access: Some("readonly"),
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+        timeout: Duration::from_secs(10),
+        pin: &pin,
+        cancellation: &cancel,
+    };
+    let ws_adapter = Subscription {
+        id: "codex",
+        config,
+        local_git: None,
+        schema: None,
+        live_grant: Some(super::LiveGrantBinding {
+            grant_id: "grant-codex-ws".into(),
+            run_id: "run-codex-probe".into(),
+            repository: "local/dev".into(),
+            provider_backend: CODEX_SUBSCRIPTION_BACKEND.into(),
+            strict_token_ceiling: false,
+        }),
+    };
+    let ws_err = crate::auth::with_test_auth_dir(&auth_root_ws, || {
+        ws_adapter.dispatch_with_usage(&ws_call, &effect)
+    })
+    .unwrap_err();
+    let launches = fs::read_to_string(&launch_log).unwrap();
+    assert_eq!(
+        launches.lines().count(),
+        1,
+        "turn 2 codex exec must not launch after grant revocation during login probe"
+    );
+    match ws_err {
+        reducer::Error::ObservedProviderUsage { source, usage } => {
+            assert!(
+                source.to_string().contains("has been revoked"),
+                "expected revoked grant refusal on turn 2, got: {source}"
+            );
+            assert_eq!(usage.tokens, 25);
+        }
+        other => panic!("expected ObservedProviderUsage(revoked, 25), got {other:?}"),
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_FINAL_GRANT_CHECK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_before_final_grant_check_hook() {
+    BEFORE_FINAL_GRANT_CHECK_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn codex_expiry_while_waiting_on_final_grant_lock_blocks_launch() {
+    use afl_engine::storage::FrameKey;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let codex_home = dir.path().join("codex-home");
+    fs::create_dir(&codex_home).unwrap();
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let launch_log = dir.path().join("exec-launches.log");
+    let fake_codex = dir.path().join("fake-codex-expiry-lock");
+    fs::write(
+        &fake_codex,
+        format!(
+            "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *\" login status \"*)\n    echo 'Logged in using ChatGPT'\n    exit 0\n    ;;\nesac\necho launched >> '{}'\nexit 1\n",
+            launch_log.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let canon_exe = fs::canonicalize(&fake_codex).unwrap();
+    let exe_digest = digest(&fs::read(&canon_exe).unwrap());
+
+    let auth_root = dir.path().join("auth-expiry-final");
+    fs::create_dir(&auth_root).unwrap();
+    fs::set_permissions(&auth_root, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::auth::test_issue_and_reserve_unlimited_grant(
+        &auth_root,
+        "grant-codex-expiring",
+        "run-codex-expiring",
+        CODEX_SUBSCRIPTION_BACKEND,
+        "local/dev",
+    );
+
+    let holder_handle: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let holder_for_hook = holder_handle.clone();
+    let auth_for_hook = auth_root.clone();
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            BEFORE_FINAL_GRANT_CHECK_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    let _reset = ResetHook;
+    BEFORE_FINAL_GRANT_CHECK_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let expires_at_ms = crate::auth::now_ms().unwrap() + 120;
+            crate::auth::test_issue_and_reserve_unlimited_grant_with_expiry(
+                &auth_for_hook,
+                "grant-codex-expiring",
+                "run-codex-expiring",
+                CODEX_SUBSCRIPTION_BACKEND,
+                "local/dev",
+                Some(expires_at_ms),
+            );
+            let held_lock = crate::auth::test_lock_ledger(&auth_for_hook);
+            let handle = std::thread::spawn(move || {
+                while crate::auth::now_ms().unwrap() < expires_at_ms + 40 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                drop(held_lock);
+            });
+            *holder_for_hook.lock().unwrap() = Some(handle);
+        }));
+    });
+
+    let config = Configuration {
+        pin_digest: Some("sha256:pin".into()),
+        repository: Some("local/dev".into()),
+        allowed_repositories: Default::default(),
+        authority_instance_id: "codex-test".into(),
+        executable: canon_exe,
+        executable_digest: exe_digest,
+        codex_home: fs::canonicalize(&codex_home).unwrap(),
+        credential_ref: "*".into(),
+        model: "gpt-5.4".into(),
+        effort: "medium".into(),
+        max_attempts: 4,
+        max_attempt_ms: 30_000,
+        max_input_tokens: 2000,
+        max_output_tokens: 100,
+        max_stream_bytes: 65_536,
+        max_result_bytes: 16_384,
+        result_schema: None,
+        artifact_directory: None,
+        readonly_workspace: None,
+        max_readonly_turns: None,
+        max_request_bytes: Some(65_536),
+        codex_implementer: None,
+        code_mode_host_digest: None,
+        allow_user_home: true,
+    };
+    let frame = FrameKey::new("fk1:codex-expiry-lock").unwrap();
+    let result_type =
+        json!({"kind": "record", "value": {"summary": {"kind": "scalar", "value": "Text"}}});
+    let pin = OperationPin {
+        adapter_digest: "sha256:test".into(),
+        authority_instance_id: "codex-test".into(),
+        kind: DispatchKind::Provider,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 20_000,
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let effect = EffectRequest {
+        key: afl_engine::storage::EffectKey {
+            authority_instance_id: "a1".into(),
+            effect_id: "e1".into(),
+        },
+        run_id: "run-codex-expiring".into(),
+        frame: frame.clone(),
+        idempotency_key: "k1".into(),
+        consumer: afl_engine::storage::ConsumerBinding {
+            op_id: AGENT.into(),
+            args_jcs: b"{}".to_vec(),
+        },
+    };
+    let args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
+    let empty_tools: Vec<Value> = Vec::new();
+    let call = Call {
+        frame: &frame,
+        operation: AGENT,
+        provider: Some("codex"),
+        arguments: &args,
+        result_type: &result_type,
+        read_only: true,
+        tools: &empty_tools,
+        workspace_access: None,
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+        timeout: Duration::from_secs(10),
+        pin: &pin,
+        cancellation: &cancel,
+    };
+    let adapter = Subscription {
+        id: "codex",
+        config,
+        local_git: None,
+        schema: None,
+        live_grant: Some(super::LiveGrantBinding {
+            grant_id: "grant-codex-expiring".into(),
+            run_id: "run-codex-expiring".into(),
+            repository: "local/dev".into(),
+            provider_backend: CODEX_SUBSCRIPTION_BACKEND.into(),
+            strict_token_ceiling: false,
+        }),
+    };
+    let err =
+        crate::auth::with_test_auth_dir(&auth_root, || adapter.dispatch_with_usage(&call, &effect))
+            .unwrap_err();
+    if let Some(handle) = holder_handle.lock().unwrap().take() {
+        handle.join().unwrap();
+    }
+    assert!(
+        !launch_log.exists(),
+        "codex exec must stay unlaunched when grant expires while waiting on final grant lock"
+    );
+    match err {
+        reducer::Error::ObservedProviderUsage { source, usage } => {
+            assert!(
+                source.to_string().contains("has expired"),
+                "expected expired grant refusal, got: {source}"
+            );
+            assert_eq!(usage.tokens, 0);
+        }
+        other => panic!("expected ObservedProviderUsage(expired, 0), got {other:?}"),
+    }
 }

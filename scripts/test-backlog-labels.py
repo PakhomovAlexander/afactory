@@ -195,6 +195,29 @@ def field(chunk, key):
 
 
 class Templates(unittest.TestCase):
+    FORBIDDEN_JARGON = (
+        r'\bStore\b',
+        r'(?i)\bdevrec\b',
+        r'(?i)\btaskcheckreceipt\b',
+        r'(?i)\btaskcheckreport\b',
+        r'(?i)\baflip\b',
+        r'\bADR-\d+\b',
+        r'\bSnapshot\b',
+        r'\bLedger\b',
+        r'(?i)\bfindingset\b',
+        r'\bCampaign\b',
+        r'(?i)\bworkstream\b',
+        r'(?i)\bsandbox\b',
+        r'(?i)\bgate log\b',
+        r'(?i)af backlog record',
+        r'(?i)issue-triage\.md',
+    )
+    SENSITIVE_LABEL_ASK = (
+        r'(?i)\b(prompts?|tokens?|api keys?|secrets?|passwords?|cookies?|credentials?)\b',
+        r'(?i)\b(raw logs?|full logs?|log files?|gate logs?|private repo|private paths?|home paths?|login urls?)\b',
+    )
+    EMAIL_RE = re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')
+
     def read(self, name):
         text = (TEMPLATES / name).read_text(encoding='utf-8')
         self.assertNotIn('\t', text)
@@ -202,29 +225,103 @@ class Templates(unittest.TestCase):
             self.assertRegex(text, rf'(?m)^{key}: \S', (name, key))
         return text
 
-    def test_the_raw_template_has_three_fields_one_label_and_no_title_prefix(self):
-        text = self.read('raw.yml')
-        self.assertRegex(text, r'(?m)^name: Raw note \(triaged automatically\)$')
-        self.assertRegex(text, r'(?m)^labels: \[triage/pending\]$')
-        self.assertNotRegex(text, r'(?m)^title:')
+    def assert_visitor_safe_form(self, name, text):
         items = fields(text)
-        self.assertEqual([field(c, 'type') for c in items], ['markdown', 'textarea', 'textarea', 'textarea'])
-        self.assertEqual([(field(c, 'label'), field(c, 'required')) for c in items[1:]],
-                         [('What I saw', 'true'), ('Evidence', 'false'), ('Repro', 'false')])
+        self.assertGreaterEqual(len(items), 2, name)
+        self.assertEqual(field(items[0], 'type'), 'markdown', (name, 'first body item must be pre-submission notice'))
+        intro = items[0].lower()
+        for needle in ('public', 'signing in to github', 'maintainer',
+                       'https://github.com/pakhomovalexander/afactory/security/advisories/new',
+                       'security.md#reporting-a-vulnerability',
+                       'what to omit', '<redacted_token>', '/path/to/repo'):
+            self.assertIn(needle, intro, (name, needle))
+        self.assertNotRegex(text, r'(?i)github\.com/PakhomovAlexander/afactory/discussions', name)
+        prose = re.sub(r'(?m)^labels:.*$', '', text)
+        for pattern in self.FORBIDDEN_JARGON:
+            self.assertNotRegex(prose, pattern, (name, pattern))
+        self.assertEqual(self.EMAIL_RE.findall(text), [], (name, 'no email address in GitHub-Issues-only form'))
+        for chunk in items[1:]:
+            label = field(chunk, 'label') or ''
+            for pattern in self.SENSITIVE_LABEL_ASK:
+                self.assertNotRegex(label, pattern, (name, label, pattern))
+        return items
 
-    def test_the_bug_template_requires_only_what_happened_version_and_evidence(self):
+    def test_active_template_inventory_matches_ga03_forms_only(self):
+        actual = sorted(p.name for p in TEMPLATES.iterdir() if p.is_file())
+        self.assertEqual(actual, ['ask_a_question.yml', 'bug_report.yml', 'config.yml', 'first_run_feedback.yml'])
+
+    def test_first_run_feedback_template_has_one_required_field_and_enters_triage_queue(self):
+        text = self.read('first_run_feedback.yml')
+        self.assertRegex(text, r'(?m)^name: First-run feedback$')
+        self.assertRegex(text, r'(?m)^labels: \[triage/pending\]$')
+        items = self.assert_visitor_safe_form('first_run_feedback.yml', text)
+        spec = {field(c, 'id'): (field(c, 'label'), field(c, 'required'))
+                for c in items if field(c, 'type') != 'markdown'}
+        self.assertEqual(spec, {
+            'description': ('How did your first run go?', 'true'),
+            'stage': ('Which step were you on? (optional)', 'false'),
+            'af_version': ('AFactory version (optional)', 'false'),
+            'os_arch': ('Operating system and architecture (optional)', 'false'),
+            'expected_result': ('What you expected to happen (optional)', 'false'),
+            'redacted_error': ('Short redacted error message (optional)', 'false'),
+        })
+
+    def test_ask_a_question_template_has_one_required_field_and_enters_triage_queue(self):
+        text = self.read('ask_a_question.yml')
+        self.assertRegex(text, r'(?m)^name: Ask a question$')
+        self.assertRegex(text, r'(?m)^labels: \[triage/pending\]$')
+        items = self.assert_visitor_safe_form('ask_a_question.yml', text)
+        spec = {field(c, 'id'): (field(c, 'label'), field(c, 'required'))
+                for c in items if field(c, 'type') != 'markdown'}
+        self.assertEqual(spec, {
+            'question': ('What is your question?', 'true'),
+            'af_version': ('AFactory version (optional)', 'false'),
+            'os_arch': ('Operating system and architecture (optional)', 'false'),
+            'expected_result': ('What you expected or want to achieve (optional)', 'false'),
+            'redacted_error': ('Short redacted command or error snippet (optional)', 'false'),
+        })
+
+    def test_the_bug_template_requires_only_description_with_optional_details(self):
         text = self.read('bug_report.yml')
+        self.assertRegex(text, r'(?m)^name: Report a reproducible bug$')
         self.assertRegex(text, r'(?m)^labels: \[bug, triage/pending\]$')
-        required = {field(c, 'id'): (field(c, 'label'), field(c, 'required'))
-                    for c in fields(text) if field(c, 'type') != 'markdown'}
-        self.assertEqual(required, {
-            'version': ('af version', 'true'), 'platform': ('OS and target', 'false'),
-            'policy': ('Relevant `.af/` policy', 'false'), 'command': ('Command', 'false'),
-            'expected': ('Expected behaviour', 'false'), 'actual': ('What happened', 'true'),
-            'evidence': ('Evidence', 'true')})
+        items = self.assert_visitor_safe_form('bug_report.yml', text)
+        spec = {field(c, 'id'): (field(c, 'label'), field(c, 'required'))
+                for c in items if field(c, 'type') != 'markdown'}
+        self.assertEqual(spec, {
+            'description': ('What happened?', 'true'),
+            'af_version': ('AFactory version (optional)', 'false'),
+            'os_arch': ('Operating system and architecture (optional)', 'false'),
+            'expected_result': ('Expected result (optional)', 'false'),
+            'redacted_error': ('Short redacted error message (optional)', 'false'),
+        })
 
-    def test_the_feature_template_also_enters_the_triage_queue(self):
-        self.assertRegex(self.read('feature_request.yml'), r'(?m)^labels: \[enhancement, triage/pending\]$')
+    def test_issue_chooser_config_removes_disabled_discussions_and_routes_security_privately(self):
+        text = (TEMPLATES / 'config.yml').read_text(encoding='utf-8')
+        self.assertNotIn('\t', text)
+        self.assertRegex(text, r'(?m)^blank_issues_enabled: false$')
+        self.assertNotRegex(text, r'(?i)/discussions\b')
+        self.assertEqual(self.EMAIL_RE.findall(text), [])
+        urls = re.findall(r'(?m)^\s*url:\s*(\S+)\s*$', text)
+        self.assertTrue(urls, 'config.yml must define at least one contact link')
+        for url in urls:
+            self.assertTrue(url.startswith('https://'), url)
+        self.assertIn(
+            'https://github.com/PakhomovAlexander/afactory/security/advisories/new',
+            urls,
+        )
+
+    def test_security_policy_documents_live_private_vulnerability_reporting(self):
+        text = (ROOT / 'SECURITY.md').read_text(encoding='utf-8')
+        self.assertNotIn('\t', text)
+        self.assertNotRegex(text, r'(?i)/discussions\b')
+        self.assertEqual(self.EMAIL_RE.findall(text), [])
+        section = text.split('## Reporting a vulnerability', 1)[1].split('\n## Security model', 1)[0]
+        section_norm = re.sub(r'\s+', ' ', section.lower())
+        self.assertIn('https://github.com/pakhomovalexander/afactory/security/advisories/new', section_norm)
+        self.assertIn('within 7 days', section_norm)
+        self.assertIn('coordinated disclosure', section_norm)
+        self.assertNotIn('not yet enabled', section_norm)
 
 
 if __name__ == '__main__':

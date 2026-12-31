@@ -47,6 +47,8 @@ const BENCH_PATCH_INPUTS: &str = "patch-inputs";
 const BENCH_INCREMENTAL_PATCH: &str = "incremental.diff";
 const BENCH_CUMULATIVE_PATCH: &str = "cumulative.diff";
 const NOTIFY: &str = "@std/notify@1.send@1";
+const ANOMALY_SCAN: &str = "@ext/af_anomaly_obs@1.scan@1";
+const ANOMALY_MIRROR: &str = "/run/af-anomaly-obs/telemetry.json";
 const RUN_PREFIX: &str = "run-exec-";
 const SCHEMA: &str = "afl/cli-execution@3";
 static VALIDATOR: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
@@ -136,6 +138,11 @@ impl Configuration {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn provider_config(&self, id: &str) -> Option<&provider::Configuration> {
+        self.providers.get(id)
+    }
+
     pub(super) fn antigravity_explicit(
         &self,
         alias: &str,
@@ -148,6 +155,21 @@ impl Configuration {
         alias: &str,
     ) -> Option<&provider::codex_subscription::Configuration> {
         self.codex_subscriptions.get(alias)
+    }
+
+    pub(super) fn merge_local_repositories(
+        &mut self,
+        drop_ins: BTreeMap<String, local_git::Configuration>,
+    ) -> Result<()> {
+        for (slug, config) in drop_ins {
+            if self.local_repositories.contains_key(&slug) {
+                return Err(refused(format!(
+                    "repository profile slug `{slug}` in repositories.d conflicts with existing [execution.local_repositories] entry in host admission"
+                )));
+            }
+            self.local_repositories.insert(slug, config);
+        }
+        Ok(())
     }
 
     fn clock_contract_for(
@@ -200,7 +222,8 @@ pub(super) struct ConnectorConfiguration {
     pub(super) repositories: BTreeSet<String>,
     pub(super) protocol: Protocol,
     pub(super) operation: ToolDescriptor,
-    pub(super) result_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) result_schema: Option<Value>,
     pub(super) ceiling: Allowance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) clock_contract: Option<ClockContract>,
@@ -299,15 +322,33 @@ impl Adapter for RegisteredConnector<'_> {
         }
         #[cfg(test)]
         log_monitor_invocation(effect)?;
-        let reply = self.connector.invoke_watch(Invocation {
-            operation: call.operation,
-            arguments: call.arguments.clone(),
-            mounts: Vec::new(),
-            resource: None,
-            permit: None,
-            timeout: call.timeout,
-            cancellation: call.cancellation,
-        })?;
+        let mut mounts = Vec::new();
+        if call.operation == ANOMALY_SCAN {
+            if !cfg!(target_os = "linux") {
+                return Err(af_connector::Error::ConfinementUnavailable.into());
+            }
+            let path = Path::new(ANOMALY_MIRROR);
+            host::check_root_directories(path)
+                .map_err(|_| reducer::Error::Invalid("anomaly mirror directory ownership"))?;
+            let metadata =
+                fs::symlink_metadata(path).map_err(|_| af_connector::Error::MountUnavailable)?;
+            if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+                return Err(reducer::Error::Invalid("anomaly mirror file ownership"));
+            }
+            mounts.push(ReadOnlyMount::file("af-anomaly-telemetry", path.into())?);
+        }
+        let reply = self.connector.invoke_watch_with_ro_mounts(
+            Invocation {
+                operation: call.operation,
+                arguments: call.arguments.clone(),
+                mounts: Vec::new(),
+                resource: None,
+                permit: None,
+                timeout: call.timeout,
+                cancellation: call.cancellation,
+            },
+            mounts,
+        )?;
         let completed_at = self.clock.read(self.max_slew_ppm)?.evidence;
         watch_receipt::save(
             self.state,
@@ -453,6 +494,7 @@ impl ConnectorConfiguration {
                 EffectClass::Pure | EffectClass::ReadOnly
             )
             || self.authority_instance_id.is_empty()
+            || !self.result_schema.as_ref().is_some_and(Value::is_object)
         {
             return Err(refused("invalid AFL local connector declaration"));
         }
@@ -469,6 +511,14 @@ impl ConnectorConfiguration {
         {
             return Err(refused(
                 "AFL notification connector requires explicit recipients",
+            ));
+        }
+        if operation == ANOMALY_SCAN
+            && (self.operation.effect_class != EffectClass::ReadOnly
+                || self.repositories.len() != 1)
+        {
+            return Err(refused(
+                "AFL anomaly observer requires read-only registration for one repository",
             ));
         }
         Ok(OperationPin {
@@ -507,8 +557,19 @@ impl ConnectorConfiguration {
         Ok(())
     }
 
+    pub(super) fn verify_executable_and_descriptor(&self) -> Result<()> {
+        self.verify_executable()?;
+        let placeholder = serde_json::json!({});
+        Operation::new(self.operation.clone(), &placeholder).map_err(refused)?;
+        Ok(())
+    }
+
     pub(super) fn connector(&self) -> Result<Connector> {
-        self.connector_with_result(&self.result_schema)
+        let result_schema = self
+            .result_schema
+            .as_ref()
+            .ok_or_else(|| refused(af_connector::Error::InvalidDeclaration))?;
+        self.connector_with_result(result_schema)
     }
 
     pub(super) fn connector_with_result(&self, result: &Value) -> Result<Connector> {
@@ -2867,7 +2928,7 @@ impl BoundExecution {
                         live,
                     ),
                 );
-            } else if pin.environment.provider(id).is_some_and(|provider| {
+            } else if let Some(env_provider) = pin.environment.provider(id).filter(|provider| {
                 provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
             }) {
                 let route = config
@@ -2885,8 +2946,25 @@ impl BoundExecution {
                         "AFL Claude subscription route differs from the signed run",
                     ));
                 }
-                claude_subscriptions
-                    .insert(id.as_str(), (route.adapter(id, pin, local_git)?, live));
+                let live_grant =
+                    host.bound_grant
+                        .as_ref()
+                        .map(|bound| provider::LiveGrantBinding {
+                            grant_id: bound.grant_id.clone(),
+                            run_id: run.run_id.clone(),
+                            repository: run.repository.clone(),
+                            provider_backend: env_provider.backend.clone(),
+                            strict_token_ceiling: bound.strict_token_ceiling,
+                        });
+                claude_subscriptions.insert(
+                    id.as_str(),
+                    (
+                        route
+                            .adapter(id, pin, local_git)?
+                            .with_live_grant(live_grant),
+                        live,
+                    ),
+                );
             } else {
                 let repository = config.local_repositories.get(&run.repository);
                 let config = config
@@ -3184,6 +3262,14 @@ impl<'a> Runtime<'a> {
     }
 }
 
+impl Runtime<'_> {
+    fn report_git(&self) -> reducer::Result<&local_git::LocalGit<'_>> {
+        self.local_git
+            .as_ref()
+            .ok_or_else(|| reducer::Error::AdapterUnavailable("@af/report@1".into()))
+    }
+}
+
 impl Host for Runtime<'_> {
     fn trust(&self) -> &VerifiedTrust {
         self.trust
@@ -3251,6 +3337,37 @@ impl Host for Runtime<'_> {
             repository,
             inputs,
         )
+    }
+
+    fn report_source(&self, source_tree: &str) -> reducer::Result<()> {
+        self.report_git()?.report_source(source_tree)
+    }
+
+    fn report_citations(
+        &self,
+        call: &Call<'_>,
+        source_tree: &str,
+        citations: &[af_contracts::task::document::RepositoryCitationV1],
+    ) -> reducer::Result<(
+        String,
+        Vec<af_contracts::task::report_domain::ReportCitationFailureV1>,
+    )> {
+        self.report_git()?.report_citations(
+            Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?,
+            call.cancellation,
+            source_tree,
+            citations,
+        )
+    }
+
+    fn put_report_artifact(&self, media: &str, bytes: &[u8]) -> reducer::Result<String> {
+        self.report_git()?.put_report_artifact(media, bytes)
+    }
+
+    fn read_report_artifact(&self, media: &str, reference: &str) -> reducer::Result<Vec<u8>> {
+        self.report_git()?.read_report_artifact(media, reference)
     }
 
     fn adapter(&self, call: &Call<'_>) -> reducer::Result<(&dyn Adapter, &OperationPin)> {
@@ -7439,7 +7556,7 @@ int main(int argc, char **argv) {
                         effect_class: EffectClass::ReadOnly,
                         max_result_bytes: 1024,
                     },
-                    result_schema: json!({"type": "object"}),
+                    result_schema: Some(json!({"type": "object"})),
                     ceiling: Allowance {
                         cost_microusd: 0,
                         tokens: 0,

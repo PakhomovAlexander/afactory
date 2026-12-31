@@ -590,6 +590,11 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang watch", READS),
     ("af lang decide", writes(&[(Store, Some("--choice"))])),
     ("af lang resume", writes(&[(Store, None)])),
+    ("af lang artifact list", READS),
+    (
+        "af lang artifact export",
+        writes(&[(Files, Some("--out path other than -"))]),
+    ),
     ("af lang restart", writes(&[(Store, None)])),
     ("af lang worker", writes(&[(Files, None)])),
     (

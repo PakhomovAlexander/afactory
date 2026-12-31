@@ -1,0 +1,172 @@
+{
+  "schema": "afl-lock/1",
+  "closure": {
+    "source_digest": "sha256:e61ec0ce2bc1a466449df5c950710ba08df90a64749b1136f0c40ee940c1c25c",
+    "imports": {
+      "@af/git@1": "@af/git@1",
+      "@af/report@1": "@af/report@1",
+      "@ext/issue_sync_ref@1": "@ext/issue_sync_ref@1",
+      "@std/agent@1": "@std/agent@1"
+    },
+    "packages": [
+      {
+        "selector": "@af/bench@1",
+        "path": null,
+        "source_digest": "sha256:cc3655a411e417b1c0e2deccf5d3aaa1f32d649000b90f523404a6bf3f0f8ec1",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/calendar@1",
+        "path": null,
+        "source_digest": "sha256:fe55b6c7c539bc6d2997ce426ca79963fd643546d3158f7ef4129e5edc0818f6",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/git@1",
+        "path": null,
+        "source_digest": "sha256:493d0b9c48f0833bcf36a05cd34cb68cd6350c8e9cb460fdf94a71d797335cb5",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/github@2",
+        "path": null,
+        "source_digest": "sha256:46dbf491c81e67637c4fbc280b2bb138132829c49cb4d3c0285db6213589f79a",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/ledger@1",
+        "path": null,
+        "source_digest": "sha256:fab3cce3d3173c710e83ade11e4b391cea86f3ed22ff6f1283390f782fc8f266",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/media@1",
+        "path": null,
+        "source_digest": "sha256:6d839966bb10dd0dadc369bca26e962440c3ae38640d4b8152ae5b94b164795a",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/podcast@1",
+        "path": null,
+        "source_digest": "sha256:47b702b245782dbc990b3031bc5959a4131d6690f0c9e38a1ccec457ac2665a9",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/release@1",
+        "path": null,
+        "source_digest": "sha256:52e988a52c81c03ca937690b74ab073060ade44c194c858f44c9e68d218d5df1",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/report@1",
+        "path": null,
+        "source_digest": "sha256:8e04d80e635fe026fce6717abcf0b28cf5aef416cfae69aa1efde9c85da0029f",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/review@1",
+        "path": null,
+        "source_digest": "sha256:f978af8d8619b8f3275c989d1c47c7f0a303d42c9a1d3f5f4b1392742370da3d",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@af/workspace@1",
+        "path": null,
+        "source_digest": "sha256:afdd043a47c537925d4b5713c8aaef1a4de7b27ea29c58885e89da203a2e1c90",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@ext/issue_sync_ref@1",
+        "path": "packages/issue_sync_ref/1/afl-package.toml",
+        "source_digest": "sha256:3aa1e65325949990decf597c37195f8b81efe1156a39ca20adec2df3d5046983",
+        "dependencies": [],
+        "artifacts": [
+          {
+            "path": "afl-ext.toml",
+            "digest": "sha256:549c13b8cf93f0dafb7a37b8c92e8e8dff14274bcacdd20bb6a6f7e9ff0ea28d"
+          },
+          {
+            "path": "schemas/fetch_status_in.json",
+            "digest": "sha256:5e64dfc09ad734b605e6f23fd5a0bc18617b8cceb693d9ed5f2ce074e4c08798"
+          },
+          {
+            "path": "schemas/fetch_status_out.json",
+            "digest": "sha256:abac3fe7931740b9f5b6a5cac702d5f73267e3b4f04792a46738f6fe88d47396"
+          },
+          {
+            "path": "schemas/sync_issue_in.json",
+            "digest": "sha256:0ea0b810b53c7a478d30096c202404f1321b27851e93f538c65d417486f37a0d"
+          },
+          {
+            "path": "schemas/sync_issue_out.json",
+            "digest": "sha256:95ea278574abcaa6d1c7742cf02b579f23a90a0e15f71a5880c85f182386512a"
+          }
+        ],
+        "targets": []
+      },
+      {
+        "selector": "@std/agent@1",
+        "path": null,
+        "source_digest": "sha256:47cdc3eeb6796da597bdf86c61b8fc4488153310f2866c6f19e47bc4428baf97",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/exec@1",
+        "path": null,
+        "source_digest": "sha256:b92cf86974333c82c12bae23b592a79c45f2b9e9eaead45e2f86f46f4023502d",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/fs@1",
+        "path": null,
+        "source_digest": "sha256:0f43e2ed6062a89c97887de93dc3dcd9e534bb7c8eb892a2d1114ba0d319d589",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/notify@1",
+        "path": null,
+        "source_digest": "sha256:337c904524cfb8654e2db844f57e8b8be77a12f9a68d50dca02c21525ad40f56",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      },
+      {
+        "selector": "@std/types@1",
+        "path": null,
+        "source_digest": "sha256:025b2bafed3ab951d47159d6e88998f70b327f8ec10b1a59e4d7af9c8c6f4b57",
+        "dependencies": [],
+        "artifacts": [],
+        "targets": []
+      }
+    ]
+  },
+  "closure_digest": "sha256:f258f3a221aeaa7257433633b7136983bbbbda14c84c53bd1ab7d3df36479a57"
+}

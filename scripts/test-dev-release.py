@@ -364,7 +364,7 @@ if a[0]=='api':
    record(plan, 'plan');sys.stdout.buffer.write(archive);sys.exit(0)
   if '/artifacts?' in endpoint:
    missing=d.get('ci_plan_missing') and not (observed_run_id==10 and d.get('ci_superseded'))
-   rows=[] if missing else [{'id':observed_run_id*1000+d.get('artifact_attempt',attempt),'name':'validation-plan-'+str(d.get('artifact_attempt',attempt)),'expired':False,'digest':(d.get('plan_digest') or 'sha256:'+hashlib.sha256(archive).hexdigest()),'workflow_run':{'id':observed_run_id,'head_sha':head}}]
+   rows=[] if missing else [{'id':observed_run_id*1000+d.get('artifact_attempt',attempt),'name':'validation-plan-'+str(observed_run_id)+'-'+str(d.get('artifact_attempt',attempt)),'expired':False,'digest':(d.get('plan_digest') or 'sha256:'+hashlib.sha256(archive).hexdigest()),'workflow_run':{'id':observed_run_id,'head_sha':head}}]
    d.setdefault('ci_plan_reads',[]).append({'run_id':observed_run_id,'profile':plan['profile'],'missing':not rows});save()
    out({'total_count':len(rows)+(1 if d.get('ci_artifacts_partial_page') else 0),'artifacts':rows}, 'artifacts')
   state='pass' if observed_run_id==10 and d.get('ci_superseded') else d.get('checks','pass')
@@ -1560,12 +1560,14 @@ def _release_cli_template(root):
            'GIT_CONFIG_COUNT': '2',
            'GIT_CONFIG_KEY_0': 'maintenance.autoDetach', 'GIT_CONFIG_VALUE_0': 'false',
            'GIT_CONFIG_KEY_1': 'gc.autoDetach', 'GIT_CONFIG_VALUE_1': 'false'}
-    for name in ('dev', 'scripts/dev-release.py', 'scripts/release-contract.py',
+    for name in ('dev', 'scripts/dev-release.py', 'scripts/attempt-ledger.py',
+                 'scripts/release-contract.py',
                  'scripts/release-contract.json', 'scripts/release-observation.py',
                  'scripts/release_policy.py', 'scripts/devrec_records.py', 'scripts/af-pin.py',
                  '.github/workflows/release.yml', 'scripts/changelog-notes.py',
                  'CHANGELOG.md', 'rust-toolchain.toml', '.github/workflows/ci.yml',
-                 '.github/workflows/validate.yml', 'scripts/test-classes.py'):
+                 '.github/workflows/validate.yml', 'scripts/test-classes.py',
+                 '.config/test-quarantine.json'):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(key / name, target)
@@ -2048,7 +2050,7 @@ class ReleaseCLI(unittest.TestCase):
         import runpy
         module = runpy.run_path(str(ROOT / 'scripts/dev-release.py'))
         self.assertEqual(module['state_schema'](),
-                         json.loads((ROOT / 'schemas/dev-release-run-v3.json').read_text()))
+                         json.loads((ROOT / 'schemas/dev-release-run-v4.json').read_text()))
         self.cli('plan')
         path = self.state / 'run.json'
         state = json.loads(path.read_text())
@@ -2059,10 +2061,40 @@ class ReleaseCLI(unittest.TestCase):
         self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
         state['plan']['policy']['schema'] = original_policy
         state['identity'] = module['digest'](state['plan'])
-        state['schema'] = 'af.dev-release-run/2'
+        state['schema'] = 'af.dev-release-run/3'
         path.write_text(json.dumps(state))
         self.assertIn('foreign_state', self.cli('resume', ok=False).stderr)
         state['schema'] = module['SCHEMA']
+        # Valid v4 commit_identities and merge receipt fields must be accepted by status/validate_state.
+        state['commit_identities'] = {
+            'pr_head_sha': 'a' * 40,
+            'synthetic_merge_sha': None,
+            'merge_group_sha': None,
+            'landed_sha': 'b' * 40,
+            'peeled_tag_sha': None,
+        }
+        state['receipts']['merge'] = {
+            'status': 'complete', 'at': 1, 'commit': 'b' * 40,
+            'merge_method': 'squash', 'sha_preserved': False,
+        }
+        path.write_text(json.dumps(state))
+        self.assertEqual(json.loads(self.cli('status').stdout)['commit_identities']['landed_sha'], 'b' * 40)
+        # Invalid commit_identities, merge_method, sha_preserved, or merge fields on non-merge stage fail closed.
+        bad_ci = dict(state, commit_identities={'pr_head_sha': 'not-a-sha'})
+        path.write_text(json.dumps(bad_ci))
+        self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
+        bad_method = json.loads(json.dumps(state))
+        bad_method['receipts']['merge']['merge_method'] = 'rebase'
+        path.write_text(json.dumps(bad_method))
+        self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
+        bad_preserved = json.loads(json.dumps(state))
+        bad_preserved['receipts']['merge']['sha_preserved'] = 'yes'
+        path.write_text(json.dumps(bad_preserved))
+        self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
+        bad_stage_field = json.loads(json.dumps(state))
+        bad_stage_field['receipts']['preflight']['merge_method'] = 'squash'
+        path.write_text(json.dumps(bad_stage_field))
+        self.assertIn('foreign_state', self.cli('status', ok=False).stderr)
         state['unknown'] = True
         path.write_text(json.dumps(state))
         self.assertIn('foreign_state', self.cli('resume', ok=False).stderr)
@@ -4036,7 +4068,7 @@ class ReleasePRReruns(unittest.TestCase):
         with zipfile.ZipFile(buf, 'w') as bundle:
             bundle.writestr('plan.json', json.dumps(plan))
         self.archive = buf.getvalue()
-        self.artifact = {'id': 201, 'name': 'validation-plan-1', 'expired': False,
+        self.artifact = {'id': 201, 'name': 'validation-plan-20-1', 'expired': False,
                          'workflow_run': {'id': 20, 'head_sha': head},
                          'digest': 'sha256:' + hashlib.sha256(self.archive).hexdigest()}
         self.artifacts = [self.artifact]
@@ -4072,7 +4104,7 @@ class ReleasePRReruns(unittest.TestCase):
 
     def gh(self, argv, **kwargs):
         if argv[:2] == ['gh', 'api']:
-            self.assertEqual(argv[2], 'repos/o/r/actions/artifacts/201/zip')
+            self.assertIn(argv[2], ('repos/o/r/actions/artifacts/201/zip', 'repos/o/r/actions/artifacts/202/zip'))
             return subprocess.CompletedProcess(argv, 0, stdout=self.archive)
         self.assertEqual(argv[:4], ['gh', 'pr', 'checks', '1'])
         return subprocess.CompletedProcess(argv, 0, stdout='[]')
@@ -4081,7 +4113,7 @@ class ReleasePRReruns(unittest.TestCase):
         evidence, = self.controller.pr_checks(self.pr)
         self.assertEqual(evidence['run_id'], 20)
         self.assertEqual(evidence['attempt'], 2)
-        self.assertEqual(evidence['plan_artifact']['name'], 'validation-plan-1')
+        self.assertEqual(evidence['plan_artifact']['name'], 'validation-plan-20-1')
         results = {job['name']: job for job in evidence['jobs']}
         self.assertEqual(results['validation / resolve']['id'], 1)
         self.assertEqual(results['validation / lint']['id'], 100)
@@ -4099,11 +4131,17 @@ class ReleasePRReruns(unittest.TestCase):
         self.assertEqual(self.controller.latest_pr_run(self.pr, self.workflow), self.prior_run)
 
     def test_latest_plan_within_current_attempt_takes_precedence(self):
-        latest = dict(self.artifact, id=202, name='validation-plan-2')
-        self.artifacts.extend([latest, dict(latest, id=203, name='validation-plan-3')])
-        self.assertEqual(self.controller.validation_plan_artifact(self.ci_run), (latest, 2))
+        self.jobs[2].append({
+            'id': 101, 'name': 'validation / resolve', 'run_id': 20,
+            'head_sha': self.ci_run['head_sha'], 'run_attempt': 2,
+            'status': 'completed', 'conclusion': 'success',
+        })
+        latest = dict(self.artifact, id=202, name='validation-plan-20-2')
+        self.artifacts.extend([latest, dict(latest, id=203, name='validation-plan-20-3')])
+        self.assertEqual(self.controller._resolve_validation_plan_artifact(self.ci_run), (latest, 2))
+        self.assertEqual(self.controller.validation_plan_artifact(self.ci_run), latest)
         latest['expired'] = True
-        with self.assertRaisesRegex(self.refusal, 'expired validation plan'):
+        with self.assertRaisesRegex(self.refusal, 'expired'):
             self.controller.validation_plan_artifact(self.ci_run)
 
     def test_newer_failure_or_foreign_job_cannot_reuse_success(self):
@@ -4112,12 +4150,19 @@ class ReleasePRReruns(unittest.TestCase):
         earlier['conclusion'] = 'success'
         for field, value, error in (('conclusion', 'failure', 'rejected or skipped'),
                                     ('run_id', 10, 'foreign CI job'),
-                                    ('run_attempt', 1, 'foreign CI job'),
-                                    ('head_sha', '0' * 40, 'foreign CI job'),
-                                    ('name', 'validation / resolve', 'predates the latest resolver')):
-            with self.subTest(field=field), mock.patch.dict(job, {field: value}):
+                                    ('run_attempt', 1, 'duplicate job'),
+                                    ('run_attempt', 3, 'exceeding listing attempt'),
+                                    ('head_sha', '0' * 40, 'foreign CI job')):
+            with self.subTest(field=field, value=value), mock.patch.dict(job, {field: value}):
                 with self.assertRaisesRegex(self.refusal, error):
                     self.controller.pr_checks(self.pr)
+        # When resolve reran in attempt 2 without an attempt-2 plan, attempt 1's plan cannot pass.
+        with mock.patch.dict(job, {'name': 'validation / resolve'}):
+            self.assertIsNone(self.controller.pr_checks(self.pr))
+            # Even with an attempt-2 plan, attempt-1 downstream jobs are rejected as stale.
+            self.artifacts.append(dict(self.artifact, id=202, name='validation-plan-20-2'))
+            with self.assertRaisesRegex(self.refusal, 'stale downstream job'):
+                self.controller.pr_checks(self.pr)
 
 
 class MetadataObservation(unittest.TestCase):
@@ -4526,6 +4571,151 @@ class CacheAcquisition(unittest.TestCase):
         scratch.mkdir()
         (scratch / 'interrupted').write_text('scratch')
         self.assertIn('cache acquired', self.seed())
+
+
+class B7JobNameConsumerTests(unittest.TestCase):
+    """Verify dev-release.py consumes shadow/cutover validation & separated publication topologies."""
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('dev_release_b7', ROOT / 'scripts/dev-release.py')
+        cls.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.mod)
+
+    def test_pr_validation_roster_accepts_legacy_linux_only_check_and_split_base_sharded(self):
+        selected = ['functional', 'e2e', 'uix']
+        hosted = {
+            'container-probes': 'e2e',
+            'telemetry-build-smoke': 'perf',
+            'telemetry-runtime-smoke': 'perf',
+        }
+        legacy = {
+            'validation / resolve',
+            'validation / lint',
+            'validation / base (ubuntu-latest)',
+            'validation / base (macos-latest)',
+            'validation / check (ubuntu-latest)',
+            'validation / check (macos-latest)',
+            'validation / class functional (ubuntu-latest)',
+            'validation / class functional (macos-latest)',
+            'validation / class e2e (ubuntu-latest)',
+            'validation / class e2e (macos-latest)',
+            'validation / class uix (ubuntu-latest)',
+            'validation / class uix (macos-latest)',
+            'validation / container-probes',
+            'validation / telemetry-build-smoke',
+            'validation / telemetry-runtime-smoke',
+        }
+        self.assertTrue(self.mod._matches_release_pr_validation_roster(legacy, selected, hosted))
+
+        # Cutover: macOS aggregator retired, macOS execution jobs remain mandatory.
+        linux_only_check = legacy - {'validation / check (macos-latest)'}
+        self.assertTrue(self.mod._matches_release_pr_validation_roster(linux_only_check, selected, hosted))
+
+        # Dropping a required macOS execution job or Linux check MUST fail closed.
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            linux_only_check - {'validation / class functional (macos-latest)'}, selected, hosted))
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            linux_only_check - {'validation / check (ubuntu-latest)'}, selected, hosted))
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            linux_only_check | {'validation / foreign'}, selected, hosted))
+
+        # Split-base + sharded cutover topology.
+        sharded = {
+            'validation / resolve',
+            'validation / lint',
+            'validation / check (ubuntu-latest)',
+            'validation / base-lint-policy (ubuntu-latest)',
+            'validation / base-smoke (ubuntu-latest)',
+            'validation / base-smoke (macos-latest)',
+            'validation / build-test-archive (ubuntu-latest)',
+            'validation / build-test-archive (macos-latest)',
+            'validation / class functional shard 1/2 (ubuntu-latest)',
+            'validation / class functional shard 2/2 (ubuntu-latest)',
+            'validation / class functional (macos-latest)',
+            'validation / class e2e shard 1/2 (ubuntu-latest)',
+            'validation / class e2e shard 2/2 (ubuntu-latest)',
+            'validation / class e2e (macos-latest)',
+            'validation / class uix (ubuntu-latest)',
+            'validation / class uix (macos-latest)',
+            'validation / container-probes',
+            'validation / telemetry-build-smoke',
+            'validation / telemetry-runtime-smoke',
+        }
+        self.assertTrue(self.mod._matches_release_pr_validation_roster(sharded, selected, hosted))
+        # Missing shard 2/2 MUST fail closed.
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            sharded - {'validation / class functional shard 2/2 (ubuntu-latest)'}, selected, hosted))
+
+    def test_required_verdict_mode_distinguishes_legacy_shadow_and_cutover(self):
+        self.assertEqual(self.mod._required_verdict_mode([
+            {'name': 'lint', 'bucket': 'pass'},
+            {'name': 'check (ubuntu-latest)', 'bucket': 'pass'},
+            {'name': 'af task report', 'bucket': 'pass'},
+        ]), 'legacy')
+        self.assertEqual(self.mod._required_verdict_mode([
+            {'name': 'lint', 'bucket': 'pass'},
+            {'name': 'ci / gate-verdict', 'bucket': 'pass'},
+        ]), 'shadow')
+        self.assertEqual(self.mod._required_verdict_mode([
+            {'name': 'ci / gate-verdict', 'bucket': 'pass'},
+        ]), 'canonical')
+
+    def test_publication_jobs_pass_handles_separated_topology_and_pin_independence(self):
+        def run_pub(version, jobs, status='completed'):
+            ctrl = object.__new__(self.mod.Controller)
+            ctrl.state = {'plan': {'version': version}}
+            ctrl.api = lambda endpoint: {'jobs': jobs}
+            return ctrl.publication_jobs_pass({'id': 77, 'status': status})
+
+        # Legacy single-job with Pin failure -> passes (Pin is independent).
+        self.assertTrue(run_pub('0.16.0-rc.11', [
+            {'name': 'sign and publish', 'conclusion': 'success'},
+            {'name': 'pin the release in .af/af.lock', 'conclusion': 'failure'},
+        ]))
+
+        # Separated B7 RC with skipped qualify-aggregate + failed Pin -> passes!
+        self.assertTrue(run_pub('0.16.0-rc.11', [
+            {'name': 'resolve the release', 'conclusion': 'success'},
+            {'name': 'sign release bundle', 'conclusion': 'success'},
+            {'name': 'aggregate exact-payload qualification', 'conclusion': 'skipped'},
+            {'name': 'publish', 'conclusion': 'success'},
+            {'name': 'pin the release in .af/af.lock', 'conclusion': 'failure'},
+        ]))
+
+        # Separated B7 Stable with passing sign + qualify + aggregate + publish + failed Pin -> passes!
+        self.assertTrue(run_pub('0.16.0', [
+            {'name': 'sign release bundle', 'conclusion': 'success'},
+            {'name': 'qualify x86_64-unknown-linux-musl (e2e shard 1)', 'conclusion': 'success'},
+            {'name': 'aggregate exact-payload qualification', 'conclusion': 'success'},
+            {'name': 'publish', 'conclusion': 'success'},
+            {'name': 'pin the release in .af/af.lock', 'conclusion': 'failure'},
+        ]))
+
+        # Separated B7 Stable with skipped qualify-aggregate or qualify-exact-payload MUST REFUSE!
+        for skipped_name in ('aggregate exact-payload qualification', 'qualify-exact-payload (linux)'):
+            with self.assertRaisesRegex(self.mod.Refusal, 'stable release cannot skip exact-payload qualification'):
+                run_pub('0.16.0', [
+                    {'name': 'sign release bundle', 'conclusion': 'success'},
+                    {'name': skipped_name, 'conclusion': 'skipped'},
+                    {'name': 'publish', 'conclusion': 'success'},
+                ])
+
+        # Separated B7 Stable with failed qualify job MUST REFUSE!
+        with self.assertRaisesRegex(self.mod.Refusal, 'release_workflow_failed'):
+            run_pub('0.16.0', [
+                {'name': 'sign release bundle', 'conclusion': 'success'},
+                {'name': 'qualify aarch64-apple-darwin (e2e shard 1)', 'conclusion': 'failure'},
+                {'name': 'publish', 'conclusion': 'skipped'},
+            ])
+
+        # Separated B7 completed without publish success MUST REFUSE!
+        with self.assertRaisesRegex(self.mod.Refusal, 'no successful publication join'):
+            run_pub('0.16.0-rc.11', [
+                {'name': 'sign release bundle', 'conclusion': 'success'},
+                {'name': 'publish', 'conclusion': 'skipped'},
+            ])
 
 
 if __name__ == '__main__':

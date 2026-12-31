@@ -262,7 +262,7 @@ pub struct Store {
     conn: Option<Connection>,
     location: path::Location,
     identity: FileStat,
-    lease: schema::LiveLease,
+    lease: Option<schema::LiveLease>,
     journal: Option<journal::Journal>,
     staging: Option<Connection>,
     observer: Option<RunObserver>,
@@ -271,7 +271,11 @@ pub struct Store {
 impl Drop for Store {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            self.lease.close(conn, &self.location, &self.identity);
+            if let Some(mut lease) = self.lease.take() {
+                lease.close(conn, &self.location, &self.identity);
+            } else {
+                drop(conn);
+            }
         }
     }
 }
@@ -321,6 +325,13 @@ impl Store {
         schema::open(path.as_ref())
     }
 
+    /// Opens an existing private Store strictly read-only without requiring
+    /// writable database/directory permissions, creating companion files, or
+    /// checkpointing any uncheckpointed WAL frames on close.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        schema::open_readonly(path.as_ref())
+    }
+
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn subrun_fixture(directory: &Path, create: bool) -> Result<Self> {
         // Exercise durable transitions from the same admitted-parent fixture as
@@ -348,6 +359,9 @@ impl Store {
         published: Option<&str>,
         publish: impl Fn(&str) -> Result<()> + Send + 'static,
     ) -> Result<()> {
+        if self.lease.is_none() {
+            return Err(Error::Invalid("read-only Store"));
+        }
         let conn = self.conn.as_mut().expect("Store connection");
         self.journal = Some(journal::Journal::open(
             conn, run_id, epoch, published, publish, None,
@@ -365,6 +379,9 @@ impl Store {
         publish: impl Fn(&str) -> Result<()> + Send + 'static,
         command: impl Fn(&Path) -> std::process::Command + Send + 'static,
     ) -> Result<()> {
+        if self.lease.is_none() {
+            return Err(Error::Invalid("read-only Store"));
+        }
         let epoch = fence.owner_epoch;
         let worker = journal::JournalWorker {
             command: Box::new(command),
@@ -1419,6 +1436,9 @@ impl Store {
     }
 
     fn writer(&mut self) -> Result<journal::Writer<'_>> {
+        if self.lease.is_none() {
+            return Err(Error::Invalid("read-only Store"));
+        }
         journal::Writer::open(
             self.conn.as_mut().expect("Store connection"),
             &mut self.staging,

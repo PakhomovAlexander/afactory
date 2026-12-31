@@ -651,12 +651,20 @@ fn pinned_subrun_executes_and_replays_through_the_cli() {
     drop(store);
 
     let child_status = f.json(&["status", &child_id], 0, None);
+    validate("status-v1", &child_status);
     assert_eq!(child_status["run_id"], child_id);
     assert_eq!(child_status["status"], "succeeded");
     assert_eq!(
         child_status["outputs"],
         json!({"summary": r#"{"value":3}"#})
     );
+    // Child run contains a valid non-structural `fk1:~wake/{leaf_id}` checkpoint:
+    // `--revise-state` must succeed and validate against `schemas/afl-status-v1.json`.
+    let child_revise = f.json(&["status", &child_id, "--revise-state"], 0, None);
+    validate("status-v1", &child_revise);
+    assert_eq!(child_revise["run_id"], child_id);
+    assert_eq!(child_revise["status"], "succeeded");
+    assert_eq!(child_revise["revise_states"], json!([]));
     assert_eq!(f.json(&["resume", &child_id], 0, None), child_status);
     assert_eq!(
         f.json(&["resume", &leaf_id], 0, None)["outputs"],
@@ -2161,6 +2169,590 @@ workflow unavailable {
         .unwrap();
     let digest_v2 = af_connector::schema_digest(&args_v2).unwrap();
     assert_ne!(digest_v1, digest_v2);
+}
+
+#[test]
+fn ordinary_local_connector_refuses_omitted_result_schema() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("conn");
+    fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let canon_exe = exe.canonicalize().unwrap();
+    let args_schema = json!({"type": "object", "additionalProperties": false});
+    let schema_id = af_connector::schema_digest(&json!({})).unwrap();
+    let conn_json = json!({
+        "executable": canon_exe,
+        "executable_digest": digest(&fs::read(&canon_exe).unwrap()),
+        "authority_instance_id": "local-conn",
+        "repositories": ["local/example"],
+        "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+        "operation": {
+            "name": "@af/github@2.fetch_issue@2",
+            "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+            "args_schema": args_schema,
+            "effect_class": "read_only",
+            "max_result_bytes": 512
+        },
+        "ceiling": {"cost_microusd": 0, "tokens": 0}
+    });
+    let connector: execution::ConnectorConfiguration = serde_json::from_value(conn_json).unwrap();
+    assert!(connector.result_schema.is_none());
+    // Ordinary non-provider connector fails closed both at connector construction and at
+    // host planning (via BoundExecution / connector.connector()).
+    assert!(connector.connector().is_err());
+
+    let f = Fixture::new();
+    let uid = nix::unistd::geteuid().as_raw().to_string();
+    let root_pub = public(&f.root);
+    let host_json = json!({
+        "anchor": {
+            "minimum_serial": 1,
+            "roots": {"threshold": 1, "keys": {"root": root_pub}},
+            "policy_admins": {"threshold": 1, "keys": {"root": root_pub}}
+        },
+        "actors": {(uid): STARTER},
+        "execution": {
+            "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 0, "tokens": 0},
+            "connectors": {
+                "@af/github@2.fetch_issue@2": {
+                    "executable": canon_exe,
+                    "executable_digest": digest(&fs::read(&canon_exe).unwrap()),
+                    "authority_instance_id": "local-conn",
+                    "repositories": ["local/example"],
+                    "protocol": af_connector::protocol::Protocol::rc1(
+                        af_connector::schema_digest(&json!({})).unwrap(),
+                        af_connector::schema_digest(&json!({})).unwrap(),
+                    ).unwrap(),
+                    "operation": {
+                        "name": "@af/github@2.fetch_issue@2",
+                        "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                        "args_schema": args_schema,
+                        "effect_class": "read_only",
+                        "max_result_bytes": 512
+                    },
+                    "ceiling": {"cost_microusd": 0, "tokens": 0}
+                }
+            }
+        }
+    });
+    let host: host::Host = serde_json::from_value(host_json).unwrap();
+    let workflow = r#"afl 1
+import "@af/github@2" as gh
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step issue = call gh.fetch_issue@2(repo: "local/example", issue_number: 1, timeout: 1m)
+  outputs { title: issue.title }
+}
+"#;
+    f.write("workflow.afl", workflow);
+    f.write(
+        "env.toml",
+        "schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100500\n",
+    );
+    f.json(&["pkg", "lock", "workflow.afl"], 0, None);
+    let pin = LoadedPin::load(
+        f.dir.path().join("workflow.afl"),
+        f.dir.path().join("env.toml"),
+        f.dir.path().join("trust.toml"),
+        None,
+        None,
+        |trust| host.verify(trust, false, now()?),
+    )
+    .unwrap();
+    let state_dir = f.dir.path().join("state-conn");
+    fs::create_dir(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = State(state_dir);
+    let encoded_pin = serde_json::to_vec(&pin.pin).unwrap();
+    let pin_id = digest(&encoded_pin);
+    state.put("pin", &pin_id, &encoded_pin).ok().unwrap();
+    let inputs = Inputs::parse("{}".into()).ok().unwrap();
+    let mut run = pin.context(&pin_id, &inputs, &host, None).ok().unwrap();
+    let err = match execution::BoundExecution::bind(&state, &mut run, &pin, &host) {
+        Ok(()) => panic!("ordinary local connector without result_schema must fail declaration"),
+        Err(err) => err,
+    };
+    assert!(
+        err.message
+            .contains("invalid AFL local connector declaration"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn https_provider_and_remote_worker_omit_result_schema_derive_validate_and_normalize() {
+    use afl_engine::{
+        pool::{RemoteAllowance, RemoteDispatchRequest, WorkerCallHandler},
+        reducer::execution::{Adapter, Call},
+        storage::{ConsumerBinding, EffectKey, EffectRequest, FrameKey},
+    };
+    use std::{
+        io::{Read, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
+
+    let f = Fixture::new();
+    // Compile a minimal C connector harness that relays req.inference and echoes the returned
+    // JSON bytes directly as the result payload, so we exercise the real connector + derived
+    // Operation validator + optional normalization on the generic afl-https-inference path.
+    let harness_c = f.dir.path().join("echo-harness.c");
+    let harness_bin = f.dir.path().join("echo-harness");
+    fs::write(
+        &harness_c,
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CHECK(cond) do { if (!(cond)) _exit(__LINE__); } while (0)
+
+static void xfer(void *buf, size_t n, int wr) {
+    char *p = buf;
+    while (n) {
+        ssize_t k = wr ? write(0, p, n) : read(0, p, n);
+        CHECK(k > 0);
+        p += k;
+        n -= (size_t)k;
+    }
+}
+static void recv_frame(char *buf, size_t cap) {
+    uint8_t hdr[4];
+    xfer(hdr, 4, 0);
+    size_t len = ((uint32_t)hdr[0] << 24) | ((uint32_t)hdr[1] << 16)
+               | ((uint32_t)hdr[2] << 8) | hdr[3];
+    CHECK(len > 0 && len < cap);
+    xfer(buf, len, 0);
+    buf[len] = '\0';
+}
+static void send_frame(const char *s) {
+    size_t len = strlen(s);
+    uint8_t hdr[4] = {len >> 24, len >> 16, len >> 8, len};
+    xfer(hdr, 4, 1);
+    xfer((void *)s, len, 1);
+}
+int main(int argc, char **argv) {
+    CHECK(argc == 3 && strcmp(argv[1], "--rpc-fd") == 0 && strcmp(argv[2], "0") == 0);
+    char frame[8192];
+    recv_frame(frame, sizeof frame);
+    CHECK(strstr(frame, "\"method\":\"hello\""));
+    send_frame(frame);
+    recv_frame(frame, sizeof frame);
+    char *permit = strstr(frame, "\"permits\":[\"");
+    CHECK(permit);
+    permit += strlen("\"permits\":[\"");
+    char req[512];
+    int n = snprintf(req, sizeof req,
+        "{\"method\":\"req.inference\",\"params\":{\"permit\":\"%.64s\","
+        "\"request\":{\"model\":\"fixture-model\",\"effort\":\"low\","
+        "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+        "\"max_output_tokens\":12}}}", permit);
+    CHECK(n > 0 && (size_t)n < sizeof req);
+    send_frame(req);
+    recv_frame(frame, sizeof frame);
+    char *bytes = strstr(frame, "\"bytes\":[");
+    CHECK(bytes);
+    bytes += strlen("\"bytes\":[");
+    char payload[4096];
+    size_t plen = 0;
+    while (*bytes && *bytes != ']') {
+        char *end = NULL;
+        long v = strtol(bytes, &end, 10);
+        CHECK(end != bytes && plen + 1 < sizeof payload);
+        payload[plen++] = (char)v;
+        bytes = end;
+        if (*bytes == ',') bytes++;
+    }
+    payload[plen] = '\0';
+    char out[4608];
+    int on = snprintf(out, sizeof out, "{\"method\":\"result\",\"params\":%s}", payload);
+    CHECK(on > 0 && (size_t)on < sizeof out);
+    send_frame(out);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        Command::new("cc")
+            .arg(&harness_c)
+            .arg("-o")
+            .arg(&harness_bin)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&harness_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let secret = f.dir.path().join("signer.key");
+    let keys = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    fs::write(&secret, keys.sk.to_box(None).unwrap().into_string()).unwrap();
+    let public_key = keys.pk.to_box().unwrap().into_string();
+    let bearer = f.dir.path().join("bearer");
+    fs::write(&bearer, "fixture-bearer").unwrap();
+    for file in [&secret, &bearer] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let env = r#"schema = "afl-env/1"
+[runtime]
+max_slew_ppm = 100500
+[providers.fixture]
+backend = "afl-https-inference"
+endpoint = "https://fixture.invalid/inference"
+model = "fixture-model"
+reasoning_effort = "low"
+max_attempt_cost_usd = 0.25
+budget_enforcement = "hard"
+credential_ref = "fixture://afl"
+"#;
+    let workflow = r#"afl 1
+schema Wrapper {
+  some: Text
+}
+schema CustomTriage {
+  blockers: Int
+  confidence: Optional<Int>
+  notes: Optional<Text>
+  wrapper: Optional<Wrapper>
+}
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m, max_cost_usd: 1 }
+  agent reader {
+    provider: env.fixture
+    read_only: true
+    timeout: 1m
+    result_schema: CustomTriage
+  }
+  context ctx { include: ["check"], max_tokens: 100, on_overflow: fail }
+  step response = agent.run(agent: reader, context: ctx)
+  outputs { triage: response }
+}
+"#;
+    f.write("env.toml", env);
+    f.write("workflow.afl", workflow);
+    f.json(&["pkg", "lock", "workflow.afl"], 0, None);
+    let socket_path = f.dir.path().join("https-fixture.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+
+    let args_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["provider", "context", "model"],
+        "properties": {
+            "provider": {"const": "fixture"},
+            "context": {"type": "object"},
+            "model": {"const": "fixture-model"}
+        }
+    });
+    let schema_id = af_connector::schema_digest(&json!({})).unwrap();
+    let uid = nix::unistd::geteuid().as_raw().to_string();
+    let root_pub = public(&f.root);
+    // Deliberately OMIT `result_schema` from `providers.fixture.harness`!
+    let host_json = json!({
+        "anchor": {
+            "minimum_serial": 1,
+            "roots": {"threshold": 1, "keys": {"root": root_pub}},
+            "policy_admins": {"threshold": 1, "keys": {"root": root_pub}}
+        },
+        "actors": {(uid): STARTER},
+        "execution": {
+            "clock": {"max_slew_ppm": 100500, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 250000, "tokens": 120},
+            "providers": {
+                "fixture": {
+                    "harness": {
+                        "executable": harness_bin.canonicalize().unwrap(),
+                        "executable_digest": digest(&fs::read(&harness_bin).unwrap()),
+                        "authority_instance_id": "local-fixture",
+                        "repositories": ["local/example"],
+                        "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+                        "operation": {
+                            "name": "@std/agent@1.run@1",
+                            "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                            "args_schema": args_schema,
+                            "effect_class": "inference",
+                            "max_result_bytes": 512
+                        },
+                        "ceiling": {"cost_microusd": 250000, "tokens": 120}
+                    },
+                    "environment_digest": digest(env.as_bytes()),
+                    "endpoint": {
+                        "hostname": "fixture.invalid",
+                        "address": "127.0.0.1",
+                        "port": 443,
+                        "path": "/inference"
+                    },
+                    "credential_ref": "fixture://afl",
+                    "bearer_file": bearer.canonicalize().unwrap(),
+                    "minisign_secret_key": secret.canonicalize().unwrap(),
+                    "minisign_public_key": public_key,
+                    "max_request_bytes": 4096,
+                    "max_response_bytes": 512,
+                    "max_output_tokens": 12,
+                    "hard_cost_cap_microusd": 250000,
+                    "fixture_socket": socket_path
+                }
+            }
+        }
+    });
+    let host: host::Host = serde_json::from_value(host_json).unwrap();
+    let state_dir = f.dir.path().join("state-https");
+    fs::create_dir(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = State(state_dir);
+
+    let pin = LoadedPin::load(
+        f.dir.path().join("workflow.afl"),
+        f.dir.path().join("env.toml"),
+        f.dir.path().join("trust.toml"),
+        None,
+        None,
+        |trust| host.verify(trust, false, now()?),
+    )
+    .unwrap();
+    let encoded_pin = serde_json::to_vec(&pin.pin).unwrap();
+    let pin_id = digest(&encoded_pin);
+    state.put("pin", &pin_id, &encoded_pin).ok().unwrap();
+    let inputs = Inputs::parse("{}".into()).ok().unwrap();
+    let mut run = pin.context(&pin_id, &inputs, &host, None).ok().unwrap();
+    // 1. Planning & runtime construction MUST succeed when provider harness omits result_schema.
+    execution::BoundExecution::bind(&state, &mut run, &pin, &host)
+        .ok()
+        .unwrap();
+    let bound = execution::BoundExecution::open(&state, &run)
+        .ok()
+        .unwrap()
+        .unwrap();
+    let runtime = bound.runtime(&state, &host, &pin, &run, None).ok().unwrap();
+    let adapter = runtime.provider_adapter("fixture").unwrap();
+
+    let step_op = pin
+        .program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| op.path == "response")
+        .unwrap();
+    let result_type = &step_op.operands["result_type"];
+    let provider_pin = &bound.policy().providers["fixture"];
+    let frame = FrameKey::new("fk1:response").unwrap();
+    let cancel = AtomicBool::new(false);
+    let call_args = json!({
+        "provider": "fixture",
+        "model": "fixture-model",
+        "context": {"include": ["check"], "mounts": {}, "max_tokens": 100}
+    });
+    let call = Call {
+        frame: &frame,
+        operation: "@std/agent@1.run@1",
+        arguments: &call_args,
+        provider: Some("fixture"),
+        pin: provider_pin,
+        timeout: Duration::from_secs(15),
+        tools: &[],
+        memory_bindings: vec![],
+        memory_snapshots: vec![],
+        read_only: true,
+        result_type,
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+        workspace_access: None,
+        cancellation: &cancel,
+    };
+    let effect = EffectRequest {
+        key: EffectKey {
+            authority_instance_id: "local-fixture".into(),
+            effect_id: "e1".into(),
+        },
+        run_id: run.run_id.clone(),
+        frame: frame.clone(),
+        idempotency_key: "idem-1".into(),
+        consumer: ConsumerBinding {
+            op_id: "@std/agent@1.run@1".into(),
+            args_jcs: b"{}".to_vec(),
+        },
+    };
+
+    let valid_wire = r#"{"blockers":7,"confidence":42,"notes":null,"wrapper":{"some":"value"}}"#;
+    let invalid_wire = r#"{"blockers":"wrong","confidence":42,"notes":null,"wrapper":null}"#;
+
+    // Spawn responder serving 4 requests:
+    // (1) local valid, (2) local invalid, (3) remote execute, (4) remote reconcile.
+    let listener_clone = listener.try_clone().unwrap();
+    let server = std::thread::spawn(move || {
+        for idx in 0..4 {
+            let (mut sock, _) = listener_clone.accept().unwrap();
+            let mut req_bytes = Vec::new();
+            sock.read_to_end(&mut req_bytes).unwrap();
+            let resp = match idx {
+                0 | 2 => valid_wire.to_owned(),
+                1 => invalid_wire.to_owned(),
+                3 => {
+                    let req: Value = serde_json::from_slice(&req_bytes).unwrap();
+                    assert_eq!(req["method"], "GET");
+                    json!({
+                        "schema": "afl/inference-completed@1",
+                        "identity": req["identity"],
+                        "response": valid_wire,
+                    })
+                    .to_string()
+                }
+                _ => unreachable!(),
+            };
+            sock.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    // 2. Local generic HTTPS dispatch derives schema, validates wire JSON, and normalizes Optional<T>.
+    let (value, _) = adapter.dispatch_with_usage(&call, &effect).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "blockers": 7,
+            "confidence": {"some": 42},
+            "notes": null,
+            "wrapper": {"some": {"some": "value"}}
+        })
+    );
+
+    // 3. Invalid wire payload is rejected by the derived connector validator.
+    let invalid_err = adapter
+        .dispatch_with_usage(&call, &effect)
+        .expect_err("invalid wire reply must be rejected by derived validator");
+    assert!(
+        matches!(
+            invalid_err,
+            afl_engine::reducer::Error::Connector(af_connector::Error::InvalidResult)
+        ),
+        "unexpected error: {invalid_err:?}"
+    );
+
+    // 4. Remote ProviderWorkerHandler dispatch & reconciliation resolve call.result_type from the
+    //    authenticated pinned IR when harness.result_schema is omitted.
+    let provider_cfg = host
+        .execution
+        .as_ref()
+        .unwrap()
+        .provider_config("fixture")
+        .unwrap();
+    let (decl, handler) = provider_cfg.worker_handler("fixture", &pin).ok().unwrap();
+    let remote_req = RemoteDispatchRequest {
+        schema: "afl/worker-dispatch@1".into(),
+        pool_id: "bench_pool".into(),
+        worker_fingerprint: "fp1".into(),
+        lease_id: "lease-1".into(),
+        adapter_digest: decl.adapter_digest.clone(),
+        run_id: run.run_id.clone(),
+        frame: "fk1:response".into(),
+        idempotency_key: "idem-remote-1".into(),
+        operation: "@std/agent@1.run@1".into(),
+        provider: Some("fixture".into()),
+        arguments: call_args.clone(),
+        tools: vec![],
+        read_only: true,
+        ceiling: Some(RemoteAllowance::from(decl.ceiling)),
+        timeout_ms: 15_000,
+    };
+    let expected_normalized = json!({
+        "blockers": 7,
+        "confidence": {"some": 42},
+        "notes": null,
+        "wrapper": {"some": {"some": "value"}}
+    });
+    let (remote_exec, _) = handler.execute(&remote_req, &cancel).unwrap();
+    assert_eq!(remote_exec, expected_normalized);
+
+    let (remote_reconcile, _) = handler.reconcile(&remote_req, &cancel).unwrap().unwrap();
+    assert_eq!(remote_reconcile, expected_normalized);
+
+    // 5. Forged/unrecognized frame is refused fail-closed without calling the provider.
+    let forged = RemoteDispatchRequest {
+        frame: "fk1:forged_step".into(),
+        ..remote_req.clone()
+    };
+    let forged_err = handler
+        .execute(&forged, &cancel)
+        .expect_err("forged remote frame must be rejected fail-closed");
+    assert!(
+        forged_err
+            .to_string()
+            .contains("does not match an admitted pinned call"),
+        "{forged_err}"
+    );
+
+    // 6. A second workflow Pin sharing the exact same environment, provider config (omitted
+    //    result_schema), and call frame (`fk1:response`) but with a different result schema gets
+    //    a distinct adapter_digest and is refused before execution or reconciliation against the
+    //    first Pin's worker handler.
+    let workflow_b = r#"afl 1
+schema AlternateReply {
+  summary: Text
+  approved: Bool
+}
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m, max_cost_usd: 1 }
+  agent reader {
+    provider: env.fixture
+    read_only: true
+    timeout: 1m
+    result_schema: AlternateReply
+  }
+  context ctx { include: ["check"], max_tokens: 100, on_overflow: fail }
+  step response = agent.run(agent: reader, context: ctx)
+  outputs { triage: response }
+}
+"#;
+    f.write("workflow_b.afl", workflow_b);
+    f.json(&["pkg", "lock", "workflow_b.afl"], 0, None);
+    let pin_b = LoadedPin::load(
+        f.dir.path().join("workflow_b.afl"),
+        f.dir.path().join("env.toml"),
+        f.dir.path().join("trust.toml"),
+        None,
+        None,
+        |trust| host.verify(trust, false, now()?),
+    )
+    .unwrap();
+    let decl_b = provider_cfg
+        .declaration("fixture", &pin_b, None)
+        .unwrap_or_else(|err| panic!("second pin declaration failed: {}", err.message));
+    assert_ne!(
+        decl.adapter_digest, decl_b.adapter_digest,
+        "omitted result_schema adapter_digest must bind workflow Pin IR identity"
+    );
+    let cross_pin_req = RemoteDispatchRequest {
+        adapter_digest: decl_b.adapter_digest.clone(),
+        ..remote_req
+    };
+    let cross_exec_err = handler
+        .execute(&cross_pin_req, &cancel)
+        .expect_err("cross-Pin execute must be rejected before provider invocation");
+    assert!(
+        cross_exec_err
+            .to_string()
+            .contains("request outside host provider scope"),
+        "{cross_exec_err}"
+    );
+    let cross_reconcile_err = handler
+        .reconcile(&cross_pin_req, &cancel)
+        .expect_err("cross-Pin reconcile must be rejected before provider reconciliation");
+    assert!(
+        cross_reconcile_err
+            .to_string()
+            .contains("request outside host provider scope"),
+        "{cross_reconcile_err}"
+    );
+
+    server.join().unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -8150,4 +8742,1247 @@ workflow gated {{
     assert_eq!(final_status["grants"][0]["runs_used"], 1);
     assert_eq!(final_status["grants"][0]["tokens_used"], 421);
     assert_eq!(final_status["grants"][0]["cost_microusd_used"], 10);
+}
+
+#[test]
+fn status_revise_state_reports_committed_epochs_and_last_state_after_exhaustion() {
+    let f = Fixture::new();
+    let workflow = r#"afl 1
+workflow simple {
+  inputs { start: Int<0..10>, stop_at: Int<0..10> }
+  step refine = revise(
+    initial: { round: in.start, score: in.start * 10 },
+    max_iterations: 2,
+    on_exhaust: emit_state
+  ) state {
+    let next_round = state.round + 1
+    let next_score = state.score + 5
+    branch (next_round >= in.stop_at) {
+      true => { break { round: next_round, score: next_score } }
+      else => { continue { round: next_round, score: next_score } }
+    }
+  }
+  require refine.round >= in.stop_at else escalate("revise bound exhausted")
+  outputs { result: refine }
+}
+"#;
+    let pin = f.pin(workflow, false);
+
+    // 1. Exhausted revise loop (stop_at = 5 > max_iterations = 2): status is escalated,
+    //    default `status` omits `revise_states`, and `status --revise-state` surfaces
+    //    both committed epochs (0 and 1) plus the exact last_committed_state payload.
+    f.write("inputs.json", r#"{"start": 0, "stop_at": 5}"#);
+    let challenge = f.requester_challenge(&pin);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, canonical.as_bytes());
+    let started = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["status"], "escalated");
+
+    let plain = f.json(&["status", &run_id], 0, None);
+    validate("status-v1", &plain);
+    assert!(plain.get("revise_states").is_none());
+
+    let inspected = f.json(&["status", &run_id, "--revise-state"], 0, None);
+    validate("status-v1", &inspected);
+    let loops = inspected["revise_states"].as_array().unwrap();
+    assert_eq!(loops.len(), 1, "{inspected}");
+    assert_eq!(loops[0]["loop_frame"], "fk1:refine");
+    assert_eq!(loops[0]["committed_epochs"], 2);
+    assert_eq!(loops[0]["last_epoch"], 1);
+    assert_eq!(
+        loops[0]["last_committed_state"],
+        json!({"round": 2, "score": 10})
+    );
+    let epochs = loops[0]["epochs"].as_array().unwrap();
+    assert_eq!(epochs.len(), 2);
+    assert_eq!(epochs[0]["epoch"], 0);
+    assert_eq!(epochs[0]["outcome"], "continue");
+    assert_eq!(epochs[0]["transition_frame"], "fk1:refine@0/$exit");
+    assert_eq!(epochs[0]["state"], json!({"round": 1, "score": 5}));
+    assert_eq!(epochs[1]["epoch"], 1);
+    assert_eq!(epochs[1]["outcome"], "continue");
+    assert_eq!(epochs[1]["transition_frame"], "fk1:refine@1/$exit");
+    assert_eq!(epochs[1]["state"], json!({"round": 2, "score": 10}));
+
+    // Closed schema checks on `schemas/afl-status-v1.json` for `revise_states`.
+    let status_schema = validator("status-v1");
+    let mut bad_extra_loop = inspected.clone();
+    bad_extra_loop["revise_states"][0]["unexpected"] = json!(true);
+    assert!(!status_schema.is_valid(&bad_extra_loop));
+    let mut bad_extra_epoch = inspected.clone();
+    bad_extra_epoch["revise_states"][0]["epochs"][0]["unexpected"] = json!(true);
+    assert!(!status_schema.is_valid(&bad_extra_epoch));
+    let mut bad_outcome = inspected.clone();
+    bad_outcome["revise_states"][0]["epochs"][0]["outcome"] = json!("bogus");
+    assert!(!status_schema.is_valid(&bad_outcome));
+
+    // 2. Converged revise loop (stop_at = 2 breaks on epoch 1): completed=true & final_value set.
+    f.write("inputs.json", r#"{"start": 0, "stop_at": 2}"#);
+    let challenge2 = f.requester_challenge(&pin);
+    let canonical2 = challenge2["canonical_preimage_jcs"].as_str().unwrap();
+    let proof2 = sign(&f.starter, canonical2.as_bytes());
+    let started2 = f.json(&Fixture::signed_args(&pin, &challenge2, &proof2), 0, None);
+    let run_id2 = started2["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(started2["status"], "succeeded");
+    let inspected2 = f.json(&["status", &run_id2, "--revise-state"], 0, None);
+    validate("status-v1", &inspected2);
+    let loops2 = inspected2["revise_states"].as_array().unwrap();
+    assert_eq!(loops2.len(), 1, "{inspected2}");
+    assert_eq!(loops2[0]["completed"], true);
+    assert_eq!(loops2[0]["final_value"], json!({"round": 2, "score": 10}));
+    assert_eq!(
+        loops2[0]["last_committed_state"],
+        json!({"round": 2, "score": 10})
+    );
+    assert_eq!(loops2[0]["epochs"][1]["outcome"], "break");
+    assert_eq!(
+        loops2[0]["epochs"][1]["transition_frame"],
+        "fk1:refine@1/$exit"
+    );
+}
+
+#[test]
+fn status_revise_state_handles_decision_wait_concurrent_snapshot_readonly_wal_zero_iter_folds_and_aux_checkpoints()
+ {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let gated_revise = r#"afl 1
+workflow gated {
+  inputs { start: Int<0..5>, stop_at: Int<1..5> }
+  limits { max_wall: 4h, max_active_wall: 1h }
+  step refine = revise(
+    initial: { round: in.start },
+    max_iterations: 3,
+    on_exhaust: emit_state
+  ) state {
+    let next_round = state.round + 1
+    step approve = decide(choice: ["yes", "no"], authorized_choices: ["yes"], quorum: 1 of policy.reviewers, expires: 1h)
+    branch (next_round >= in.stop_at) {
+      true => { break { round: next_round } }
+      else => { continue { round: next_round } }
+    }
+  }
+  outputs { result: refine }
+}
+"#;
+    let pin = f.pin(gated_revise, true);
+    f.write("inputs.json", r#"{"start": 0, "stop_at": 2}"#);
+    let challenge = f.requester_challenge(&pin);
+    let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+    let proof = sign(&f.starter, canonical.as_bytes());
+    let started = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(started["status"], "waiting_decision");
+
+    // 1. At decision wait inside epoch 0: `next_round` is checkpointed as in-progress evidence,
+    //    `committed_epochs` MUST be 0, and `last_epoch` MUST be absent (not 0).
+    let waiting0 = f.json(&["status", &run_id, "--revise-state"], 0, None);
+    validate("status-v1", &waiting0);
+    assert_eq!(waiting0["status"], "waiting_decision");
+    assert_eq!(waiting0["pending_decisions"].as_array().unwrap().len(), 1);
+    let loop0 = &waiting0["revise_states"][0];
+    assert_eq!(loop0["loop_frame"], "fk1:refine");
+    assert_eq!(loop0["committed_epochs"], 0);
+    assert!(loop0.get("last_epoch").is_none(), "{loop0}");
+    assert_eq!(loop0["completed"], false);
+    assert!(loop0.get("last_committed_state").is_none(), "{loop0}");
+    assert_eq!(loop0["epochs"].as_array().unwrap().len(), 1);
+    assert_eq!(loop0["epochs"][0]["epoch"], 0);
+    assert_eq!(loop0["epochs"][0]["outcome"], "in_progress");
+    assert_eq!(loop0["epochs"][0]["step_outputs"]["next_round"], 1);
+
+    // 2. Approve epoch 0 -> advances into epoch 1 decision wait:
+    //    epoch 0 is committed (`continue`, state {round: 1}), epoch 1 is `in_progress` with
+    //    `next_round: 2`, and `committed_epochs == 1`, `last_epoch == 0`.
+    let sign_yes = |decision: &Value| {
+        let preimage = fixture_jcs(&decision["choice_preimages"]["yes"]["canonical_jcs_object"]);
+        json!({
+            "schema": "afl/signed-decision@3",
+            "canonical_preimage_jcs": preimage,
+            "signatures": [{
+                "signer": APPROVER,
+                "signature": sign(&f.approver, preimage.as_bytes()),
+            }],
+        })
+    };
+    let d0 = &waiting0["pending_decisions"][0];
+    let receipt0 = sign_yes(d0);
+    let after0 = f.json(
+        &[
+            "decide",
+            &run_id,
+            "--step",
+            "refine/approve",
+            "--choice",
+            "yes",
+        ],
+        0,
+        Some(&receipt0),
+    );
+    assert_eq!(after0["status"], "waiting_decision");
+    let waiting1 = f.json(&["status", &run_id, "--revise-state"], 0, None);
+    validate("status-v1", &waiting1);
+    let loop1 = &waiting1["revise_states"][0];
+    assert_eq!(loop1["committed_epochs"], 1);
+    assert_eq!(loop1["last_epoch"], 0);
+    assert_eq!(loop1["completed"], false);
+    assert_eq!(loop1["last_committed_state"], json!({"round": 1}));
+    assert_eq!(loop1["epochs"].as_array().unwrap().len(), 2);
+    assert_eq!(loop1["epochs"][0]["outcome"], "continue");
+    assert_eq!(loop1["epochs"][0]["state"], json!({"round": 1}));
+    assert_eq!(loop1["epochs"][1]["outcome"], "in_progress");
+    assert_eq!(loop1["epochs"][1]["step_outputs"]["next_round"], 2);
+
+    // 3. Concurrent advancement single-snapshot regression:
+    //    Start `observe_in_store` on a live Store handle while the run is waiting at epoch 1's
+    //    decision; INSIDE the open read transaction callback, concurrently consume the decision
+    //    and complete the loop in a subprocess! The single-snapshot projection MUST NOT mix
+    //    `waiting_decision` with `completed: true`.
+    let d1 = waiting1["pending_decisions"][0].clone();
+    let receipt1 = sign_yes(&d1);
+    let state_dir = f.dir.path().join("state/afl");
+    let state = State(state_dir.clone());
+    let reader = state.store(false).ok().unwrap();
+    let observed = observe_in_store(&state, &reader, &run_id, true, || {
+        let completed = f.json(
+            &[
+                "decide",
+                &run_id,
+                "--step",
+                "refine/approve",
+                "--choice",
+                "yes",
+            ],
+            0,
+            Some(&receipt1),
+        );
+        assert_eq!(completed["status"], "succeeded");
+    })
+    .ok()
+    .unwrap();
+    let observed_json = serde_json::to_value(observed.as_status()).unwrap();
+    validate("status-v1", &observed_json);
+    assert_eq!(observed_json["status"], "waiting_decision");
+    assert_eq!(
+        observed_json["pending_decisions"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(observed_json["revise_states"][0]["completed"], false);
+    assert_eq!(observed_json["revise_states"][0]["committed_epochs"], 1);
+    drop(reader);
+
+    // Now the Store reflects the completed run cleanly.
+    let done = f.json(&["status", &run_id, "--revise-state"], 0, None);
+    validate("status-v1", &done);
+    assert_eq!(done["status"], "succeeded");
+    assert_eq!(done["revise_states"][0]["completed"], true);
+    assert_eq!(done["revise_states"][0]["committed_epochs"], 2);
+    assert_eq!(done["revise_states"][0]["last_epoch"], 1);
+
+    // 4. Read-only Store + uncheckpointed WAL preservation:
+    //    Simulate an interrupted writer with committed frames only in `runs.sqlite-wal`
+    //    (using an active `Store::open` writer that hasn't checkpointed yet, copied into a
+    //    fresh cold read-only Store dir with `0400` files & `0500` dir).
+    {
+        let f_wal = Fixture::new();
+        let wal_pin = f_wal.pin(gated_revise, true);
+        f_wal.write("inputs.json", r#"{"start": 0, "stop_at": 2}"#);
+        let ch = f_wal.requester_challenge(&wal_pin);
+        let can = ch["canonical_preimage_jcs"].as_str().unwrap();
+        let prf = sign(&f_wal.starter, can.as_bytes());
+        let mut interrupt = f_wal.command(&Fixture::signed_args(&wal_pin, &ch, &prf));
+        interrupt.env("AF_TEST_AFL_INTERRUPT_AT_COMMIT", "fk1:refine@0/next_round");
+        let out = interrupt.output().unwrap();
+        assert_eq!(out.status.code(), Some(86), "{out:?}");
+
+        let wal_state_dir = f_wal.dir.path().join("state/afl");
+        let db_path = wal_state_dir.join("runs.sqlite");
+        let wal_file = wal_state_dir.join("runs.sqlite-wal");
+        assert!(
+            wal_file.exists() && fs::metadata(&wal_file).unwrap().len() > 0,
+            "interrupted writer must leave uncheckpointed WAL frames"
+        );
+        let preimage: Value = serde_json::from_str(can).unwrap();
+        let wal_run_id = preimage["run"]["run_id"].as_str().unwrap().to_owned();
+
+        let db_before = fs::read(&db_path).unwrap();
+        let wal_before = fs::read(&wal_file).unwrap();
+        let shm_file = wal_state_dir.join("runs.sqlite-shm");
+        let had_shm = shm_file.exists();
+
+        if !nix::unistd::geteuid().is_root() {
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o400)).unwrap();
+            fs::set_permissions(&wal_file, fs::Permissions::from_mode(0o400)).unwrap();
+            if had_shm {
+                fs::set_permissions(&shm_file, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            fs::set_permissions(&wal_state_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+
+        let ro_status = f_wal.json(&["status", &wal_run_id, "--revise-state"], 0, None);
+        validate("status-v1", &ro_status);
+        assert_eq!(ro_status["status"], "running");
+        assert_eq!(ro_status["revise_states"][0]["loop_frame"], "fk1:refine");
+        assert_eq!(ro_status["revise_states"][0]["committed_epochs"], 0);
+        assert!(ro_status["revise_states"][0].get("last_epoch").is_none());
+        assert_eq!(
+            ro_status["revise_states"][0]["epochs"][0]["outcome"],
+            "in_progress"
+        );
+        assert_eq!(
+            ro_status["revise_states"][0]["epochs"][0]["step_outputs"]["next_round"],
+            1
+        );
+
+        if !nix::unistd::geteuid().is_root() {
+            fs::set_permissions(&wal_state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&wal_file, fs::Permissions::from_mode(0o600)).unwrap();
+            if had_shm {
+                fs::set_permissions(&shm_file, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            db_before,
+            "read-only status must not checkpoint WAL into main DB"
+        );
+        assert_eq!(
+            fs::read(&wal_file).unwrap(),
+            wal_before,
+            "read-only status must preserve WAL bytes"
+        );
+        assert_eq!(
+            shm_file.exists(),
+            had_shm,
+            "read-only status must not create or delete -shm"
+        );
+    }
+
+    // 5. Zero-iteration revise + empty/nonempty sequential `for` fold + publication gate checkpoint
+    //    + fail-closed corrupt structural checkpoint.
+    let zero_and_fold = r#"afl 1
+workflow simple {
+  inputs { items: List<Text> }
+  step zero = revise(
+    initial: { round: 0, tag: "init" },
+    max_iterations: 0,
+    on_exhaust: emit_state
+  ) state {
+    break { round: state.round + 1, tag: "never" }
+  }
+  step joined = for item in in.items acc acc_val: Text = "" with (max_items: 4) {
+    emit acc_val + item + ";"
+  }
+  outputs { zero: zero, joined: joined }
+}
+"#;
+    let zpin = f.pin(zero_and_fold, false);
+    f.write("inputs.json", r#"{"items": ["a", "b"]}"#);
+    let ch_z = f.requester_challenge(&zpin);
+    let can_z = ch_z["canonical_preimage_jcs"].as_str().unwrap();
+    let prf_z = sign(&f.starter, can_z.as_bytes());
+    let z_started = f.json(&Fixture::signed_args(&zpin, &ch_z, &prf_z), 0, None);
+    let z_run = z_started["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(z_started["status"], "succeeded");
+
+    // Inject a valid `fk1:review-publication/...` GateEvidence checkpoint into this run's Store
+    // and assert `--revise-state` tolerates it while projecting zero-iteration revise & for-fold.
+    let gate_frame =
+        afl_engine::publication::GateEvidence::review_frame(&FrameKey::new("fk1:goal").unwrap())
+            .unwrap();
+    let gate = afl_engine::publication::GateEvidence {
+        schema: "afl/publication-gate@1".into(),
+        commit_sha: "1111111111111111111111111111111111111111".into(),
+        diff_digest: format!("sha256:{}", "a".repeat(64)),
+        checks: std::collections::BTreeMap::from([(
+            "cargo-test".into(),
+            afl_engine::publication::Check {
+                passed: true,
+                receipt_digest: format!("sha256:{}", "b".repeat(64)),
+            },
+        )]),
+        review_digest: format!("sha256:{}", "c".repeat(64)),
+        evaluation_digest: format!("sha256:{}", "d".repeat(64)),
+    };
+    {
+        let mut s = State(f.dir.path().join("state/afl"))
+            .store(false)
+            .ok()
+            .unwrap();
+        gate.record(&mut s, &z_run, &gate_frame).unwrap();
+    }
+
+    let z_status = f.json(&["status", &z_run, "--revise-state"], 0, None);
+    validate("status-v1", &z_status);
+    let z_loops = z_status["revise_states"].as_array().unwrap();
+    assert_eq!(z_loops.len(), 2, "{z_status}");
+    let joined_loop = z_loops
+        .iter()
+        .find(|l| l["loop_frame"] == "fk1:joined")
+        .unwrap();
+    assert_eq!(joined_loop["completed"], true);
+    assert_eq!(joined_loop["committed_epochs"], 2);
+    assert_eq!(joined_loop["last_epoch"], 1);
+    assert_eq!(joined_loop["final_value"], "a;b;");
+    assert_eq!(joined_loop["last_committed_state"], "a;b;");
+    assert_eq!(joined_loop["epochs"][0]["outcome"], "emit");
+    assert_eq!(joined_loop["epochs"][0]["state"], "a;");
+    assert_eq!(joined_loop["epochs"][1]["outcome"], "emit");
+    assert_eq!(joined_loop["epochs"][1]["state"], "a;b;");
+
+    let zero_loop = z_loops
+        .iter()
+        .find(|l| l["loop_frame"] == "fk1:zero")
+        .unwrap();
+    assert_eq!(zero_loop["completed"], true);
+    assert_eq!(zero_loop["committed_epochs"], 0);
+    assert!(zero_loop.get("last_epoch").is_none());
+    assert_eq!(zero_loop["final_value"], json!({"round": 0, "tag": "init"}));
+    assert_eq!(
+        zero_loop["last_committed_state"],
+        json!({"round": 0, "tag": "init"})
+    );
+    assert_eq!(zero_loop["epochs"], json!([]));
+
+    // Corrupt a structural checkpoint (`fk1:$outputs`) -> `--revise-state` must refuse fail-closed.
+    {
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        db.execute(
+            "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = 'fk1:$outputs'",
+            (b"{corrupt".as_slice(), &z_run),
+        )
+        .unwrap();
+    }
+    let corrupt_out = f.run(&["status", &z_run, "--revise-state"], None);
+    assert_eq!(corrupt_out.status.code(), Some(3), "{corrupt_out:?}");
+}
+
+#[test]
+fn host_load_merges_repositories_d_drop_ins_and_refuses_host_admission_shadowing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let repos_dir = f.dir.path().join("repositories.d");
+    fs::create_dir(&repos_dir).unwrap();
+    fs::set_permissions(&repos_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let dropin = repos_dir.join("dropin-example.toml");
+    fs::write(
+        &dropin,
+        format!(
+            r#"schema = "af/repository-profile@1"
+slug = "local/dropin"
+repository = "{}"
+git = "/usr/bin/git"
+branches = ["main"]
+changed_paths = ["src/"]
+"#,
+            f.dir.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&dropin, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Verify Host::load via subprocess test hook merges drop-in repos cleanly when slug is unique,
+    // and fails closed when a drop-in collides with [execution.local_repositories] in host.toml.
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host.as_table_mut().unwrap().insert(
+        "execution".into(),
+        toml::Value::try_from(json!({
+            "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 0, "tokens": 1000},
+            "local_repositories": {
+                "local/example": {
+                    "repository": f.dir.path(),
+                    "git": "/usr/bin/git",
+                    "branches": ["main"],
+                    "changed_paths": ["src/"]
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+
+    // Unique slug succeeds during `af lang pin`.
+    let mut pin_ok = Command::new(std::env::current_exe().unwrap());
+    pin_ok
+        .args([
+            "--exact",
+            "lang::lifecycle::tests::fixture_process",
+            "--nocapture",
+        ])
+        .current_dir(f.dir.path())
+        .env("XDG_STATE_HOME", f.dir.path().join("state"))
+        .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
+        .env("AF_TEST_AFL_REPOSITORIES_DIR", &repos_dir)
+        .env(
+            "AF_TEST_AFL_ARGS",
+            serde_json::to_string(&[
+                "lang",
+                "pin",
+                "simple.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--json",
+            ])
+            .unwrap(),
+        );
+    f.write("simple.afl", SIMPLE);
+    f.json(&["pkg", "lock", "simple.afl"], 0, None);
+    let ok_out = pin_ok.output().unwrap();
+    assert!(
+        ok_out.status.success(),
+        "expected unique drop-in slug to load cleanly: {}",
+        String::from_utf8_lossy(&ok_out.stdout)
+    );
+
+    // Conflicting slug ("local/example") in repositories.d is refused fail-closed.
+    let conflict = repos_dir.join("shadow-example.toml");
+    fs::write(
+        &conflict,
+        format!(
+            r#"schema = "af/repository-profile@1"
+slug = "local/example"
+repository = "{}"
+git = "/usr/bin/git"
+branches = ["main"]
+changed_paths = ["src/"]
+"#,
+            f.dir.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&conflict, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut pin_conflict = Command::new(std::env::current_exe().unwrap());
+    pin_conflict
+        .args([
+            "--exact",
+            "lang::lifecycle::tests::fixture_process",
+            "--nocapture",
+        ])
+        .current_dir(f.dir.path())
+        .env("XDG_STATE_HOME", f.dir.path().join("state"))
+        .env("AF_TEST_AFL_HOST_FILE", f.dir.path().join("host.toml"))
+        .env("AF_TEST_AFL_REPOSITORIES_DIR", &repos_dir)
+        .env(
+            "AF_TEST_AFL_ARGS",
+            serde_json::to_string(&[
+                "lang",
+                "pin",
+                "simple.afl",
+                "--env",
+                "env.toml",
+                "--trust",
+                "trust.toml",
+                "--json",
+            ])
+            .unwrap(),
+        );
+    let bad_out = pin_conflict.output().unwrap();
+    assert_eq!(bad_out.status.code(), Some(3));
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_out.stdout),
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+    assert!(
+        combined.contains("conflicts with existing [execution.local_repositories]"),
+        "expected conflict diagnostic, got: {combined}"
+    );
+}
+
+#[test]
+fn repositories_d_drop_in_pins_local_git_adapter_digest_and_refuses_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let repo_path = f.dir.path().join("dropin-git-repo");
+    fs::create_dir(&repo_path).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(&repo_path)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "AFL test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_AUTHOR_DATE", "2001-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_NAME", "AFL test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main", "--template="]);
+    fs::write(repo_path.join("answer"), b"before\n").unwrap();
+    git(&["add", "answer"]);
+    git(&["commit", "-qm", "initial"]);
+
+    // Configure host admission WITHOUT any `[execution.local_repositories]` entry so the
+    // local Git adapter comes exclusively from `repositories.d`.
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host.as_table_mut().unwrap().insert(
+        "execution".into(),
+        toml::Value::try_from(json!({
+            "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+            "run_ceiling": {"cost_microusd": 0, "tokens": 0},
+        }))
+        .unwrap(),
+    );
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+
+    let trust_body = format!(
+        r#"
+schema = "afl-trust/1"
+serial = 1
+expires_at = "2099-01-01T00:00:00Z"
+
+[principals."{STARTER}"]
+pubkey = "{}"
+[principals."{APPROVER}"]
+pubkey = "{}"
+[owners]
+reviewers = ["{APPROVER}"]
+
+[packages."@af/git@1"]
+allowed_ops = ["checkout_worktree", "release_worktree"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation", "cas_mutation"]
+allowed_attestations = ["observation"]
+
+[workflows.dropin_git_fixture]
+repositories = ["local/example"]
+allowed_ops = ["@af/git@1.checkout_worktree@1", "@af/git@1.release_worktree@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+        public(&f.starter),
+        public(&f.approver)
+    );
+    f.sign_trust(&trust_body);
+    f.write(
+        "policy.toml",
+        "schema = \"afl/policy@9\"\nallowed_repos = [\"local/example\"]\n",
+    );
+
+    let repos_dir = f.dir.path().join("repositories.d");
+    fs::create_dir(&repos_dir).unwrap();
+    fs::set_permissions(&repos_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let dropin_path = repos_dir.join("01-local-example.toml");
+    let write_dropin = |changed_path: &str| {
+        let body = toml::to_string(&json!({
+            "schema": "af/repository-profile@1",
+            "slug": "local/example",
+            "repository": repo_path.canonicalize().unwrap(),
+            "git": fs::canonicalize("/usr/bin/git").unwrap(),
+            "branches": ["main"],
+            "changed_paths": [changed_path],
+        }))
+        .unwrap();
+        fs::write(&dropin_path, body).unwrap();
+        fs::set_permissions(&dropin_path, fs::Permissions::from_mode(0o644)).unwrap();
+    };
+    write_dropin("answer");
+
+    let run_with_dropin = |args: &[&str], code: i32| -> Value {
+        let out = f
+            .command(args)
+            .env("AF_TEST_AFL_REPOSITORIES_DIR", &repos_dir)
+            .output()
+            .unwrap();
+        Fixture::json_output(args, code, out)
+    };
+
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow dropin_git_fixture {
+  inputs { repo: git.RepoSlug within policy.allowed_repos, base_branch: git.Branch }
+  limits { max_wall: 5m, max_active_wall: 4m }
+  step base = call git.checkout_worktree@1(repo: in.repo, branch: in.base_branch, issue_number: 1, timeout: 30s)
+  cleanup(on: always) {
+    step release = call git.release_worktree@1(worktree_ref: base.worktree_ref, timeout: 30s)
+  }
+  outputs { branch: in.base_branch, checkout: base }
+}
+"#;
+    f.write("dropin_git_fixture.afl", source);
+    f.json(&["pkg", "lock", "dropin_git_fixture.afl"], 0, None);
+    let pin_doc = run_with_dropin(
+        &[
+            "pin",
+            "dropin_git_fixture.afl",
+            "--env",
+            "env.toml",
+            "--trust",
+            "trust.toml",
+            "--policy",
+            "policy.toml",
+        ],
+        0,
+    );
+    let pin = pin_doc["pin_digest"].as_str().unwrap().to_owned();
+    f.write(
+        "inputs.json",
+        r#"{"repo": "local/example", "base_branch": "main"}"#,
+    );
+
+    // 1. Signed execution backed exclusively by the `repositories.d` drop-in succeeds.
+    let ch1 = run_with_dropin(
+        &[
+            "auth-challenge",
+            &pin,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+        ],
+        0,
+    );
+    let proof1 = sign(
+        &f.starter,
+        ch1["canonical_preimage_jcs"].as_str().unwrap().as_bytes(),
+    );
+    let started1 = run_with_dropin(&Fixture::signed_args(&pin, &ch1, &proof1), 0);
+    assert_eq!(started1["status"], "succeeded", "{started1}");
+    assert_eq!(started1["outputs"]["branch"], "main");
+
+    // 2. Mutating the `repositories.d` drop-in AFTER capture/auth-challenge (changing
+    //    `changed_paths` -> changing the live `adapter_digest`) MUST fail closed at execution.
+    let ch2 = run_with_dropin(
+        &[
+            "auth-challenge",
+            &pin,
+            "--inputs",
+            "inputs.json",
+            "--on-behalf-of",
+            STARTER,
+        ],
+        0,
+    );
+    let proof2 = sign(
+        &f.starter,
+        ch2["canonical_preimage_jcs"].as_str().unwrap().as_bytes(),
+    );
+    write_dropin("mutated-path");
+    let refused_start = f
+        .command(&Fixture::signed_args(&pin, &ch2, &proof2))
+        .env("AF_TEST_AFL_REPOSITORIES_DIR", &repos_dir)
+        .output()
+        .unwrap();
+    assert_eq!(refused_start.status.code(), Some(3), "{refused_start:?}");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused_start.stdout),
+        String::from_utf8_lossy(&refused_start.stderr)
+    );
+    assert!(
+        combined.contains("AFL local Git mapping differs from the signed run"),
+        "expected adapter digest refusal after mutating repositories.d drop-in, got: {combined}"
+    );
+}
+
+#[test]
+fn artifact_list_and_export_verify_run_ownership_digest_and_permissions() {
+    let f = Fixture::new();
+    let source = r#"afl 1
+workflow simple {
+  inputs { patch: ArtifactRef }
+  outputs { patch: in.patch }
+}
+"#;
+    let patch_bytes = b"diff --git a/design.md b/design.md\n--- a/design.md\n+++ b/design.md\n@@ -1 +1 @@\n-old\n+new\n";
+    let patch_digest = digest(patch_bytes);
+    let patch_ref = format!("artifact:{patch_digest}@text/x-patch:{}", patch_bytes.len());
+    let pin = f.pin(source, false);
+    let start_once = |f: &Fixture| -> Value {
+        f.write("inputs.json", &json!({"patch": patch_ref}).to_string());
+        let challenge = f.requester_challenge(&pin);
+        let proof = sign(
+            &f.starter,
+            challenge["canonical_preimage_jcs"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+        );
+        let args = Fixture::signed_args(&pin, &challenge, &proof);
+        f.json(&args, 0, None)
+    };
+    let started = start_once(&f);
+    assert_eq!(started["status"], "succeeded");
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+
+    // Seed the run-owned local-diff blob (mimicking a sealed local_git diff output).
+    let state = State(f.dir.path().join("state/afl"));
+    let run_hash = digest(run_id.as_bytes());
+    let run_hash_hex = run_hash.trim_start_matches("sha256:");
+    let stored_path = state
+        .object(&format!("local-diff-{run_hash_hex}"), &patch_digest)
+        .unwrap();
+    host::write_new(&stored_path, patch_bytes).unwrap();
+
+    // 1. `af lang artifact list <run_id> --json` reports the exportable sealed output.
+    let listed = f.json(&["artifact", "list", &run_id], 0, None);
+    assert_eq!(listed["schema"], "afl/artifact-list@1");
+    assert_eq!(listed["run_id"], run_id);
+    assert_eq!(listed["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["artifacts"][0]["artifact_ref"], patch_ref);
+    assert_eq!(listed["artifacts"][0]["exportable"], true);
+    assert_eq!(listed["artifacts"][0]["sources"], json!(["outputs.patch"]));
+
+    // 2. `af lang artifact export` writes exact verified bytes with 0600 permissions.
+    let dest = f.dir.path().join("exported.patch");
+    let dest_str = dest.to_str().unwrap().to_owned();
+    let exported = f.json(
+        &[
+            "artifact", "export", &run_id, &patch_ref, "--out", &dest_str,
+        ],
+        0,
+        None,
+    );
+    assert_eq!(exported["schema"], "afl/artifact-export@1");
+    assert_eq!(exported["digest"], patch_digest);
+    assert_eq!(exported["size"], patch_bytes.len());
+    assert_eq!(fs::read(&dest).unwrap(), patch_bytes);
+    assert_eq!(fs::metadata(&dest).unwrap().mode() & 0o777, 0o600);
+
+    // 3. Refuses overwrite without --force, succeeds with --force.
+    let refuse_overwrite = f.run(
+        &[
+            "artifact", "export", &run_id, &patch_ref, "--out", &dest_str,
+        ],
+        None,
+    );
+    assert!(!refuse_overwrite.status.success());
+    let force_overwrite = f.json(
+        &[
+            "artifact", "export", &run_id, &patch_ref, "--out", &dest_str, "--force",
+        ],
+        0,
+        None,
+    );
+    assert_eq!(force_overwrite["size"], patch_bytes.len());
+
+    // 4. Refuses symlink destination and symlinked parent ancestors with and without --force.
+    let link_path = f.dir.path().join("link.patch");
+    std::os::unix::fs::symlink(&dest, &link_path).unwrap();
+    let refuse_symlink = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            link_path.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(!refuse_symlink.status.success());
+
+    let real_target_dir = f.dir.path().join("real-target-dir");
+    fs::create_dir_all(&real_target_dir).unwrap();
+    let redirect_dir = f.dir.path().join("redirect-dir");
+    std::os::unix::fs::symlink(&real_target_dir, &redirect_dir).unwrap();
+    let via_symlink_parent = redirect_dir.join("redirected.patch");
+    let refuse_parent_link = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            via_symlink_parent.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(!refuse_parent_link.status.success());
+    assert!(
+        fs::read_dir(&real_target_dir).unwrap().next().is_none(),
+        "symlinked parent target directory must remain completely untouched"
+    );
+
+    let existing_in_target = real_target_dir.join("existing.patch");
+    fs::write(&existing_in_target, b"do not overwrite").unwrap();
+    let via_symlink_force = redirect_dir.join("existing.patch");
+    let refuse_parent_link_force = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            via_symlink_force.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(!refuse_parent_link_force.status.success());
+    assert_eq!(fs::read(&existing_in_target).unwrap(), b"do not overwrite");
+    assert_eq!(fs::read_dir(&real_target_dir).unwrap().count(), 1);
+
+    // 4b. Refuses replacing special files (FIFO, Unix socket, directory) even with --force.
+    use std::os::unix::fs::FileTypeExt;
+    let fifo_path = f.dir.path().join("export.fifo");
+    nix::unistd::mkfifo(
+        &fifo_path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap();
+    for extra in [&[][..], &["--force"][..]] {
+        let mut args = vec![
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            fifo_path.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        let res = f.run(&args, None);
+        assert!(!res.status.success());
+        assert!(
+            fs::symlink_metadata(&fifo_path)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
+            "FIFO must survive refused export"
+        );
+    }
+
+    let sock_path = f.dir.path().join("export.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    let refuse_socket = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &patch_ref,
+            "--out",
+            sock_path.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(!refuse_socket.status.success());
+    assert!(
+        fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .file_type()
+            .is_socket(),
+        "Unix socket must survive refused export"
+    );
+
+    let dir_out = f.dir.path().join("dir-target");
+    fs::create_dir_all(&dir_out).unwrap();
+    for bad_dir_out in [
+        dir_out.to_str().unwrap().to_owned(),
+        format!("{}/", dir_out.display()),
+        format!("{}/.", dir_out.display()),
+        format!("{}/../via-symlink-dotdot.patch", redirect_dir.display()),
+    ] {
+        let refuse_dir = f.run(
+            &[
+                "artifact",
+                "export",
+                &run_id,
+                &patch_ref,
+                "--out",
+                &bad_dir_out,
+                "--force",
+            ],
+            None,
+        );
+        assert!(
+            !refuse_dir.status.success(),
+            "expected refusal for {bad_dir_out}"
+        );
+    }
+    assert!(fs::symlink_metadata(&dir_out).unwrap().is_dir());
+    assert!(!f.dir.path().join("via-symlink-dotdot.patch").exists());
+
+    // 5. Raw stdout export works when --out is omitted or `-`, and rejects --json without file --out.
+    for extra in [&[][..], &["--out", "-"][..]] {
+        let mut cmd_args = vec!["lang", "artifact", "export", &run_id, &patch_ref];
+        cmd_args.extend_from_slice(extra);
+        let stdout_out = stage_7d_command(&f, &cmd_args).output().unwrap();
+        assert!(
+            stdout_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stdout_out.stderr)
+        );
+        assert!(
+            stdout_out
+                .stdout
+                .windows(patch_bytes.len())
+                .any(|w| w == patch_bytes),
+            "stdout did not contain exact exported patch bytes"
+        );
+    }
+    assert!(!f.dir.path().join("-").exists());
+    let json_stdout_err = f.run(&["artifact", "export", &run_id, &patch_ref], None);
+    assert!(!json_stdout_err.status.success());
+
+    // 6. Unrecorded / orphaned run-local blob cannot be exported even with matching digest & size.
+    let orphan_bytes = b"diff --git a/orphan.md b/orphan.md\n+unrecorded\n";
+    let orphan_digest = digest(orphan_bytes);
+    let orphan_ref = format!(
+        "artifact:{orphan_digest}@text/x-patch:{}",
+        orphan_bytes.len()
+    );
+    let orphan_path = state
+        .object(&format!("local-patch-{run_hash_hex}"), &orphan_digest)
+        .unwrap();
+    host::write_new(&orphan_path, orphan_bytes).unwrap();
+    let orphan_list = f.json(&["artifact", "list", &run_id], 0, None);
+    assert_eq!(orphan_list["artifacts"].as_array().unwrap().len(), 1);
+    let orphan_export = f.run(
+        &[
+            "artifact",
+            "export",
+            &run_id,
+            &orphan_ref,
+            "--out",
+            dest_str.as_str(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(!orphan_export.status.success());
+
+    // 7. Cross-run export is refused even when the second run exists in the same Store.
+    let second = start_once(&f);
+    let other_run = second["run_id"].as_str().unwrap();
+    let cross_run = f.run(
+        &[
+            "artifact", "export", other_run, &patch_ref, "--out", &dest_str, "--force",
+        ],
+        None,
+    );
+    assert!(!cross_run.status.success());
+    // Genuinely absent external artifact is listed as external (exportable: false) without failing.
+    let other_list = f.json(&["artifact", "list", other_run], 0, None);
+    assert_eq!(other_list["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(other_list["artifacts"][0]["exportable"], false);
+
+    // 8. Tampered Store blobs (digest mismatch, size mismatch, symlink) fail closed on BOTH
+    // `artifact list` and `artifact export` without leaking internal Store paths.
+    let state_root_str = f.dir.path().to_str().unwrap();
+    let mut perms = fs::metadata(&stored_path).unwrap().permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(&stored_path, perms).unwrap();
+    fs::write(&stored_path, vec![b'Z'; patch_bytes.len()]).unwrap();
+    for cmd in [
+        vec!["artifact", "list", &run_id],
+        vec![
+            "artifact", "export", &run_id, &patch_ref, "--out", &dest_str, "--force",
+        ],
+    ] {
+        let out = f.run(&cmd, None);
+        assert!(
+            !out.status.success(),
+            "{cmd:?} must fail on digest corruption"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains(state_root_str) && !combined.contains("local-diff-"),
+            "diagnostic leaked internal Store path: {combined}"
+        );
+    }
+
+    // Wrong size corruption fails closed on both commands.
+    fs::write(&stored_path, b"truncated").unwrap();
+    assert!(!f.run(&["artifact", "list", &run_id], None).status.success());
+    assert!(
+        !f.run(
+            &[
+                "artifact", "export", &run_id, &patch_ref, "--out", &dest_str, "--force",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    // Symlink corruption in Store fails closed on both commands.
+    let decoy = f.dir.path().join("decoy.patch");
+    fs::write(&decoy, patch_bytes).unwrap();
+    fs::remove_file(&stored_path).unwrap();
+    std::os::unix::fs::symlink(&decoy, &stored_path).unwrap();
+    assert!(!f.run(&["artifact", "list", &run_id], None).status.success());
+    assert!(
+        !f.run(
+            &[
+                "artifact", "export", &run_id, &patch_ref, "--out", &dest_str, "--force",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn artifact_list_sanitizes_effect_json_keys_in_human_output() {
+    use afl_engine::storage::{ConsumerBinding, EffectKey, EffectRequest, EffectState};
+
+    let f = Fixture::new();
+    let source = r#"afl 1
+workflow simple {
+  inputs { count: Int<1..4> }
+  outputs { value: in.count }
+}
+"#;
+    let pin = f.pin(source, false);
+    f.write("inputs.json", &json!({"count": 1}).to_string());
+    let challenge = f.requester_challenge(&pin);
+    let proof = sign(
+        &f.starter,
+        challenge["canonical_preimage_jcs"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+    );
+    let started = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+    assert_eq!(started["status"], "succeeded");
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+
+    let patch_bytes = b"diff --git a/x b/x\n+1\n";
+    let patch_ref = format!(
+        "artifact:{}@text/x-patch:{}",
+        digest(patch_bytes),
+        patch_bytes.len()
+    );
+    let injected_key = "k\n  artifact:sha256:0000000000000000000000000000000000000000000000000000000000000000@text/x-patch:1 [exportable] (outputs.forged)";
+    let mut result_map = serde_json::Map::new();
+    result_map.insert(injected_key.to_owned(), Value::String(patch_ref.clone()));
+    let result_bytes = serde_json::to_vec(&Value::Object(result_map)).unwrap();
+
+    let state = State(f.dir.path().join("state/afl"));
+    let mut store = state.store(false).unwrap();
+    let req = EffectRequest {
+        key: EffectKey {
+            authority_instance_id: "fixture-authority".into(),
+            effect_id: "eff-newline-key".into(),
+        },
+        run_id: run_id.clone(),
+        frame: FrameKey::new("fk1:step_inject").unwrap(),
+        idempotency_key: "idem-newline-key".into(),
+        consumer: ConsumerBinding {
+            op_id: "@std/notify@1.send@1".into(),
+            args_jcs: b"{}".to_vec(),
+        },
+    };
+    let _ = store.reserve_effect(&req).unwrap();
+    store
+        .record_reconciliation(&req, &EffectState::Completed(result_bytes))
+        .unwrap();
+    drop(store);
+
+    let human = stage_7d_command(&f, &["lang", "artifact", "list", &run_id])
+        .output()
+        .unwrap();
+    assert!(
+        human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    let artifact_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("  artifact:"))
+        .collect();
+    assert_eq!(
+        artifact_lines.len(),
+        1,
+        "embedded newline in effect key must not inject extra artifact lines:\n{stdout}"
+    );
+    assert!(artifact_lines[0].contains(&patch_ref));
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.contains("outputs.forged") && !line.contains(&patch_ref))
+    );
+
+    let listed = f.json(&["artifact", "list", &run_id], 0, None);
+    assert_eq!(listed["artifacts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn artifact_commands_do_not_expose_internal_sqlite_path_on_cantopen() {
+    let f = Fixture::new();
+    let marker = "secret-store-segment";
+    let mut deep_state = f.dir.path().to_path_buf();
+    // Build a path exceeding SQLite's 512-byte UNIX_MAX_PATH while staying below OS PATH_MAX.
+    for idx in 0..8 {
+        deep_state.push(format!("{marker}-{idx:02}-{}", "x".repeat(60)));
+        fs::create_dir(&deep_state).unwrap();
+        fs::set_permissions(&deep_state, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let afl_dir = deep_state.join("afl");
+    fs::create_dir(&afl_dir).unwrap();
+    fs::set_permissions(&afl_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let seed_path = f.dir.path().join("seed.sqlite");
+    drop(Store::create(&seed_path).unwrap());
+    let db_path = afl_dir.join("runs.sqlite");
+    fs::copy(&seed_path, &db_path).unwrap();
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        db_path.as_os_str().len() > 512,
+        "expected path > 512 bytes, got {}",
+        db_path.as_os_str().len()
+    );
+
+    // Confirm raw Store::open actually triggers the SQLite URI path-bearing error on this host.
+    let raw_err = Store::open(&db_path).err().unwrap().to_string();
+    assert!(
+        raw_err.contains("file:") || raw_err.contains(marker) || raw_err.contains("runs.sqlite"),
+        "expected raw Store::open error to contain URI/path, got: {raw_err}"
+    );
+
+    let dummy_ref = format!("artifact:{}@text/x-patch:1", digest(b"x"));
+    let dest = f.dir.path().join("never-written.patch");
+    let dest_str = dest.to_str().unwrap();
+
+    for args in [
+        vec!["lang", "artifact", "list", "run-1"],
+        vec!["lang", "artifact", "list", "run-1", "--json"],
+        vec!["lang", "artifact", "export", "run-1", &dummy_ref],
+        vec![
+            "lang", "artifact", "export", "run-1", &dummy_ref, "--out", dest_str, "--json",
+        ],
+    ] {
+        let out = stage_7d_command(&f, &args)
+            .env("XDG_STATE_HOME", &deep_state)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            !combined.contains("file:")
+                && !combined.contains(marker)
+                && !combined.contains("%73%65%63%72%65%74")
+                && !combined.contains("runs.sqlite")
+                && !combined.contains("%72%75%6e%73"),
+            "artifact command {args:?} leaked internal Store path:\n{combined}"
+        );
+    }
 }

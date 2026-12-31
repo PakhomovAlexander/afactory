@@ -1,6 +1,6 @@
 use super::{Error, Result};
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, open, openat};
+use nix::fcntl::{AtFlags, FcntlArg, OFlag, fcntl, open, openat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 use std::ffi::OsString;
 use std::fs::File;
@@ -15,6 +15,17 @@ const DIRECTORY: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OsLockState {
+    /// Zero SQLite record locks observed on `store.sqlite` or `-shm` across all processes.
+    Unlocked,
+    /// A live SQLite connection holds a steady-state shared lock on `UNIX_SHM_DMS` (128).
+    ShmOwned,
+    /// A live SQLite connection is mid-startup, mid-recovery, mid-cleanup, or lock state
+    /// could not be safely confirmed as unlocked.
+    Transitioning,
+}
+
 #[derive(Clone)]
 pub(super) struct Location {
     pub(super) directory: Arc<File>,
@@ -23,6 +34,14 @@ pub(super) struct Location {
 
 impl Location {
     pub(super) fn admit(path: &Path) -> Result<Self> {
+        Self::admit_with_mode(path, true)
+    }
+
+    pub(super) fn admit_readonly(path: &Path) -> Result<Self> {
+        Self::admit_with_mode(path, false)
+    }
+
+    fn admit_with_mode(path: &Path, require_writable_fs: bool) -> Result<Self> {
         let absolute = std::path::absolute(path)?;
         check_length(&absolute)?;
         let name = absolute
@@ -58,8 +77,10 @@ impl Location {
         }
         let stat = fstat(&directory).map_err(io::Error::from)?;
         check_directory(&stat, true)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = require_writable_fs;
         #[cfg(target_os = "linux")]
-        {
+        if require_writable_fs {
             use nix::sys::statvfs::{FsFlags, fstatvfs};
 
             if fstatvfs(&directory)
@@ -169,8 +190,245 @@ impl Location {
         }
     }
 
+    pub(super) fn read_main(&self) -> io::Result<File> {
+        self.open_readonly_entry("")
+    }
+
     pub(super) fn read_wal(&self) -> io::Result<File> {
-        let name = self.entry_name("-wal");
+        self.open_readonly_entry("-wal")
+    }
+
+    pub(super) fn read_shm(&self) -> io::Result<File> {
+        self.open_readonly_entry("-shm")
+    }
+
+    /// Inspect SQLite POSIX/OFD record locks on `store.sqlite` and (when present) `-shm`
+    /// across ALL processes — including unregistered same-process connections — without
+    /// ever closing a live `store.sqlite` or `-shm` file descriptor in this process.
+    #[cfg(target_os = "linux")]
+    pub(super) fn probe_os_locks(
+        &self,
+        _identity: &FileStat,
+        main_file: &File,
+        shm: Option<(&FileStat, &File)>,
+    ) -> Result<OsLockState> {
+        let f_rdlck = nix::libc::F_RDLCK as nix::libc::c_short;
+        let f_wrlck = nix::libc::F_WRLCK as nix::libc::c_short;
+        if let Some((_, shm_file)) = shm {
+            // Exclusive lock on UNIX_SHM_DMS (128) or WAL_RECOVER_LOCK (122) means
+            // SQLite is actively running WAL recovery or last-writer cleanup.
+            if Self::has_ofd_record_lock(shm_file, 128, 1, f_rdlck)?
+                || Self::has_ofd_record_lock(shm_file, 122, 1, f_rdlck)?
+            {
+                return Ok(OsLockState::Transitioning);
+            }
+            // Shared lock on UNIX_SHM_DMS (128) proves a live SQLite connection owns
+            // the `-shm` WAL-index header.
+            if Self::has_ofd_record_lock(shm_file, 128, 1, f_wrlck)? {
+                return Ok(OsLockState::ShmOwned);
+            }
+            if Self::has_ofd_record_lock(shm_file, 120, 8, f_wrlck)?
+                || Self::has_ofd_record_lock(main_file, 0x4000_0000, 512, f_wrlck)?
+            {
+                return Ok(OsLockState::Transitioning);
+            }
+            return Ok(OsLockState::Unlocked);
+        }
+        if Self::has_ofd_record_lock(main_file, 0x4000_0000, 512, f_wrlck)? {
+            return Ok(OsLockState::Transitioning);
+        }
+        Ok(OsLockState::Unlocked)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_ofd_record_lock(
+        file: &File,
+        start: nix::libc::off_t,
+        len: nix::libc::off_t,
+        probe_type: nix::libc::c_short,
+    ) -> Result<bool> {
+        // Linux `F_OFD_GETLK` operates directly on the kernel inode via the retained fd
+        // (immune to overlayfs `/proc/locks` device/inode mismatches) and detects BOTH
+        // external-process locks AND same-process traditional POSIX `F_SETLK` locks
+        // (including unregistered `rusqlite::Connection` / `JournalTarget` handles).
+        let mut probe = nix::libc::flock {
+            l_start: start,
+            l_len: len,
+            l_pid: 0,
+            l_type: probe_type,
+            l_whence: nix::libc::SEEK_SET as nix::libc::c_short,
+        };
+        match fcntl(file, FcntlArg::F_OFD_GETLK(&mut probe)) {
+            Ok(_) => Ok(probe.l_type != nix::libc::F_UNLCK as nix::libc::c_short),
+            // Fail closed if the underlying filesystem or kernel rejects OFD lock
+            // inspection rather than falsely treating a live Store as abandoned.
+            Err(Errno::EINVAL | Errno::ENOSYS | Errno::EOPNOTSUPP) => Ok(true),
+            Err(err) => Err(io::Error::from(err).into()),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn probe_os_locks(
+        &self,
+        identity: &FileStat,
+        main_file: &File,
+        shm: Option<(&FileStat, &File)>,
+    ) -> Result<OsLockState> {
+        let f_rdlck = nix::libc::F_RDLCK as nix::libc::c_short;
+        let f_wrlck = nix::libc::F_WRLCK as nix::libc::c_short;
+        // Fast path: in-process `F_GETLK` catches external-process locks in microseconds
+        // without spawning a helper process.
+        if let Some((_, shm_file)) = shm {
+            if Self::has_external_record_lock(shm_file, 128, 1, f_rdlck)?
+                || Self::has_external_record_lock(shm_file, 122, 1, f_rdlck)?
+            {
+                return Ok(OsLockState::Transitioning);
+            }
+            if Self::has_external_record_lock(shm_file, 128, 1, f_wrlck)? {
+                return Ok(OsLockState::ShmOwned);
+            }
+            if Self::has_external_record_lock(shm_file, 120, 8, f_wrlck)?
+                || Self::has_external_record_lock(main_file, 0x4000_0000, 512, f_wrlck)?
+            {
+                return Ok(OsLockState::Transitioning);
+            }
+        } else if Self::has_external_record_lock(main_file, 0x4000_0000, 512, f_wrlck)? {
+            return Ok(OsLockState::Transitioning);
+        }
+
+        // POSIX `F_GETLK` ignores locks held by the calling process, and `nix` does not
+        // yet expose macOS `F_OFD_GETLK`. Probe from an isolated child process pinned to
+        // `self.directory` via `fchdir(0)` (cloning only the directory fd never drops any
+        // SQLite locks in this process) so unregistered same-process connections are
+        // observed reliably and genuinely cold Stores still recover durable WAL commits.
+        Ok(self.probe_record_locks_in_child(identity, shm.map(|(s, _)| s)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn probe_record_locks_in_child(
+        &self,
+        identity: &FileStat,
+        shm_stat: Option<&FileStat>,
+    ) -> OsLockState {
+        const _: () = {
+            assert!(cfg!(target_endian = "little"));
+            assert!(std::mem::size_of::<nix::libc::flock>() == 24);
+            assert!(std::mem::offset_of!(nix::libc::flock, l_start) == 0);
+            assert!(std::mem::offset_of!(nix::libc::flock, l_len) == 8);
+            assert!(std::mem::offset_of!(nix::libc::flock, l_pid) == 16);
+            assert!(std::mem::offset_of!(nix::libc::flock, l_type) == 20);
+            assert!(std::mem::offset_of!(nix::libc::flock, l_whence) == 22);
+        };
+        const SCRIPT: &str = concat!(
+            "my ($of, $gl, $ul, $rl, $wl, $ss) = splice(@ARGV, 0, 6);",
+            "chdir(\\*STDIN) or exit 20;",
+            "my ($mn, $md, $mi) = splice(@ARGV, 0, 3);",
+            "sysopen(my $mfh, $mn, $of) or exit 21;",
+            "my ($d, $i, $m, $n) = stat($mfh) or exit 22;",
+            "exit 23 if ($m & 0170000) != 0100000 || $n == 0;",
+            "exit 24 if ($d & 0xffffffff) != ($md & 0xffffffff) || sprintf(\"%u\", $i) ne $mi;",
+            "my $lk = sub {",
+            "  my ($fh, $st, $ln, $ty) = @_;",
+            "  my $fl = pack(\"q<q<l<s<s<\", $st, $ln, 0, $ty, $ss);",
+            "  fcntl($fh, $gl, $fl) or exit 25;",
+            "  my (undef, undef, undef, $rt) = unpack(\"q<q<l<s<s<\", $fl);",
+            "  return $rt != $ul;",
+            "};",
+            "if (@ARGV >= 3) {",
+            "  my ($sn, $sd, $si) = splice(@ARGV, 0, 3);",
+            "  sysopen(my $sfh, $sn, $of) or exit 21;",
+            "  my ($d2, $i2, $m2, $n2) = stat($sfh) or exit 22;",
+            "  exit 23 if ($m2 & 0170000) != 0100000 || $n2 == 0;",
+            "  exit 24 if ($d2 & 0xffffffff) != ($sd & 0xffffffff) || sprintf(\"%u\", $i2) ne $si;",
+            "  exit 12 if $lk->($sfh, 128, 1, $rl) || $lk->($sfh, 122, 1, $rl);",
+            "  exit 11 if $lk->($sfh, 128, 1, $wl);",
+            "  exit 12 if $lk->($sfh, 120, 8, $wl);",
+            "}",
+            "exit 12 if $lk->($mfh, 0x40000000, 512, $wl);",
+            "exit 0;"
+        );
+
+        let Ok(dir_clone) = self.directory.try_clone() else {
+            return OsLockState::Transitioning;
+        };
+        let open_flags = nix::libc::O_RDONLY | nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK;
+        let mut cmd = std::process::Command::new("/usr/bin/perl");
+        cmd.env_clear()
+            .stdin(std::process::Stdio::from(dir_clone))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .args(["-e", SCRIPT, "--"])
+            .arg(open_flags.to_string())
+            .arg(nix::libc::F_GETLK.to_string())
+            .arg(nix::libc::F_UNLCK.to_string())
+            .arg(nix::libc::F_RDLCK.to_string())
+            .arg(nix::libc::F_WRLCK.to_string())
+            .arg(nix::libc::SEEK_SET.to_string())
+            .arg(self.entry_name(""))
+            .arg((identity.st_dev as u32).to_string())
+            .arg(identity.st_ino.to_string());
+        if let Some(shm) = shm_stat {
+            cmd.arg(self.entry_name("-shm"))
+                .arg((shm.st_dev as u32).to_string())
+                .arg(shm.st_ino.to_string());
+        }
+        match cmd.status() {
+            Ok(status) => match status.code() {
+                Some(0) => OsLockState::Unlocked,
+                Some(11) => OsLockState::ShmOwned,
+                // Exit 12 (transitioning/locked), 20..25 (race/inode change/error), or
+                // signal: fail closed so we retry rather than assuming abandonment.
+                _ => OsLockState::Transitioning,
+            },
+            Err(_) => OsLockState::Transitioning,
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn probe_os_locks(
+        &self,
+        _identity: &FileStat,
+        main_file: &File,
+        shm: Option<(&FileStat, &File)>,
+    ) -> Result<OsLockState> {
+        let f_rdlck = nix::libc::F_RDLCK as nix::libc::c_short;
+        let f_wrlck = nix::libc::F_WRLCK as nix::libc::c_short;
+        if let Some((_, shm_file)) = shm {
+            if Self::has_external_record_lock(shm_file, 128, 1, f_rdlck)?
+                || Self::has_external_record_lock(shm_file, 122, 1, f_rdlck)?
+            {
+                return Ok(OsLockState::Transitioning);
+            }
+            if Self::has_external_record_lock(shm_file, 128, 1, f_wrlck)? {
+                return Ok(OsLockState::ShmOwned);
+            }
+        }
+        let _ = main_file;
+        // Without a platform mechanism to observe unregistered same-process POSIX locks,
+        // fail closed rather than classifying a Store as cold/abandoned.
+        Ok(OsLockState::Transitioning)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn has_external_record_lock(
+        file: &File,
+        start: nix::libc::off_t,
+        len: nix::libc::off_t,
+        probe_type: nix::libc::c_short,
+    ) -> Result<bool> {
+        let mut probe = nix::libc::flock {
+            l_start: start,
+            l_len: len,
+            l_pid: 0,
+            l_type: probe_type,
+            l_whence: nix::libc::SEEK_SET as nix::libc::c_short,
+        };
+        fcntl(file, FcntlArg::F_GETLK(&mut probe)).map_err(io::Error::from)?;
+        Ok(probe.l_type != nix::libc::F_UNLCK as nix::libc::c_short)
+    }
+
+    fn open_readonly_entry(&self, suffix: &str) -> io::Result<File> {
+        let name = self.entry_name(suffix);
         let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
         openat(
             self.directory.as_ref(),

@@ -566,7 +566,7 @@ exit 64
     );
     let config = root.path().join("config");
     let (code, output) = in_terminal_answering(
-        OsStr::new(env!("CARGO_BIN_EXE_af")),
+        crate::common::af_binary().as_os_str(),
         &[
             OsStr::new("provider"),
             OsStr::new("setup"),

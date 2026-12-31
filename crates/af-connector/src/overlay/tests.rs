@@ -308,9 +308,20 @@ fn execute_fixture(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, E
     }
     let output = child.wait_with_output().unwrap();
     assert!(output.stdout.len() <= invocation.output_limit);
+    let stderr_complete = output.stderr.len() <= invocation.output_limit;
+    let stderr_diagnostic = (!output.status.success())
+        .then(|| {
+            af_extension::screen_overlay_stderr(
+                &output.stderr,
+                stderr_complete,
+                Some(invocation.tree),
+            )
+        })
+        .flatten();
     Ok(OverlayOutput {
         status: output.status,
         stdout: output.stdout,
+        stderr_diagnostic,
         complete: true,
     })
 }
@@ -1252,4 +1263,486 @@ fn apply_propagates_non_apply_error_from_c1_recount_on_nonempty_parent() {
         ),
         Err(Error::ConfinementUnavailable)
     ));
+}
+
+#[test]
+fn snapshot_diagnosed_surfaces_git_apply_stderr_on_rejected_hunk() {
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancellation = AtomicBool::new(false);
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned()].into_iter().collect(),
+        },
+        fixture.git.clone(),
+        fixture.root.path().to_owned(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    overlay.fixture_execute = Some(execute_fixture);
+    let broken = concat!(
+        "diff --git a/answer b/answer\n",
+        "--- a/answer\n",
+        "+++ b/answer\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-line-that-does-not-exist\n",
+        "+replacement\n",
+    );
+    let err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(broken.as_bytes()),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected rejected hunk error");
+    assert!(matches!(err.error, Error::AgentFailed));
+    assert!(err.is_patch_rejected());
+    let diag = err
+        .diagnostic
+        .expect("expected git apply stderr diagnostic");
+    assert!(
+        diag.contains("answer") && diag.contains("patch does not apply"),
+        "unexpected git apply diagnostic: {diag}"
+    );
+}
+
+#[test]
+fn snapshot_diagnosed_hides_out_of_scope_index_details_and_preserves_admitted_hunks() {
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancellation = AtomicBool::new(false);
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned()].into_iter().collect(),
+        },
+        fixture.git.clone(),
+        fixture.root.path().to_owned(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    overlay.fixture_execute = Some(execute_fixture);
+
+    // Out-of-scope existing file ("other") vs out-of-scope absent file ("unlisted.txt")
+    // must both withhold path/index diagnostics so Git index existence is never disclosed.
+    let probe_existing = concat!(
+        "diff --git a/other b/other\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/other\n",
+        "@@ -0,0 +1 @@\n",
+        "+probe\n",
+    );
+    let probe_missing = concat!(
+        "diff --git a/unlisted.txt b/unlisted.txt\n",
+        "--- a/unlisted.txt\n",
+        "+++ b/unlisted.txt\n",
+        "@@ -1 +1 @@\n",
+        "-probe\n",
+        "+changed\n",
+    );
+    let err_existing = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(probe_existing.as_bytes()),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected out-of-scope existing error");
+    let err_missing = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(probe_missing.as_bytes()),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected out-of-scope missing error");
+    assert!(err_existing.is_patch_rejected());
+    assert!(err_missing.is_patch_rejected());
+    assert_eq!(err_existing.diagnostic, None);
+    assert_eq!(err_missing.diagnostic, None);
+
+    // Mixed patch touching an out-of-scope path AND a failing admitted hunk must surface
+    // identical admitted-only diagnostics whether the out-of-scope path exists or not.
+    let admitted_fail = concat!(
+        "diff --git a/answer b/answer\n",
+        "--- a/answer\n",
+        "+++ b/answer\n",
+        "@@ -1,1 +1,1 @@\n",
+        "-absent-context\n",
+        "+replacement\n",
+    );
+    let mixed_existing = format!("{probe_existing}{admitted_fail}");
+    let mixed_missing = format!("{probe_missing}{admitted_fail}");
+    let diag_existing = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(mixed_existing.as_bytes()),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected mixed existing error")
+        .diagnostic
+        .expect("admitted hunk failure should still be reported");
+    let diag_missing = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(mixed_missing.as_bytes()),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected mixed missing error")
+        .diagnostic
+        .expect("admitted hunk failure should still be reported");
+    assert_eq!(diag_existing, diag_missing);
+    assert!(diag_existing.contains("error: patch failed: answer:1"));
+    assert!(!diag_existing.contains("other"));
+    assert!(!diag_existing.contains("unlisted.txt"));
+}
+
+#[test]
+fn snapshot_diagnosed_prefers_recounted_hunk_location_over_strict_parser_error() {
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancellation = AtomicBool::new(false);
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned()].into_iter().collect(),
+        },
+        fixture.git.clone(),
+        fixture.root.path().to_owned(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    overlay.fixture_execute = Some(execute_fixture);
+
+    // Wrong hunk line count (99 vs 1) causes strict apply to fail with a corrupt-patch
+    // parser error, while --recount -C1 reaches the hunk and reports the exact failing path/line.
+    let wrong_count_and_context = concat!(
+        "diff --git a/answer b/answer\n",
+        "--- a/answer\n",
+        "+++ b/answer\n",
+        "@@ -1,99 +1,99 @@\n",
+        "-does-not-match\n",
+        "+replacement\n",
+    );
+    let err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(wrong_count_and_context.as_bytes()),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected recounted hunk failure");
+    assert!(err.is_patch_rejected());
+    let diag = err.diagnostic.expect("expected hunk location diagnostic");
+    assert!(
+        diag.contains("error: patch failed: answer:1"),
+        "expected recounted hunk diagnostic to override strict parser error, got: {diag}"
+    );
+    assert!(
+        !diag.contains("corrupt patch"),
+        "parser error should not hide available hunk diagnostic: {diag}"
+    );
+}
+
+#[test]
+fn snapshot_diagnosed_classifies_non_apply_failures_as_other_not_patch_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancellation = AtomicBool::new(false);
+
+    // 1. Out-of-scope clean patch -> PermitDenied with kind Other.
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned()].into_iter().collect(),
+        },
+        fixture.git.clone(),
+        fixture.root.path().to_owned(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    overlay.fixture_execute = Some(execute_fixture);
+    let err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(&fixture.disallowed),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected out-of-scope permit denied");
+    assert_eq!(err.error, Error::PermitDenied);
+    assert_eq!(err.kind, PatchApplyErrorKind::Other);
+    assert!(!err.is_patch_rejected());
+
+    // 2. Unpack scratch failure -> Error::AgentFailed with kind Other (must NOT retry model).
+    let scratch_dir = tempfile::tempdir().unwrap();
+    let unwritable = scratch_dir.path().join("readonly");
+    fs::create_dir(&unwritable).unwrap();
+    let mut ro_overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned()].into_iter().collect(),
+        },
+        fixture.git.clone(),
+        unwritable.clone(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+    ro_overlay.fixture_execute = Some(execute_fixture);
+    fs::set_permissions(&unwritable, fs::Permissions::from_mode(0o555)).unwrap();
+    let unpack_err = ro_overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(&fixture.patch),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected unpack error");
+    fs::set_permissions(&unwritable, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(unpack_err.error, Error::AgentFailed);
+    assert_eq!(unpack_err.kind, PatchApplyErrorKind::Other);
+    assert!(!unpack_err.is_patch_rejected());
+
+    // 3. Supervision / execution failure during git apply -> kind Other.
+    fn fail_apply_supervision(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
+        if invocation.arguments.contains(&"apply") {
+            return Err(Error::AgentFailed);
+        }
+        execute_fixture(invocation)
+    }
+    overlay.fixture_execute = Some(fail_apply_supervision);
+    let sup_err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(&fixture.patch),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected supervision error");
+    assert_eq!(sup_err.error, Error::AgentFailed);
+    assert_eq!(sup_err.kind, PatchApplyErrorKind::Other);
+
+    // 4. Sealing failure after successful apply -> kind Other.
+    fn fail_commit_tree(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
+        if invocation.arguments.contains(&"commit-tree") {
+            return Err(Error::AgentFailed);
+        }
+        execute_fixture(invocation)
+    }
+    overlay.fixture_execute = Some(fail_commit_tree);
+    let seal_err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(&fixture.patch),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected seal error");
+    assert_eq!(seal_err.error, Error::AgentFailed);
+    assert_eq!(seal_err.kind, PatchApplyErrorKind::Other);
+
+    // 5. Parent restoration failure -> kind Other.
+    let (parent_tree, parent_diff) = {
+        overlay.fixture_execute = Some(execute_fixture);
+        overlay
+            .snapshot(
+                fixture.pack.clone(),
+                None,
+                Some(&fixture.patch),
+                deadline,
+                &cancellation,
+            )
+            .unwrap()
+    };
+    fn fail_parent_restore(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
+        // Restore runs strict `git apply --cached --binary` first; fail it as if parent replay broke.
+        if invocation.arguments.contains(&"apply") {
+            return Ok(OverlayOutput {
+                status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr_diagnostic: None,
+                complete: true,
+            });
+        }
+        execute_fixture(invocation)
+    }
+    overlay.fixture_execute = Some(fail_parent_restore);
+    let restore_err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            Some((&parent_tree, &parent_diff)),
+            Some(&fixture.followup),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected parent restore error");
+    assert_eq!(restore_err.error, Error::AgentFailed);
+    assert_eq!(restore_err.kind, PatchApplyErrorKind::Other);
+
+    // 6. Signal-terminated git apply (e.g. SIGKILL / OOM) -> kind Other, not PatchRejected.
+    fn fail_apply_sigkill(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
+        if invocation.arguments.contains(&"apply") {
+            return Ok(OverlayOutput {
+                status: std::os::unix::process::ExitStatusExt::from_raw(9),
+                stdout: Vec::new(),
+                stderr_diagnostic: None,
+                complete: true,
+            });
+        }
+        execute_fixture(invocation)
+    }
+    overlay.fixture_execute = Some(fail_apply_sigkill);
+    let sig_err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(&fixture.patch),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected signal-terminated apply error");
+    assert_eq!(sig_err.error, Error::AgentFailed);
+    assert_eq!(sig_err.kind, PatchApplyErrorKind::Other);
+}
+
+#[test]
+fn snapshot_diagnosed_withholds_incomplete_stderr_and_enforces_2048_byte_bound() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let fixture = Fixture::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let cancellation = AtomicBool::new(false);
+    let mut overlay = Overlay::new(
+        OverlayScope {
+            base_tree_ref: digest(&fixture.pack),
+            base_sha: fixture.base.clone(),
+            changed_paths: ["answer".to_owned()].into_iter().collect(),
+        },
+        fixture.git.clone(),
+        fixture.root.path().to_owned(),
+        BTreeMap::new(),
+        [],
+    )
+    .unwrap();
+
+    // Supervisor truncated stderr -> screen_overlay_stderr returns None -> PatchRejected with diagnostic None.
+    fn fail_apply_truncated_stderr(
+        invocation: OverlayInvocation<'_>,
+    ) -> Result<OverlayOutput, Error> {
+        if invocation.arguments.contains(&"apply") {
+            return Ok(OverlayOutput {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr_diagnostic: af_extension::screen_overlay_stderr(
+                    b"error: patch failed: answer:1\n",
+                    false,
+                    Some(invocation.tree),
+                ),
+                complete: false,
+            });
+        }
+        execute_fixture(invocation)
+    }
+    overlay.fixture_execute = Some(fail_apply_truncated_stderr);
+    let err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(&fixture.patch),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected truncated stderr rejection");
+    assert!(err.is_patch_rejected());
+    assert_eq!(err.diagnostic, None);
+
+    // Over 2048 bytes of admitted hunk failures -> strictly <= 2048 bytes with marker and no cut line.
+    fn fail_apply_many_hunks(invocation: OverlayInvocation<'_>) -> Result<OverlayOutput, Error> {
+        if invocation.arguments.contains(&"apply") {
+            let mut big = String::new();
+            for line in 1..=120 {
+                big.push_str(&format!("error: patch failed: answer:{line}\n"));
+            }
+            assert!(big.len() > MAX_APPLY_DIAGNOSTIC_BYTES);
+            return Ok(OverlayOutput {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr_diagnostic: af_extension::screen_overlay_stderr(
+                    big.as_bytes(),
+                    true,
+                    Some(invocation.tree),
+                ),
+                complete: true,
+            });
+        }
+        execute_fixture(invocation)
+    }
+    overlay.fixture_execute = Some(fail_apply_many_hunks);
+    let err = overlay
+        .snapshot_diagnosed(
+            fixture.pack.clone(),
+            None,
+            Some(&fixture.patch),
+            deadline,
+            &cancellation,
+        )
+        .err()
+        .expect("expected many-hunks rejection");
+    assert!(err.is_patch_rejected());
+    let diag = err.diagnostic.expect("expected bounded diagnostic");
+    assert!(
+        diag.len() <= MAX_APPLY_DIAGNOSTIC_BYTES,
+        "diagnostic len {} exceeded {}",
+        diag.len(),
+        MAX_APPLY_DIAGNOSTIC_BYTES
+    );
+    assert!(diag.ends_with(TRUNCATION_MARKER), "{diag}");
+    // Every retained line before the truncation marker must be a complete recognized line.
+    let prefix = diag.strip_suffix(TRUNCATION_MARKER).unwrap();
+    for line in prefix.lines() {
+        assert!(
+            line.starts_with("error: patch failed: answer:"),
+            "corrupted line: {line}"
+        );
+    }
 }

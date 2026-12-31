@@ -476,6 +476,37 @@ pub trait Host {
         None
     }
 
+    /// Validate the run's access to this exact captured RepoTree.
+    fn report_source(&self, _source_tree: &str) -> Result<()> {
+        Err(Error::AdapterUnavailable("@af/report@1 RepoTree".into()))
+    }
+
+    /// Resolve repository citations against the Manifest of the admitted tree.
+    fn report_citations(
+        &self,
+        call: &Call<'_>,
+        _source_tree: &str,
+        _citations: &[af_contracts::task::document::RepositoryCitationV1],
+    ) -> Result<(
+        String,
+        Vec<af_contracts::task::report_domain::ReportCitationFailureV1>,
+    )> {
+        Err(Error::AdapterUnavailable(call.operation.into()))
+    }
+
+    /// Persist or open report artifacts in the host-owned repository namespace.
+    fn put_report_artifact(&self, _media: &str, _bytes: &[u8]) -> Result<String> {
+        Err(Error::AdapterUnavailable(
+            "@af/report@1 artifact storage".into(),
+        ))
+    }
+
+    fn read_report_artifact(&self, _media: &str, _reference: &str) -> Result<Vec<u8>> {
+        Err(Error::AdapterUnavailable(
+            "@af/report@1 artifact storage".into(),
+        ))
+    }
+
     fn git_subject(&self, _call: &Call<'_>) -> Result<GitSubject> {
         Err(Error::Invalid("live cumulative Git subject"))
     }
@@ -716,6 +747,17 @@ pub fn builtin_subrun(operation: &str) -> Option<OperationPin> {
 
 /// Declaration of the shipped, deterministic review operations.
 pub fn builtin_review(operation: &str) -> Option<OperationPin> {
+    if super::report::registered(operation) {
+        return Some(OperationPin {
+            adapter_digest: hash(format!("afl/native-report@1\0read_only\0{operation}").as_bytes()),
+            authority_instance_id: "afl-native-report".into(),
+            kind: DispatchKind::Local,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        });
+    }
     super::review::registered(operation).then(|| OperationPin {
         adapter_digest: hash(format!("afl/native-review@2\0read_only\0{operation}").as_bytes()),
         authority_instance_id: "afl-native-review".into(),

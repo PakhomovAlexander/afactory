@@ -87,7 +87,7 @@ pub(crate) enum Command {
     /// Show machine-readable provider capabilities, grant verbs, tools, and enrolled profiles
     ProviderInfo(lifecycle::provider_profiles::ProviderInfoArgs),
     /// Report durable run state as afl/status@1 without advancing the run
-    Status(lifecycle::RunId),
+    Status(lifecycle::StatusArgs),
     /// Report afl/status@1 at the current completion or external wait boundary
     Wait(lifecycle::RunId),
     /// Watch an AFL run live (read-only) from the local store
@@ -96,6 +96,11 @@ pub(crate) enum Command {
     Decide(lifecycle::Decide),
     /// Revalidate the pin and replay the run
     Resume(lifecycle::Resume),
+    /// Inspect or export digest-verified sealed artifacts produced by an AFL run
+    Artifact {
+        #[command(subcommand)]
+        command: lifecycle::ArtifactCommand,
+    },
     /// Migrate and restart a live run onto a new pin using 4-state cutover
     Restart(lifecycle::Restart),
     /// Open or reconcile a prepared and signed GitHub pull request
@@ -235,11 +240,12 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Run(args) => lifecycle::run_oneshot(args),
         Command::Trace(args) => lifecycle::trace(args),
         Command::ProviderInfo(args) => lifecycle::provider_profiles::run_provider_info(args),
-        Command::Status(args) => lifecycle::observe(args, "status"),
+        Command::Status(args) => lifecycle::status(args),
         Command::Wait(args) => lifecycle::observe(args, "wait"),
         Command::Watch(args) => watch::run(args),
         Command::Decide(args) => lifecycle::decide(args),
         Command::Resume(args) => lifecycle::resume(args),
+        Command::Artifact { command } => lifecycle::artifact(command),
         Command::Init(args) => init(args),
         Command::Test(args) => simulation::run(args),
         Command::Pkg {

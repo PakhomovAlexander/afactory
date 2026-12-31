@@ -1,0 +1,35 @@
+schema = "afl-ext/1"
+id = "@ext/issue_sync_ref"
+version = "1.0.0"
+kind = "connector"
+runtime = "rust"
+entrypoint = "bin/issue-sync-ref"
+os_support = ["linux", "macos", "windows"]
+isolation = "per_tenant_profile"
+pool = { min_workers = 1, max_workers = 4, max_inflight_per_worker = 1 }
+
+[ops.sync_issue]
+input_schema = "schemas/sync_issue_in.json"
+output_schema = "schemas/sync_issue_out.json"
+execution_mode = "active"
+min_pc_trust = "VerifiedOp"
+required_in_trust = { issue_key = "VerifiedOp", title = "VerifiedOp", state = "VerifiedOp" }
+output_trust = "VerifiedOp"
+pure = false
+effect_class = "reconcilable_mutation"
+secrets = []
+egress = []  # Empty egress + no secrets still runs under mandatory no-net worker sandbox!
+clock_contract = { max_skew_ms = 5000, worst_accept_delay_ms = 10000, timestamp_granularity_ms = 1000, min_retention_ms = 86400000, max_clock_rate_error_ppm = 100 }
+
+[ops.fetch_status]
+input_schema = "schemas/fetch_status_in.json"
+output_schema = "schemas/fetch_status_out.json"
+execution_mode = "active"
+min_pc_trust = "Untrusted"
+required_in_trust = { external_id = "Untrusted" }
+output_trust = "VerifiedOp"
+pure = false
+effect_class = "read_only"
+secrets = []
+egress = []
+clock_contract = { max_skew_ms = 5000, worst_accept_delay_ms = 10000, timestamp_granularity_ms = 1000, min_retention_ms = 86400000, max_clock_rate_error_ppm = 100 }

@@ -1137,6 +1137,12 @@ fn the_shipping_gate_producers_write_one_tests_record_the_task_runtime_admits() 
             ] {
                 std::fs::copy(workspace.join("scripts").join(name), repo.join(name)).unwrap();
             }
+            std::fs::create_dir_all(repo.join(".config")).unwrap();
+            std::fs::write(
+                repo.join(".config/test-quarantine.json"),
+                "{\"schema\": \"af.test-quarantine/1\", \"tests\": {}}\n",
+            )
+            .unwrap();
             std::fs::write(
                 repo.join("gate.py"),
                 r#"import importlib.util, json, os, pathlib, subprocess, sys, tempfile
@@ -1162,11 +1168,12 @@ with tempfile.TemporaryDirectory() as tmp:
     # source audit, inventory acquisition and the unrelated class summary are test doubles.
     classes = module('test-classes')
     classes.ROOT = pathlib.Path.cwd()
+    classes.QUARANTINE = classes.ROOT / '.config/test-quarantine.json'
     classes.audit_source = lambda: None
     classes.catalog = lambda: {'scripts': {'test-sample.py': 'functional'}, 'always_on_scripts': []}
     entries = [{'binary': 'af-contracts', 'test': 'functional_case_%03d' % n,
                 'class': 'functional', 'ignored': False} for n in range(100)]
-    classes.partition = lambda inventory: entries
+    classes.partition = lambda inventory, *args, **kwargs: entries
     classes.report = lambda *args, **kwargs: {}
     def suite(command, label, stage='tests'):
         if label == 'class-build':

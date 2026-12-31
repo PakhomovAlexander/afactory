@@ -11,6 +11,7 @@ pub use github::{GitHub, GitHubIo};
 pub use replay::PublicationLookup;
 pub(crate) use replay::{
     completed_replay, dispatch_frame, lookup_dispatch, merge_claim_frame, valid_merge_claim,
+    validate_dispatch_checkpoint,
 };
 pub use report::{Pin, Publisher, RunReport, UnsignedReport, Verification, VerifiedReport};
 
