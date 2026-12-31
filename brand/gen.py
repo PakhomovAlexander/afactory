@@ -429,48 +429,40 @@ def probe_rsvg_fontconfig(tmp_dir: Path, pinned_env: dict[str, str]) -> None:
         "</svg>\n"
     )
 
-    pinned_png = probe_dir / "pinned.png"
-    subprocess.run(
-        [
-            "rsvg-convert",
-            "--dpi-x=96",
-            "--dpi-y=96",
-            "-w",
-            "160",
-            "-h",
-            "40",
-            str(probe_svg),
-            "-o",
-            str(pinned_png),
-        ],
-        check=True,
-        env=pinned_env,
-        capture_output=True,
-    )
-    pinned_bytes = pinned_png.read_bytes()
-    if not pinned_bytes:
-        raise RuntimeError("rsvg-convert produced empty output for pinned-font capability probe")
+    def run_probe(label: str, env: dict[str, str], out_png: Path) -> bytes:
+        res = subprocess.run(
+            [
+                "rsvg-convert",
+                "--dpi-x=96",
+                "--dpi-y=96",
+                "-w",
+                "160",
+                "-h",
+                "40",
+                str(probe_svg),
+                "-o",
+                str(out_png),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise RuntimeError(
+                f"rsvg-convert failed during {label} capability probe (exit {res.returncode})"
+                + (f": {detail}" if detail else "")
+            )
+        if not out_png.is_file() or out_png.stat().st_size == 0:
+            raise RuntimeError(
+                f"rsvg-convert exited 0 without producing a non-empty PNG for {label} capability probe"
+            )
+        return out_png.read_bytes()
 
+    pinned_bytes = run_probe("pinned-font", pinned_env, probe_dir / "pinned.png")
     empty_env = build_fontconfig_env(probe_dir / "empty-env", empty_fonts)
-    empty_png = probe_dir / "empty.png"
-    empty_res = subprocess.run(
-        [
-            "rsvg-convert",
-            "--dpi-x=96",
-            "--dpi-y=96",
-            "-w",
-            "160",
-            "-h",
-            "40",
-            str(probe_svg),
-            "-o",
-            str(empty_png),
-        ],
-        env=empty_env,
-        capture_output=True,
-    )
-    empty_bytes = empty_png.read_bytes() if empty_png.is_file() else b""
-    if empty_res.returncode == 0 and empty_bytes == pinned_bytes:
+    empty_bytes = run_probe("empty-font", empty_env, probe_dir / "empty.png")
+    if pinned_bytes == empty_bytes:
         raise RuntimeError(
             "rsvg-convert ignored PANGOCAIRO_BACKEND=fc / FONTCONFIG_FILE "
             "(identical probe output with pinned vs empty font directory); "
