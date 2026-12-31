@@ -1,0 +1,1203 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "triage-kind.afl",
+  "mocks_mode": "strict",
+  "policy": {},
+  "trust": {
+    "owners": {}
+  },
+  "cases": [
+    {
+      "name": "agreement",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "agreed"
+        }
+      }
+    },
+    {
+      "name": "resolution_disputed",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "partial",
+            "commits": [
+              "1111111111111111111111111111111111111111"
+            ],
+            "merged_pulls": [],
+            "addressed": [
+              "Read the final entry."
+            ],
+            "remaining": [
+              "Fix the writer."
+            ]
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "Only the reader was fixed.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "disputed"
+        }
+      }
+    },
+    {
+      "name": "invalid_class",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "typo",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "security_overrides_needs_info",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [
+            "Which parser version was used?"
+          ],
+          "sufficient_evidence": false,
+          "rationale": "The report omits its source revision.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "security",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "Owner triage required.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "held"
+        }
+      }
+    },
+    {
+      "name": "missing_citations",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": []
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "duplicate_order",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            17,
+            19
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            19,
+            17
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "duplicate"
+        }
+      }
+    },
+    {
+      "name": "wrong_issue_body",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "wrong_issue_number",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 13,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "invalid_duplicate_numbers",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            -1,
+            -1
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            -1,
+            -1
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19,
+            432
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "repeated_duplicate",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            17,
+            17
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            17,
+            17
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19,
+            432
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "non_open_duplicate",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            21
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            21
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19,
+            432
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "self_duplicate",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            432
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [
+            432
+          ],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19,
+            432
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "supported_fix",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "fixed_candidate",
+            "commits": [
+              "1111111111111111111111111111111111111111"
+            ],
+            "merged_pulls": [],
+            "addressed": [
+              "Fix the parser."
+            ],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "fixed_candidate",
+            "commits": [
+              "1111111111111111111111111111111111111111"
+            ],
+            "merged_pulls": [],
+            "addressed": [
+              "Fix the parser."
+            ],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "agreed"
+        }
+      }
+    },
+    {
+      "name": "unsupported_fix",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "fixed_candidate",
+            "commits": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "merged_pulls": [],
+            "addressed": [
+              "Fix the parser."
+            ],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "fixed_candidate",
+            "commits": [
+              "2222222222222222222222222222222222222222"
+            ],
+            "merged_pulls": [],
+            "addressed": [
+              "Fix the parser."
+            ],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    },
+    {
+      "name": "undersized_boundary_change",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": true,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "independent": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": true,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The last entry is omitted by the EOF branch.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ]
+        },
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "needs_info"
+        }
+      }
+    }
+  ]
+}

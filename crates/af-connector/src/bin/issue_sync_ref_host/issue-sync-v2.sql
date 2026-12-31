@@ -3,7 +3,8 @@ CREATE TABLE effects (
     arguments_digest TEXT NOT NULL,
     external_id TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK (revision > 0),
+    issue_key TEXT NOT NULL,
     state TEXT NOT NULL,
     UNIQUE (external_id, revision)
 ) STRICT;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

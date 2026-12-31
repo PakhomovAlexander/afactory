@@ -1,0 +1,22 @@
+schema = "afl-package/1"
+package = "@ext/issue_sync_ref@1"
+
+[[artifacts]]
+path = "afl-ext.toml"
+digest = "sha256:549c13b8cf93f0dafb7a37b8c92e8e8dff14274bcacdd20bb6a6f7e9ff0ea28d"
+
+[[artifacts]]
+path = "schemas/fetch_status_in.json"
+digest = "sha256:5e64dfc09ad734b605e6f23fd5a0bc18617b8cceb693d9ed5f2ce074e4c08798"
+
+[[artifacts]]
+path = "schemas/fetch_status_out.json"
+digest = "sha256:abac3fe7931740b9f5b6a5cac702d5f73267e3b4f04792a46738f6fe88d47396"
+
+[[artifacts]]
+path = "schemas/sync_issue_in.json"
+digest = "sha256:0ea0b810b53c7a478d30096c202404f1321b27851e93f538c65d417486f37a0d"
+
+[[artifacts]]
+path = "schemas/sync_issue_out.json"
+digest = "sha256:95ea278574abcaa6d1c7742cf02b579f23a90a0e15f71a5880c85f182386512a"

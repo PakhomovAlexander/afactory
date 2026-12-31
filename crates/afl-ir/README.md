@@ -92,8 +92,10 @@ imports = ["@std/types@1", "./nested/afl-package.toml"]
 ```
 
 A workflow anchors file imports at its containing directory. A descriptor
-anchors its relative imports and artifacts at its own directory. Exact
-`@ext` selectors are always anchored at the workflow directory. Paths may
+anchors its relative imports and artifacts at its own directory. Direct and
+transitive exact `@ext` selectors resolve from the workflow directory.
+This includes `@ext/issue_sync_ref@1`, whose operation signatures are known to
+the compiler. Its descriptor and declared files supply the package lock identity. Paths may
 descend into regular directories. Absolute paths, parent traversal, and
 symlinks below the workflow directory are refused. Imports resolve on both
 macOS and Linux through directory descriptors. Local packages declare closure

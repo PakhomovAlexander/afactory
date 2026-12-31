@@ -2602,7 +2602,21 @@ pub(super) fn materialize(
                         reference.media_type
                     )));
                 }
-                let bytes = read_artifact(artifact_directory, &reference)?;
+                let bytes = if super::super::local_git::report_artifact_kind(reference.media_type)
+                    .is_some()
+                {
+                    let git = local_git.ok_or_else(|| {
+                        Error::AgentDiagnostic(
+                            "E_FILESYSTEM_MOUNT_ERROR: report artifact store unavailable".into(),
+                        )
+                    })?;
+                    git.read_report_artifact(reference.media_type, source_str)
+                        .map_err(|err| {
+                            Error::AgentDiagnostic(format!("E_FILESYSTEM_MOUNT_ERROR: {err}"))
+                        })?
+                } else {
+                    read_artifact(artifact_directory, &reference)?
+                };
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent).map_err(|_| {
                         Error::AgentDiagnostic(

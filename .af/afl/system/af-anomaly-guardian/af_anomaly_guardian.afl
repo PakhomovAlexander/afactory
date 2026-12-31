@@ -1,6 +1,6 @@
 afl 1
 
-import "./ext/af_anomaly_obs/package.toml" as obs
+import "@ext/af_anomaly_obs@1" as obs
 import "@std/control@1" as control
 import "@af/git@1" as git
 

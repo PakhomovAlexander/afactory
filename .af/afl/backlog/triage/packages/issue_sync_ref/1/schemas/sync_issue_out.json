@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "external_id",
+    "synced",
+    "revision"
+  ],
+  "properties": {
+    "external_id": {
+      "type": "string"
+    },
+    "synced": {
+      "type": "boolean"
+    },
+    "revision": {
+      "type": "integer"
+    }
+  }
+}

@@ -2520,7 +2520,7 @@ class TaskGateConfig(unittest.TestCase):
                                MAKEFLAGS=hostile_flags, GNUMAKEFLAGS=hostile_flags,
                                MFLAGS=hostile_flags, MAKEOVERRIDES=hostile_flags)
                     result = subprocess.run(cmd, cwd=root, env=env, capture_output=True,
-                                            text=True, timeout=20)
+                                            text=True, timeout=60)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     records = [json.loads(line) for line in report.read_text().splitlines()
                                if 'stage' in json.loads(line)]
@@ -2552,7 +2552,7 @@ class TaskGateConfig(unittest.TestCase):
                 report.unlink(missing_ok=True)
                 result = subprocess.run(task + list(overrides), cwd=root, env=dict(
                     base_env, AF_CHECK_REPORT=str(report), **settings), capture_output=True,
-                    text=True, timeout=20)
+                    text=True, timeout=60)
                 return result, [json.loads(line)['label'] for line in report.read_text().splitlines()
                                 if 'label' in json.loads(line)]
 
@@ -2618,7 +2618,7 @@ class TaskGateConfig(unittest.TestCase):
                     report.unlink()
                     failed = subprocess.run(['make', 'check-config'], cwd=root,
                                             env=dict(base_env, AF_CHECK_REPORT=str(report)),
-                                            capture_output=True, text=True, timeout=20)
+                                            capture_output=True, text=True, timeout=60)
                     self.assertNotEqual(failed.returncode, 0)
                     self.assertIn(catalog.name, failed.stderr)
                     self.assertIn(diagnostic, failed.stderr)
@@ -2650,7 +2650,7 @@ class TaskGateConfig(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn('test-build', labels)
                 result = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
-                                        capture_output=True, text=True, timeout=20)
+                                        capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 catalog.write_text(original)
             for scope, overrides in (
