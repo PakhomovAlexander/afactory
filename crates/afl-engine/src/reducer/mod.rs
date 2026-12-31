@@ -5121,16 +5121,12 @@ impl Reducer<'_> {
             }
         };
         let mut unresolved_remote_launch = unresolved_requests.first().map(|req| req.frame.clone());
-        let mut any_incomplete = false;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(arms.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
         for (idx, arm) in arms.iter().enumerate() {
             let mut arm_collector = PreflightCollector::default();
             match self.preflight_arm_step(ops, arm.step, state, journal, 0, &mut arm_collector) {
-                Ok(complete) => {
-                    if !complete {
-                        any_incomplete = true;
-                    }
+                Ok(_) => {
                     if unresolved_remote_launch.is_none() {
                         unresolved_remote_launch = arm_collector.unresolved_remote_launch;
                     }
@@ -5183,11 +5179,7 @@ impl Reducer<'_> {
             }
             return Err(failure);
         }
-        if !unresolved_requests.is_empty() && (any_incomplete || unresolved_requests.len() > 1) {
-            Ok(unresolved_requests)
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(unresolved_requests)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5227,7 +5219,6 @@ impl Reducer<'_> {
             }
         };
         let mut unresolved_remote_launch = unresolved_requests.first().map(|req| req.frame.clone());
-        let mut any_incomplete = false;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(items.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
         for (idx, item) in items.iter().enumerate() {
@@ -5249,10 +5240,7 @@ impl Reducer<'_> {
                 0,
                 &mut iter_collector,
             ) {
-                Ok(complete) => {
-                    if !complete {
-                        any_incomplete = true;
-                    }
+                Ok(_) => {
                     if unresolved_remote_launch.is_none() {
                         unresolved_remote_launch = iter_collector.unresolved_remote_launch;
                     }
@@ -5305,11 +5293,7 @@ impl Reducer<'_> {
             }
             return Err(failure);
         }
-        if !unresolved_requests.is_empty() && (any_incomplete || unresolved_requests.len() > 1) {
-            Ok(unresolved_requests)
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(unresolved_requests)
     }
 
     /// Phase-1 reconciliation-only pass: reconciles ONLY the persisted
