@@ -125,8 +125,8 @@ af doctor
 
 ### What just happened
 
-`.af/task-catalog.toml` pins the Pipeline and Worker packages; `.af/code-policy.toml` declares
-required checks. Only reviewed committed authority governs a Task. Review captures its trusted
+In the onboarded repository, `.af/task-catalog.toml` pins the Pipeline and Worker packages
+and `.af/code-policy.toml` declares required checks. Only reviewed committed authority governs a Task. Review captures its trusted
 `--authority` revision and selected source/Base as immutable Snapshots, runs Workers in private
 sandboxes, and atomically reduces complete results into canonical Finding Sets and history.
 
@@ -284,6 +284,17 @@ tools a Gate calls, but not `gh` or its login for a Remote Check; it does not ru
   [docs/README.md](docs/README.md#macos-spotlight-and-gatekeeper) says how.
 - Optional: Docker or another OCI container runtime for `container` Gates. An unusable runtime is
   refused, never silently swapped for the host.
+
+## Afactory's own workflows
+
+Afactory runs its implementation, bugfix, design, performance research, backlog triage and
+anomaly guardian workflows as pinned AFL programs under [`.af/afl/`](.af/afl/). Each runnable
+workflow has a package lock and simulation suite. The repository's legacy
+`.af/task-catalog.toml` and `.af/task-packages/` have been retired. Native Task catalogs used
+by the CLI's compatibility tests live under [`fixtures/`](fixtures/).
+
+See the [issue workflow guide](docs/issue-workflows.md) for program paths and offline checks.
+The configuration below describes native Task and Review onboarding for consuming repositories.
 
 ## Configuration
 

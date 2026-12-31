@@ -653,7 +653,7 @@ fn source_instructions(instructions: &str, bound_note: bool) -> Result<Vec<Instr
     }
     // Keep the issue template's general procedure out of edit admission.
     const PROCEDURE: &str = include_str!(
-        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+        "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const TEST_PREAMBLE: &str = "Add focused regression coverage";
     let procedure: BTreeSet<_> = PROCEDURE.split("\n\n").map(str::trim).collect();

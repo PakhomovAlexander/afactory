@@ -82,15 +82,13 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
-/// AF's own catalog publishes the pins the issue's workaround matched (ten when it was filed;
-/// the catalog has grown since). Every pin it holds now, and every pin of the runtime fixture
-/// catalogs, reproduces byte for byte. `bound-inputs` and `continue` are excluded: their
-/// catalogs carry placeholder digests their tests replace before planning.
+/// Every published pin in the native fixture catalogs reproduces byte for byte.
+/// The `bound-inputs` and `continue` tests replace their placeholder digests before planning.
 #[test]
 fn every_published_package_pin_reproduces() {
     let root = workspace();
-    let own = assert_reproduces(&root, &root.join(".af/task-catalog.toml"));
-    assert!(own >= 10, "AF's catalog publishes {own} pins");
+    assert!(!root.join(".af/task-catalog.toml").exists());
+    assert!(!root.join(".af/task-packages").exists());
 
     assert_eq!(
         assert_reproduces(
@@ -613,8 +611,13 @@ const KIMI_IMPLEMENTER: &str = "issue-internal/kimi-implementer";
 const OPERATOR_KIMI_MODEL: &str =
     "af-kimi-model-oauth-sha256:8de7f0b3fb3d5df38fc0c3c846f1dcaa40cd89cef03e662ddb8f38ff35804934";
 
-fn installed_catalog(root: &Path) -> toml::Value {
-    toml::from_str(&std::fs::read_to_string(root.join(".af/task-catalog.toml")).unwrap()).unwrap()
+fn replacement_catalog(root: &Path) -> toml::Value {
+    toml::from_str(&std::fs::read_to_string(root.join("replacement-catalog.toml")).unwrap())
+        .unwrap()
+}
+
+fn issue_fixture() -> PathBuf {
+    workspace().join("fixtures/issue-workflows")
 }
 
 fn product_profile() -> crate::issue_workflows::ModelProfile {
@@ -624,33 +627,30 @@ fn product_profile() -> crate::issue_workflows::ModelProfile {
     }
 }
 
-/// Copy installed Workers into writable scratch. The product port restores the product's
-/// exact bindings independently of the audit's expected values.
+/// Stage the fixture Workers and exercise the historical Codex IDs and native Kimi route
+/// in private copies alongside the checked-in Pi route.
 fn installed_worker_fixture(root: &Path, product_port: bool) -> (tempfile::TempDir, toml::Value) {
     let port = tempfile::tempdir().unwrap();
-    let mut catalog = installed_catalog(root);
+    let mut catalog = replacement_catalog(root);
     for (name, pin) in catalog["packages"].as_table_mut().unwrap() {
         let relative = pin["path"].as_str().unwrap();
-        let source = root.join(relative);
+        let source = root.join(relative.strip_prefix(".af/").unwrap());
         let manifest = source.join("worker.toml");
         if !manifest.is_file() {
             continue;
         }
         let package = port.path().join(relative);
         copy(&source, &package);
-        if !product_port {
-            continue;
-        }
         let mut worker: toml::Value =
             toml::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
         let runner = &mut worker["runner"];
         match runner["model"].as_str().unwrap() {
-            "gpt-6.2-sol" => runner["model"] = "gpt-6.1-sol".into(),
-            "gpt-6.2-astra" => runner["model"] = "gpt-6-astra".into(),
-            _ if name == KIMI_IMPLEMENTER => {
-                runner["provider_kind"] = "pi".into();
-                runner["model"] = "k3.1-pro".into();
-                runner["effort"] = "high".into();
+            "gpt-6.2-sol" if product_port => runner["model"] = "gpt-6.1-sol".into(),
+            "gpt-6.2-astra" if product_port => runner["model"] = "gpt-6-astra".into(),
+            _ if name == KIMI_IMPLEMENTER && !product_port => {
+                runner["provider_kind"] = "kimi".into();
+                runner["model"] = OPERATOR_KIMI_MODEL.into();
+                runner["effort"] = "default".into();
             }
             _ => continue,
         }
@@ -663,26 +663,33 @@ fn installed_worker_fixture(root: &Path, product_port: bool) -> (tempfile::TempD
             .unwrap()
             .into();
     }
-    if product_port {
-        catalog["providers"][KIMI_IMPLEMENTER] = "pi-personal".into();
+    if !product_port {
+        catalog["providers"][KIMI_IMPLEMENTER] = "kimi-personal".into();
     }
     (port, catalog)
 }
 
 #[test]
 fn installed_worker_audit_accepts_product_profile() {
-    let (port, catalog) = installed_worker_fixture(&workspace(), true);
-    audit_installed_workers(port.path(), &catalog, &product_profile()).unwrap();
+    let (port, catalog) = installed_worker_fixture(&issue_fixture(), true);
+    audit_installed_workers(port.path(), &catalog, &product_profile(), false).unwrap();
 }
 
 /// Exact approved replacement Workers, including personal accounts and independent roles.
 #[test]
 fn every_shipped_model_worker_uses_recorded_models_and_independent_judges() {
-    let root = workspace();
+    let root = issue_fixture();
+    let catalog = replacement_catalog(&root);
+    let port = tempfile::tempdir().unwrap();
+    copy(
+        &root.join("task-packages"),
+        &port.path().join(".af/task-packages"),
+    );
     audit_installed_workers(
-        &root,
-        &installed_catalog(&root),
+        port.path(),
+        &catalog,
         &crate::issue_workflows::model_profile(),
+        false,
     )
     .unwrap();
 }
@@ -691,6 +698,7 @@ fn audit_installed_workers(
     root: &Path,
     catalog: &toml::Value,
     profile: &crate::issue_workflows::ModelProfile,
+    native_kimi: bool,
 ) -> Result<(), String> {
     use af_pipeline_config::task::catalog::{TaskWorkerManifest, TaskWorkerRunner};
 
@@ -786,7 +794,7 @@ fn audit_installed_workers(
             return Err(format!("{name}: expected role {role}"));
         }
         let (kind, alias, model, effort) = match name.as_str() {
-            KIMI_IMPLEMENTER if profile.sol == "gpt-6.2-sol" => {
+            KIMI_IMPLEMENTER if native_kimi => {
                 ("kimi", "kimi-personal", OPERATOR_KIMI_MODEL, "default")
             }
             "issue-internal/kimi"
@@ -848,7 +856,7 @@ fn audit_installed_workers(
 
 #[test]
 fn installed_worker_audit_rejects_profile_mutations() {
-    let root = workspace();
+    let root = issue_fixture();
     let active_profile = crate::issue_workflows::model_profile();
     for (product_port, profile) in [(true, product_profile()), (false, active_profile)] {
         let (port, catalog) = installed_worker_fixture(&root, product_port);
@@ -858,15 +866,16 @@ fn installed_worker_audit_rejects_profile_mutations() {
             .join(catalog["packages"][name]["path"].as_str().unwrap());
         let manifest = package.join("worker.toml");
         let original = std::fs::read_to_string(&manifest).unwrap();
-        audit_installed_workers(port.path(), &catalog, &profile).unwrap();
+        audit_installed_workers(port.path(), &catalog, &profile, !product_port).unwrap();
 
         let mut altered = catalog.clone();
-        altered["providers"][name] = if profile.sol == "gpt-6.2-sol" {
+        altered["providers"][name] = if !product_port {
             "pi-personal".into()
         } else {
             "kimi-personal".into()
         };
-        let error = audit_installed_workers(port.path(), &altered, &profile).unwrap_err();
+        let error =
+            audit_installed_workers(port.path(), &altered, &profile, !product_port).unwrap_err();
         assert!(
             error.starts_with(&format!("{name}: expected Provider alias ")),
             "{error}"
@@ -875,13 +884,13 @@ fn installed_worker_audit_rejects_profile_mutations() {
         altered = catalog.clone();
         altered["independence"]["distinct_models"] = false.into();
         assert_eq!(
-            audit_installed_workers(port.path(), &altered, &profile).unwrap_err(),
+            audit_installed_workers(port.path(), &altered, &profile, !product_port).unwrap_err(),
             "catalog must require distinct models"
         );
 
         std::fs::write(&manifest, format!("{original}\n")).unwrap();
         assert_eq!(
-            audit_installed_workers(port.path(), &catalog, &profile).unwrap_err(),
+            audit_installed_workers(port.path(), &catalog, &profile, !product_port).unwrap_err(),
             format!("{name}: package digest mismatch")
         );
 
@@ -916,7 +925,8 @@ fn installed_worker_audit_rejects_profile_mutations() {
                 af_pipeline_config::lock::package_digest(name, &package)
                     .unwrap()
                     .into();
-            let error = audit_installed_workers(port.path(), &altered, &profile).unwrap_err();
+            let error = audit_installed_workers(port.path(), &altered, &profile, !product_port)
+                .unwrap_err();
             assert!(
                 error.starts_with(&format!("{name}: expected {check} ")),
                 "{error}"
@@ -935,13 +945,20 @@ fn selected_light_workers() -> (
     af_contracts::task::pipeline::PipelineDefinition,
     BTreeMap<String, af_pipeline_config::task::catalog::TaskWorkerManifest>,
 ) {
-    let root = workspace();
-    let catalog: toml::Value =
-        toml::from_str(&std::fs::read_to_string(root.join(".af/task-catalog.toml")).unwrap())
-            .unwrap();
-    let package = |name: &str| root.join(catalog["packages"][name]["path"].as_str().unwrap());
+    let root = issue_fixture();
+    let catalog = replacement_catalog(&root);
+    let package = |name: &str| {
+        root.join(
+            catalog["packages"][name]["path"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(".af/")
+                .unwrap(),
+        )
+    };
     let config: toml::Value =
-        toml::from_str(&std::fs::read_to_string(root.join(".af/af.toml")).unwrap()).unwrap();
+        toml::from_str(&std::fs::read_to_string(root.join("replacement-af.toml")).unwrap())
+            .unwrap();
     let selected = config["task"]["defaults"]["pipeline"].as_str().unwrap();
     assert_eq!(selected, "bugfix/light-kimi-terra-sol");
     let pipeline = af_pipeline_config::task::parse_task_pipeline(
@@ -1421,7 +1438,7 @@ fn digest_of(package: &Path) -> Output {
 fn every_package_declaring_diff_subject_tells_its_worker_to_read_the_input() {
     let root = workspace();
     let mut declaring = std::collections::BTreeSet::new();
-    for (name, _, path) in pins(&root.join(".af/task-catalog.toml")) {
+    for (name, _, path) in pins(&issue_fixture().join("catalog.toml")) {
         let package = root.join(path);
         let worker = package.join("worker.toml");
         if !worker.is_file() {
@@ -1497,11 +1514,8 @@ fn implementer_packages_direct_test_classifications_to_devrec() {
             .unwrap_or_else(|error| panic!("{package}: {error}"));
     };
     for name in ["kimi", "kimi-implementer"] {
-        let installed = format!(".af/task-packages/issue-internal/{name}");
         let staged = format!("fixtures/issue-workflows/task-packages/issue-internal/{name}");
-        let prompt = instructions(&installed);
-        assert_eq!(prompt, instructions(&staged), "{name}");
-        check(&installed, &prompt);
+        check(&staged, &instructions(&staged));
     }
     let pi = "fixtures/native-catalog-contracts/.af/task-packages/pi-light/implementer";
     check(pi, &instructions(pi));
@@ -1510,7 +1524,7 @@ fn implementer_packages_direct_test_classifications_to_devrec() {
 #[test]
 fn implementer_classification_audit_rejects_retired_catalog_and_missing_record() {
     let prompt = std::fs::read_to_string(
-        workspace().join(".af/task-packages/issue-internal/kimi-implementer/instructions.md"),
+        issue_fixture().join("task-packages/issue-internal/kimi-implementer/instructions.md"),
     )
     .unwrap();
     validate_devrec_classification_instructions(&prompt).unwrap();
@@ -1528,7 +1542,7 @@ fn implementer_classification_audit_rejects_retired_catalog_and_missing_record()
     );
 }
 
-/// Check the whole installed catalog, including every public and internal Pipeline, rather
+/// Check the whole issue-workflow fixture catalog, including every public and internal Pipeline, rather
 /// than only the kernel pipelines selected by the performance Scenario.
 #[test]
 fn complete_catalog_captures_current_contracts_and_consistent_child_slots() {
@@ -1548,7 +1562,7 @@ fn complete_catalog_captures_current_contracts_and_consistent_child_slots() {
     )
     .unwrap();
     let catalog: toml::Value =
-        toml::from_str(&std::fs::read_to_string(root.join(".af/task-catalog.toml")).unwrap())
+        toml::from_str(&std::fs::read_to_string(issue_fixture().join("catalog.toml")).unwrap())
             .unwrap();
     for (name, value) in catalog["packages"].as_table().unwrap() {
         let pin: af_pipeline_config::task::catalog::TaskPackagePin =
