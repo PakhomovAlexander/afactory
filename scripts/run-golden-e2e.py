@@ -747,21 +747,27 @@ SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 def _reject_surrogates(value: Any, label: str, max_depth: int = MAX_JSON_DEPTH) -> None:
     """Iteratively reject unpaired UTF-16 surrogates and excessive nesting depth (> max_depth).
 
-    Uses iterator frames so auxiliary stack memory is strictly O(nesting depth).
+    Uses iterator frames so auxiliary stack memory is strictly O(nesting depth), and checks
+    container nesting depth BEFORE pushing each container (including empty `{}` / `[]`).
     """
     if isinstance(value, str):
         if SURROGATE_RE.search(value):
             raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON string")
         return
-    if isinstance(value, dict):
-        frames: list[tuple[bool, Any, int]] = [(True, iter(value.items()), 1)]
-    elif isinstance(value, list):
-        frames = [(False, iter(value), 1)]
+    if isinstance(value, (dict, list)):
+        if 1 > max_depth:
+            raise ValueError(
+                f"{label}: JSON nesting depth exceeds maximum ({max_depth})"
+            )
+        if isinstance(value, dict):
+            frames: list[tuple[bool, Any, int]] = [(True, iter(value.items()), 1)]
+        else:
+            frames = [(False, iter(value), 1)]
     else:
         return
 
     while frames:
-        is_dict, it, child_depth = frames[-1]
+        is_dict, it, container_depth = frames[-1]
         try:
             entry = next(it)
         except StopIteration:
@@ -773,17 +779,23 @@ def _reject_surrogates(value: Any, label: str, max_depth: int = MAX_JSON_DEPTH) 
                 raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON key")
         else:
             child = entry
-        if child_depth > max_depth:
-            raise ValueError(
-                f"{label}: JSON nesting depth exceeds maximum ({max_depth})"
-            )
         if isinstance(child, str):
             if SURROGATE_RE.search(child):
                 raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON string")
         elif isinstance(child, dict):
-            frames.append((True, iter(child.items()), child_depth + 1))
+            next_depth = container_depth + 1
+            if next_depth > max_depth:
+                raise ValueError(
+                    f"{label}: JSON nesting depth exceeds maximum ({max_depth})"
+                )
+            frames.append((True, iter(child.items()), next_depth))
         elif isinstance(child, list):
-            frames.append((False, iter(child), child_depth + 1))
+            next_depth = container_depth + 1
+            if next_depth > max_depth:
+                raise ValueError(
+                    f"{label}: JSON nesting depth exceeds maximum ({max_depth})"
+                )
+            frames.append((False, iter(child), next_depth))
 
 
 def _sanitize_surrogate_str(text: str) -> str:
@@ -3908,7 +3920,7 @@ def _extract_cli_hints(raw_argv: list[str]) -> tuple[str | None, bool, str]:
         elif tok == "--out":
             if i + 1 < len(raw_argv):
                 cand = raw_argv[i + 1]
-                if cand and not _is_option_token(cand) and not cand.startswith("-"):
+                if cand and not _is_option_token(cand):
                     out_hint = cand
                     i += 1
         elif tok.startswith("--out="):
@@ -4063,7 +4075,9 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     out_hint, redact_hint, mode_hint = _extract_cli_hints(raw_argv)
 
-    parser = _JsonArgumentParser(description="AFL Golden E2E Test Harness")
+    parser = _JsonArgumentParser(
+        description="AFL Golden E2E Test Harness", allow_abbrev=False
+    )
     parser.add_argument(
         "--af-bin",
         default=None,

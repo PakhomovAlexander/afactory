@@ -4934,6 +4934,123 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                         stderr_doc,
                     )
 
+    def test_empty_container_depth_boundary_at_128_passes_and_129_fails(self):
+        # Round-14 Fix 1: container nesting depth MUST be enforced before entering every
+        # container (including empty `[]` / `{}`), accepting depth 128 and rejecting depth 129.
+        empty_arr_128 = "[" * 128 + "]" * 128
+        empty_arr_129 = "[" * 129 + "]" * 129
+        empty_obj_128 = '{"a":' * 127 + "{}" + "}" * 127
+        empty_obj_129 = '{"a":' * 128 + "{}" + "}" * 128
+
+        self.assertIsInstance(HARNESS.parse_json_strict(empty_arr_128, "arr-128"), list)
+        self.assertIsInstance(HARNESS.parse_json_strict(empty_obj_128, "obj-128"), dict)
+
+        with self.assertRaisesRegex(ValueError, r"JSON nesting depth exceeds maximum \(128\)"):
+            HARNESS.parse_json_strict(empty_arr_129, "arr-129")
+        with self.assertRaisesRegex(ValueError, r"JSON nesting depth exceeds maximum \(128\)"):
+            HARNESS.parse_json_strict(empty_obj_129, "obj-129")
+
+        # Exact boundary inside an extra simulation output:
+        # report{}(1) -> suites[](2) -> suite{}(3) -> cases[](4) -> case{}(5) -> outputs{}(6)
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+        base_rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+
+        def _nest_list(depth: int) -> Any:
+            val: Any = []
+            for _ in range(depth - 1):
+                val = [val]
+            return val
+
+        def _nest_dict(depth: int) -> Any:
+            val: Any = {}
+            for _ in range(depth - 1):
+                val = {"a": val}
+            return val
+
+        # 6 + 122 = 128 -> MUST PASS
+        ok_rep = copy.deepcopy(base_rep)
+        ok_rep["suites"][0]["cases"][0]["outputs"]["deep_empty_arr"] = _nest_list(122)
+        ok_rep["suites"][0]["cases"][0]["outputs"]["deep_empty_obj"] = _nest_dict(122)
+        ok_res = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(ok_rep)), sc, exp_suite, 1, valid_ir_digest
+        )
+        self.assertTrue(ok_res["passed"], ok_res)
+
+        # 6 + 123 = 129 -> MUST FAIL for both empty array and empty object!
+        for label, nested_val in (
+            ("extra_output_empty_arr_129", _nest_list(123)),
+            ("extra_output_empty_obj_129", _nest_dict(123)),
+        ):
+            with self.subTest(case=label):
+                bad_rep = copy.deepcopy(base_rep)
+                bad_rep["suites"][0]["cases"][0]["outputs"]["deep_over"] = nested_val
+                bad_res = HARNESS.validate_simulation_report(
+                    _make_cmd_result(json.dumps(bad_rep)), sc, exp_suite, 1, valid_ir_digest
+                )
+                self.assertFalse(bad_res["passed"], bad_res)
+                self.assertIn("JSON nesting depth exceeds maximum (128)", bad_res["error"] or "")
+
+    def test_extract_cli_hints_and_cli_accept_hyphen_prefixed_out_filename(self):
+        # Round-14 Fix 2 (Astra Point 2): _extract_cli_hints must NOT reject arbitrary
+        # hyphen-prefixed filenames like `-1` or `-report.json` as `--out` values, while still
+        # refusing known option tokens (`--redact`, `-h`, `--`, `--mode=...`).
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--mode", "--out", "-1"]),
+            ("-1", False, "offline"),
+        )
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--mode", "--out", "-report.json"]),
+            ("-report.json", False, "offline"),
+        )
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--out", "--redact"]),
+            (None, True, "offline"),
+        )
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--out", "-h"]),
+            (None, False, "offline"),
+        )
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--out", "--"]),
+            (None, False, "offline"),
+        )
+
+        ascii_env = self._make_verified_ascii_stdio_env()
+        for out_name in ("-1", "-report.json"):
+            with self.subTest(out_name=out_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    res = subprocess.run(
+                        [sys.executable, "-B", str(SCRIPT), "--mode", "--out", out_name],
+                        cwd=tmp,
+                        capture_output=True,
+                        text=True,
+                        encoding="ascii",
+                        errors="strict",
+                        env=ascii_env,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 2, res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    out_path = Path(tmp) / out_name
+                    self.assertTrue(out_path.is_file(), f"expected --out file {out_name!r} to be written")
+                    file_raw = out_path.read_text(encoding="ascii")
+                    for stream_name, raw in (
+                        ("stdout", res.stdout),
+                        ("--out", file_raw),
+                        ("stderr", res.stderr),
+                    ):
+                        self.assertTrue(raw.isascii(), f"{stream_name} must be pure ASCII")
+                    stdout_doc = HARNESS.parse_json_strict(res.stdout, "stdout")
+                    file_doc = HARNESS.parse_json_strict(file_raw, "--out")
+                    stderr_doc = HARNESS.parse_json_strict(res.stderr, "stderr")
+                    self.assertEqual(stdout_doc, file_doc)
+                    self.assertFalse(file_doc["passed"])
+                    self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+
 
 if __name__ == "__main__":
     unittest.main()
