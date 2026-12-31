@@ -2,7 +2,7 @@
 
 **Product Release:** AFL V1 (`1.0`) · **Language Header:** `afl 1` (`.afl`) · **Lockfile:** `afl.lock` (`afl-lock/1`) · **Trust Policy:** `afl-trust.toml` (`afl-trust/1`) · **Env Binding:** `afl.env.toml` (`afl-env/1`)  
 **Crates:** `crates/afl-lang` (~1.8k LOC frontend) · `crates/afl-ir` (`verify` + `optimize`) · `crates/afl-engine` · `crates/afl-sim` · `crates/af-connector`  
-**Schemas (independently versioned):** `afl/ir@6` · `afl/compilation@7` · `afl/opt-report@1` · `afl/sourcemap@1` · `afl/diagnostics@1` · `afl/help@1` · `afl/decision@3` · `afl/signed-decision@3` (compat: `@2`) · `afl/auth-challenge@1` · `afl/status@1` · `afl/policy@9` · `afl-trust/1` · `afl-bundle/1` · `afl-lock/1` · `afl-ext/1` (manifest) · `afl-ext/rpc@1` (wire RPC) · `afl-harness@1` · `afl-env/1` · `afl/ext-test-report@1` · `afl/sim-suite@2`\
+**Schemas (independently versioned):** `afl/ir@7` · `afl/compilation@8` · `afl/opt-report@1` · `afl/sourcemap@1` · `afl/diagnostics@1` · `afl/help@1` · `afl/decision@3` · `afl/signed-decision@3` (compat: `@2`) · `afl/auth-challenge@1` · `afl/status@1` · `afl/policy@9` · `afl-trust/1` · `afl-bundle/1` · `afl-lock/1` · `afl-ext/1` (manifest) · `afl-ext/rpc@1` (wire RPC) · `afl-harness@1` · `afl-env/1` · `afl/ext-test-report@1` · `afl/sim-suite@2`\
 **CLI:** `af lang <init|check|validate|compile|test|dev|explain|help|ext|pkg|trust-dev-init|trust-preimage|auth-challenge|pin|start|resume|wait|restart|decide|status> [--json]`
 
 > **Design Status Notice (Pre-Implementation):** This specification defines the target **AFL V1 (`afl 1`)** language, type system, verifier, optimizer, and machine schemas. As of baseline `PakhomovAlexander/afactory` (`v0.15.3-rc.8` / `4c66a994d`), AFL crates (`crates/afl-*`) are **specified and planned, not yet implemented in Rust**. See [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md) for the exact `Stages 0–3 -> AFL V1.0-rc.1` delivery path vs deferred `Stages 4–7` capabilities.
@@ -19,7 +19,7 @@ AFL is a **public, domain-agnostic, agent-native language for Durable Agent-Nati
 1. **Durability as Syntax (Zero Replay Landmines):** Every `step` is an explicit durable checkpoint (`FrameKey@1`), surviving process crashes, OS sleep, host reboots, and multi-week waits without Temporal/DBOS-style host replay non-determinism bugs.
 2. **Provenance, Choice-Bound & Principal-Deduplicated Authority:** LLM outputs (`TaskOutput`), unpinned `--inputs` (`Untrusted`), and mutable memory cannot steer privileged sinks without a single-use `decide` receipt whose RFC 8785 JCS preimage commits to the permitted `authorized_choices`, exact consumer arguments (`E0506`), and principal-deduplicated signatures.
 3. **Single-Stage Semantics (Zero Staging Cliffs):** Every operator (`&&`, `||`, `is`, `within`, `-`, `branch`, `match`) evaluates in one deterministic IR semantics — never dual build-time vs runtime evaluation.
-4. **Total, Bounded, Optimizable Graphs:** No unrestricted recursion, unbounded `while`, or raw `memory` reads inside pure expressions. Workflows lower to finite, provably bounded `afl/ir@6` DAGs eligible for observational-equivalence optimization (`~_obs`).
+4. **Total, Bounded, Optimizable Graphs:** No unrestricted recursion, unbounded `while`, or raw `memory` reads inside pure expressions. Workflows lower to finite, provably bounded `afl/ir@7` DAGs eligible for observational-equivalence optimization (`~_obs`).
 5. **Cross-OS, Unconditionally Confined Extensions (`afl-ext/1`):** Host paths, credentials, and worker pools live in `afl.env.toml`; out-of-process workers always execute inside network-denied sandboxes with a forced broker proxy (or in-process pure WASM) across Linux, macOS, and Windows.
 
 ---
@@ -390,8 +390,13 @@ An omitted ceiling or a missing or empty choice gives zero permissions at that l
 Memory-bearing agents require empty ceilings and choices. Source without a selector can run
 with zero callable tools.
 
-A binding declares `tool binding = alias.operation@1 {}`. This release supports the built-in
-binding defaults and rejects nonempty binding records. An immutable
+A binding declares `tool binding = alias.operation@1 {}` to use the operation's built-in
+defaults. The mediated workspace operations `list_files@1`, `read_file@1`, and `search@1`
+also accept a single restriction such as `{ path: "crates/afl-ir/README.md" }`. Use a
+canonical, non-root workspace-relative string literal. At dispatch, the request must name
+that exact path. For listing and search, it is the starting point for the existing bounded
+walk. Paths still pass through descriptor-relative, symlink-refusing resolution under the
+admitted workspace. Other operations support empty binding records only. An immutable
 `tool_list list_name = [binding, alias.operation@1]` expands at the call site. All references
 resolve to exact built-in operations in the pinned package closure. Local packages imported
 under the selector use `afl-package/2` with the same `tool_contract` in their descriptors.
@@ -399,8 +404,9 @@ The lock binds the exact selector and declarations through the source digest.
 
 `workspace_access: readonly` limits workspace visibility. Choose workspace operations
 explicitly to use the existing AF-mediated read-only route. The
-[codebase planning example](scenarios/oneshot-readonly-codebase-plan.afl) declares a separate
-choice at each call. Provider and host admission still apply.
+[codebase planning example](scenarios/oneshot-readonly-codebase-plan.afl) selects separate
+restricted bindings at each call. See the [migration preview](scenarios/oneshot-readonly-codebase-plan-migration.md)
+for the per-site comparison and released-compiler baseline. Provider and host admission still apply.
 The Codex and Claude subscription adapters and the Antigravity CLI adapter reject
 `context.filesystem` before launch. Filesystem mounts confer zero tool authority.
 
@@ -610,15 +616,16 @@ step go = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approv
 }
 ```
 
-- **Normative JSON Contracts (`afl/help@1`, `afl/explain@1`, `afl/decision@3`, `afl/status@1`, `afl/ir@6`, `afl/compilation@7`):**
+- **Normative JSON Contracts (`afl/help@1`, `afl/explain@1`, `afl/decision@3`, `afl/status@1`, `afl/ir@7`, `afl/compilation@8`):**
   - `afl/help@1` (closed discriminated union by `kind`): `{ schema: "afl/help@1", kind: "catalog", default_opt_mode: "none" | "default", constructs: [{ name, aliases?: [{ name, availability, unsupported_error_code? }], ebnf_rule, availability, unsupported_error_code? }], commands: [{ command, availability: "rc1" | "stage_4" | "stage_5" | "stage_6" | "stage_7", unsupported_error_code?: "E0901" }] } | { schema: "afl/help@1", kind: "construct", construct, aliases?: [{ name, availability, unsupported_error_code? }], ebnf_rule, availability, unsupported_error_code?: "E0901", properties: [{ name, type, required, default?, availability, unsupported_error_code? }], enum_variants?: [{ field, value, availability, unsupported_error_code? }], examples[] }` (reporting exact RC1 vs Stage 5 availability on both aliases like `.settled`, variants like `on_timeout`, and CLI subcommands like `pkg export` / `restart`).
     The implemented `on_exhaust`, `on_drain`, and `on_timeout` hook variants and their filters
     report `stage_5` and omit `unsupported_error_code`.
   - `afl/explain@1`: `{ schema: "afl/explain@1", code, title, summary, minimal_counterexample, remediation_steps[] }`.
   - `afl/decision@3`: `{ schema: "afl/decision@3", run_id, step_path, frame_key, pin_digest, nonce, authority: { quorum: { group, k }, require_groups[], all_of_groups[], exclude_principals_digest, allow_self_approval }, prompt_digest, state: "pending" | "approved" | "cancelled" | "escalated", signed_preimage_sha256?, consumer_op_id, consumer_args_jcs, changed_paths?, diff_ref?, authorized_choices[], choice_preimages: { "<choice>": { canonical_jcs_object, sha256 } }, received_principals[], excluded_principals[], expires_at_ms }` (exposing complete `AuthorityPredicate` and unsigned JCS preimages per choice; signers verify displayed patch matches `diff_digest` before signing).
   - `afl/status@1`: `{ schema, run_id, workflow_id, pin_digest, status: "running" | "waiting_decision" | "waiting_monitor" | "suspended_call" | "succeeded" | "cancelled" | "escalated" | "failed", reason?, error_code?, active_frames[], pending_decisions: afl/decision@3[], outputs? }`.
-  - `afl/ir@6` adds the optional `tool_contract` selector and records the agent's ceiling and the
-    site's choices separately. Portable compilation uses `afl/compilation@7`. Recompile source for
+  - `afl/ir@7` records the optional `tool_contract` selector, agent ceiling and site choices
+    separately. A restricted workspace choice carries its exact operation ID and path.
+    Portable compilation uses `afl/compilation@8`. Recompile source for
     a new invocation. Captured runs use their original pinned executable and authority.
 - **`afl/ext-test-report@1`:** Binds `manifest_digest` and requires exact non-empty set equality between `locked_targets[]` and the target closure in `afl.lock` (keyed by tagged `python|rust|wasm` target tuples, each binding `artifact_digest` and, when `kind == "harness"` or `runtime == "wasm"`, `harness_abi_version` / `wit_world_digest`); `cross_os_claim_eligible` is derived strictly as `true` iff every declared `os_support` platform in the manifest (and every locked target) has `status == "passed"` (zero `"not_tested"` or `"failed"`).
 - **`afl/sim-suite@2` (Closed Simulation Contract):**

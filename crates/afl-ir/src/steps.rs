@@ -1481,11 +1481,14 @@ impl<'s> Compiler<'s> {
         let mut props = self.defaults.get(AGENT).cloned().unwrap_or_default();
         props.extend(self.agent_properties(agent)?);
         let accepts = self.tool_ceiling(props.get("accepts").copied(), span)?;
-        if let Some(tool) = tools.iter().find(|tool| !accepts.contains(tool)) {
+        if let Some(tool) = tools.iter().find(|tool| !accepts.contains(&tool.operation)) {
             return Err(error(
                 "E0407",
                 span,
-                format!("agent tool `{tool}` is outside its accepts ceiling"),
+                format!(
+                    "agent tool `{}` is outside its accepts ceiling",
+                    tool.operation
+                ),
             ));
         }
         props.extend(run);
@@ -1578,6 +1581,7 @@ impl<'s> Compiler<'s> {
             }
         }
         for tool in &tools {
+            let tool = &tool.operation;
             if !crate::tools::allowed_at_site(tool, read_only, workspace_access) {
                 return Err(error(
                     "E0407",
@@ -1591,7 +1595,7 @@ impl<'s> Compiler<'s> {
         if scope.concurrent_depth != 0
             && tools
                 .iter()
-                .any(|id| crate::tools::has_unknown_workspace_target(id))
+                .any(|tool| crate::tools::has_unknown_workspace_target(&tool.operation))
         {
             return Err(error(
                 "E0407",
@@ -1691,7 +1695,8 @@ impl<'s> Compiler<'s> {
         let mut operands = json!({
             "operation": "@std/agent@1.run@1", "harness": "afl-harness@1", "args": args,
             "timing": timing, "pc_entry": scope.pc, "completion": completion, "result_type": schema,
-            "read_only": read_only, "accepts": accepts, "tools": tools,
+            "read_only": read_only, "accepts": accepts,
+            "tools": tools.iter().map(crate::tools::ToolChoice::operand).collect::<Vec<_>>(),
         });
         if fs_access != "none" {
             let invocation_fs_effective = completion.meet(scope.pc);

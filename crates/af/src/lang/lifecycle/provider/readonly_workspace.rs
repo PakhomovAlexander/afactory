@@ -50,11 +50,11 @@ pub(in crate::lang::lifecycle) fn effective_turns(
 pub(in crate::lang::lifecycle) const LIST_FILES_TOOL: &str = "@af/workspace@1.list_files@1";
 pub(in crate::lang::lifecycle) const READ_FILE_TOOL: &str = "@af/workspace@1.read_file@1";
 pub(in crate::lang::lifecycle) const SEARCH_TOOL: &str = "@af/workspace@1.search@1";
-pub(in crate::lang::lifecycle) const SUPPORTED_TOOLS: &[&str] =
-    &[LIST_FILES_TOOL, READ_FILE_TOOL, SEARCH_TOOL];
+#[cfg(test)]
+const SUPPORTED_TOOLS: &[&str] = &[LIST_FILES_TOOL, READ_FILE_TOOL, SEARCH_TOOL];
 
-pub(in crate::lang::lifecycle) fn is_supported_tool(tool: &str) -> bool {
-    SUPPORTED_TOOLS.contains(&tool)
+pub(super) fn is_supported_tool(tool: &Value) -> bool {
+    afl_ir::workspace_tool(tool).is_some()
 }
 
 pub(in crate::lang::lifecycle) fn required_grant_mode(
@@ -63,10 +63,7 @@ pub(in crate::lang::lifecycle) fn required_grant_mode(
     tools: &[Value],
 ) -> crate::auth::GrantMode {
     let tools_readonly_ok = tools.is_empty()
-        || (workspace_access == Some("readonly")
-            && tools
-                .iter()
-                .all(|tool| tool.as_str().is_some_and(is_supported_tool)));
+        || (workspace_access == Some("readonly") && tools.iter().all(is_supported_tool));
     if read_only && tools_readonly_ok {
         crate::auth::GrantMode::ReadOnly
     } else {
@@ -81,20 +78,6 @@ fn tool_action_name(tool: &str) -> Option<&'static str> {
         SEARCH_TOOL => Some("search"),
         _ => None,
     }
-}
-
-fn allowed_action_names(tools: &[Value]) -> reducer::Result<Vec<&'static str>> {
-    let mut allowed = Vec::new();
-    for tool in tools {
-        let action = tool
-            .as_str()
-            .and_then(tool_action_name)
-            .ok_or(Error::PermitDenied)?;
-        if !allowed.contains(&action) {
-            allowed.push(action);
-        }
-    }
-    Ok(allowed)
 }
 
 fn protocol_directive(allowed: &[&str]) -> String {
@@ -193,13 +176,32 @@ where
     F: FnMut(Value, Option<&Value>) -> reducer::Result<(Value, Option<Allowance>)>,
 {
     let turn_limit = max_turns.clamp(1, HARD_MAX_TURNS);
-    let allowed_tools = allowed_action_names(call.tools)?;
+    let mut bindings = std::collections::BTreeMap::new();
+    for tool in call.tools {
+        let (operation, path) = afl_ir::workspace_tool(tool).ok_or(Error::PermitDenied)?;
+        let action = tool_action_name(operation).ok_or(Error::PermitDenied)?;
+        if bindings.insert(action, path).is_some() {
+            return Err(Error::PermitDenied.into());
+        }
+    }
+    let allowed_tools: Vec<_> = bindings.keys().copied().collect();
     let root_fd = open_workspace_root(admitted_workspace)?;
     let result_validator =
         jsonschema::validator_for(result_schema).map_err(|_| Error::InvalidDeclaration)?;
     let turn_schema = readonly_turn_schema(result_schema, &allowed_tools);
 
     append_include(&mut arguments, protocol_directive(&allowed_tools))?;
+    for (action, path) in &bindings {
+        if let Some(path) = path {
+            append_include(
+                &mut arguments,
+                format!(
+                    "[AF INSPECT TARGET] For {action}, pass path: {}",
+                    json!(path)
+                ),
+            )?;
+        }
+    }
 
     let mut tracker = TurnUsageTracker::new(per_turn_ceiling);
     let outcome: reducer::Result<Value> = (|| {
@@ -261,11 +263,13 @@ where
                         .get("tool")
                         .and_then(Value::as_str)
                         .ok_or(Error::PermitDenied)?;
-                    if !allowed_tools.contains(&tool) {
+                    let target = bindings.get(tool).ok_or(Error::PermitDenied)?;
+                    let rel_path = reply.get("path").and_then(Value::as_str);
+                    if target.is_some() && *target != rel_path {
                         return Err(Error::PermitDenied.into());
                     }
-                    let rel_path = reply.get("path").and_then(Value::as_str);
                     let pattern = reply.get("pattern").and_then(Value::as_str);
+                    verify_turn()?;
                     let observation = execute_inspect(
                         root_fd.as_fd(),
                         tool,
@@ -1585,18 +1589,19 @@ mod tests {
         let source = include_str!(
             "../../../../../../docs/design/afl-v1/scenarios/oneshot-readonly-codebase-plan.afl"
         );
-        let choice =
-            "    tools: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]\n";
-        let without_choice = |site| {
-            let (position, _) = source.match_indices(choice).nth(site).unwrap();
-            format!(
-                "{}{}",
-                &source[..position],
-                &source[position + choice.len()..]
-            )
-        };
+        let sites = [
+            ("draft", "agy_neon", "crates/afl-ir", "README.md"),
+            ("audit", "codex_astra", "crates/af", "Cargo.toml"),
+        ];
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.txt"), "fixture observation").unwrap();
+        for (site, _, scope, file) in sites {
+            fs::create_dir_all(dir.path().join(scope)).unwrap();
+            fs::write(
+                dir.path().join(scope).join(file),
+                format!("{site} fixture observation"),
+            )
+            .unwrap();
+        }
         let frame = FrameKey::new("fk1:oneshot-plan").unwrap();
         let arguments = json!({"context": {"include": []}});
         let pin = test_pin(800);
@@ -1605,15 +1610,27 @@ mod tests {
             json!({"executive_summary": "Plan", "steps": [], "risks": []}),
             json!({"approved": true, "blocking_gaps": [], "feedback": "Verified"}),
         ];
-        for omitted in [None, Some(0), Some(1)] {
-            let input = omitted.map_or_else(|| source.to_owned(), without_choice);
+        for removed in [
+            None,
+            Some((0, "")),
+            Some((1, "")),
+            Some((0, "    tools: []\n")),
+            Some((1, "    tools: []\n")),
+        ] {
+            let input = removed.map_or_else(
+                || source.to_owned(),
+                |(index, replacement)| {
+                    let site = sites[index].0;
+                    source.replace(
+                        &format!("    tools: [{site}_list, {site}_read, {site}_search]\n"),
+                        replacement,
+                    )
+                },
+            );
             let ir = afl_ir::compile("oneshot-readonly-codebase-plan.afl", &input)
                 .unwrap()
                 .ir;
-            for (index, (site, provider)) in [("draft", "agy_neon"), ("audit", "codex_astra")]
-                .into_iter()
-                .enumerate()
-            {
+            for (index, (site, provider, scope, file)) in sites.into_iter().enumerate() {
                 let operands = &ir
                     .opcodes
                     .iter()
@@ -1628,12 +1645,15 @@ mod tests {
                     ..test_call(&frame, &arguments, result_type, &pin, &cancel, tools)
                 };
                 assert_eq!(call.provider, Some(provider));
-                let expected_tools = all_readonly_tools();
-                let selected: &[Value] = if omitted == Some(index) {
-                    &[]
-                } else {
-                    &expected_tools
-                };
+                let path = format!("{scope}/{file}");
+                let expected_tools = [
+                    json!({"operation": LIST_FILES_TOOL, "path": scope}),
+                    json!({"operation": READ_FILE_TOOL, "path": path}),
+                    json!({"operation": SEARCH_TOOL, "path": scope}),
+                ];
+                assert_eq!(operands["accepts"], json!(all_readonly_tools()));
+                let unauthorized = removed.is_some_and(|(removed, _)| removed == index);
+                let selected: &[Value] = if unauthorized { &[] } else { &expected_tools };
                 assert_eq!(tools, selected);
                 let mut inspected = false;
                 let result = dispatch_turns(
@@ -1649,28 +1669,54 @@ mod tests {
                         let reply = if inspected {
                             assert!(turn["context"]["include"].as_array().unwrap().iter().any(
                                 |entry| {
-                                    entry
-                                        .as_str()
-                                        .is_some_and(|text| text.contains("fixture observation"))
+                                    entry.as_str().is_some_and(|text| {
+                                        text.contains(&format!("{site} fixture observation"))
+                                    })
                                 }
                             ));
                             json!({"action": "finish", "tool": null, "path": null,
                                    "pattern": null, "result": returns[index]})
                         } else {
                             inspected = true;
-                            json!({"action": "inspect", "tool": "read_file", "path": "a.txt",
+                            json!({"action": "inspect", "tool": "read_file", "path": path,
                                    "pattern": null, "result": null})
                         };
                         Ok((reply, None))
                     },
                 );
-                if omitted == Some(index) {
+                if unauthorized {
                     assert!(matches!(
                         result,
                         Err(reducer::Error::Connector(Error::PermitDenied))
                     ));
                 } else {
                     assert_eq!(result.unwrap().0, returns[index]);
+                    let (_, _, other_scope, other_file) = sites[1 - index];
+                    let mut turns = 0;
+                    let denied = dispatch_turns(
+                        dir.path(),
+                        &call,
+                        arguments.clone(),
+                        &result_schema,
+                        Instant::now() + Duration::from_secs(30),
+                        65_536,
+                        100,
+                        || Ok(()),
+                        |_, _| {
+                            turns += 1;
+                            Ok((
+                                json!({"action": "inspect", "tool": "read_file",
+                                       "path": format!("{other_scope}/{other_file}"),
+                                       "pattern": null, "result": null}),
+                                None,
+                            ))
+                        },
+                    );
+                    assert!(matches!(
+                        denied,
+                        Err(reducer::Error::Connector(Error::PermitDenied))
+                    ));
+                    assert_eq!(turns, 1);
                 }
             }
         }

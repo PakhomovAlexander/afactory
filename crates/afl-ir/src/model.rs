@@ -543,8 +543,8 @@ impl Ir {
     }
 
     pub fn check_identity(&mut self) -> std::result::Result<(), String> {
-        if self.schema != "afl/ir@6" || self.afl_version != 1 || self.opt_mode != "none" {
-            return Err("expected afl/ir@6 in identity mode".into());
+        if self.schema != "afl/ir@7" || self.afl_version != 1 || self.opt_mode != "none" {
+            return Err("expected afl/ir@7 in identity mode".into());
         }
         if self
             .tool_contract
@@ -716,7 +716,7 @@ mod identity_schema_tests {
 
     #[test]
     fn opcode_enum_matches_identity_reader() {
-        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v6.json"))
+        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v7.json"))
             .expect("identity IR schema parses");
         let variants = schema["$defs"]["Opcode"]["properties"]["op"]["enum"]
             .as_array()

@@ -1595,7 +1595,7 @@ workflow shared_outer_frame_key {
 }
 
 #[test]
-fn ir_schema_v5_emitted_and_prior_versions_refused() {
+fn ir_schema_v7_emitted_and_prior_versions_refused() {
     let artifact = verify(
         r#"afl 1
 workflow simple_v5 {
@@ -1607,29 +1607,31 @@ workflow simple_v5 {
 }
 "#,
     );
-    assert_eq!(artifact.ir.schema, "afl/ir@6");
+    assert_eq!(artifact.ir.schema, "afl/ir@7");
     let current_json = serde_json::to_string(&artifact.ir).unwrap();
-    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@6 parses cleanly");
+    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@7 parses cleanly");
 
-    for legacy in ["afl/ir@1", "afl/ir@2", "afl/ir@3", "afl/ir@4", "afl/ir@5"] {
+    for legacy in [
+        "afl/ir@1", "afl/ir@2", "afl/ir@3", "afl/ir@4", "afl/ir@5", "afl/ir@6",
+    ] {
         let mut old_value: serde_json::Value = serde_json::from_str(&current_json).unwrap();
         old_value["schema"] = serde_json::json!(legacy);
         let old_json = serde_json::to_string(&old_value).unwrap();
         let err =
             afl_ir::Ir::parse_identity(&old_json).expect_err(&format!("{legacy} must be refused"));
         assert!(
-            err.contains("afl/ir@6"),
+            err.contains("afl/ir@7"),
             "unexpected refusal error for {legacy}: {err}"
         );
     }
 }
 
 #[test]
-fn monitor_grant_round_trips_in_ir_v6_and_v4_is_refused() {
+fn monitor_grant_round_trips_in_current_ir_and_prior_versions_are_refused() {
     let artifact = verify(include_str!(
         "../../afl-lang/tests/fixtures/podcast-episode.afl"
     ));
-    assert_eq!(artifact.ir.schema, "afl/ir@6");
+    assert_eq!(artifact.ir.schema, "afl/ir@7");
     let current = serde_json::to_value(&artifact.ir).unwrap();
     let parsed = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
     assert_eq!(serde_json::to_value(&parsed).unwrap(), current);
@@ -1640,7 +1642,7 @@ fn monitor_grant_round_trips_in_ir_v6_and_v4_is_refused() {
         let mut old = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
         old.schema = legacy.into();
         let error = old.check_identity().unwrap_err();
-        assert!(error.contains("expected afl/ir@6"), "{error}");
+        assert!(error.contains("expected afl/ir@7"), "{error}");
     }
 }
 
@@ -2531,7 +2533,7 @@ workflow watch_issue {
 }
 "#;
     let compiled = verify(on_diff_external_until);
-    assert_eq!(compiled.ir.schema, "afl/ir@6");
+    assert_eq!(compiled.ir.schema, "afl/ir@7");
     let mon = compiled
         .ir
         .opcodes
@@ -3164,13 +3166,13 @@ workflow suspend_and_hooks {
 }
 
 #[test]
-fn readonly_workspace_access_call_round_trips_in_ir_v6_and_rejects_invalid_operands() {
+fn readonly_workspace_access_call_round_trips_in_current_ir_and_rejects_invalid_operands() {
     let source =
         include_str!("../../../docs/design/afl-v1/scenarios/oneshot-readonly-codebase-plan.afl");
     let artifact = verify(source);
-    assert_eq!(artifact.ir.schema, "afl/ir@6");
+    assert_eq!(artifact.ir.schema, "afl/ir@7");
     let current_json = serde_json::to_string(&artifact.ir).unwrap();
-    let parsed = afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@6 parses cleanly");
+    let parsed = afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@7 parses cleanly");
     let call = parsed
         .opcodes
         .iter()
@@ -3208,12 +3210,24 @@ fn readonly_workspace_access_call_round_trips_in_ir_v6_and_rejects_invalid_opera
     let err = non_agent.check_identity().unwrap_err();
     assert!(err.contains("invalid call operands"), "{err}");
 
-    for (agent, removed, retained) in [
-        ("planner", "draft", "audit"),
-        ("evaluator", "audit", "draft"),
+    for (agent, removed, retained, retained_scope, retained_file) in [
+        (
+            "planner",
+            "draft",
+            "audit",
+            "crates/af",
+            "crates/af/Cargo.toml",
+        ),
+        (
+            "evaluator",
+            "audit",
+            "draft",
+            "crates/afl-ir",
+            "crates/afl-ir/README.md",
+        ),
     ] {
         let choice = format!(
-            "agent: {agent}\n    tools: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]"
+            "agent: {agent}\n    tools: [{removed}_list, {removed}_read, {removed}_search]"
         );
         assert!(source.contains(&choice), "{agent}");
         let narrowed = verify(&source.replace(&choice, &format!("agent: {agent}")));
@@ -3230,11 +3244,59 @@ fn readonly_workspace_access_call_round_trips_in_ir_v6_and_rejects_invalid_opera
         assert_eq!(
             tools(retained),
             &serde_json::json!([
-                "@af/workspace@1.list_files@1",
-                "@af/workspace@1.read_file@1",
-                "@af/workspace@1.search@1"
+                {"operation": "@af/workspace@1.list_files@1", "path": retained_scope},
+                {"operation": "@af/workspace@1.read_file@1", "path": retained_file},
+                {"operation": "@af/workspace@1.search@1", "path": retained_scope}
             ])
         );
+    }
+}
+
+#[test]
+fn legacy_planning_fixture_requires_the_contract_at_the_first_agent_tools() {
+    let legacy = include_str!("fixtures/legacy-readonly-codebase-plan.afl");
+    let diagnostic = compile("oneshot-readonly-codebase-plan.afl", legacy).unwrap_err();
+    let diagnostic = &diagnostic.diagnostics[0];
+    let diagnostic = serde_json::to_value(diagnostic).unwrap();
+    assert_eq!(diagnostic["code"], "tools.contract_required");
+    assert_eq!(diagnostic["primary_span"]["line"], 40);
+
+    let source =
+        include_str!("../../../docs/design/afl-v1/scenarios/oneshot-readonly-codebase-plan.afl");
+    let compiled = verify(source);
+    for (site, agent, provider, legacy_span, migrated_span) in [
+        ("draft", "planner", "env.agy_neon", 59..63, 71..76),
+        ("audit", "evaluator", "env.codex_astra", 65..70, 78..84),
+    ] {
+        let legacy_call: Vec<_> = legacy
+            .lines()
+            .skip(legacy_span.start - 1)
+            .take(legacy_span.end - legacy_span.start + 1)
+            .collect();
+        assert_eq!(legacy_call[0], format!("  step {site} = agent.run("));
+        assert_eq!(legacy_call[1], format!("    agent: {agent}"));
+        assert!(
+            !legacy_call
+                .iter()
+                .any(|line| line.trim_start().starts_with("tools:"))
+        );
+        let declaration = legacy
+            .split_once(&format!("agent {agent} {{"))
+            .unwrap()
+            .1
+            .split_once("\n  }")
+            .unwrap()
+            .0;
+        assert!(declaration.contains(&format!("provider: {provider}")));
+        assert!(
+            declaration
+                .contains("tools: [workspace.list_files, workspace.read_file, workspace.search]")
+        );
+
+        let location = serde_json::to_value(&compiled.source_map.spans[site]).unwrap();
+        assert_eq!(location["line"], migrated_span.start);
+        let end = location["byte_end"].as_u64().unwrap() as usize;
+        assert_eq!(source[..end].lines().count(), migrated_span.end);
     }
 }
 
@@ -3379,7 +3441,7 @@ workflow explicit_fs_ok {
 }
 "#;
     let compiled = verify(valid);
-    assert_eq!(compiled.ir.schema, "afl/ir@6");
+    assert_eq!(compiled.ir.schema, "afl/ir@7");
     let plan_ctx = compiled
         .ir
         .opcodes
@@ -3532,7 +3594,7 @@ const TOOL_WORKFLOW: &str = r#"afl 1
 tool_contract "afl.tools/1"
 import "@af/workspace@1" as ws
 
-tool read = ws.read_file@1 {}
+tool read = ws.read_file@1 { path: "README.md" }
 tool_list reader_tools = [read]
 
 agent template base {
@@ -3568,7 +3630,7 @@ fn tool_contract_is_explicit_at_each_expanded_call() {
     };
     assert_eq!(
         tools("read"),
-        serde_json::json!(["@af/workspace@1.read_file@1"])
+        serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "README.md"}])
     );
     assert_eq!(tools("omitted"), serde_json::json!([]));
     assert_eq!(tools("empty"), serde_json::json!([]));
@@ -3637,10 +3699,14 @@ fn tool_contract_refuses_invalid_source_before_execution() {
             "tool read = ws.unknown@1",
             "tools.contract_mismatch",
         ),
+        ("path: \"README.md\"", "path: \"../README.md\"", "E0407"),
+        ("path: \"README.md\"", "path: in.path", "E0407"),
+        ("path: \"README.md\"", "root: \"README.md\"", "E0407"),
+        ("path: \"README.md\"", "path: 10", "E0407"),
         (
-            "ws.read_file@1 {}",
-            "ws.read_file@1 { path: \"README.md\" }",
-            "E0407",
+            "path: \"README.md\"",
+            "path: \"README.md\", path: \"Cargo.toml\"",
+            "E0102",
         ),
         ("[read]", "[read, ws.read_file@1]", "E0407"),
         ("[read]", "[reader_tools]", "E0407"),
@@ -3679,6 +3745,18 @@ fn tool_contract_ir_rejects_authority_tampering_before_digest_validation() {
     for (key, value) in [
         ("tools", serde_json::json!(["@af/workspace@1.search@1"])),
         ("tools", serde_json::json!(["@af/workspace@1.read_file@2"])),
+        (
+            "tools",
+            serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "/README.md"}]),
+        ),
+        (
+            "tools",
+            serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "README.md", "extra": true}]),
+        ),
+        (
+            "tools",
+            serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "README.md"}, "@af/workspace@1.read_file@1"]),
+        ),
         (
             "tools",
             serde_json::json!(["@af/workspace@1.read_file@1", "@af/workspace@1.read_file@1"]),

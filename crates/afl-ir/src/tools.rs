@@ -1,9 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use afl_lang::{Span, ast::*};
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use crate::{Result, authority::list, compiler::Compiler, error};
+use crate::{
+    Result,
+    authority::list,
+    compiler::{Compiler, string},
+    error,
+};
 
 pub(crate) const CONTRACT: &str = "afl.tools/1";
 
@@ -48,21 +54,53 @@ pub(crate) fn allowed_at_site(id: &str, read_only: bool, workspace_access: Optio
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceBinding<'a> {
+    operation: &'a str,
+    path: &'a str,
+}
+
+fn restricted_path(path: &str) -> bool {
+    path.len() <= 4096
+        && path.trim() == path
+        && !path.contains(['\\', ':'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Decode a mediated workspace tool and its exact workspace-relative target, if bound.
+pub fn workspace_tool(value: &Json) -> Option<(&str, Option<&str>)> {
+    if let Some(id) = value.as_str() {
+        return (operation_access(id) == Some(Access::WorkspaceRead)).then_some((id, None));
+    }
+    let binding = WorkspaceBinding::deserialize(value).ok()?;
+    (operation_access(binding.operation) == Some(Access::WorkspaceRead)
+        && restricted_path(binding.path))
+    .then_some((binding.operation, Some(binding.path)))
+}
+
 pub(crate) fn validate_ir_call(value: &Json, contract: Option<&str>) -> bool {
-    let ids = |key| {
+    let ids = |key, bindings: bool| {
         let entries = value.get(key)?.as_array()?;
         let mut ids = BTreeSet::new();
         for entry in entries {
-            let id = entry.as_str()?;
+            let id = if bindings && entry.is_object() {
+                workspace_tool(entry).map(|(id, _)| id)?
+            } else {
+                entry.as_str()?
+            };
             if operation_access(id).is_none() || !ids.insert(id) {
                 return None;
             }
         }
         Some(ids)
     };
-    let (Some(accepts), Some(tools), Some(read_only)) =
-        (ids("accepts"), ids("tools"), value["read_only"].as_bool())
-    else {
+    let (Some(accepts), Some(tools), Some(read_only)) = (
+        ids("accepts", false),
+        ids("tools", true),
+        value["read_only"].as_bool(),
+    ) else {
         return false;
     };
     let workspace = value["workspace_access"].as_str();
@@ -75,8 +113,26 @@ pub(crate) fn validate_ir_call(value: &Json, contract: Option<&str>) -> bool {
 }
 
 pub(crate) enum ToolName {
-    Binding(String),
-    List(Vec<String>),
+    Binding(ToolChoice),
+    List(Vec<ToolChoice>),
+}
+
+#[derive(Clone)]
+pub(crate) struct ToolChoice {
+    pub(crate) operation: String,
+    path: Option<String>,
+}
+
+impl ToolChoice {
+    pub(crate) fn operand(&self) -> Json {
+        match &self.path {
+            Some(path) => serde_json::json!(WorkspaceBinding {
+                operation: &self.operation,
+                path,
+            }),
+            None => Json::from(self.operation.as_str()),
+        }
+    }
 }
 
 impl<'s> Compiler<'s> {
@@ -131,17 +187,25 @@ impl<'s> Compiler<'s> {
                 operation,
                 properties,
             } => {
-                if !properties.is_empty() {
-                    return Err(error(
-                        "E0407",
-                        name.span,
-                        "this tool contract slice only supports built-in binding defaults; use an empty binding record",
-                    ));
-                }
-                (
-                    name,
-                    ToolName::Binding(self.tool_operation(&operation.kind)?),
-                )
+                let operation = self.tool_operation(&operation.kind)?;
+                let fields = crate::compiler::properties(properties)?;
+                let path = if fields.is_empty() {
+                    None
+                } else {
+                    if operation_access(&operation) != Some(Access::WorkspaceRead) {
+                        return Err(error(
+                            "E0407",
+                            name.span,
+                            "binding restrictions are supported only for workspace list_files, read_file, and search",
+                        ));
+                    }
+                    let path = fields.get("path").filter(|_| fields.len() == 1)
+                        .and_then(|expr| string(expr))
+                        .filter(|path| restricted_path(path))
+                        .ok_or_else(|| error("E0407", name.span, "expected a single path field with a canonical, non-root workspace-relative string literal"))?;
+                    Some(path)
+                };
+                (name, ToolName::Binding(ToolChoice { operation, path }))
             }
             ToolDeclaration::List { name, entries } => {
                 (name, ToolName::List(self.tool_entries(prefix, entries)?))
@@ -183,11 +247,14 @@ impl<'s> Compiler<'s> {
         }
     }
 
-    fn tool_entries(&self, prefix: &str, entries: &[Expression<'_>]) -> Result<Vec<String>> {
-        let mut ids = Vec::new();
+    fn tool_entries(&self, prefix: &str, entries: &[Expression<'_>]) -> Result<Vec<ToolChoice>> {
+        let mut choices: Vec<ToolChoice> = Vec::new();
         for entry in entries {
-            let id = match &entry.kind {
-                ExpressionKind::Operation(operation) => self.tool_operation(operation)?,
+            let choice = match &entry.kind {
+                ExpressionKind::Operation(operation) => ToolChoice {
+                    operation: self.tool_operation(operation)?,
+                    path: None,
+                },
                 ExpressionKind::Name(name) => match self.tool_name(prefix, name)? {
                     ToolName::Binding(id) => id.clone(),
                     ToolName::List(_) => {
@@ -206,16 +273,22 @@ impl<'s> Compiler<'s> {
                     ));
                 }
             };
-            unique(&mut ids, id, entry.span)?;
+            if choices
+                .iter()
+                .any(|item| item.operation == choice.operation)
+            {
+                return Err(duplicate(&choice.operation, entry.span));
+            }
+            choices.push(choice);
         }
-        Ok(ids)
+        Ok(choices)
     }
 
     pub(crate) fn tool_choices(
         &self,
         path: &str,
         choice: Option<&Expression<'_>>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<ToolChoice>> {
         let Some(choice) = choice else {
             return Ok(Vec::new());
         };
@@ -244,8 +317,12 @@ pub(crate) type ToolNames<'s> = BTreeMap<String, BTreeMap<&'s str, ToolName>>;
 
 fn unique(ids: &mut Vec<String>, id: String, span: Span) -> Result<()> {
     if ids.contains(&id) {
-        return Err(error("E0407", span, format!("duplicate agent tool `{id}`")));
+        return Err(duplicate(&id, span));
     }
     ids.push(id);
     Ok(())
+}
+
+fn duplicate(id: &str, span: Span) -> crate::Error {
+    error("E0407", span, format!("duplicate agent tool `{id}`"))
 }

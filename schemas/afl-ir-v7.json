@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-ir:6",
+  "$id": "urn:af:schema:afl-ir:7",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,7 +16,7 @@
   ],
   "properties": {
     "schema": {
-      "const": "afl/ir@6"
+      "const": "afl/ir@7"
     },
     "afl_version": {
       "const": 1
@@ -300,7 +300,14 @@
                           "$ref": "#/$defs/AgentToolList"
                         },
                         "tools": {
-                          "$ref": "#/$defs/AgentToolList"
+                          "type": "array",
+                          "uniqueItems": true,
+                          "items": {
+                            "anyOf": [
+                              { "$ref": "#/$defs/AgentToolId" },
+                              { "$ref": "#/$defs/WorkspaceToolBinding" }
+                            ]
+                          }
                         },
                         "read_only": {
                           "type": "boolean"
@@ -351,15 +358,37 @@
       "type": "array",
       "uniqueItems": true,
       "items": {
-        "enum": [
-          "@af/workspace@1.list_files@1",
-          "@af/workspace@1.read_file@1",
-          "@af/workspace@1.search@1",
-          "@af/git@1.apply_patch@1",
-          "@std/exec@1.run@1",
-          "@af/podcast@1.script_outline@1",
-          "@af/media@1.generate_art@1"
-        ]
+        "$ref": "#/$defs/AgentToolId"
+      }
+    },
+    "AgentToolId": {
+      "enum": [
+        "@af/workspace@1.list_files@1",
+        "@af/workspace@1.read_file@1",
+        "@af/workspace@1.search@1",
+        "@af/git@1.apply_patch@1",
+        "@std/exec@1.run@1",
+        "@af/podcast@1.script_outline@1",
+        "@af/media@1.generate_art@1"
+      ]
+    },
+    "WorkspaceToolBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation", "path"],
+      "properties": {
+        "operation": {
+          "enum": [
+            "@af/workspace@1.list_files@1",
+            "@af/workspace@1.read_file@1",
+            "@af/workspace@1.search@1"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096,
+          "pattern": "^(?!\\s|.*\\s$|.*[\\\\:\\u0000-\\u001F\\u007F-\\u009F])(?!(?:.*/)?\\.{1,2}(?:/|$))[^/]+(?:/[^/]+)*$"
+        }
       }
     }
   },

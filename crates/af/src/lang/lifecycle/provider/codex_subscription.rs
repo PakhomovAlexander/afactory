@@ -385,10 +385,9 @@ impl Subscription<'_> {
             )?;
         } else {
             let tools_ok = if call.workspace_access == Some("readonly") {
-                call.tools.iter().all(|tool| {
-                    tool.as_str()
-                        .is_some_and(super::readonly_workspace::is_supported_tool)
-                })
+                call.tools
+                    .iter()
+                    .all(super::readonly_workspace::is_supported_tool)
             } else {
                 call.tools.is_empty()
             };
@@ -1534,10 +1533,9 @@ pub(super) fn bounded_subscription_attempts(
             args["read_only"] == true
                 && args["tools"].as_array().is_some_and(|tools| {
                     if is_readonly_ws {
-                        tools.iter().all(|tool| {
-                            tool.as_str()
-                                .is_some_and(super::readonly_workspace::is_supported_tool)
-                        })
+                        tools
+                            .iter()
+                            .all(super::readonly_workspace::is_supported_tool)
                     } else {
                         tools.is_empty()
                     }
@@ -2093,9 +2091,10 @@ fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_re
     }
 
     // 3. Readonly workspace tool allowlist: only read_file permitted -> list_files denied, read_file allowed.
-    let read_only_tools = vec![Value::String(
-        super::readonly_workspace::READ_FILE_TOOL.to_owned(),
-    )];
+    let read_only_tools = [json!({
+        "operation": super::readonly_workspace::READ_FILE_TOOL,
+        "path": "note.txt",
+    })];
     let ws_call = Call {
         tools: &read_only_tools,
         workspace_access: Some("readonly"),

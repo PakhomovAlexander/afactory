@@ -670,7 +670,7 @@ impl<'s> Compiler<'s> {
             body.span,
         )?;
         let mut ir = Ir {
-            schema: "afl/ir@6".into(),
+            schema: "afl/ir@7".into(),
             afl_version: 1,
             tool_contract: self.tools_selected.then(|| crate::tools::CONTRACT.into()),
             workflow_id: name.into(),
