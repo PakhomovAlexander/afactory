@@ -1259,8 +1259,8 @@ def audit_pipeline_dependencies(name, manifest, packages):
 
 
 def audit_project_catalog(value, packages_root, load_toml):
-    # This repository installs self-contained code and report catalogs. Keep their
-    # narrower authority layout alongside the public schema's shape checks.
+    # Keep the legacy replacement fixture's narrower authority layout alongside
+    # the public schema's shape checks.
     required = {'schema', 'code_policy', 'report_policy', 'no_match', 'review',
                 'packages', 'providers', 'kinds', 'independence', 'provider_admission'}
     if (value.keys() != required or value['code_policy'] != '.af/code-policy.toml'
@@ -1320,7 +1320,7 @@ def audit_project_catalog(value, packages_root, load_toml):
 
 
 def audit_task_policy(root=ROOT):
-    """Validate the installed authority and the equivalent staged replacement."""
+    """Validate the checked-in code policy and the legacy replacement fixture."""
     sys.path.insert(0, str(ROOT / 'scripts/performance'))
     from perflab import json_subset
     from perflab._vendor import tomli
@@ -1344,22 +1344,16 @@ def audit_task_policy(root=ROOT):
     except ValueError as error:
         raise ValueError(f'{policy.name}: {error}') from None
 
-    settings = []
-    for path, report_policy in (
-        (policy.with_name('task-catalog.toml'), policy.with_name('report-policy.toml')),
-        (fixture / 'replacement-catalog.toml', fixture / 'approved-report-policy.toml'),
-    ):
-        value = catalog_schema.validate(load_toml(path), path.name)
-        try:
+    path = fixture / 'replacement-catalog.toml'
+    value = catalog_schema.validate(load_toml(path), path.name)
+    try:
+        for report_policy in (policy.with_name('report-policy.toml'),
+                              fixture / 'approved-report-policy.toml'):
             if report_policy.is_symlink() or not report_policy.is_file():
                 raise ValueError(f'report_policy: expected regular file {report_policy.name}')
-            audit_project_catalog(value, path.parent, load_toml)
-        except ValueError as error:
-            raise ValueError(f'{path.name}: {error}') from None
-        settings.append(value['review']['allow_targeted_repairs'])
-    if settings[0] != settings[1]:
-        raise ValueError('review.allow_targeted_repairs differs between task-catalog.toml '
-                         'and replacement-catalog.toml')
+        audit_project_catalog(value, fixture, load_toml)
+    except ValueError as error:
+        raise ValueError(f'{path.name}: {error}') from None
 
 
 def audit_source(cat=None):

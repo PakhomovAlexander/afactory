@@ -512,9 +512,10 @@ sweep would have written.
    `schemas/issue-triage-v1.json`, `schemas/issue-triage-merged-v1.json`,
    `schemas/issue-triage-hold-v1.json` (all three shown by `af schema show`),
    `scripts/backlog-check-triage.py` and `scripts/test-backlog-check-triage.py`. The Rust test
-   `task_triage` installs the packages on a copy of `.af/`, plans the example with zero
-   Attempts within §6.1's budget, and feeds the report renderer's bytes to the check.
-   Installing is the owner's hand step.
+   `task_triage` installs the packages on a copy of the native catalog fixture, plans the
+   example with zero Attempts within §6.1's budget, and feeds the report renderer's bytes
+   to the check. The current repository workflow uses
+   [pinned AFL triage](../../.af/afl/backlog/triage/triage.afl).
 3. **Runner** (`size/M`, `default`): `scripts/backlog-triage.py`: sources assembly, the
    journal, the generation key, the lease and ledger, write-back, the sweep, and staged systemd units
    on `claw-3`. Dry-run mode prints the labels and comment and makes no GitHub mutations or

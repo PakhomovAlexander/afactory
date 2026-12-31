@@ -1261,15 +1261,13 @@ fn policy_v9_starter_and_reference_workflows_use_declared_integers() {
 fn design_astra_kimi_requires_two_challenges_on_the_same_draft() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let source = include_str!("../../../../examples/design/astra-kimi/design.afl");
-    let suite = include_str!("../../../../examples/design/astra-kimi/design.afl.sim.json");
-    let release_lock: Value = serde_json::from_str(include_str!(
-        "../../../../examples/design/astra-kimi/afl.lock"
-    ))
-    .unwrap();
-    valid(&validator("afl-lock-v1.json"), &release_lock);
+    let source = include_str!("../../../../.af/afl/design/astra-kimi/design.afl");
+    let suite = include_str!("../../../../.af/afl/design/astra-kimi/design.afl.sim.json");
+    let lock = include_str!("../../../../.af/afl/design/astra-kimi/afl.lock");
+    let lock_document: Value = serde_json::from_str(lock).unwrap();
+    valid(&validator("afl-lock-v1.json"), &lock_document);
     assert_eq!(
-        release_lock["closure"]["source_digest"],
+        lock_document["closure"]["source_digest"],
         afl_ir::source_digest(source)
     );
     valid(
@@ -1278,12 +1276,8 @@ fn design_astra_kimi_requires_two_challenges_on_the_same_draft() {
     );
     std::fs::write(root.join("design.afl"), source).unwrap();
     std::fs::write(root.join("design.afl.sim.json"), suite).unwrap();
-    // This binary carries the checkout's catalog. The checked-in lock belongs to the pinned
-    // release, so generate a lock for this catalog only in the test directory.
-    success(run_in_offline_directory(
-        root,
-        &["pkg", "lock", "design.afl"],
-    ));
+    std::fs::write(root.join("afl.lock"), lock).unwrap();
+    success(run_in_offline_directory(root, &["check", "design.afl"]));
     let report: Value = serde_json::from_str(&success(run_in_offline_directory(
         root,
         &["test", "--json", "design.afl"],
@@ -1301,6 +1295,61 @@ fn design_astra_kimi_requires_two_challenges_on_the_same_draft() {
         assert_eq!(case["counts"]["agent_attempts"], attempts, "{case}");
         assert_eq!(case["counts"]["remote_mutations"], 0, "{case}");
         assert_eq!(case["outputs"]["status"], status, "{case}");
+    }
+}
+
+#[test]
+fn performance_research_workflows_simulate_against_committed_locks() {
+    macro_rules! workflow {
+        ($name:literal) => {
+            (
+                concat!($name, ".afl"),
+                include_str!(concat!(
+                    "../../../../.af/afl/perf/",
+                    $name,
+                    "/",
+                    $name,
+                    ".afl"
+                )),
+                include_str!(concat!(
+                    "../../../../.af/afl/perf/",
+                    $name,
+                    "/",
+                    $name,
+                    ".afl.sim.json"
+                )),
+                include_str!(concat!("../../../../.af/afl/perf/", $name, "/afl.lock")),
+            )
+        };
+    }
+    let suite_schema = validator("afl-sim-suite-v2.json");
+    let lock_schema = validator("afl-lock-v1.json");
+    for (name, program, suite, lock) in [
+        workflow!("research-experiment-codex"),
+        workflow!("research-kimi-codex"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let suite_document: Value = serde_json::from_str(suite).unwrap();
+        valid(&suite_schema, &suite_document);
+        valid(&lock_schema, &serde_json::from_str(lock).unwrap());
+        assert_eq!(suite_document["mocks_mode"], "strict");
+        std::fs::write(root.join(name), program).unwrap();
+        std::fs::write(root.join(format!("{name}.sim.json")), suite).unwrap();
+        std::fs::write(root.join("afl.lock"), lock).unwrap();
+
+        success(run_in_offline_directory(root, &["check", name]));
+        let report: Value = serde_json::from_str(&success(run_in_offline_directory(
+            root,
+            &["test", "--json", name],
+        )))
+        .unwrap();
+        assert_eq!(
+            report["passed"],
+            suite_document["cases"].as_array().unwrap().len(),
+            "{name}"
+        );
+        assert_eq!(report["failed"], 0, "{name}: {report}");
     }
 }
 
@@ -1952,7 +2001,7 @@ fn perf_research_workflows_verify_and_simulate() {
     let workspace = std::env::var_os("AF_WORKSPACE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    let perf = workspace.join("docs/design/afl-v1/scenarios/perf");
+    let perf = workspace.join(".af/afl/perf");
     let compilation = validator("afl-compilation-v6.json");
     let lock_schema = validator("afl-lock-v1.json");
     let suite_schema = validator("afl-sim-suite-v2.json");

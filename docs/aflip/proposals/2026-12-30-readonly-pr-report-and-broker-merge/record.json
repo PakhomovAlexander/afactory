@@ -1,0 +1,17 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-2026-12-30-readonly-pr-report-and-broker-merge",
+  "title": "Read-only PR report inspector and broker-redeemed auto-merge",
+  "kind": "process",
+  "status": "draft",
+  "steward": "Self-Improving SDLC Phase 0 (draft author)",
+  "next_action": "Await Empirical Gaps workstream completion, then draft companion ADR-0270 amendment and run design/astra-kimi challenges.",
+  "requires": [
+    "AFLIP-2026-12-09-aflip-process",
+    "AFLIP-2026-12-30-standing-autonomy-grants"
+  ],
+  "supersedes": [],
+  "review": null,
+  "decision": null,
+  "availability": []
+}

@@ -95,8 +95,9 @@ review corpora belong in consuming repositories, not here.
 - All reviews must go through AFL (`af lang`) wherever the pinned release and admitted host trust
   support the required review evidence. Where acceptance, continuation, or the `ADR-0142` PR report
   gate requires native Review Kernel receipts (`FindingSet@1` Ledgers, `af review continue`, or
-  `af task report`), use committed native `af review` / `af task` Pipelines (`af.pipeline/6` in
-  `.af/task-catalog.toml`). Never run ad-hoc review harnesses, custom reviewer services, or
+  `af task report`), use captured native `af review` / `af task` Pipeline
+  authority. This checkout's active workflows are pinned AFL programs in `.af/afl/`.
+  Never run ad-hoc review harnesses, custom reviewer services, or
   standalone Python scripts in place of AFL or Afactory review workflows.
 - Everything that can be done through Afactory (`af`) and AFL as a language must be done through
   them instead of custom services and custom Python scripts. Express multi-agent workflows,
