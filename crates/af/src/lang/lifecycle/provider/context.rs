@@ -430,4 +430,70 @@ mod tests {
             Err(Error::MountUnavailable)
         ));
     }
+
+    #[test]
+    fn local_git_fallback_allows_large_text_artifacts_and_rejects_absent_repo_trees() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let artifact_dir = tempfile::tempdir().unwrap();
+        let state = crate::lang::lifecycle::State(state_dir.path().to_path_buf());
+        let local_git = LocalGit {
+            state: &state,
+            run: "run-context-fallback",
+            repository: "org/repo",
+            config: crate::lang::lifecycle::local_git::Configuration::read_only_git(),
+        };
+
+        // Non-local-git text/plain mount larger than MAX_DIFF (4 MiB) falls back cleanly.
+        let large_text = vec![b'a'; af_connector::MAX_DIFF + 1024];
+        let large_id = digest(&large_text);
+        std::fs::write(artifact_dir.path().join(&large_id[7..]), &large_text).unwrap();
+        let mut large_args = json!({
+            "context": {
+                "include": [],
+                "mounts": {
+                    "large_notes": format!("artifact:{large_id}@text/plain:{}", large_text.len()),
+                }
+            }
+        });
+        prepare(
+            Some(artifact_dir.path()),
+            &mut large_args,
+            large_text.len(),
+            Some(&local_git),
+        )
+        .expect("oversized text/plain mount must fall back to artifact_directory");
+        let included = large_args["context"]["include"][0].as_str().unwrap();
+        assert!(included.starts_with("Context artifact large_notes:\n"));
+        assert_eq!(
+            included.len(),
+            "Context artifact large_notes:\n".len() + large_text.len()
+        );
+
+        // Absent RepoTree gets Ok(None) from LocalGit::mount and is still refused by
+        // read_text_artifact even if a file with that digest exists in artifact_directory.
+        let fake_tree = br#"{"schema":"afl/repo-tree@2"}"#;
+        let tree_id = digest(fake_tree);
+        std::fs::write(artifact_dir.path().join(&tree_id[7..]), fake_tree).unwrap();
+        let mut tree_args = json!({
+            "context": {
+                "include": [],
+                "mounts": {
+                    "review_snapshot": format!(
+                        "artifact:{tree_id}@{}:{}",
+                        afl_engine::publication::LOCAL_TREE_MEDIA_TYPE,
+                        fake_tree.len()
+                    ),
+                }
+            }
+        });
+        assert!(matches!(
+            prepare(
+                Some(artifact_dir.path()),
+                &mut tree_args,
+                fake_tree.len(),
+                Some(&local_git),
+            ),
+            Err(Error::MountUnavailable)
+        ));
+    }
 }

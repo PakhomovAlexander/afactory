@@ -399,6 +399,12 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
             "af lang resume",
             Some(json!([{"state": "store", "when": null}])),
         ),
+        ("af lang artifact", None),
+        ("af lang artifact list", Some(json!([]))),
+        (
+            "af lang artifact export",
+            Some(json!([{"state": "files", "when": "--out path other than -"}])),
+        ),
         (
             "af lang restart",
             Some(json!([{"state": "store", "when": null}])),
