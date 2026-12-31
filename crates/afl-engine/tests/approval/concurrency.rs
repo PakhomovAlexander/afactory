@@ -12471,3 +12471,599 @@ scope_keys = ["repo", "sha"]
         }
     }
 }
+
+#[test]
+fn corrupt_inner_let_and_hook_checkpoints_in_sibling_fail_closed_with_uncertain_dispatch() {
+    // Regression for Astra evaluate_goal finding: `preflight_unconditional_block` MUST read
+    // and decode stored checkpoints for `let` (and all other checkpointed opcodes + step-hook
+    // `$filter`/body checkpoints) rather than re-evaluating them. When another lane holds a
+    // persisted unresolved `RemoteMutation` and a sibling's inner `let` checkpoint (inside a
+    // subflow, a branch arm, or a direct `for_each` body) is corrupt or unreadable — or holds
+    // a checkpointed value routing to an unavailable adapter — preflight MUST fail closed
+    // immediately with `UncertainDispatch { frame: unresolved_frame, source }` with ZERO
+    // Phase-1 reconciliation and ZERO dispatches.
+    const PARALLEL_SUBFLOW_INNER_LET: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+subflow sibling_work(msg: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h }
+  let prep = msg
+  step note = call notify.send@1(recipient: policy.maintainers, message: prep, timeout: 1m)
+  emit prep
+}
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sub_arm: call sibling_work(msg: "subflow-sibling")
+  }
+  outputs { commit_sha: fan.mut_arm.commit_sha }
+}
+"#;
+
+    const FOREACH_SUBFLOW_INNER_LET: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+subflow sibling_work(msg: Text) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h }
+  let prep = msg
+  step note = call notify.send@1(recipient: policy.maintainers, message: prep, timeout: 1m)
+  emit prep
+}
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step loop_res = for_each job in policy.jobs with (max_items: 2, parallel: 2) {
+    let direct_prep = job
+    step item_res = branch direct_prep == "mut" {
+      true => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step sub = call sibling_work(msg: "subflow-sibling")
+        emit sub
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    const PARALLEL_LET_VALUE_AND_HOOK_FILTER: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+subflow sibling_branch(repo: git.RepoSlug) -> Text {
+  limits { max_active_wall: 1h, max_wall: 1h }
+  let use_ok = true
+  step picked = branch use_ok {
+    true => {
+      step note = call notify.send@1(recipient: policy.maintainers, message: "subflow-sibling", timeout: 1m)
+      emit "ok"
+    }
+    else => {
+      step missing_op = call git.fetch_pr@1(repo: repo, pr_number: 1, head_sha: policy.target_sha, timeout: 1m)
+      emit "alt"
+    }
+  }
+  emit picked
+}
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook h_start on_step_start(in.repo == in.repo) for tag_release {
+    let started = true
+  }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sub_arm: call sibling_branch(repo: in.repo)
+  }
+  outputs { commit_sha: fan.mut_arm.commit_sha }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let head_sha_pin = OperationPin {
+        adapter_digest: digest('b'),
+        authority_instance_id: "concurrency-head-sha".into(),
+        kind: DispatchKind::ReadOnlyObservation,
+        ceiling: Allowance {
+            cost_microusd: 0,
+            tokens: 0,
+        },
+    };
+    let inputs = json!({"repo": REPO});
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "target_sha": SHA,
+        "jobs": ["mut", "sub"],
+    });
+
+    // Part 1: Corrupt JSON, bad schema, and SQLite Store lookup error at inner `let` checkpoints
+    // (subflow `let` in `parallel`, subflow `let` in `for_each`, and direct `for_each` body `let`).
+    for (shape, source, mut0_frame, let_frame) in [
+        (
+            "parallel_subflow_inner_let",
+            PARALLEL_SUBFLOW_INNER_LET,
+            "fk1:fan/mut_arm",
+            "fk1:fan/sub_arm/prep",
+        ),
+        (
+            "foreach_subflow_inner_let",
+            FOREACH_SUBFLOW_INNER_LET,
+            "fk1:loop_res@0/item_res/$arm0/mut0",
+            "fk1:loop_res@1/item_res/$arm1/sub/prep",
+        ),
+        (
+            "foreach_direct_let",
+            FOREACH_SUBFLOW_INNER_LET,
+            "fk1:loop_res@0/item_res/$arm0/mut0",
+            "fk1:loop_res@1/direct_prep",
+        ),
+    ] {
+        for fault in ["corrupt_json", "bad_schema", "store_error"] {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            // Run 1: Persist unresolved RemoteMutation launch while sibling executes and
+            // checkpoints its inner `let` step before `notify.send@1` fails authorize.
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([
+                    (
+                        mut0_frame.into(),
+                        JobBehavior::FailDispatch {
+                            hold_ms: 0,
+                            timeout: true,
+                        },
+                    ),
+                    (
+                        "subflow-sibling".into(),
+                        JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                            other_job: mut0_frame.into(),
+                            timeout_ms: 3_000,
+                        },
+                    ),
+                ]),
+            );
+            let err1 = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                .unwrap_err();
+            assert!(
+                matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == mut0_frame),
+                "{shape}/{fault}: Run 1 must stop with UncertainDispatch at {mut0_frame}, got: {err1:?}"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(let_frame).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "{shape}/{fault}: Run 1 must have persisted the inner `let` checkpoint at {let_frame}"
+            );
+            drop(store);
+
+            // Inject fault specifically at the inner `let` checkpoint frame.
+            let mut store2 = Store::open(&db_path).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            match fault {
+                "corrupt_json" => {
+                    conn.execute(
+                        "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                        rusqlite::params![b"{not-json".as_slice(), &ctx.run_id, let_frame],
+                    )
+                    .unwrap();
+                }
+                "bad_schema" => {
+                    conn.execute(
+                        "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                        rusqlite::params![
+                            br#"{"schema":"wrong","control":{"transition":"bind","value":"x"}}"#
+                                .as_slice(),
+                            &ctx.run_id,
+                            let_frame
+                        ],
+                    )
+                    .unwrap();
+                }
+                "store_error" => {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE checkpoints RENAME TO checkpoints_backup;
+                         CREATE VIEW checkpoints AS
+                           SELECT run_id, frame_key,
+                             CASE WHEN frame_key = '{let_frame}' THEN 42 ELSE checkpoint END AS checkpoint
+                           FROM checkpoints_backup;"
+                    ))
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            drop(conn);
+
+            // Run 2: Preflight MUST detect the corrupt/unreadable inner `let` checkpoint and
+            // fail closed immediately with `UncertainDispatch(mut0_frame, source)` BEFORE
+            // admitting Phase-1 reconciliation or dispatching any sibling/hook/cleanup!
+            let host2 = ConcurrencyHost::new(
+                trust,
+                &pin,
+                0,
+                BTreeMap::from([(mut0_frame.into(), JobBehavior::ReconcileCompleted)]),
+            );
+            let err2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap_err();
+            let expected_source = match &err2 {
+                ReduceError::UncertainDispatch { frame, source } if frame == mut0_frame => {
+                    match fault {
+                        "corrupt_json" => matches!(source.as_ref(), ReduceError::Json(_)),
+                        "bad_schema" => {
+                            matches!(source.as_ref(), ReduceError::Invalid("checkpoint schema"))
+                        }
+                        "store_error" => matches!(source.as_ref(), ReduceError::Store(_)),
+                        _ => unreachable!(),
+                    }
+                }
+                _ => false,
+            };
+            assert!(
+                expected_source,
+                "{shape}/{fault}: expected UncertainDispatch({mut0_frame}, {fault}), got: {err2:?}"
+            );
+            assert!(
+                host2.reconciled().is_empty(),
+                "{shape}/{fault}: Phase 1 must NOT be admitted on corrupt inner `let` checkpoint, got: {:?}",
+                host2.reconciled()
+            );
+            assert!(
+                host2.dispatched().is_empty(),
+                "{shape}/{fault}: ZERO dispatches allowed on corrupt inner `let` checkpoint, got: {:?}",
+                host2.dispatched()
+            );
+        }
+    }
+
+    // Part 2: Stored `let` checkpoint value fidelity AND corrupt `on_step_start` `$filter`
+    // checkpoint in sibling subflow both fail closed before Phase-1 reconciliation.
+    for case in [
+        "stored_let_routes_to_unavailable_adapter",
+        "corrupt_step_hook_filter",
+    ] {
+        let dir = tempdir().unwrap();
+        let fixture = Fixture::new();
+        let body = fixture
+            .trust_body_with_pr_read(true)
+            .replace(
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@af/git@1.fetch_pr@1"]"#,
+                r#"allowed_ops = ["@af/git@1.tag@1", "@af/git@1.fetch_pr@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+            )
+            + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+        let trust =
+            VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+        let prog = pinned(dir.path(), Some(PARALLEL_LET_VALUE_AND_HOOK_FILTER));
+        let pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "concurrency-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::from([
+                (
+                    WORKER_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('2'),
+                        authority_instance_id: "concurrency-notify".into(),
+                        kind: DispatchKind::Local,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (REMOTE.into(), remote_pin.clone()),
+                (FETCH_PR_OP.into(), head_sha_pin.clone()),
+            ]),
+            providers: BTreeMap::new(),
+        };
+        let ctx = prog
+            .execution_context(
+                {
+                    let mut base = run(&trust, false);
+                    base.workflow = prog.ir().workflow_id.clone();
+                    base
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&db_path).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+
+        let host1 = ConcurrencyHost::new(
+            trust.clone(),
+            &pin,
+            0,
+            BTreeMap::from([
+                (
+                    "fk1:fan/mut_arm".into(),
+                    JobBehavior::FailDispatch {
+                        hold_ms: 0,
+                        timeout: true,
+                    },
+                ),
+                (
+                    "subflow-sibling".into(),
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: "fk1:fan/mut_arm".into(),
+                        timeout_ms: 3_000,
+                    },
+                ),
+            ]),
+        );
+        let err1 = prog
+            .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+            .unwrap_err();
+        assert!(
+            matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == "fk1:fan/mut_arm"),
+            "{case}: Run 1 must stop with UncertainDispatch at fk1:fan/mut_arm, got: {err1:?}"
+        );
+        drop(store);
+
+        let mut store2 = Store::open(&db_path).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        match case {
+            "stored_let_routes_to_unavailable_adapter" => {
+                // Replace `use_ok`'s valid checkpoint (`true`) with a valid checkpoint binding
+                // `false`. If preflight re-evaluated `let use_ok = true` instead of reading the
+                // checkpoint, it would take the `true` branch (available) and admit Phase 1!
+                let orig: Vec<u8> = conn
+                    .query_row(
+                        "SELECT checkpoint FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                        rusqlite::params![&ctx.run_id, "fk1:fan/sub_arm/use_ok"],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let mut cp_json: Value = serde_json::from_slice(&orig).unwrap();
+                assert_eq!(cp_json["control"]["value"], json!(true));
+                cp_json["control"]["value"] = json!(false);
+                let false_cp = serde_json::to_vec(&cp_json).unwrap();
+                let updated = conn
+                    .execute(
+                        "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                        rusqlite::params![false_cp.as_slice(), &ctx.run_id, "fk1:fan/sub_arm/use_ok"],
+                    )
+                    .unwrap();
+                assert_eq!(updated, 1, "use_ok checkpoint must exist from Run 1");
+            }
+            "corrupt_step_hook_filter" => {
+                let filter_frame =
+                    "fk1:fan/sub_arm/picked/$arm0/note/$on_step_start/$hook/h_start/$filter";
+                let updated = conn
+                    .execute(
+                        "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                        rusqlite::params![b"corrupt-bool".as_slice(), &ctx.run_id, filter_frame],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    updated, 1,
+                    "on_step_start $filter checkpoint must exist from Run 1"
+                );
+            }
+            _ => unreachable!(),
+        }
+        drop(conn);
+
+        let host2 = ConcurrencyHost::new(
+            trust,
+            &pin,
+            0,
+            BTreeMap::from([("fk1:fan/mut_arm".into(), JobBehavior::ReconcileCompleted)]),
+        );
+        let host2 = if case == "stored_let_routes_to_unavailable_adapter" {
+            host2.with_unavailable_operations(BTreeSet::from([FETCH_PR_OP.into()]))
+        } else {
+            host2
+        };
+        let err2 = prog
+            .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+            .unwrap_err();
+        match case {
+            "stored_let_routes_to_unavailable_adapter" => {
+                assert!(
+                    matches!(
+                        &err2,
+                        ReduceError::UncertainDispatch { frame, source }
+                            if frame == "fk1:fan/mut_arm"
+                                && matches!(source.as_ref(), ReduceError::AdapterUnavailable(op) if op == FETCH_PR_OP)
+                    ),
+                    "{case}: preflight must follow checkpointed `let` value to unavailable adapter, got: {err2:?}"
+                );
+            }
+            "corrupt_step_hook_filter" => {
+                assert!(
+                    matches!(
+                        &err2,
+                        ReduceError::UncertainDispatch { frame, source }
+                            if frame == "fk1:fan/mut_arm"
+                                && matches!(source.as_ref(), ReduceError::Invalid("step hook filter checkpoint"))
+                    ),
+                    "{case}: preflight must fail closed on corrupt step-hook `$filter` checkpoint, got: {err2:?}"
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            host2.reconciled().is_empty(),
+            "{case}: Phase 1 must NOT run when sibling preflight fails, got: {:?}",
+            host2.reconciled()
+        );
+        assert!(
+            host2.dispatched().is_empty(),
+            "{case}: ZERO dispatches allowed on preflight failure, got: {:?}",
+            host2.dispatched()
+        );
+    }
+}

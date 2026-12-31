@@ -1516,8 +1516,19 @@ impl Reducer<'_> {
                 err
             }
         };
-        if !remote_launch_unresolved && inline_approval(ops, step).is_some() {
-            return Ok(false);
+        if let Some(approval) = inline_approval(ops, step) {
+            let approval_frame = state.frame(approval.path)?;
+            if let Some(bytes) = journal
+                .store
+                .with(|store| store.checkpoint(journal.run_id, &approval_frame))
+                .map_err(Error::from)
+                .map_err(wrap_unresolved)?
+            {
+                Checkpoint::decode(&bytes).map_err(wrap_unresolved)?;
+            }
+            if !remote_launch_unresolved {
+                return Ok(false);
+            }
         }
         let resolved_provider = if is_harness {
             let provider_val =

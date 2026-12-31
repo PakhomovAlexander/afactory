@@ -2887,13 +2887,14 @@ fn restore_checkpointed_barrier_reads(
             .iter()
             .copied()
             .find(|op| op.path == ir_path && op.opcode == "memory")
-            && let Ok(cp) = Checkpoint::decode(bytes)
-            && let Control::Bind(val) = cp.control
         {
-            memory_checkpoints
-                .entry(op.path.to_owned())
-                .or_default()
-                .push((frame.as_str().to_owned(), val));
+            let cp = Checkpoint::decode(bytes)?;
+            if let Control::Bind(val) = cp.control {
+                memory_checkpoints
+                    .entry(op.path.to_owned())
+                    .or_default()
+                    .push((frame.as_str().to_owned(), val));
+            }
         }
     }
     for (frame, _) in &descendants {
@@ -3160,12 +3161,19 @@ enum PreflightCheckpointHit {
     ExitBlock,
 }
 
+enum PreflightHookOutcome {
+    Continue,
+    ExitBlock,
+    Incomplete,
+}
+
 #[derive(Default)]
 struct PreflightCollector {
     executed: PreflightRegistrations,
     pending: PreflightRegistrations,
     has_executed_evidence: bool,
     seen_unexecuted_call: bool,
+    terminated: bool,
     unresolved_remote_launch: Option<FrameKey>,
     block_exit: Option<PreflightBlockExit>,
     last_step_value: Option<Value>,
@@ -4140,6 +4148,124 @@ impl Reducer<'_> {
                 continue;
             }
             match step.opcode {
+                "hook" => {
+                    if !collector.seen_unexecuted_call
+                        && nested.hook_trigger.is_none()
+                        && nested.decision_hook.is_none()
+                        && let Some(event) = step.operands["event"].as_str()
+                    {
+                        if event == "on_decision_requested" {
+                            collector
+                                .pending
+                                .decision_hooks
+                                .push((step.path.into(), nested.clone()));
+                        } else if event == "on_drain" {
+                            collector.pending.drain_hooks.push(DrainHook {
+                                path: step.path.into(),
+                                captured: nested.clone(),
+                            });
+                        } else if is_step_hook_event(event)
+                            || matches!(event, "on_exhaust" | "on_timeout")
+                        {
+                            collector.pending.event_hooks.push((
+                                step.path.into(),
+                                event.to_owned(),
+                                nested.clone(),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                "obligation" => {
+                    if !collector.seen_unexecuted_call
+                        && let Ok(name) = string(&step.operands["name"])
+                        && let Ok(on_mode) = string(&step.operands["on"])
+                        && let Ok(frame) = nested.frame(step.path)
+                    {
+                        let existing = journal
+                            .store
+                            .with(|store| store.obligation_settled(journal.run_id, &frame))
+                            .map_err(|err| {
+                                Self::preflight_error(
+                                    *step,
+                                    frame.clone(),
+                                    &nested,
+                                    collector,
+                                    err.into(),
+                                )
+                            })?;
+                        if existing.unwrap_or(false) {
+                            nested.settled_obligations.insert(frame.clone());
+                        }
+                        let captured = nested.clone();
+                        nested
+                            .obligation_frames
+                            .insert(name.to_owned(), frame.clone());
+                        collector.pending.obligations.push(Obligation {
+                            path: step.path.to_owned(),
+                            name: name.to_owned(),
+                            on_mode: on_mode.to_owned(),
+                            frame,
+                            captured,
+                        });
+                        if existing.is_some() {
+                            collector.promote_pending();
+                        }
+                    }
+                    continue;
+                }
+                "cleanup" => {
+                    if !collector.seen_unexecuted_call && step.operands["on"] == "always" {
+                        collector.pending.cleanups.push(Cleanup {
+                            path: step.path.into(),
+                            captured: nested.clone(),
+                        });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
+            // Every other statement enters `frame()` -> `checkpointed_frame()`
+            // in `block_steps`. Check `on_step_start` hooks and decode any stored
+            // checkpoint fail-closed BEFORE evaluating or re-running the step.
+            let hook_start = self.preflight_step_hooks(
+                ops,
+                "on_step_start",
+                *step,
+                &nested,
+                journal,
+                depth,
+                collector,
+            )?;
+            if matches!(hook_start, PreflightHookOutcome::ExitBlock) {
+                return Ok(true);
+            }
+            match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
+                PreflightCheckpointHit::ExitBlock => return Ok(true),
+                PreflightCheckpointHit::Next => {
+                    match self.preflight_step_hooks(
+                        ops,
+                        "on_step_complete",
+                        *step,
+                        &nested,
+                        journal,
+                        depth,
+                        collector,
+                    )? {
+                        PreflightHookOutcome::Continue => continue,
+                        PreflightHookOutcome::ExitBlock => return Ok(true),
+                        PreflightHookOutcome::Incomplete => return Ok(false),
+                    }
+                }
+                PreflightCheckpointHit::NotFound => {
+                    if matches!(hook_start, PreflightHookOutcome::Incomplete) {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            match step.opcode {
                 "policy" | "limits" => {}
                 "memory" => {
                     if let Ok(name) = string(&step.operands["name"])
@@ -4196,78 +4322,6 @@ impl Reducer<'_> {
                         );
                     }
                 }
-                "hook" => {
-                    if !collector.seen_unexecuted_call
-                        && nested.hook_trigger.is_none()
-                        && nested.decision_hook.is_none()
-                        && let Some(event) = step.operands["event"].as_str()
-                    {
-                        if event == "on_decision_requested" {
-                            collector
-                                .pending
-                                .decision_hooks
-                                .push((step.path.into(), nested.clone()));
-                        } else if event == "on_drain" {
-                            collector.pending.drain_hooks.push(DrainHook {
-                                path: step.path.into(),
-                                captured: nested.clone(),
-                            });
-                        } else if is_step_hook_event(event)
-                            || matches!(event, "on_exhaust" | "on_timeout")
-                        {
-                            collector.pending.event_hooks.push((
-                                step.path.into(),
-                                event.to_owned(),
-                                nested.clone(),
-                            ));
-                        }
-                    }
-                }
-                "obligation" => {
-                    if !collector.seen_unexecuted_call
-                        && let Ok(name) = string(&step.operands["name"])
-                        && let Ok(on_mode) = string(&step.operands["on"])
-                        && let Ok(frame) = nested.frame(step.path)
-                    {
-                        let existing = journal
-                            .store
-                            .with(|store| store.obligation_settled(journal.run_id, &frame))
-                            .map_err(|err| {
-                                Self::preflight_error(
-                                    *step,
-                                    frame.clone(),
-                                    &nested,
-                                    collector,
-                                    err.into(),
-                                )
-                            })?;
-                        if existing.unwrap_or(false) {
-                            nested.settled_obligations.insert(frame.clone());
-                        }
-                        let captured = nested.clone();
-                        nested
-                            .obligation_frames
-                            .insert(name.to_owned(), frame.clone());
-                        collector.pending.obligations.push(Obligation {
-                            path: step.path.to_owned(),
-                            name: name.to_owned(),
-                            on_mode: on_mode.to_owned(),
-                            frame,
-                            captured,
-                        });
-                        if existing.is_some() {
-                            collector.promote_pending();
-                        }
-                    }
-                }
-                "cleanup" => {
-                    if !collector.seen_unexecuted_call && step.operands["on"] == "always" {
-                        collector.pending.cleanups.push(Cleanup {
-                            path: step.path.into(),
-                            captured: nested.clone(),
-                        });
-                    }
-                }
                 "let" => {
                     if let Ok(value) = self.eval(&step.operands["expression"], &nested) {
                         let parent_roots = nested.bench_roots.clone();
@@ -4280,6 +4334,13 @@ impl Reducer<'_> {
                         let step_trust = step.operands["effective_trust"]
                             .as_str()
                             .map(str::to_owned)
+                            .or_else(|| {
+                                value
+                                    .get("filesystem")
+                                    .and_then(|f| f.get("effective_trust"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
                             .or_else(|| {
                                 reference_root(&step.operands["expression"])
                                     .and_then(|k| nested.value_trust.get(k))
@@ -4312,11 +4373,6 @@ impl Reducer<'_> {
                     }
                 }
                 "call" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => {}
-                    }
                     match self.preflight_call_adapter(
                         ops,
                         *step,
@@ -4339,15 +4395,13 @@ impl Reducer<'_> {
                     }
                 }
                 "subflow" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => {}
-                    }
                     if !self
                         .preflight_subflow_step(ops, *step, &nested, journal, depth, collector)?
                     {
                         return Ok(false);
+                    }
+                    if collector.terminated {
+                        return Ok(true);
                     }
                     if let Some(val) = collector.last_step_value.take() {
                         nested.values.insert(step.path.into(), val);
@@ -4356,11 +4410,6 @@ impl Reducer<'_> {
                     }
                 }
                 "parallel" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => {}
-                    }
                     if !self.preflight_nested_parallel_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
@@ -4368,11 +4417,6 @@ impl Reducer<'_> {
                     }
                 }
                 "for_each" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => {}
-                    }
                     if !self.preflight_nested_for_each_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
@@ -4380,11 +4424,6 @@ impl Reducer<'_> {
                     }
                 }
                 "revise" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => {}
-                    }
                     if !self
                         .preflight_revise_step(ops, *step, &nested, journal, depth, collector)?
                     {
@@ -4392,11 +4431,6 @@ impl Reducer<'_> {
                     }
                 }
                 "for" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => {}
-                    }
                     if !self
                         .preflight_for_fold_step(ops, *step, &nested, journal, depth, collector)?
                     {
@@ -4404,11 +4438,6 @@ impl Reducer<'_> {
                     }
                 }
                 "monitor" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => {}
-                    }
                     if !self
                         .preflight_monitor_step(ops, *step, &nested, journal, depth, collector)?
                     {
@@ -4416,20 +4445,17 @@ impl Reducer<'_> {
                     }
                 }
                 "branch" | "match" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => {}
-                    }
                     if !self.preflight_branch_or_match_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
                         return Ok(false);
                     }
-                    if matches!(
-                        collector.block_exit,
-                        Some(PreflightBlockExit::Continue(_) | PreflightBlockExit::Break)
-                    ) {
+                    if collector.terminated
+                        || matches!(
+                            collector.block_exit,
+                            Some(PreflightBlockExit::Continue(_) | PreflightBlockExit::Break)
+                        )
+                    {
                         return Ok(true);
                     }
                     if let Some(val) = collector.last_step_value.take() {
@@ -4477,13 +4503,7 @@ impl Reducer<'_> {
                     }
                     return Ok(true);
                 }
-                _ => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
-                        PreflightCheckpointHit::Next => continue,
-                        PreflightCheckpointHit::ExitBlock => return Ok(true),
-                        PreflightCheckpointHit::NotFound => return Ok(false),
-                    }
-                }
+                _ => return Ok(false),
             }
         }
         Ok(true)
@@ -4538,6 +4558,140 @@ impl Reducer<'_> {
         Ok((frame, Some(cp)))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_step_hooks(
+        &self,
+        ops: &[Step<'_>],
+        event: &str,
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<PreflightHookOutcome, Box<PreflightFailure>> {
+        if !step.is_step() || state.hook_trigger.is_some() || state.decision_hook.is_some() {
+            return Ok(PreflightHookOutcome::Continue);
+        }
+        let hooks: Vec<(String, State)> = journal
+            .event_hooks
+            .iter()
+            .chain(collector.executed.event_hooks.iter())
+            .chain(collector.pending.event_hooks.iter())
+            .filter(|(_, kind, _)| kind == event)
+            .map(|(path, _, captured)| (path.clone(), captured.clone()))
+            .collect();
+        if hooks.is_empty() {
+            return Ok(PreflightHookOutcome::Continue);
+        }
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(PreflightHookOutcome::Incomplete);
+        }
+        let frame = state.frame(step.path).map_err(|error| {
+            Self::preflight_error(
+                step,
+                FrameKey::new("fk1:$invalid").expect("static frame key"),
+                state,
+                collector,
+                error,
+            )
+        })?;
+        let target = step.path.rsplit('/').next().unwrap_or(step.path);
+        let trigger = FrameKey::new(format!("{}/${event}", frame.as_str())).map_err(|error| {
+            Self::preflight_error(step, frame.clone(), state, collector, error.into())
+        })?;
+        for (path, mut captured) in hooks {
+            let registration = captured.frame(&path).map_err(|error| {
+                Self::preflight_error(step, frame.clone(), state, collector, error)
+            })?;
+            if !step_hook_in_scope(&registration, &frame) {
+                continue;
+            }
+            let Some(hook) = ops.iter().find(|op| op.path == path && op.opcode == "hook") else {
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Invalid("registered step hook"),
+                ));
+            };
+            if !hook.operands["target"].is_null() && hook.operands["target"] != target {
+                continue;
+            }
+            captured.path.clone_from(&path);
+            if !hook.operands["filter"].is_null() {
+                let declaration = registration
+                    .as_str()
+                    .strip_prefix("fk1:")
+                    .expect("frame key");
+                let filter =
+                    FrameKey::new(format!("{}/$hook/{declaration}/$filter", trigger.as_str()))
+                        .map_err(|error| {
+                            Self::preflight_error(
+                                step,
+                                frame.clone(),
+                                state,
+                                collector,
+                                error.into(),
+                            )
+                        })?;
+                let saved = journal
+                    .store
+                    .with(|store| store.checkpoint(journal.run_id, &filter))
+                    .map_err(|err| {
+                        Self::preflight_error(step, filter.clone(), state, collector, err.into())
+                    })?;
+                let matched = if let Some(bytes) = saved {
+                    read_step_hook_filter(&bytes).map_err(|err| {
+                        Self::preflight_error(step, filter.clone(), state, collector, err)
+                    })?
+                } else {
+                    if collector.seen_unexecuted_call {
+                        return Ok(PreflightHookOutcome::Incomplete);
+                    }
+                    match self.hook_matches(ops, &path, &captured, target) {
+                        Ok(matched) => matched,
+                        Err(_) => return Ok(PreflightHookOutcome::Incomplete),
+                    }
+                };
+                if !matched {
+                    continue;
+                }
+            }
+            captured.hook_trigger = Some(trigger.clone());
+            captured.inherit_settlement(state);
+            let mut hook_collector = PreflightCollector {
+                seen_unexecuted_call: collector.seen_unexecuted_call,
+                ..Default::default()
+            };
+            match self.preflight_unconditional_block(
+                ops,
+                &path,
+                &captured,
+                journal,
+                depth + 1,
+                &mut hook_collector,
+            ) {
+                Ok(unconditional) => {
+                    let terminated = hook_collector.terminated;
+                    collector.merge_child_ok(hook_collector);
+                    if terminated {
+                        collector.terminated = true;
+                        return Ok(PreflightHookOutcome::ExitBlock);
+                    }
+                    if !unconditional {
+                        return Ok(PreflightHookOutcome::Incomplete);
+                    }
+                }
+                Err(mut failure) => {
+                    collector.prepend_to_failure(&mut failure);
+                    return Err(failure);
+                }
+            }
+        }
+        Ok(PreflightHookOutcome::Continue)
+    }
+
     fn try_preflight_checkpoint(
         step: Step<'_>,
         state: &mut State,
@@ -4552,6 +4706,68 @@ impl Reducer<'_> {
         Ok(match cp.control {
             Control::Next => PreflightCheckpointHit::Next,
             Control::Bind(val) => {
+                let parent_roots = state.bench_roots.clone();
+                match step.opcode {
+                    "call" => {
+                        if let Some(op) = step.operands["operation"].as_str() {
+                            if op == bench::RUN_SUITE {
+                                if let Ok(frame) = state.frame(step.path) {
+                                    state
+                                        .bench_roots
+                                        .insert(step.path.into(), frame.as_str().into());
+                                }
+                            } else if (op == bench::RUN_PATCH || op == bench::EVALUATE_DELTA)
+                                && let Some(root) =
+                                    bench_root_from_args(&step.operands["args"], &parent_roots)
+                            {
+                                state.bench_roots.insert(step.path.into(), root);
+                            }
+                        }
+                    }
+                    "let" => {
+                        record_expr_bench_roots(
+                            step.path,
+                            &step.operands["expression"],
+                            &parent_roots,
+                            &mut state.bench_roots,
+                        );
+                    }
+                    "revise" | "for" | "branch" | "match" | "subflow" | "parallel" => {
+                        if !cp.exit_bench_roots.is_empty() {
+                            rekey_bench_roots(
+                                &cp.exit_bench_roots,
+                                "$exit",
+                                step.path,
+                                &mut state.bench_roots,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                let step_trust: String = match step.opcode {
+                    "decide" => "HumanSigned".into(),
+                    "call" => effects::call_result_trust(step, state)
+                        .unwrap_or_else(|_| "TaskOutput".into()),
+                    "let" | "context" => {
+                        if let Some(eff) = step.operands["effective_trust"].as_str() {
+                            eff.to_owned()
+                        } else if let Some(eff) = val
+                            .get("filesystem")
+                            .and_then(|f| f.get("effective_trust"))
+                            .and_then(Value::as_str)
+                        {
+                            eff.to_owned()
+                        } else if let Some(root) = reference_root(&step.operands["expression"])
+                            .and_then(|k| state.value_trust.get(k))
+                        {
+                            root.clone()
+                        } else {
+                            "PolicyLiteral".into()
+                        }
+                    }
+                    _ => "TaskOutput".into(),
+                };
+                state.value_trust.insert(step.path.into(), step_trust);
                 state.values.insert(step.path.into(), val);
                 let short = step.path.rsplit('/').next().unwrap_or(step.path);
                 state.settled.insert(short.to_owned());
@@ -4575,7 +4791,10 @@ impl Reducer<'_> {
                 }
                 PreflightCheckpointHit::ExitBlock
             }
-            Control::Cancelled(_) | Control::Escalated(_) => PreflightCheckpointHit::ExitBlock,
+            Control::Cancelled(_) | Control::Escalated(_) => {
+                collector.terminated = true;
+                PreflightCheckpointHit::ExitBlock
+            }
         })
     }
 
@@ -4588,12 +4807,12 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
-            return Ok(false);
-        }
         if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
             collector.record_checkpoint(&cp);
             return Ok(true);
+        }
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
         }
         let mut sub_state = state.clone();
         sub_state.path = step.path.into();
@@ -4618,8 +4837,12 @@ impl Reducer<'_> {
             Ok(unconditional) => {
                 let sub_exit = sub_collector.block_exit.take();
                 let sub_had_unexecuted = sub_collector.seen_unexecuted_call;
+                let sub_terminated = sub_collector.terminated;
                 collector.merge_child_ok(sub_collector);
-                if !sub_had_unexecuted && let Some(PreflightBlockExit::Emit(val)) = sub_exit {
+                if sub_terminated && !sub_had_unexecuted {
+                    collector.terminated = true;
+                } else if !sub_had_unexecuted && let Some(PreflightBlockExit::Emit(val)) = sub_exit
+                {
                     collector.last_step_value = Some(val);
                 }
                 Ok(unconditional)
@@ -4640,12 +4863,12 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
-            return Ok(false);
-        }
         if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
             collector.record_checkpoint(&cp);
             return Ok(true);
+        }
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
         }
         let Ok(raw_arms) = array(&step.operands["arms"]) else {
             return Ok(false);
@@ -4761,12 +4984,12 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
-            return Ok(false);
-        }
         if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
             collector.record_checkpoint(&cp);
             return Ok(true);
+        }
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
         }
         let args = step.operands;
         let Ok(items_val) = self.eval(&args["source"]["expression"], state) else {
@@ -4908,12 +5131,12 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
-            return Ok(false);
-        }
         if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
             collector.record_checkpoint(&cp);
             return Ok(true);
+        }
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
         }
         let args = step.operands;
         let Ok(mut value) = self.eval(&args["initial"]["expression"], state) else {
@@ -5006,12 +5229,12 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
-            return Ok(false);
-        }
         if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
             collector.record_checkpoint(&cp);
             return Ok(true);
+        }
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
         }
         let args = step.operands;
         let Ok(items_val) = self.eval(&args["source"]["expression"], state) else {
@@ -5108,20 +5331,126 @@ impl Reducer<'_> {
 
     fn preflight_monitor_step(
         &self,
-        _ops: &[Step<'_>],
+        ops: &[Step<'_>],
         step: Step<'_>,
         state: &State,
         journal: &Journal<'_, '_, '_>,
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
-            return Ok(false);
-        }
         let (frame, maybe_cp) = Self::load_preflight_checkpoint(step, state, journal, collector)?;
         if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
             return Ok(true);
+        }
+        if let Some(epoch) = journal
+            .store
+            .with(|store| store.monitor_epoch(journal.run_id, &frame))
+            .map_err(|err| {
+                Self::preflight_error(step, frame.clone(), state, collector, err.into())
+            })?
+        {
+            for index in 0..epoch.diff_epoch {
+                let epoch_frame =
+                    FrameKey::new(format!("{}@{index}", frame.as_str())).map_err(|err| {
+                        Self::preflight_error(step, frame.clone(), state, collector, err.into())
+                    })?;
+                if let Some(bytes) = journal
+                    .store
+                    .with(|store| store.checkpoint(journal.run_id, &epoch_frame))
+                    .map_err(|err| {
+                        Self::preflight_error(
+                            step,
+                            epoch_frame.clone(),
+                            state,
+                            collector,
+                            err.into(),
+                        )
+                    })?
+                {
+                    let cp = Checkpoint::decode(&bytes).map_err(|err| {
+                        Self::preflight_error(step, epoch_frame.clone(), state, collector, err)
+                    })?;
+                    collector.record_checkpoint(&cp);
+                }
+            }
+            match epoch.phase {
+                crate::storage::MonitorPhase::Completed => {
+                    if !collector.seen_unexecuted_call {
+                        collector.promote_pending();
+                    }
+                    return Ok(true);
+                }
+                crate::storage::MonitorPhase::Phase2Running => {
+                    let ev_bytes = epoch.ev_payload.as_ref().ok_or_else(|| {
+                        Self::preflight_error(
+                            step,
+                            frame.clone(),
+                            state,
+                            collector,
+                            Error::Invalid(RECORDED_SHAPE),
+                        )
+                    })?;
+                    let ev_ref = epoch.ev_payload_ref.as_deref().ok_or_else(|| {
+                        Self::preflight_error(
+                            step,
+                            frame.clone(),
+                            state,
+                            collector,
+                            Error::Invalid(RECORDED_SHAPE),
+                        )
+                    })?;
+                    if crate::approval::encoding::hash(ev_bytes) != ev_ref {
+                        return Err(Self::preflight_error(
+                            step,
+                            frame,
+                            state,
+                            collector,
+                            Error::Invalid("monitor ev_payload digest mismatch"),
+                        ));
+                    }
+                    let ev_value: Value = serde_json::from_slice(ev_bytes).map_err(|err| {
+                        Self::preflight_error(step, frame.clone(), state, collector, err.into())
+                    })?;
+                    if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+                        return Ok(false);
+                    }
+                    if let Some(handler_path) = step.operands["handler_path"].as_str()
+                        && let Ok(event_binding) = string(&step.operands["event_binding"])
+                    {
+                        let mut phase2_state = state.clone();
+                        phase2_state
+                            .epochs
+                            .push((step.path.to_owned(), epoch.diff_epoch));
+                        phase2_state
+                            .values
+                            .insert(event_binding.to_owned(), ev_value);
+                        let mut handler_collector = PreflightCollector {
+                            seen_unexecuted_call: collector.seen_unexecuted_call,
+                            ..Default::default()
+                        };
+                        match self.preflight_unconditional_block(
+                            ops,
+                            handler_path,
+                            &phase2_state,
+                            journal,
+                            depth + 1,
+                            &mut handler_collector,
+                        ) {
+                            Ok(_) => collector.merge_child_ok(handler_collector),
+                            Err(mut failure) => {
+                                collector.prepend_to_failure(&mut failure);
+                                return Err(failure);
+                            }
+                        }
+                    }
+                    return Ok(false);
+                }
+                crate::storage::MonitorPhase::Phase1Idle => {}
+            }
+        }
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
         }
         if let Err(error) = self.preflight_watch_adapter(step, state, journal) {
             return Err(Self::preflight_error(step, frame, state, collector, error));
@@ -5139,12 +5468,12 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
-            return Ok(false);
-        }
         if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
             collector.record_checkpoint(&cp);
             return Ok(true);
+        }
+        if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
+            return Ok(false);
         }
         let args = step.operands;
         let subject_expr = &args["subject"]["expression"];
@@ -5200,8 +5529,11 @@ impl Reducer<'_> {
                     Ok(unconditional) => {
                         let arm_exit = arm_collector.block_exit.take();
                         let arm_had_unexecuted = arm_collector.seen_unexecuted_call;
+                        let arm_terminated = arm_collector.terminated;
                         collector.merge_child_ok(arm_collector);
-                        if !arm_had_unexecuted {
+                        if arm_terminated && !arm_had_unexecuted {
+                            collector.terminated = true;
+                        } else if !arm_had_unexecuted {
                             match arm_exit {
                                 Some(PreflightBlockExit::Emit(val)) => {
                                     collector.last_step_value = Some(val);
@@ -5236,14 +5568,42 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
+        let hook_start = self.preflight_step_hooks(
+            ops,
+            "on_step_start",
+            step,
+            state,
+            journal,
+            depth,
+            collector,
+        )?;
+        if matches!(hook_start, PreflightHookOutcome::ExitBlock) {
+            return Ok(true);
+        }
+        let (frame, maybe_cp) = Self::load_preflight_checkpoint(step, state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
+            collector.record_checkpoint(&cp);
+            if !matches!(cp.control, Control::Cancelled(_) | Control::Escalated(_)) {
+                return match self.preflight_step_hooks(
+                    ops,
+                    "on_step_complete",
+                    step,
+                    state,
+                    journal,
+                    depth,
+                    collector,
+                )? {
+                    PreflightHookOutcome::Continue | PreflightHookOutcome::ExitBlock => Ok(true),
+                    PreflightHookOutcome::Incomplete => Ok(false),
+                };
+            }
+            return Ok(true);
+        }
+        if matches!(hook_start, PreflightHookOutcome::Incomplete) {
+            return Ok(false);
+        }
         match step.opcode {
             "call" => {
-                let (frame, maybe_cp) =
-                    Self::load_preflight_checkpoint(step, state, journal, collector)?;
-                if let Some(cp) = maybe_cp {
-                    collector.record_checkpoint(&cp);
-                    return Ok(true);
-                }
                 match self.preflight_call_adapter(
                     ops,
                     step,
@@ -5272,15 +5632,7 @@ impl Reducer<'_> {
             "branch" | "match" => {
                 self.preflight_branch_or_match_step(ops, step, state, journal, depth, collector)
             }
-            _ => {
-                if let (_, Some(cp)) =
-                    Self::load_preflight_checkpoint(step, state, journal, collector)?
-                {
-                    collector.record_checkpoint(&cp);
-                    return Ok(true);
-                }
-                Ok(false)
-            }
+            _ => Ok(false),
         }
     }
 
