@@ -25,6 +25,7 @@ import tempfile
 import time
 import tomllib
 import unittest
+from unittest import mock
 from pathlib import Path
 from typing import Any
 
@@ -3897,6 +3898,65 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
         # 5. run_offline refuses seeds > u64::MAX.
         with self.assertRaisesRegex(ValueError, "u64"):
             HARNESS.run_offline("/usr/bin/true", GOLDEN_DIR, seeds=u64_over)
+
+    def test_wrong_suite_file_many_pairs_uses_linear_top5_sampling_without_full_sort(self):
+        # Round-9 regression: when a simulation report names the wrong suite file with N distinct
+        # in-range (case, seed) pairs, validate_simulation_report must count all N unexpected
+        # pairs and retain only the deterministic lexicographic top-5 sample in O(|observed_cases|)
+        # time without sorting all N tuples.
+        u64_max = (1 << 64) - 1
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 500)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+
+        # Build 1,500 distinct in-range pairs (500 seeds x 3 cases) in reverse order under a wrong suite file.
+        wrong_file = "wrong-suite.afl.sim.json"
+        base_rep = _make_sim_report(sc, exp_suite, seeds=500, ir_digest=valid_ir_digest)
+        base_rep["suites"][0]["file"] = wrong_file
+        base_rep["suites"][0]["cases"].reverse()
+        n_pairs = len(base_rep["suites"][0]["cases"])
+        self.assertEqual(n_pairs, 1500)
+
+        first_case = sorted(c.name for c in exp_suite.cases)[0]
+        expected_top5 = ", ".join(f"{wrong_file}:{first_case}@{s}" for s in range(1, 6))
+
+        real_sorted = sorted
+        max_sorted_len = 0
+
+        def _spy_sorted(iterable: Any, /, *args: Any, **kwargs: Any) -> list[Any]:
+            nonlocal max_sorted_len
+            materialized = list(iterable)
+            if len(materialized) > max_sorted_len:
+                max_sorted_len = len(materialized)
+            return real_sorted(materialized, *args, **kwargs)
+
+        for label, seeds_arg in (("seeds_500", 500), ("seeds_u64_max", u64_max)):
+            with self.subTest(case=label):
+                rep = copy.deepcopy(base_rep)
+                rep["seed_end"] = seeds_arg
+                raw_json = json.dumps(rep)
+                max_sorted_len = 0
+                t0 = time.monotonic()
+                with mock.patch("builtins.sorted", side_effect=_spy_sorted):
+                    res = HARNESS.validate_simulation_report(
+                        _make_cmd_result(raw_json), sc, exp_suite, seeds_arg, valid_ir_digest
+                    )
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 2.0, f"expected linear-time validation, took {elapsed:.3f}s")
+                self.assertLessEqual(
+                    max_sorted_len,
+                    20,
+                    f"validate_simulation_report called sorted() on {max_sorted_len} items (expected no full sort of {n_pairs} unexpected pairs)",
+                )
+                self.assertFalse(res["passed"])
+                self.assertEqual(res["unique_passes"], 0)
+                self.assertEqual(res["missing_pairs"], len(exp_suite.cases) * seeds_arg)
+                unexpected_errs = [
+                    e for e in res["errors"] if f"unexpected {n_pairs} (file, case, seed) pairs" in e
+                ]
+                self.assertEqual(len(unexpected_errs), 1, res["errors"])
+                self.assertIn(f"(e.g. {expected_top5})", unexpected_errs[0])
 
 
 if __name__ == "__main__":

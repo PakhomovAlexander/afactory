@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -1485,7 +1486,8 @@ def validate_simulation_report(
     seen_pairs: set[tuple[str, str, int]] = set()
     valid_expected_seen: set[tuple[str, str, int]] = set()
     passed_unique_pairs: set[tuple[str, str, int]] = set()
-    duplicate_pairs: list[tuple[str, str, int]] = []
+    duplicate_count = 0
+    extra_count = 0
     denial_checked = 0
     denial_writes = 0
     reconciliations_total = 0
@@ -1521,12 +1523,14 @@ def validate_simulation_report(
         pair_file = suite_file if suite_file_is_str else "<invalid-file>"
         pair = (pair_file, name, seed)
         if pair in seen_pairs:
-            duplicate_pairs.append(pair)
+            duplicate_count += 1
             errors.append(f"{ctx}: duplicate (file, case, seed) pair {pair}")
             continue
         seen_pairs.add(pair)
         if suite_file_is_str and suite_file == expected_suite.sim_file:
             valid_expected_seen.add(pair)
+        else:
+            extra_count += 1
 
         case_errors: list[str] = []
         if case["passed"] is not True:
@@ -1701,11 +1705,15 @@ def validate_simulation_report(
             f"(e.g. {sample})"
         )
 
-    extra_pairs = sorted(p for p in seen_pairs if p not in valid_expected_seen)
-    if extra_pairs:
-        sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in extra_pairs[:5])
+    if extra_count > 0:
+        # Linear-time O(|observed_cases| log 5) selection of the 5 smallest unexpected pairs
+        # (never sort all N unexpected pairs).
+        extra_sample = heapq.nsmallest(
+            5, (p for p in seen_pairs if p not in valid_expected_seen)
+        )
+        sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in extra_sample)
         errors.append(
-            f"simulation: unexpected {len(extra_pairs)} (file, case, seed) pairs (e.g. {sample})"
+            f"simulation: unexpected {extra_count} (file, case, seed) pairs (e.g. {sample})"
         )
 
     if len(passed_unique_pairs) != expected_unique:
@@ -1734,7 +1742,7 @@ def validate_simulation_report(
         )
 
     summary["unique_passes"] = len(passed_unique_pairs)
-    summary["duplicate_pairs"] = len(duplicate_pairs)
+    summary["duplicate_pairs"] = duplicate_count
     summary["missing_pairs"] = missing_count
     summary["denial_escalation_cases_checked"] = denial_checked
     summary["denial_escalation_writes"] = denial_writes
