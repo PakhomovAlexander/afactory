@@ -19,6 +19,79 @@ publish step — so everything it carried shipped in `0.9.0-rc.6`.
 Changes since the last release are notes under [`changelog.d/`](changelog.d/), one file per
 pull request; the release pull request collects them here.
 
+## [0.16.1-rc.3] - 2026-12-31
+
+<!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->
+
+### Authority compatibility
+
+Breaking combined Scenario/Ant and publication shapes: Scenario definitions/bundles 12, policy 8, pins/runs/list 12, Store 18 with retained driver 2 and typed bounded preflight waits; Ant definition 12, pin/tick 13, state/list 14, inspection 9; adapter request 8/response 3, workspace config 3/state 6 and GitHub journal 9, native Git candidate request/export 2. Nightly config/publish 2 and native nightly service/job/completion 1 retain separate release scope and external signing permission. Implementation startup scope 2 retains exact native scoped publication, finite progress and bounded repairs. Builtin backlog Actions settle native verified Documents and dispatch to receiver-owned native, GitHub, Markdown or Jira destinations. Markdown configuration and configured publication observations use version 2. Generic signed and performance authority stay separate. Direct cluster Task confirmations use version 3 and execution status uses version 7, execution version 3 and bundles version 4. Cluster Scenario Runs and child bindings use version 1. The RunEvent version 6 journal records the exact Gate Decision. Finish or discard prior-release state; no migration or replay of retired shapes. Review and commit authority and refresh its lock before adoption. Performance executor 5, history 2, equivalence 2 and schedule 3 remain required. Native Task kernel failures are execution_failed/kernel_execution (exit 8); Task state/status/findings 3, inspection 24 and report/checks 4 replace their earlier public formats. Scenario terminal outcome 2 carries that failure without repair or publication authority. CI Health Phase 1 retains typed accepted/refused diagnosis, exact-head evidence and report-only remedies. Its watchdog remains inactive. Mac host offer receipts use version 2. Mac lifecycle, journal and worker contracts use version 1. Mac supervisor requests use version 2 and bind native Task execution to guest boot proof. Placed Tasks capture separate run authority version 2.
+
+### Changes
+
+- Release of reviewed source `15cd4bd048e1f4d43a95fce392366282e1bfce12`; collected change notes follow.
+
+- Native AFL Provider prompts can include journal source without masking its Rust token bindings.
+  Credential and login-challenge screening remains in place.
+
+- Run release PR validation on Linux and keep both Linux and macOS in the tagged release gate.
+  Keep draft release events from cancelling ready PR checks and reuse class receipts when
+  rerunning failed validation jobs.
+  [ADR-0045](../docs/adr/0045-one-release-train-and-a-pin-that-binds-bytes.md)
+- Let the release controller reuse the retained plan and passing jobs after a failed-jobs
+  rerun. A cancelled or skipped rerun with a retained plan still blocks merge.
+
+- Accept a verified signed AFL run report in the PR report gate without a duplicate legacy Task
+  report. The gate still checks the PR description, lines added, and test quarantine.
+  [Decision](../docs/adr/2026-07-07-accept-verified-afl-reports-in-the-pr-gate.md)
+
+- Restore the five golden AFL workflows' offline simulations on v0.16.0 with
+  `afl/sim-suite@2` fixtures and current Git checkout and snapshot references.
+
+- Add an AFL V1 template and offline simulations for bounded targeted repair with separate
+  bugs and correctness review and independent fix verification
+  ([ADR-0054](docs/adr/0054-keep-targeted-repair-distinct-from-complete-review.md)).
+
+- Read Task reports from one committed Store snapshot and count verified repairs for findings
+  carried forward into the closed Round used by the repair.
+
+- Add seven AFL V1 implementation and bugfix workflows with bounded targeted repair,
+  independent verification, and offline simulation suites.
+
+- Add locked AFL V1 workflows and deterministic simulations for both performance research routes,
+  with measured acceptance, independent review, and one bounded experiment revision.
+
+- Add a locked AFL V1 design workflow with required Terra and Kimi challenges, bounded revision,
+  independent verification and maintainer acceptance. Its offline suite covers three outcomes.
+
+- Add offline-tested AFL anomaly guardian and remediation workflows with ten deterministic receipt
+  detectors, cross-epoch deduplication, and signed approval for checked repair candidates.
+
+- Generalized `implementer::Configuration` admission and authorization to accept any host-admitted non-empty provider alias, model (removing the hardcoded `gpt-6.2-sol` and `codex_sol` restrictions on Codex subscription and HTTP implementers), and optional `check_profile` (`GAP-RC13-06`).
+- Preserved bounded, redacted `git apply` stderr diagnostics across `af-extension` (`OverlayOutput.stderr_diagnostic`), `af-connector` (`Overlay::snapshot_diagnosed`), and `implementer::dispatch_turns` so corrective patch retry turns see the exact failing hunk/line instead of a blind rejection (`GAP-RC13-10`).
+- Compacted pure new-file additions inside `local_git::implementer_source`'s `prior_diff` when the full file text is already provided verbatim in `source_tree.files`, preventing 2x prompt token duplication while keeping unified diffs for modified existing files (`GAP-RC13-10`).
+
+- Fixed confined Codex CLI execution under `context.filesystem` (`GAP-RC13-01`): synthesized a zero-secret placeholder `id_token` JWT for sandboxed `auth.json`, forwarded `chatgpt-account-id` strictly on the host side via host-scoped `CredentialMediation.extra_upstream_headers` (while unconditionally stripping sandbox-supplied account headers), and configured Codex's `af_broker` provider to route directly to the local loopback credential-mediating broker via a dedicated bridge argument instead of opening a blocked `CONNECT chatgpt.com:443` tunnel.
+- Extended `@af/workspace@1` read-only workspace support (`readonly_workspace.rs`) with host-controlled workspace verification and per-turn live grant revalidation to `claude_subscription`, added configurable `max_readonly_turns` (validated eagerly in `1..=32`) across `codex_subscription`, `antigravity`, `claude_subscription`, and `providers.d` profiles, and bumped persisted provider profiles from `af/provider-profile@1` to `af/provider-profile@2` per ADR-0145 (`GAP-RC13-01`).
+- Brought `claude_subscription`, `kimi_cli`, and HTTP `provider.rs` (including generic HTTPS and remote worker routes) to full custom-schema parity (`GAP-RC13-02`) by deriving provider JSON Schemas from compiled AFL IR (`json_schema_from_ir_type`) when static `result_schema` is omitted.
+
+- Add four pinned AFL V1 backlog triage workflows with strict offline simulations for
+  agreement, stale issue revisions, disputes and escalation.
+
+- AFL backlog triage seals author reports to the captured tree and checks repository citations
+  before dispatching an independent verifier. Report verification retains the exact tree,
+  sources, sealed report, check receipt, and independent evaluation.
+
+- Resolve direct and transitive AFL extension imports through pinned package descriptors,
+  including the reference issue connector. Pin the AFL triage rubric, validate captured issue
+  and resolution evidence, and return a distinct duplicate verdict.
+
+- Added `af lang status <run_id> --revise-state [--json]` and `afl_engine::reducer::inspect_revise_states` / `inspect_revise_states_with_ir` to inspect committed `revise` / `for` / `for_each` epoch-loop states, outcomes, step outputs, and `last_committed_state` strictly read-only from a single SQLite Store snapshot without checkpointing WAL files or weakening static `revise` iteration bounds; extended `schemas/afl-status-v1.json` in place with optional closed `revise_states` under `afl/status@1` (explicit owner exception to ADR-0145 clause 2).
+- Added root-controlled `/etc/af/repositories.d/*.toml` (`af/repository-profile@1`) drop-in support merged into `[execution.local_repositories]` with fail-closed root-ownership, non-symlink ancestor/directory/file, strict `owner/repo` slug, and duplicate-slug checks so per-repository admission does not require monolithic `/etc/af/host-admission.toml` edits.
+
+- Fixed `local_git::mount` to resolve run-scoped `RepoTree` and `text/x-patch` mounts by verified `ArtifactRef` media type instead of hardcoded mount names (`candidate_tree`, `diff_patch`, `candidate_diff`), preventing silent `af lang check` passes from failing at runtime with `MountUnavailable` (`GAP-RC13-08`).
+- Added `af lang artifact list` and `af lang artifact export` to inspect and export digest-, size-, and media-type-verified sealed artifacts from a run's private Store without exposing internal storage filenames (`GAP-RC13-12`).
+
 ## [0.16.0] - 2026-12-27
 
 <!-- af-release-targets:v1 aarch64-apple-darwin aarch64-unknown-linux-musl x86_64-unknown-linux-musl -->

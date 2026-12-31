@@ -1,2 +1,0 @@
-- Fixed `local_git::mount` to resolve run-scoped `RepoTree` and `text/x-patch` mounts by verified `ArtifactRef` media type instead of hardcoded mount names (`candidate_tree`, `diff_patch`, `candidate_diff`), preventing silent `af lang check` passes from failing at runtime with `MountUnavailable` (`GAP-RC13-08`).
-- Added `af lang artifact list` and `af lang artifact export` to inspect and export digest-, size-, and media-type-verified sealed artifacts from a run's private Store without exposing internal storage filenames (`GAP-RC13-12`).
