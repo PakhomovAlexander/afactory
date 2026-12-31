@@ -293,10 +293,18 @@ fn load_profiles_from_dir(dir: &Path, user_local: bool) -> Result<Vec<ProviderPr
             ))
         })?;
         if profile.schema != PROFILE_SCHEMA {
-            return Err(refused(format!(
-                "provider profile `{}` has unsupported schema (expected `{PROFILE_SCHEMA}`)",
-                path.display(),
-            )));
+            let detail = if profile.schema == "af/provider-profile@1" {
+                format!(
+                    "provider profile `{}` has unsupported schema `af/provider-profile@1` (expected `{PROFILE_SCHEMA}`)",
+                    path.display(),
+                )
+            } else {
+                format!(
+                    "provider profile `{}` has unsupported schema (expected `{PROFILE_SCHEMA}`)",
+                    path.display(),
+                )
+            };
+            return Err(refused(detail));
         }
         if !matches!(
             profile.backend.as_str(),
