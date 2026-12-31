@@ -130,7 +130,8 @@ impl Access {
         self.ensure_no_failure()?;
         let dir = self.directory()?;
         check_directory(&dir, self.runner_uid)?;
-        let bytes = record(&dir.join("ready"), self.runner_uid, MAX_BUNDLE_BYTES)?;
+        let ready = dir.join("ready");
+        let bytes = record(&ready, self.runner_uid, MAX_BUNDLE_BYTES)?;
         let (run_id, expected, effects): (String, String, Vec<receipt::Effect>) =
             serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         self.check_claim(&run_id)?;
@@ -140,26 +141,31 @@ impl Access {
         }
         let issued = self.issued()?;
         let path = issued.join(&self.job.job_id);
+        let check_manifest = || {
+            if record(&ready, self.runner_uid, MAX_BUNDLE_BYTES)? != bytes {
+                return Err(BAD_RECORD);
+            }
+            Ok(())
+        };
         if !path.try_exists().map_err(|_| UNAVAILABLE)? {
             let bundle = receipt::issue(&self.job, &run_id, effects, &result, issue_time()?, key)
                 .map_err(|e| e.code())?;
+            check_manifest()?;
             self.check_claim(&run_id)?;
             self.ensure_no_failure()?;
             if publish_once(&issued, &self.job.job_id, &bundle)? {
+                check_manifest()?;
                 self.ensure_no_failure()?;
                 return self.check_claim(&run_id);
             }
         }
-        // Concurrent issuers can sign at different times. Acknowledge only
-        // the committed winner, including when the other process has yet to
-        // sync the directory. Never overwrite a conflicting or invalid proof.
-        let bundle = record(&path, self.issuer_uid, MAX_BUNDLE_BYTES)?;
-        let proof = receipt::verify(&self.job, &bundle, &result, self.live_time()?, &self.key)
-            .map_err(|e| e.code())?;
-        if proof.run_id() != run_id {
-            return Err(MISMATCH);
+        // Concurrent issuers can sign at different times. Use the live
+        // reader's durability, run and effect checks for the actual winner.
+        let winner = self.read_artifacts_for(Some(&run_id))?;
+        if winner.result != result {
+            return Err(BAD_RECORD);
         }
-        sync_directory(&issued)?;
+        check_manifest()?;
         self.ensure_no_failure()?;
         self.check_claim(&run_id)
     }

@@ -1,6 +1,13 @@
 //! Runner records are immutable. Only an absent record can be pending.
 use super::*;
 
+#[derive(Debug)]
+pub(in crate::lang) struct LiveArtifacts {
+    pub(in crate::lang) bundle: Vec<u8>,
+    pub(in crate::lang) result: Vec<u8>,
+    pub(in crate::lang) proof: receipt::VerifiedExecution,
+}
+
 fn present(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -22,8 +29,24 @@ pub(super) fn optional_record(path: &Path, owner: u32, limit: usize) -> Result<O
 
 // Do not expose reducer diagnostics or output. The claim commits to the job,
 // native run and authority generation. Each has only one terminal outcome.
-fn failure_marker(claim: &[u8]) -> String {
-    format!("afl/execution-failed@1\n{}", digest(claim))
+fn failure_marker(claim_digest: &str, reason: Rejection) -> String {
+    format!(
+        "afl/execution-rejection@1\n{}\n{claim_digest}",
+        reason.code()
+    )
+}
+
+fn rejection(marker: &[u8], claim: &[u8]) -> Result<Rejection> {
+    let claim_digest = digest(claim);
+    [
+        Rejection::Failed,
+        Rejection::Uncertain,
+        Rejection::Oversized,
+        Rejection::Incomplete,
+    ]
+    .into_iter()
+    .find(|reason| marker == failure_marker(&claim_digest, *reason).as_bytes())
+    .ok_or(BAD_RECORD)
 }
 
 impl Access {
@@ -34,7 +57,7 @@ impl Access {
         Ok(())
     }
 
-    pub(in crate::lang) fn record_failure(&self, run_id: &str) -> Result<()> {
+    pub(in crate::lang) fn record_failure(&self, run_id: &str, reason: Rejection) -> Result<()> {
         self.check_run(run_id)?;
         let dir = self.directory()?;
         if present(&dir.join("ready"))?
@@ -43,18 +66,34 @@ impl Access {
         {
             return Err(BAD_RECORD);
         }
-        let marker = failure_marker(&self.claim_bytes(run_id)?);
+        let marker = failure_marker(&digest(&self.claim_bytes(run_id)?), reason);
         self.recheck()?;
         publish(&dir, "failed", marker.as_bytes())?;
         self.check_run(run_id)
     }
 
+    pub(in crate::lang) fn read_artifacts(&self) -> Result<LiveArtifacts> {
+        self.read_artifacts_for(None)
+    }
+
+    pub(in crate::lang) fn read_artifacts_for(
+        &self,
+        expected_run: Option<&str>,
+    ) -> Result<LiveArtifacts> {
+        self.read_with_sync(expected_run, sync_directory)
+    }
+
     /// Read in reverse publication order. A concurrent issuer can turn a
     /// pending observation into a later success, never a false corruption.
-    pub(in crate::lang) fn read_artifacts(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+    pub(super) fn read_with_sync(
+        &self,
+        expected_run: Option<&str>,
+        sync: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<LiveArtifacts> {
         let dir = self.directory()?;
+        let issued = self.issued()?;
         let proof = optional_record(
-            &self.issued()?.join(&self.job.job_id),
+            &issued.join(&self.job.job_id),
             self.issuer_uid,
             MAX_BUNDLE_BYTES,
         )?;
@@ -82,45 +121,85 @@ impl Access {
         if claim != self.claim_bytes(&run_id)? {
             return Err("E_STALE_ADMISSION");
         }
+        if expected_run.is_some_and(|id| id != run_id) {
+            return Err(MISMATCH);
+        }
         if let Some(marker) = failed {
-            if marker != failure_marker(&claim).as_bytes()
-                || proof.is_some()
-                || ready.is_some()
-                || result.is_some()
-            {
+            if proof.is_some() || ready.is_some() || result.is_some() {
                 return Err(BAD_RECORD);
             }
+            let reason = rejection(&marker, &claim)?;
+            sync_directory(&dir)?;
             self.recheck()?;
-            return Err(FAILED);
+            return Err(reason.code());
         }
         if let Some(ready) = ready {
-            let (id, expected, _): (String, String, Vec<receipt::Effect>) =
+            let (id, expected, effects): (String, String, Vec<receipt::Effect>) =
                 serde_json::from_slice(&ready).map_err(|_| BAD_RECORD)?;
             if id != run_id || expected != digest(result.as_deref().ok_or(BAD_RECORD)?) {
                 return Err(BAD_RECORD);
             }
+            if let Some(bundle) = proof {
+                let result = result.ok_or(BAD_RECORD)?;
+                // The issuer syncs the file before linking it into issued/.
+                // Its directory sync may still be in flight, or interrupted.
+                // Finish that same durability barrier before trusting the name.
+                sync(&issued)?;
+                let proof =
+                    receipt::verify(&self.job, &bundle, &result, self.live_time()?, &self.key)
+                        .map_err(|e| e.code())?;
+                if proof.run_id() != run_id {
+                    return Err(MISMATCH);
+                }
+                if proof.effects() != effects {
+                    return Err(BAD_RECORD);
+                }
+                self.ensure_no_failure()?;
+                self.check_claim(&run_id)?;
+                return Ok(LiveArtifacts {
+                    bundle,
+                    result,
+                    proof,
+                });
+            }
         } else if proof.is_some() {
             return Err(BAD_RECORD);
-        }
-        if let Some(proof) = proof {
-            return Ok((proof, result.ok_or(BAD_RECORD)?));
         }
         if let Some(staged) = result {
             serde_json::from_slice::<serde::de::IgnoredAny>(&staged).map_err(|_| BAD_RECORD)?;
         } else if self.require_runner().is_ok()
-            && crate::lang::lifecycle::managed_terminal_failed(
-                self.state_dir()?,
-                &run_id,
-                &self.job.pin_digest,
-            )
-            .map_err(|_| UNAVAILABLE)?
+            && let Some(reason) = crate::lang::lifecycle::managed_terminal_rejection(self, &run_id)
+                .map_err(|_| UNAVAILABLE)?
         {
             // The runner can see a committed failure even if it crashed before
             // sharing the marker. Only recovery may publish it for other UIDs.
             self.recheck()?;
-            return Err(FAILED);
+            return Err(reason.code());
         }
         self.recheck()?;
         Err(PENDING)
+    }
+}
+
+#[test]
+fn rejection_markers_are_bounded_and_specific_to_the_claim() {
+    let claim = b"only this run and grant";
+    for reason in [
+        Rejection::Failed,
+        Rejection::Uncertain,
+        Rejection::Oversized,
+        Rejection::Incomplete,
+    ] {
+        let marker = failure_marker(&digest(claim), reason);
+        assert!(marker.len() <= 128);
+        assert_eq!(rejection(marker.as_bytes(), claim), Ok(reason));
+        assert_eq!(
+            rejection(marker.as_bytes(), b"another run"),
+            Err(BAD_RECORD)
+        );
+        assert_eq!(
+            rejection(format!("{marker}\n").as_bytes(), claim),
+            Err(BAD_RECORD)
+        );
     }
 }

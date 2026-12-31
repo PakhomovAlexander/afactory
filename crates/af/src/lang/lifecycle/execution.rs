@@ -2286,7 +2286,7 @@ impl BoundExecution {
         source_policy: Option<ExecutionPolicy>,
     ) -> Result<()> {
         if let Some(binding) = Self::prepare(state, run, pin, host, source_policy)? {
-            binding.persist(state, run)?;
+            binding.persist(state, run, || Ok(()))?;
         }
         Ok(())
     }
@@ -2628,7 +2628,12 @@ impl BoundExecution {
         Ok(Some(binding))
     }
 
-    pub(super) fn persist(&self, state: &State, run: &RunContext) -> Result<()> {
+    pub(super) fn persist(
+        &self,
+        state: &State,
+        run: &RunContext,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let bytes = serde_json::to_vec(self).map_err(refused)?;
         let id = digest(&bytes);
         if run.run_id.strip_prefix(RUN_PREFIX) != Some(super::digest_name(&id)?) {
@@ -2636,7 +2641,7 @@ impl BoundExecution {
                 "AFL execution declaration changed before admission",
             ));
         }
-        state.put("execution", &id, &bytes)
+        state.put_checked("execution", &id, &bytes, check)
     }
 
     pub(super) fn open(state: &State, run: &RunContext) -> Result<Option<Self>> {
@@ -3004,9 +3009,11 @@ impl BoundExecution {
                 if &live != pinned {
                     return Err(refused("AFL provider differs from the signed run"));
                 }
-                let adapter = config
-                    .adapter(id, pin, local_git)?
-                    .with_managed(host.managed.as_ref(), &run.run_id)?;
+                let adapter = config.adapter(id, pin, local_git)?.with_managed(
+                    host.managed.as_ref(),
+                    run,
+                    &pin.trust,
+                )?;
                 api_providers.insert(id.as_str(), (adapter, live));
             }
         }
@@ -3454,6 +3461,7 @@ impl Host for Runtime<'_> {
         if let Some(access) = &self.host.managed {
             if run.run_id != self.root_run_id
                 || call.provider.is_none()
+                || !super::protected::supports_resolved_context(&call.arguments["context"])
                 || !call.read_only
                 || !call.tools.is_empty()
                 || call.placement.is_some()

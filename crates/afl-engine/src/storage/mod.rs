@@ -714,6 +714,37 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn start_local_checked<E: From<Error>>(
+        &mut self,
+        run_id: &str,
+        header: &RunHeader,
+        nonce: &str,
+        proof: &[u8],
+        admitted_at_ms: i64,
+        check: impl FnOnce() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let tx = self.writer()?;
+        tx.execute(
+            "INSERT INTO requester_challenges VALUES (?1, ?2, ?3)",
+            params![nonce, header.bytes, proof],
+        )
+        .map_err(Error::from)?;
+        if tx
+            .execute(
+                "INSERT INTO runs VALUES (?1, ?2, ?3, ?4) ON CONFLICT (run_id) DO NOTHING",
+                params![run_id, header.pin_digest, header.bytes, admitted_at_ms],
+            )
+            .map_err(Error::from)?
+            != 1
+        {
+            return Err(Error::Conflict("run header").into());
+        }
+        check()?;
+        tx.commit()?;
+        self.observe(run_id, RunCommit::Admission);
+        Ok(())
+    }
+
     /// Retires an unused decision and retains its nonce as a tombstone.
     pub fn revoke_decision(&mut self, key: &DecisionKey) -> Result<()> {
         let tx = self.writer()?;

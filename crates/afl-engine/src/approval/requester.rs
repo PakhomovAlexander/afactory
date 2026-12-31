@@ -168,6 +168,24 @@ pub fn admit_local_actor(
     Ok(())
 }
 
+/// Admit an authenticated actor subject to a final host veto. The requester
+/// proof and the run are tentative until the check inside the writer succeeds.
+pub fn admit_local_actor_checked(
+    store: &mut Store,
+    run: RunContext,
+    trust: &VerifiedTrust,
+    revoked: &BTreeSet<String>,
+    now_ms: i64,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if run.started_by != run.on_behalf_of {
+        return Err(Error::Challenge);
+    }
+    let id = run.run_id.clone();
+    let (header, nonce, proof) = prepare_migrated_local_actor(run, trust, revoked, now_ms)?;
+    store.start_local_checked(&id, &header, &nonce, &proof, now_ms, check)
+}
+
 /// Prepare an admitted local-actor `RunHeader` and `(nonce, proof)` pair without writing
 /// to the Store yet, so `commit_cutover` can persist them atomically with migration commit.
 pub fn prepare_migrated_local_actor(

@@ -585,6 +585,17 @@ impl Configuration {
             && self.kimi_cli.is_none()
     }
 
+    pub(super) fn supports_context_budget(&self, tokens: u64) -> bool {
+        let remaining = self.harness.ceiling.tokens.saturating_sub(tokens);
+        let output = remaining.min(u64::from(self.max_output_tokens));
+        tokens > 0
+            && output > 0
+            && self
+                .model_route()
+                .and_then(|route| route.pricing.maximum(tokens, output))
+                .is_some_and(|amount| amount <= self.hard_cost_cap_microusd)
+    }
+
     pub(super) fn declaration(
         &self,
         id: &str,
@@ -841,7 +852,25 @@ pub(super) struct ProviderAdapter<'a> {
     connector: Option<Connector>,
     bearer: String,
     signer: minisign::SecretKey,
-    managed: Option<(Access, String)>,
+    managed: Option<std::sync::Arc<ManagedInvocation>>,
+}
+
+struct ManagedInvocation {
+    access: Access,
+    run: RunContext,
+    trust: VerifiedTrust,
+}
+
+impl ManagedInvocation {
+    fn active(&self) -> bool {
+        let Ok(revoked) = super::host::Host::live_revocations() else {
+            return false;
+        };
+        self.access.check_run(&self.run.run_id).is_ok()
+            && super::now().is_ok_and(|now| {
+                afl_engine::approval::check_run(&self.run, &self.trust, &revoked, now).is_ok()
+            })
+    }
 }
 
 struct ProviderWorkerHandler<'a> {
@@ -1076,11 +1105,15 @@ impl Adapter for ProviderAdapter<'_> {
         call: &Call<'_>,
         effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        if let Some((access, run_id)) = &self.managed {
-            if effect.run_id != *run_id || call.pool_target.is_some() {
+        if let Some(guard) = &self.managed {
+            if effect.run_id != guard.run.run_id
+                || call.pool_target.is_some()
+                || !super::protected::supports_resolved_context(&call.arguments["context"])
+            {
                 return Err(reducer::Error::Invalid("E_PROTECTED_ROUTE_UNAVAILABLE"));
             }
-            access
+            guard
+                .access
                 .check_effect(effect)
                 .map_err(reducer::Error::Invalid)?;
         }
@@ -1181,12 +1214,21 @@ impl Adapter for ProviderAdapter<'_> {
 }
 
 impl ProviderAdapter<'_> {
-    pub(super) fn with_managed(mut self, access: Option<&Access>, run_id: &str) -> Result<Self> {
+    pub(super) fn with_managed(
+        mut self,
+        access: Option<&Access>,
+        run: &RunContext,
+        trust: &VerifiedTrust,
+    ) -> Result<Self> {
         if let Some(access) = access {
             if !self.config.supports_managed(self.settings) {
                 return Err(refused("E_PROTECTED_ROUTE_UNAVAILABLE"));
             }
-            self.managed = Some((access.clone(), run_id.to_owned()));
+            self.managed = Some(std::sync::Arc::new(ManagedInvocation {
+                access: access.clone(),
+                run: run.clone(),
+                trust: trust.clone(),
+            }));
         }
         Ok(self)
     }
@@ -1221,9 +1263,10 @@ impl ProviderAdapter<'_> {
                 )
             })
             .ok_or(reducer::Error::Deadline)?;
-        if let Some((access, _)) = &self.managed {
+        if let Some(guard) = &self.managed {
             deadline_unix_ms = deadline_unix_ms.min(
-                u64::try_from(access.job.expires_at_ms).map_err(|_| reducer::Error::Deadline)?,
+                u64::try_from(guard.access.job.expires_at_ms)
+                    .map_err(|_| reducer::Error::Deadline)?,
             );
         }
         let challenge = InferenceChallenge::new(InferenceBinding {
@@ -1256,8 +1299,8 @@ impl ProviderAdapter<'_> {
             &signature.into_string(),
             &self.config.minisign_public_key,
         )?;
-        if let Some((access, run_id)) = self.managed.clone() {
-            return Ok(permit.with_release_check(move || access.check_run(&run_id).is_ok())?);
+        if let Some(guard) = self.managed.clone() {
+            return Ok(permit.with_release_check(move || guard.active())?);
         }
         Ok(permit)
     }

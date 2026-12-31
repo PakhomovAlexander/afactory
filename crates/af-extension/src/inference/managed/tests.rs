@@ -1,0 +1,136 @@
+use super::*;
+use crate::inference_tests::binding;
+use std::{
+    os::unix::net::UnixStream,
+    sync::{Arc, Barrier, atomic::AtomicBool},
+};
+
+#[test]
+fn withdrawal_while_connecting_suppresses_the_entire_post() {
+    let binding = binding(b"fixture");
+    for outcome in ["withdrawn", "cancelled", "expired", "active"] {
+        let active = Arc::new(AtomicBool::new(true));
+        let grant = Arc::clone(&active);
+        let check = move || grant.load(Ordering::Acquire);
+        let cancelled = AtomicBool::new(false);
+        let context = InferenceContext {
+            binding: &binding,
+            deadline: Instant::now()
+                + Duration::from_secs(if outcome == "expired" { 0 } else { 10 }),
+            cancellation: &cancelled,
+            release_check: Some(&check),
+        };
+        let (client, mut provider) = UnixStream::pair().unwrap();
+        if outcome == "active" {
+            provider
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        }
+        provider.shutdown(std::net::Shutdown::Write).unwrap();
+        let barrier = Barrier::new(2);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                match outcome {
+                    "withdrawn" => active.store(false, Ordering::Release),
+                    "cancelled" => cancelled.store(true, Ordering::Release),
+                    _ => (),
+                }
+                barrier.wait();
+            });
+            exchange(context, "fixture", "{}", 2, || {
+                // Stand in for the TLS handshake. No HTTP data can be
+                // provided to this connection until setup returns.
+                barrier.wait();
+                barrier.wait();
+                Ok(client)
+            })
+        });
+        let mut request = String::new();
+        provider.read_to_string(&mut request).unwrap();
+        if outcome == "active" {
+            assert_eq!(result.unwrap(), b"ok");
+            assert_eq!(
+                request,
+                "POST /inference HTTP/1.1\r\nHost: fixture.invalid\r\nAuthorization: Bearer fixture\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+            );
+        } else {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            assert!(request.is_empty());
+        }
+    }
+}
+
+#[test]
+fn pinned_socket_rechecks_each_send_and_never_flushes_after_denial() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut binding = binding(b"fixture");
+    binding.endpoint.port = listener.local_addr().unwrap().port();
+    let active = Arc::new(AtomicBool::new(true));
+    let grant = Arc::clone(&active);
+    let check = move || grant.load(Ordering::Acquire);
+    let cancelled = AtomicBool::new(false);
+    let mut socket = Socket::connect(InferenceContext {
+        binding: &binding,
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancellation: &cancelled,
+        release_check: Some(&check),
+    })
+    .unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    socket.write_all(b"setup").unwrap();
+    active.store(false, Ordering::Release);
+    assert_eq!(
+        socket.write_all(b"POST").unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    active.store(true, Ordering::Release);
+    assert!(socket.write_all(b"POST").is_err());
+    assert!(socket.flush().is_err());
+    drop(socket);
+    let mut bytes = Vec::new();
+    peer.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"setup");
+}
+
+#[test]
+fn managed_response_is_bounded_and_unambiguous() {
+    let parse = |headers: &str, body: &str| {
+        let response_bytes = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n{body}");
+        response(response_bytes.as_bytes(), 4)
+    };
+    let chunked = "Transfer-Encoding: chunked";
+    assert_eq!(
+        parse(chunked, "2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n").unwrap(),
+        b"abcd"
+    );
+    assert_eq!(parse("Content-Length: 4", "abcd").unwrap(), b"abcd");
+    for (header, body) in [
+        ("Content-Length: 5", "abcde"),
+        ("Content-Length: 4", "abc"),
+        ("Content-Length: 1\r\nContent-Length: 1", "x"),
+        (
+            "Content-Length: 0\r\nTransfer-Encoding: chunked",
+            "0\r\n\r\n",
+        ),
+        ("Content-Length: 1\r\nContent-Encoding: gzip", "x"),
+        ("Transfer-Encoding: gzip, chunked", "0\r\n\r\n"),
+        ("Connection: close", "abc"),
+        (chunked, "4\r\nabcd\r\n1\r\nx\r\n0\r\n\r\n"),
+        (chunked, "2\r\nab\r\n"),
+        (chunked, "0\r\n"),
+        (chunked, "0\r\nTrailer: 1\r\n\r\n"),
+        (chunked, "ffffffffffffffff\r\n"),
+        (chunked, "+0\r\n\r\n"),
+    ] {
+        assert!(parse(header, body).is_err());
+    }
+    assert!(
+        parse(
+            &format!("test: {}\r\nContent-Length: 0", "x".repeat(32 * 1024)),
+            ""
+        )
+        .is_err()
+    );
+    assert!(response(&b"HTTP/1.1 302 Found\r\nContent-Length: 0\r\n\r\n"[..], 4).is_err());
+}

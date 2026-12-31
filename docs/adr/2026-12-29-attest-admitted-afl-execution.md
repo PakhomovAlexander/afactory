@@ -30,14 +30,17 @@ starting the Store run. A failed or interrupted start can strand a claim.
 Releasing it automatically would risk a second execution. Require a fresh
 decision and challenge for replacement work.
 
-The runner rechecks admission before staging inputs and starting the actor.
-The native reducer checks it at dispatch, and the adapter checks again before
-releasing arguments and sending a request. Require a metered read-only turn
+The runner rechecks admission after staging private inputs, before publishing
+them and inside the actor admission transaction. The native reducer checks it
+at dispatch. The adapter checks the job and current principal revocations
+before releasing arguments and again at transmission after TLS setup.
+Require a metered read-only turn
 and reject unsupported capabilities before spending the job. A separate issuer
 with a distinct service identity reads the runner's private completion records
 and signs the one committed result. Its socket accepts a wake-up only.
-Concurrent issuers verify and reuse the first valid receipt. A failed native
-checkpoint produces a claim-bound rejection and cannot be sealed.
+Concurrent issuers verify and reuse the first valid receipt. Live verification
+requires durable publication and matching signed observations. Record permanent
+failures and uncertain dispatches separately in claim-bound rejection records.
 A single verifier checks the subject, expected job and actual calls on
 completion, on subsequent reads and when evidence is delivered separately.
 An incomplete call set can yield authentic evidence of an insufficient run.

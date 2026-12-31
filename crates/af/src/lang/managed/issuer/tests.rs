@@ -161,6 +161,115 @@ fn seal(access: &Access, issue_time: impl FnOnce() -> Result<i64>) -> Result<()>
     Ok(())
 }
 
+fn stage(access: &Access, run: &str, result: &[u8], effects: &[receipt::Effect]) {
+    let dir = access.directory().unwrap();
+    fs::DirBuilder::new().mode(0o750).create(&dir).unwrap();
+    publish(&dir, "claim", &access.claim_bytes(run).unwrap()).unwrap();
+    publish(&dir, "result", result).unwrap();
+    let ready = serde_json::to_vec(&(run, digest(result), effects)).unwrap();
+    publish(&dir, "ready", &ready).unwrap();
+}
+
+#[test]
+fn live_reader_finishes_interrupted_publication_before_acceptance() {
+    if fixture_child("live_reader_finishes_interrupted_publication_before_acceptance").is_some() {
+        return;
+    }
+    let access = active().unwrap();
+    let run = "run-example";
+    let result = b"42";
+    stage(&access, run, result, &[]);
+    let issued = access.issued().unwrap();
+    let path = issued.join(&access.job.job_id);
+    let key = access.issuer_key().unwrap();
+    let bundle = receipt::issue(&access.job, run, vec![], result, clock().unwrap(), &key).unwrap();
+    // Stop at the same point as a publisher interrupted immediately after
+    // persist_noclobber. The file was synced, its parent directory was not.
+    let mut staged = tempfile::NamedTempFile::new_in(&issued).unwrap();
+    staged.write_all(&bundle).unwrap();
+    staged.as_file().sync_all().unwrap();
+    staged.persist_noclobber(&path).unwrap();
+    let failed = access.read_with_sync(None, |dir| {
+        assert_eq!(dir, issued);
+        assert_eq!(fs::read(&path).unwrap(), bundle);
+        Err(UNAVAILABLE)
+    });
+    assert_eq!(failed.unwrap_err(), UNAVAILABLE);
+    let accepted = access.read_artifacts().unwrap();
+    assert_eq!(accepted.bundle, bundle);
+    assert_eq!(accepted.proof.run_id(), run);
+    seal(&access, || panic!("must preserve the accepted receipt")).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bundle);
+    let revoked = access.read_with_sync(None, |dir| {
+        sync_directory(dir)?;
+        let path = access.root.join("active.json");
+        let mut grant: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        grant["admitted"] = false.into();
+        fs::write(path, grant.to_string()).unwrap();
+        Ok(())
+    });
+    assert_eq!(revoked.unwrap_err(), DENIED);
+}
+
+#[test]
+fn live_reader_and_issuer_reject_conflicting_response_observations() {
+    use crate::lang::execution::{self, Command as Execution};
+
+    if fixture_child("live_reader_and_issuer_reject_conflicting_response_observations").is_some() {
+        return;
+    }
+    let run = "run-example";
+    let result = b"42";
+    let mut effect = receipt::Effect {
+        frame: "fk1:example".into(),
+        operation: "agent.run".into(),
+        request_digest: digest(b"request"),
+        response_digest: digest(b"observed"),
+    };
+    let path = control().join("active.json");
+    let mut grant: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    grant["job"]["required_effects"] = serde_json::json!([{
+        "frame":effect.frame, "operation":effect.operation, "request_digest":effect.request_digest
+    }]);
+    fs::write(path, grant.to_string()).unwrap();
+    let access = active().unwrap();
+    stage(&access, run, result, std::slice::from_ref(&effect));
+    seal(&access, clock).unwrap();
+    let committed = access.read_artifacts().unwrap();
+    assert!(committed.proof.requirements_met());
+    assert_eq!(committed.proof.effects(), std::slice::from_ref(&effect));
+    // Keep the same run, output digest and required operation. Change only
+    // the recorded response while leaving the signed observations intact.
+    effect.response_digest = digest(b"other");
+    let ready = serde_json::to_vec(&(run, digest(result), [effect])).unwrap();
+    fs::write(access.directory().unwrap().join("ready"), ready).unwrap();
+    assert_eq!(access.read_artifacts().unwrap_err(), BAD_RECORD);
+    assert_eq!(access.verified_result(Some(run)).unwrap_err(), BAD_RECORD);
+    assert_eq!(seal(&access, clock), Err(BAD_RECORD));
+    let out = access.root.join("export");
+    for cmd in [
+        Execution::Verify {
+            job: access.job.job_id.clone(),
+            bundle: None,
+            result: None,
+            source: None,
+            offline: false,
+            json: true,
+        },
+        Execution::Export {
+            job: access.job.job_id.clone(),
+            out: out.clone(),
+            json: true,
+        },
+    ] {
+        assert_eq!(execution::run(&cmd), 1);
+    }
+    assert!(!out.exists());
+    let path = access.issued().unwrap().join(&access.job.job_id);
+    assert_eq!(fs::read(path).unwrap(), committed.bundle);
+}
+
 #[test]
 fn concurrent_seals_verify_the_committed_winner() {
     if let Some(dir) = fixture_child("concurrent_seals_verify_the_committed_winner") {
@@ -169,14 +278,9 @@ fn concurrent_seals_verify_the_committed_winner() {
     }
     let access = active().unwrap();
     let key = access.issuer_key().unwrap();
-    let dir = access.directory().unwrap();
-    fs::DirBuilder::new().mode(0o750).create(&dir).unwrap();
     let run = "run-example";
     let result = b"42";
-    publish(&dir, "claim", &access.claim_bytes(run).unwrap()).unwrap();
-    publish(&dir, "result", result).unwrap();
-    let ready = serde_json::to_vec(&(run, digest(result), Vec::<receipt::Effect>::new())).unwrap();
-    publish(&dir, "ready", &ready).unwrap();
+    stage(&access, run, result, &[]);
     // Both requests observe an empty slot. Complete the second request
     // before the first signs, with different timestamps and no timing sleeps.
     let now = clock().unwrap();

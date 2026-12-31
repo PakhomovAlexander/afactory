@@ -38,7 +38,7 @@ fn deadline() -> u64 {
         .unwrap()
 }
 
-fn binding(binary: &[u8]) -> InferenceBinding {
+pub(crate) fn binding(binary: &[u8]) -> InferenceBinding {
     InferenceBinding {
         operation: OPERATION.into(),
         resource: "fixture".into(),
@@ -315,37 +315,6 @@ fn live_grant_is_checked_at_launch_and_again_before_releasing_arguments() {
         );
         assert_eq!(result, Err(Error::PermitDenied));
         assert_eq!(transport.calls, 0);
-    }
-}
-
-#[test]
-fn curl_destination_is_withheld_on_expiry_or_revocation_during_setup() {
-    use std::sync::atomic::AtomicUsize;
-    let binding = binding(b"fixture");
-    let input = "data-binary = \"{}\"\n";
-    let url = "https://fixture.invalid:443/inference";
-    for (expired, allowed_checks, expected) in [
-        (true, 2, ""),
-        (false, 0, ""),
-        (false, 1, input),
-        (
-            false,
-            2,
-            "data-binary = \"{}\"\nurl = \"https://fixture.invalid:443/inference\"\n",
-        ),
-    ] {
-        let checks = AtomicUsize::new(0);
-        let active = move || checks.fetch_add(1, Ordering::Relaxed) < allowed_checks;
-        let context = InferenceContext {
-            binding: &binding,
-            deadline: Instant::now() + Duration::from_secs(if expired { 0 } else { 30 }),
-            cancellation: &AtomicBool::new(false),
-            release_check: Some(&active),
-        };
-        let mut written = Vec::new();
-        let result = context.write_curl_input(&mut written, input, url);
-        assert_eq!(result.is_ok(), !expired && allowed_checks == 2);
-        assert_eq!(written, expected.as_bytes());
     }
 }
 

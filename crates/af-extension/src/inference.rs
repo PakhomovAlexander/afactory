@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod managed;
+
 pub const MAX_STREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Exact route selected by the host. An SDK transport also receives this binding.
@@ -318,28 +320,6 @@ impl InferenceContext<'_> {
             && !self.cancellation.load(Ordering::Acquire)
             && Instant::now() < self.deadline
     }
-
-    /// curl proceeds on stdin EOF. With a live grant, withhold its only URL
-    /// until setup and the potentially blocking body write are both complete.
-    pub(crate) fn write_curl_input(
-        self,
-        stdin: &mut dyn std::io::Write,
-        input: &str,
-        url: &str,
-    ) -> std::io::Result<()> {
-        if self.release_check.is_none() {
-            return stdin.write_all(input.as_bytes());
-        }
-        let destination = format!("url = \"{url}\"\n");
-        if !self.is_active() {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        stdin.write_all(input.as_bytes())?;
-        if !self.is_active() {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
-        }
-        stdin.write_all(destination.as_bytes())
-    }
 }
 
 /// Implemented by trusted host transports. Dispatch at most once, using the exact binding
@@ -496,6 +476,19 @@ impl HttpsInference {
         {
             return Err(InferenceTransportError);
         }
+        if context.release_check.is_some() {
+            // Only the single direct POST is eligible. No recovery, CLI
+            // headers or fallback to a sender outside the live grant.
+            if self.invocation.is_some() || !headers.is_empty() {
+                return Err(InferenceTransportError);
+            }
+            let bytes = managed::post(context, &self.bearer, body, max_bytes)
+                .map_err(|_| InferenceTransportError)?;
+            if String::from_utf8_lossy(&bytes).contains(&self.bearer) {
+                return Err(InferenceTransportError);
+            }
+            return Ok(bytes);
+        }
         let InferenceEndpoint {
             hostname,
             address,
@@ -557,20 +550,13 @@ impl HttpsInference {
         for (name, value) in headers {
             command.arg("--header").arg(format!("{name}: {value}"));
         }
-        // valid_https_route restricts the path and hostname to characters
-        // that need no escaping in a quoted curl config value.
-        let url = format!("https://{hostname}:{port}{path}");
-        if context.release_check.is_none() {
-            command.args(["--", &url]);
-        } else if !context.is_active() {
-            return Err(InferenceTransportError);
-        }
+        command.args(["--", &format!("https://{hostname}:{port}{path}")]);
         let output = run_supervised_duplex_cancellable_until(
             &mut command,
             context.deadline,
             ExitPolicy::KillProcessGroup,
             context.cancellation,
-            |stdin| context.write_curl_input(stdin, &input, &url),
+            |stdin| stdin.write_all(input.as_bytes()),
             |stdout| {
                 // Bound reads even on curl versions whose --max-filesize only inspects headers.
                 let mut bytes = Vec::new();

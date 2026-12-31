@@ -216,11 +216,15 @@ impl Host {
     }
 
     pub(super) fn current_revocations(&self) -> Result<BTreeSet<String>> {
-        let mut current = Self::read()?
-            .ok_or_else(|| refused("host admission is unavailable"))?
-            .revoked_principals;
+        let mut current = Self::live_revocations()?;
         current.extend(self.revoked_principals.iter().cloned());
         Ok(current)
+    }
+
+    pub(super) fn live_revocations() -> Result<BTreeSet<String>> {
+        Ok(Self::read()?
+            .ok_or_else(|| refused("host admission is unavailable"))?
+            .revoked_principals)
     }
 
     fn read() -> Result<Option<Self>> {
@@ -534,6 +538,11 @@ protected_paths = []
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file = stage_new(path, bytes)?;
+    publish_new(path, file)
+}
+
+pub(super) fn stage_new(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -541,6 +550,14 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(refused)?;
     file.write_all(bytes).map_err(refused)?;
     file.as_file().sync_all().map_err(refused)?;
+    Ok(file)
+}
+
+pub(super) fn publish_new(path: &Path, file: tempfile::NamedTempFile) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     file.persist_noclobber(path).map_err(refused)?;
     File::open(parent)
         .and_then(|directory| directory.sync_all())

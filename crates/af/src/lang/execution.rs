@@ -119,9 +119,22 @@ fn check_source(path: &Path, source: &str, closure: &str) -> Result<(), Failure>
 
 type Artifacts = (Vec<u8>, Vec<u8>);
 
+struct Resolved {
+    access: managed::Access,
+    pair: Artifacts,
+    live: Option<execution_receipt::VerifiedExecution>,
+}
+
 fn evidence_error(code: &'static str) -> Failure {
     match code {
-        "E_EXECUTION_FAILED" | "E_INVALID_EXECUTION_PROOF" | "E_SIZE_LIMIT" => Rejected(code),
+        "E_EXECUTION_FAILED"
+        | "E_INVALID_EXECUTION_PROOF"
+        | "E_SIZE_LIMIT"
+        | "E_UNCERTAIN_DISPATCH"
+        | "E_INCOMPLETE_EXECUTION"
+        | "E_SUBJECT_MISMATCH"
+        | "E_NOT_LIVE"
+        | "E_INVALID_TIME" => Rejected(code),
         _ => Blocked(code),
     }
 }
@@ -136,7 +149,7 @@ fn delivered(bundle: &Path, result: &Path) -> Result<Artifacts, Failure> {
     Ok((proof, bytes))
 }
 
-fn resolve(cmd: &Command) -> Result<(managed::Access, Artifacts), Failure> {
+fn resolve(cmd: &Command) -> Result<Resolved, Failure> {
     let (job, files, offline) = match cmd {
         Command::Verify {
             job,
@@ -168,21 +181,28 @@ fn resolve(cmd: &Command) -> Result<(managed::Access, Artifacts), Failure> {
         eprintln!("{}", access.now_ms);
         io::stdin().read_exact(&mut [0]).unwrap();
     }
-    let pair = match files {
-        None => access.read_artifacts().map_err(evidence_error)?,
-        Some((bundle, result)) if offline => delivered(bundle, result)?,
-        Some((bundle, result)) => {
-            let committed = access.read_artifacts().map_err(evidence_error)?;
-            let provided = delivered(bundle, result)?;
-            // A second, differently signed completion cannot stand in for
-            // the job's one committed result. Never fall back to the original.
-            if provided != committed {
-                return Err(Rejected("E_SUBJECT_MISMATCH"));
-            }
-            provided
-        }
-    };
-    Ok((access, pair))
+    if offline {
+        let (bundle, result) = files.ok_or(Usage("E_BUNDLE_AND_RESULT_REQUIRED"))?;
+        return Ok(Resolved {
+            access,
+            pair: delivered(bundle, result)?,
+            live: None,
+        });
+    }
+    let committed = access.read_artifacts().map_err(evidence_error)?;
+    let pair = (committed.bundle, committed.result);
+    // A second, differently signed completion cannot stand in for the one
+    // whose directory entry and exact observations the reader checked.
+    if let Some((bundle, result)) = files
+        && delivered(bundle, result)? != pair
+    {
+        return Err(Rejected("E_SUBJECT_MISMATCH"));
+    }
+    Ok(Resolved {
+        access,
+        pair,
+        live: Some(committed.proof),
+    })
 }
 
 fn unverified(exit: i32, verdict: &str, code: &str) -> (i32, Value) {
@@ -259,18 +279,26 @@ fn verification_time(
 }
 
 fn execute(cmd: &Command) -> Result<(i32, Value), Failure> {
-    let (access, (bundle, result)) = resolve(cmd)?;
+    let Resolved {
+        access,
+        pair: (bundle, result),
+        live,
+    } = resolve(cmd)?;
     if let Command::Verify {
         source: Some(path), ..
     } = cmd
     {
         check_source(path, &access.job.source_digest, &access.job.closure_digest)?;
     }
-    // The receipt can have been committed after resolve opened active.json.
-    // Sample the live authority only after reading the proof and its subject.
+    // Recheck after the caller's optional evidence and source reads. Live
+    // artifacts already carry a verified receipt bound to the manifest.
     let now_ms = verification_time(cmd, access.now_ms, || access.live_time())?;
-    let proof = execution_receipt::verify(&access.job, &bundle, &result, now_ms, &access.key)
-        .map_err(|e| Rejected(e.code()))?;
+    let proof = match live {
+        Some(proof) if proof.issued_at_ms() > now_ms => return Err(Rejected("E_INVALID_TIME")),
+        Some(proof) => proof,
+        None => execution_receipt::verify(&access.job, &bundle, &result, now_ms, &access.key)
+            .map_err(|e| Rejected(e.code()))?,
+    };
     match cmd {
         Command::Verify { offline, .. } => {
             if !offline {
@@ -381,10 +409,20 @@ mod tests {
             "E_EXECUTION_FAILED",
             "E_INVALID_EXECUTION_PROOF",
             "E_SIZE_LIMIT",
+            "E_INCOMPLETE_EXECUTION",
+            "E_UNCERTAIN_DISPATCH",
+            "E_SUBJECT_MISMATCH",
+            "E_NOT_LIVE",
+            "E_INVALID_TIME",
         ] {
             assert_eq!(evidence_error(code).details(), (1, "rejected", code));
         }
-        for code in ["E_OWNER_DENIED", "E_PROOF_PENDING", "E_STALE_ADMISSION"] {
+        for code in [
+            "E_OWNER_DENIED",
+            "E_PROOF_PENDING",
+            "E_STALE_ADMISSION",
+            "E_EXECUTION_AUTHORITY_UNAVAILABLE",
+        ] {
             assert_eq!(evidence_error(code).details(), (3, "blocked", code));
         }
     }

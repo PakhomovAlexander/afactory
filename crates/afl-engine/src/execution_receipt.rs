@@ -270,15 +270,17 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>, Error> {
     canonical(value).map_err(|_| Error::InvalidReceipt)
 }
 
-fn sign(statement: &Statement, key: &SigningKey) -> Result<Vec<u8>, Error> {
-    let payload = encode(statement)?;
-    let signature = key.sign(&pae(&payload));
+fn envelope(
+    payload: &[u8],
+    key: &VerifyingKey,
+    signature: &[u8; ed25519_dalek::SIGNATURE_LENGTH],
+) -> Result<Vec<u8>, Error> {
     let bundle = encode(&Envelope {
         payload_type: PAYLOAD_TYPE.into(),
-        payload: STANDARD.encode(&payload),
+        payload: STANDARD.encode(payload),
         signatures: [Detached {
-            keyid: hash(key.verifying_key().as_bytes()),
-            sig: STANDARD.encode(signature.to_bytes()),
+            keyid: hash(key.as_bytes()),
+            sig: STANDARD.encode(signature),
         }],
     })?;
     if bundle.len() > MAX_BUNDLE_BYTES {
@@ -287,17 +289,19 @@ fn sign(statement: &Statement, key: &SigningKey) -> Result<Vec<u8>, Error> {
     Ok(bundle)
 }
 
-/// Called only by the isolated issuer after a committed live success. Effects
-/// are observations from that run's journal, never supplied by the client.
-/// Sign what ran even if the observations fail the consumer's requirements.
-pub fn issue(
+fn sign(statement: &Statement, key: &SigningKey) -> Result<Vec<u8>, Error> {
+    let payload = encode(statement)?;
+    let signature = key.sign(&pae(&payload));
+    envelope(&payload, &key.verifying_key(), &signature.to_bytes())
+}
+
+fn statement(
     job: &Job,
     run_id: &str,
     effects: Vec<Effect>,
     result: &[u8],
     now_ms: i64,
-    key: &SigningKey,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Statement, Error> {
     job.validate(now_ms)?;
     if result.len() > MAX_RESULT_BYTES {
         return Err(Error::SizeLimit);
@@ -312,13 +316,52 @@ pub fn issue(
         issued_at_ms: now_ms,
     };
     receipt.check_effects()?;
-    let statement = Statement {
+    Ok(Statement {
         statement_type: STATEMENT_TYPE.into(),
         subject: [result_subject(result)],
         predicate_type: PREDICATE_TYPE.into(),
         predicate: receipt,
-    };
-    sign(&statement, key)
+    })
+}
+
+// The key ID and Ed25519 signature have fixed encoded lengths and base64
+// needs no JSON escaping. Only the issuer ever signs the real statement.
+fn bundle_size(payload_len: usize, key: &VerifyingKey) -> Result<usize, Error> {
+    let overhead = envelope(&[], key, &[0; ed25519_dalek::SIGNATURE_LENGTH])?.len();
+    base64::encoded_len(payload_len, true)
+        .and_then(|size| size.checked_add(overhead))
+        .ok_or(Error::SizeLimit)
+}
+
+/// Check the committed observation before publishing a manifest. Allow room
+/// for any issue time during the remaining grant.
+pub fn check_issuable(
+    job: &Job,
+    run_id: &str,
+    effects: Vec<Effect>,
+    result: &[u8],
+    key: &VerifyingKey,
+) -> Result<(), Error> {
+    let latest = job.expires_at_ms.checked_sub(1).ok_or(Error::InvalidJob)?;
+    let payload = encode(&statement(job, run_id, effects, result, latest)?)?;
+    if bundle_size(payload.len(), key)? > MAX_BUNDLE_BYTES {
+        return Err(Error::SizeLimit);
+    }
+    Ok(())
+}
+
+/// Called only by the isolated issuer after a committed live success. Effects
+/// are observations from that run's journal, never supplied by the client.
+/// Sign what ran even if the observations fail the consumer's requirements.
+pub fn issue(
+    job: &Job,
+    run_id: &str,
+    effects: Vec<Effect>,
+    result: &[u8],
+    now_ms: i64,
+    key: &SigningKey,
+) -> Result<Vec<u8>, Error> {
+    sign(&statement(job, run_id, effects, result, now_ms)?, key)
 }
 
 /// A valid signature and exact subject establish execution provenance.
@@ -329,6 +372,7 @@ pub struct VerifiedExecution {
     run_id: String,
     issued_at_ms: i64,
     requirements_met: bool,
+    effects: Vec<Effect>,
 }
 
 impl VerifiedExecution {
@@ -342,6 +386,11 @@ impl VerifiedExecution {
 
     pub fn requirements_met(&self) -> bool {
         self.requirements_met
+    }
+
+    /// The issuer's exact observation sequence, including response commitments.
+    pub fn effects(&self) -> &[Effect] {
+        &self.effects
     }
 }
 
@@ -399,6 +448,7 @@ pub fn verify(
         run_id: receipt.run_id,
         issued_at_ms: receipt.issued_at_ms,
         requirements_met,
+        effects: receipt.effects,
     })
 }
 
@@ -450,11 +500,32 @@ mod tests {
     }
 
     #[test]
+    fn manifest_preflight_accounts_for_the_final_encoded_envelope() {
+        let (job, mut effects, key) = fixture();
+        let public = key.verifying_key();
+        check_issuable(&job, RUN, effects.clone(), RESULT, &public).unwrap();
+        let latest = job.expires_at_ms - 1;
+        let observation = statement(&job, RUN, effects.clone(), RESULT, latest).unwrap();
+        let actual = sign(&observation, &key).unwrap();
+        assert_eq!(
+            bundle_size(encode(&observation).unwrap().len(), &public),
+            Ok(actual.len())
+        );
+        assert!(bundle_size(MAX_BUNDLE_BYTES * 3 / 4, &public).unwrap() > MAX_BUNDLE_BYTES);
+        effects[0].frame = "bad".into();
+        assert_eq!(
+            check_issuable(&job, RUN, effects, RESULT, &public),
+            Err(Error::InvalidReceipt)
+        );
+    }
+
+    #[test]
     fn committed_effects_verify_independent_of_completion_order() {
         let (job, effects, key) = fixture();
-        let bundle = issue(&job, RUN, effects, RESULT, NOW, &key).unwrap();
+        let bundle = issue(&job, RUN, effects.clone(), RESULT, NOW, &key).unwrap();
         let verified = verify(&job, &bundle, RESULT, NOW + 1, &key.verifying_key()).unwrap();
         assert!(verified.requirements_met());
+        assert_eq!(verified.effects(), effects);
         assert_eq!(verified.run_id(), RUN);
         assert_eq!(verified.issued_at_ms(), NOW);
         let envelope: Envelope = serde_json::from_slice(&bundle).unwrap();

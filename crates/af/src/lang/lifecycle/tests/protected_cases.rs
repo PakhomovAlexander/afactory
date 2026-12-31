@@ -132,7 +132,15 @@ pub(super) fn enroll(f: &Fixture, source: &str, entrypoint: &str, input: &str) -
 pub(in crate::lang::lifecycle) fn change_authority_at(point: &str) {
     if std::env::var("AF_TEST_REPLACE_ADMISSION_AT").as_deref() == Ok(point) {
         let root = PathBuf::from(std::env::var_os("AF_TEST_EXECUTION_ROOT").unwrap());
-        fs::rename(root.join("replacement.json"), root.join("active.json")).unwrap();
+        if root.join("replacement.toml").exists() {
+            fs::rename(
+                root.join("replacement.toml"),
+                std::env::var_os("AF_TEST_AFL_HOST_FILE").unwrap(),
+            )
+            .unwrap();
+        } else {
+            fs::rename(root.join("replacement.json"), root.join("active.json")).unwrap();
+        }
     }
 }
 
@@ -562,14 +570,43 @@ fn a_missing_claim_index_cannot_reset_a_populated_host() {
 }
 
 #[test]
+fn principal_revoked_while_claiming_does_not_consume_the_job() {
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write(
+        "control/replacement.toml",
+        &host.replace(
+            "revoked_principals = []",
+            &format!("revoked_principals = [\"{STARTER}\"]"),
+        ),
+    );
+    let output = f
+        .protected(RUN)
+        .env("AF_TEST_REPLACE_ADMISSION_AT", "claim-writer")
+        .output()
+        .unwrap();
+    assert_eq!(
+        Fixture::json_output(RUN, 3, output)["code"],
+        "E_OWNER_DENIED"
+    );
+    f.assert_unclaimed();
+    assert_eq!(execution_files(&f), 0);
+    f.write("host.toml", &host);
+    assert_eq!(f.checked(RUN, 0)["execution_verified"], true);
+}
+
+#[test]
 fn changed_admission_stops_input_staging_or_actor_creation() {
     for (point, code) in [
         ("store", "E_OWNER_DENIED"),
+        ("input-sync", "E_ADMISSION_EXPIRED"),
         ("inputs", "E_ADMISSION_EXPIRED"),
+        ("actor-writer", "E_OWNER_DENIED"),
     ] {
         let (f, mut doc) = prepared();
         f.activate(&doc);
-        if point == "store" {
+        if matches!(point, "store" | "actor-writer") {
             doc["admitted"] = json!(false);
         } else {
             doc["job"]["expires_at_ms"] = json!(1);
@@ -586,8 +623,23 @@ fn changed_admission_stops_input_staging_or_actor_creation() {
         let (_, id, _): (Value, String, Value) = serde_json::from_slice(&claim).unwrap();
         let state = State(root.join("afl"));
         let inputs = format!("inputs-{}", digest_name(&digest(INPUT.as_bytes())).unwrap());
-        assert_eq!(state.0.join(inputs).exists(), point == "inputs");
+        assert_eq!(
+            state.0.join(inputs).exists(),
+            matches!(point, "inputs" | "actor-writer")
+        );
+        assert_eq!(execution_files(&f), 0);
         assert!(approval::recorded_run(&state.store_readonly().unwrap(), &id).is_err());
+        let db = rusqlite::Connection::open_with_flags(
+            state.store_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM requester_challenges", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
         assert!(!root.join("issued/job-1").exists());
     }
 }
@@ -629,6 +681,15 @@ workflow example {
             .unwrap();
         assert_eq!(protected::supports_call(call), !files);
     }
+    assert!(!protected::supports_resolved_context(
+        &json!({"mounts":{"report":"bytes"},"max_tokens":2048})
+    ));
+    assert!(!protected::supports_resolved_context(
+        &json!({"mounts":{},"max_tokens":0})
+    ));
+    assert!(protected::supports_resolved_context(
+        &json!({"mounts":{},"max_tokens":2048})
+    ));
 }
 
 #[test]
@@ -794,4 +855,60 @@ fn verification_and_export_accept_a_receipt_issued_after_authority_resolution() 
     assert!(verified["issued_at_ms"].as_i64().unwrap() > verify_ms.max(export_ms));
     assert_eq!(verified["run_id"], run["run_id"]);
     assert_eq!(exported["run_id"], run["run_id"]);
+}
+
+#[test]
+fn wrong_run_never_inherits_the_active_jobs_success_or_rejection() {
+    for count in [2, 3] {
+        let source = SIMPLE.replace(
+            "  let next",
+            &format!("  limits {{ max_wall: 2m, max_active_wall: 30s }}\n  require in.count == {count} else cancel(\"private\")\n  let next"),
+        );
+        let (f, doc) = fixture_for(&source, "simple", INPUT);
+        f.activate(&doc);
+        let completed = f.checked(RUN, i32::from(count != 3));
+        if count == 2 {
+            assert_eq!(completed["code"], "E_EXECUTION_FAILED");
+        } else {
+            assert_eq!(completed["execution_verified"], true);
+        }
+        let other = format!("run-exec-{}", "e".repeat(64));
+        for command in ["status", "wait", "watch", "trace"] {
+            let rejected = f.checked(&[command, &other], 1);
+            assert_eq!(rejected["code"], "E_SUBJECT_MISMATCH");
+            assert!(rejected.get("outputs").is_none());
+        }
+    }
+}
+
+#[test]
+fn oversized_committed_native_output_is_permanently_rejected() {
+    let fields = (0..32)
+        .map(|index| format!("field{index}: in.message"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        "afl 1\nworkflow simple {{\n  inputs {{ message: Text }}\n  limits {{ max_wall: 2m, max_active_wall: 30s }}\n  outputs {{ {fields} }}\n}}\n"
+    );
+    let input = json!({"message":"x".repeat(512 * 1024)}).to_string();
+    let (f, doc) = fixture_for(&source, "simple", &input);
+    f.activate(&doc);
+    assert_eq!(f.checked(RUN, 1)["code"], "E_SIZE_LIMIT");
+    let root = f.dir.path().join("control");
+    let dir = root.join("records/job-1");
+    let (_, id, _): (Value, String, Value) =
+        serde_json::from_slice(&fs::read(dir.join("claim")).unwrap()).unwrap();
+    let marker = fs::read(dir.join("failed")).unwrap();
+    assert!(marker.len() <= 128);
+    for args in [VERIFY, &["status", &id], &["resume", &id], VERIFY] {
+        let rejected = f.checked(args, 1);
+        assert_eq!(rejected["code"], "E_SIZE_LIMIT");
+        assert_eq!(rejected["publish"], false);
+        assert!(rejected.get("outputs").is_none());
+    }
+    assert_eq!(fs::read(dir.join("failed")).unwrap(), marker);
+    assert!(!dir.join("result").exists());
+    assert!(!dir.join("ready").exists());
+    assert!(!root.join("issued/job-1").exists());
+    assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
 }

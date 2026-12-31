@@ -56,8 +56,11 @@ status, wait, watch and trace read the verified completion, with no raw trace
 fallback. Host diagnostics (`doctor`), revision state and raw artifact listing
 or export are unavailable on these hosts. Before completion a missing
 receipt gives `E_PROOF_PENDING`.
-A committed native failure gives `E_EXECUTION_FAILED`, and corrupt records
-give `E_INVALID_EXECUTION_PROOF`. Neither rejection releases any output.
+A committed native failure gives `E_EXECUTION_FAILED`. An unresolved provider
+dispatch gives `E_UNCERTAIN_DISPATCH`. Its usage and outcome remain unknown.
+An unsealable checkpoint gives `E_SIZE_LIMIT` for oversized evidence or
+`E_INCOMPLETE_EXECUTION` for missing or inconsistent native observations.
+Corrupt records give `E_INVALID_EXECUTION_PROOF`. No rejection releases output.
 If the runner crashes before recording a failure for other readers, it can
 detect the failure from its private Store. Other readers may see pending
 until resume records the failure. Resume may also finish sealing an existing
@@ -136,13 +139,18 @@ a shared account or untrusted processes under either UID is ineligible.
   Never bootstrap it from a request, restart or missing file. Recovery
   requires the authoritative, rollback-protected state. A stale copy can
   have a valid schema. Only after the insert commits does the runner
-  create the job directory, persist the claim and save the execution binding.
-  Interruption after the insert leaves both identifiers spent. The runner
-  rechecks authority after opening the Store, before admitting the actor,
-  before releasing harness arguments, before sending a provider request
-  and at completion. Withdrawal cannot recall a request already sent.
-  A failed checkpoint produces a `failed` marker bound to the claim digest,
-  without exposing the failure message. On success, the runner records the
+  create the job directory and persist the claim. Interruption after the
+  insert leaves both identifiers spent. The runner rechecks authority after
+  opening the Store, after syncing the private input and inside the actor
+  admission transaction. The actor and requester proof commit together
+  before the runner publishes the execution binding. The runner checks the
+  claim and current principal revocations before releasing harness arguments
+  and again before each provider send. Withdrawal cannot recall a request
+  already sent.
+  A permanent rejection produces a bounded `records/JOB_ID/failed` marker
+  containing `afl/execution-rejection@1`, the rejection code and the SHA-256
+  digest of the claim, separated by LF. It omits private diagnostics.
+  On success, the runner records the
   native output and derives a completion manifest from a consistent Store
   snapshot. Missing checkpoints,
   unmetered provider calls and partial attempts cannot yield usable evidence.
@@ -158,8 +166,11 @@ a shared account or untrusted processes under either UID is ineligible.
   runner-owned claim, result and completion manifest from fixed paths.
   The issuer alone can read `execution.key`, a private 32-byte Ed25519 seed
   with mode 0400, and write the no-replace receipt in `issued/`. Concurrent
-  retries validate the winning receipt even if their issue times differ. No socket
-  operation accepts a statement, output, path or key to sign.
+  retries validate the winning receipt even if their issue times differ.
+  Live readers sync the issued directory after observing the receipt and
+  compare the signed effects with the completion manifest. A filesystem
+  that cannot sync the directory blocks acceptance. No socket operation
+  accepts a statement, output, path or key to sign.
 - A private service group permits only the required reads between identities.
   Service directories use 0750 and exchanged records 0640. The socket is
   restricted to the services. The controller owns its parent. Authorized
@@ -176,10 +187,18 @@ a shared account or untrusted processes under either UID is ineligible.
 This path requires explicit wall limits, a single root run and fixed requests.
 Only bounded local, read-only `codex-personal` turns with a hard cost cap
 and observed usage are eligible. The generic HTTPS route cannot report
-usage and is refused before a claim. Tools, workspace and filesystem access,
-memory declarations and delegation are excluded. Unknown or incomplete
-routes fail closed. Full
-dynamic panel synthesis, broker-side fencing and independently witnessed
+usage and is refused before a claim. Every turn requires a bounded context
+with room for output. Tools, workspace access, artifact mounts, filesystem
+access, memory declarations and delegation are excluded. The runner opens
+the selected adapters and checks required local files before claiming.
+
+The protected provider connection uses the pinned IP, authenticates the
+hostname with rustls and bundled WebPKI roots, and disables TLS early data.
+It sends one HTTP/1.1 POST after the handshake. The route must return an
+uncompressed bounded success response with a content length or plain chunked
+encoding and no trailers. Redirects and retries are unavailable.
+
+Full dynamic panel synthesis, broker-side fencing and independently witnessed
 event histories remain outside this scope. Output assurance depends on a
 trusted, independently approved program and output contract. This does not
 prove arbitrary semantic correctness or that a provider independently

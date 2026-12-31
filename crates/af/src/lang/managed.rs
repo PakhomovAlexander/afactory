@@ -32,8 +32,31 @@ const INVALID: &str = "E_INVALID_ADMISSION";
 const MISMATCH: &str = "E_SUBJECT_MISMATCH";
 const PENDING: &str = "E_PROOF_PENDING";
 const BAD_RECORD: &str = "E_INVALID_EXECUTION_PROOF";
-const FAILED: &str = "E_EXECUTION_FAILED";
 const UNAVAILABLE: &str = "E_EXECUTION_AUTHORITY_UNAVAILABLE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rejection {
+    Failed,
+    Uncertain,
+    Oversized,
+    Incomplete,
+}
+
+impl Rejection {
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Failed => "E_EXECUTION_FAILED",
+            Self::Uncertain => "E_UNCERTAIN_DISPATCH",
+            Self::Oversized => "E_SIZE_LIMIT",
+            Self::Incomplete => "E_INCOMPLETE_EXECUTION",
+        }
+    }
+}
+
+pub(super) struct PreparedSeal {
+    pub(super) result: Vec<u8>,
+    ready: Vec<u8>,
+}
 
 fn control() -> PathBuf {
     #[cfg(test)]
@@ -290,7 +313,7 @@ impl Access {
     /// A single durable, service-owned occurrence. Do not release on failure.
     /// This precedes Store admission, so a crash can strand a grant but cannot
     /// launch a second run, even with a different HOME or Store.
-    pub(super) fn claim(&self, run_id: &str) -> Result<()> {
+    pub(super) fn claim(&self, run_id: &str, principal: impl Fn() -> Result<()>) -> Result<()> {
         self.require_runner()?;
         self.recheck()?;
         self.contact_issuer(issuer::PREFLIGHT)?;
@@ -298,6 +321,7 @@ impl Access {
         let dir = self.directory()?;
         let parent = dir.parent().ok_or(INVALID)?;
         consume_admission(parent, &self.job.job_id, &self.job.challenge, || {
+            principal()?;
             self.recheck()
         })?;
         #[cfg(test)]
@@ -348,27 +372,48 @@ impl Access {
         self.check_run(&effect.run_id)
     }
 
-    pub(super) fn seal(
+    /// Classify immutable evidence before publishing even a partial success.
+    /// Operational errors (e.g. a busy Store) must leave sealing retryable.
+    pub(super) fn prepare_seal(
         &self,
         store: &afl_engine::storage::Store,
         run_id: &str,
-        result: &[u8],
-    ) -> Result<()> {
-        self.check_run(run_id)?;
-        self.ensure_no_failure()?;
-        let effects = store
-            .execution_evidence(run_id)
+        outputs: &serde_json::Value,
+    ) -> Result<PreparedSeal> {
+        use afl_engine::storage::Error;
+        let result = af_contracts::canonical_json::canonicalize(outputs)
             .map_err(|_| "E_INCOMPLETE_EXECUTION")?;
-        let dir = self.directory()?;
-        // An interrupted seal can only finish this exact, committed output.
-        let ready = serde_json::to_vec(&(run_id, digest(result), effects)).map_err(|_| INVALID)?;
-        if result.len() > MAX_RESULT_BYTES || ready.len() > MAX_BUNDLE_BYTES {
+        if result.len() > MAX_RESULT_BYTES {
             return Err("E_SIZE_LIMIT");
         }
-        self.recheck()?;
-        publish(&dir, "result", result)?;
+        let effects = store.execution_evidence(run_id).map_err(|e| match e {
+            Error::Invalid(_) | Error::Missing(_) | Error::BindingMismatch => {
+                "E_INCOMPLETE_EXECUTION"
+            }
+            _ => UNAVAILABLE,
+        })?;
+        let ready = serde_json::to_vec(&(run_id, digest(&result), &effects))
+            .map_err(|_| "E_INCOMPLETE_EXECUTION")?;
+        if ready.len() > MAX_BUNDLE_BYTES {
+            return Err("E_SIZE_LIMIT");
+        }
+        receipt::check_issuable(&self.job, run_id, effects, &result, &self.key).map_err(
+            |e| match e {
+                receipt::Error::InvalidReceipt => "E_INCOMPLETE_EXECUTION",
+                _ => e.code(),
+            },
+        )?;
+        Ok(PreparedSeal { result, ready })
+    }
+
+    pub(super) fn seal(&self, run_id: &str, prepared: &PreparedSeal) -> Result<()> {
         self.check_run(run_id)?;
-        publish(&dir, "ready", &ready)?;
+        self.ensure_no_failure()?;
+        let dir = self.directory()?;
+        self.recheck()?;
+        publish(&dir, "result", &prepared.result)?;
+        self.check_run(run_id)?;
+        publish(&dir, "ready", &prepared.ready)?;
         self.contact_issuer(issuer::SEAL)
     }
 
@@ -376,12 +421,9 @@ impl Access {
         &self,
         run_id: Option<&str>,
     ) -> Result<(String, serde_json::Value)> {
-        let (bundle, result) = self.read_artifacts()?;
-        let verified = receipt::verify(&self.job, &bundle, &result, self.live_time()?, &self.key)
-            .map_err(|e| e.code())?;
-        if run_id.is_some_and(|id| id != verified.run_id()) {
-            return Err(MISMATCH);
-        }
+        let artifacts = self.read_artifacts_for(run_id)?;
+        let verified = artifacts.proof;
+        let result = artifacts.result;
         if !verified.requirements_met() {
             return Err("E_REQUIRED_WORK_MISSING");
         }

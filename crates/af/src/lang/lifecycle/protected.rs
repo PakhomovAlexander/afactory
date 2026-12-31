@@ -83,6 +83,7 @@ pub(in crate::lang) fn dispatch(command: &Command) -> Option<i32> {
                 | "E_SUBJECT_MISMATCH"
                 | "E_ADMISSION_EXPIRED"
                 | "E_INCOMPLETE_EXECUTION"
+                | "E_UNCERTAIN_DISPATCH"
                 | "E_EXECUTION_FAILED"
                 | "E_PROTECTED_ROUTE_UNAVAILABLE"
                 | "E_INVALID_EXECUTION_PROOF"
@@ -98,6 +99,8 @@ pub(in crate::lang) fn dispatch(command: &Command) -> Option<i32> {
                     | "E_INVALID_EXECUTION_PROOF"
                     | "E_SIZE_LIMIT"
                     | "E_SUBJECT_MISMATCH"
+                    | "E_INCOMPLETE_EXECUTION"
+                    | "E_UNCERTAIN_DISPATCH"
                     | "E_EXECUTION_FAILED"
             ) {
                 if machine {
@@ -158,6 +161,7 @@ pub(super) fn supports_call(op: &afl_ir::Opcode) -> bool {
     op.op == "call"
         && args["harness"] == "afl-harness@1"
         && args["operation"] == "@std/agent@1.run@1"
+        && args["args"]["context"]["expression"]["ref"].is_string()
         && args["read_only"] == true
         && args["tools"].as_array().is_none_or(Vec::is_empty)
         && args["workspace_access"].is_null()
@@ -166,6 +170,24 @@ pub(super) fn supports_call(op: &afl_ir::Opcode) -> bool {
         && args["timing"]["retries"].as_u64() == Some(0)
         && args["placement"].is_null()
         && args["grant"].is_null()
+}
+
+pub(super) fn supports_resolved_context(context: &Value) -> bool {
+    context["mounts"].as_object().is_some_and(|m| m.is_empty())
+        && context["filesystem"].is_null()
+        && context["max_tokens"].as_u64().is_some_and(|n| n > 0)
+}
+
+fn checked_context(op: &afl_ir::Opcode) -> Option<u64> {
+    let args = &op.operands;
+    if !args["filesystem"].is_null()
+        || !args["mounts"]["expression"]["record"]
+            .as_object()
+            .is_some_and(|entries| entries.is_empty())
+    {
+        return None;
+    }
+    args["max_tokens"].as_u64().filter(|n| *n > 0)
 }
 
 fn launch(
@@ -199,6 +221,19 @@ fn launch(
     }) {
         return Err(refused(UNAVAILABLE));
     }
+    let mut contexts = BTreeMap::new();
+    for op in pin
+        .program
+        .ir()
+        .opcodes
+        .iter()
+        .filter(|op| op.op == "context")
+    {
+        contexts.insert(
+            op.path.as_str(),
+            checked_context(op).ok_or_else(|| refused(UNAVAILABLE))?,
+        );
+    }
     for op in &pin.program.ir().opcodes {
         if matches!(op.op.as_str(), "monitor" | "decide" | "grant" | "memory")
             || (op.op == "call" && !supports_call(op))
@@ -208,6 +243,10 @@ fn launch(
         if op.op == "call" {
             let alias = provider::alias(&op.operands["args"]["provider"])
                 .ok_or_else(|| refused(UNAVAILABLE))?;
+            let tokens = op.operands["args"]["context"]["expression"]["ref"]
+                .as_str()
+                .and_then(|path| contexts.get(path))
+                .ok_or_else(|| refused(UNAVAILABLE))?;
             // A cost ceiling alone does not establish observed provider usage.
             // Refuse an incapable route before reading inputs or spending the job.
             let eligible = host
@@ -215,7 +254,9 @@ fn launch(
                 .as_ref()
                 .and_then(|config| config.provider_config(alias))
                 .zip(pin.environment.provider(alias))
-                .is_some_and(|(route, p)| route.supports_managed(p));
+                .is_some_and(|(route, p)| {
+                    route.supports_managed(p) && route.supports_context_budget(*tokens)
+                });
             if !eligible {
                 return Err(refused(UNAVAILABLE));
             }
@@ -272,35 +313,73 @@ fn launch(
     access
         .matches_policy(binding.policy(), &pin.program.ir().outputs)
         .map_err(refused)?;
-    access.claim(&context.run_id).map_err(refused)?;
-    binding.persist(&state, &context)?;
+    // Open every local prerequisite now. A missing credential or adapter
+    // must be repairable without asking for another one-use job.
+    drop(binding.runtime(&state, &host, &pin, &context, None)?);
+    host.revoked_principals = host.current_revocations()?;
+    approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
+    access
+        .claim(&context.run_id, || {
+            #[cfg(test)]
+            tests::protected_cases::change_authority_at("claim-writer");
+            let revoked = host.current_revocations().map_err(|_| MISSING)?;
+            approval::check_run(&context, &pin.trust, &revoked, now().map_err(|_| MISSING)?)
+                .map_err(|_| "E_OWNER_DENIED")
+        })
+        .map_err(refused)?;
     let mut store = state.store(true)?;
     // The Store may block on initialization. Recheck both the principal and
     // the live service claim at each boundary after a potentially slow write.
     #[cfg(test)]
     tests::protected_cases::change_authority_at("store");
-    host.revoked_principals = host.current_revocations()?;
-    approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
-    access.check_run(&context.run_id).map_err(refused)?;
-    state.put("inputs", &inputs.id, inputs.bytes.as_bytes())?;
+    let check = || {
+        let revoked = host
+            .current_revocations()
+            .map_err(|_| approval::Error::Trust(MISSING))?;
+        access
+            .check_run(&context.run_id)
+            .map_err(approval::Error::Trust)?;
+        approval::check_run(
+            &context,
+            &pin.trust,
+            &revoked,
+            now().map_err(|_| approval::Error::Expired)?,
+        )
+    };
+    let deny = |err| match err {
+        approval::Error::Trust(code) => refused(code),
+        other => refused(other),
+    };
+    check().map_err(deny)?;
+    state.put_checked("inputs", &inputs.id, inputs.bytes.as_bytes(), || {
+        #[cfg(test)]
+        tests::protected_cases::change_authority_at("input-sync");
+        check().map_err(deny)
+    })?;
     #[cfg(test)]
     tests::protected_cases::change_authority_at("inputs");
-    host.revoked_principals = host.current_revocations()?;
-    access.check_run(&context.run_id).map_err(refused)?;
+    check().map_err(deny)?;
     // The service's host identity authenticates the Store row. The independent
     // consumed job, checked above and at each effect, authorizes the operation.
-    approval::admit_local_actor(
+    approval::admit_local_actor_checked(
         &mut store,
         context.clone(),
         &pin.trust,
         &host.revoked_principals,
         now()?,
+        || {
+            #[cfg(test)]
+            tests::protected_cases::change_authority_at("actor-writer");
+            check()
+        },
     )
-    .map_err(refused)?;
-    access.check_run(&context.run_id).map_err(refused)?;
+    .map_err(deny)?;
+    binding.persist(&state, &context, || check().map_err(deny))?;
+    check().map_err(deny)?;
     advance(
         &state, &mut store, &context, &pin, &inputs, &host, None, None,
     )?;
+    check().map_err(deny)?;
     finish_committed(&access, &store, &context)
 }
 
@@ -335,20 +414,18 @@ fn finish_committed(access: &Access, store: &Store, context: &RunContext) -> Res
     {
         return Err(refused(MISMATCH));
     }
-    let bytes = store
-        .checkpoint(id, &terminal_frame())
-        .map_err(refused)?
-        .ok_or_else(|| refused("E_PROOF_PENDING"))?;
-    let TerminalOutcome::Succeeded { outputs } = decode_terminal(&bytes, id, &context.pin_digest)?
-    else {
-        access.record_failure(id).map_err(refused)?;
-        return Err(refused("E_EXECUTION_FAILED"));
+    let seal = match managed_completion(access, store, id)? {
+        ManagedCompletion::Rejected(reason) => {
+            access.record_failure(id, reason).map_err(refused)?;
+            return Err(refused(reason.code()));
+        }
+        ManagedCompletion::Pending => return Err(refused("E_PROOF_PENDING")),
+        ManagedCompletion::Ready(seal) => seal,
     };
-    let result = af_contracts::canonical_json::canonicalize(&outputs).map_err(refused)?;
-    match access.read_artifacts() {
-        Ok((_, stored)) if stored != result => return Err(refused(MISMATCH)),
+    match access.read_artifacts_for(Some(id)) {
+        Ok(stored) if stored.result != seal.result => return Err(refused(MISMATCH)),
         Ok(_) => (),
-        Err("E_PROOF_PENDING") => access.seal(store, id, &result).map_err(refused)?,
+        Err("E_PROOF_PENDING") => access.seal(id, &seal).map_err(refused)?,
         Err(code) => return Err(refused(code)),
     }
     verified(access, Some(id))

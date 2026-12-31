@@ -7,6 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::lang::managed::{self, PreparedSeal, Rejection};
 use afl_engine::{
     approval::{self, Proof, RecordedSubrunStatus, RunContext, VerifiedTrust},
     migration::LocalPin as Pin,
@@ -444,8 +445,20 @@ impl State {
     }
 
     fn put(&self, kind: &str, id: &str, bytes: &[u8]) -> Result<()> {
+        self.put_checked(kind, id, bytes, || Ok(()))
+    }
+
+    fn put_checked(
+        &self,
+        kind: &str,
+        id: &str,
+        bytes: &[u8],
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let path = self.object(kind, id)?;
-        match host::write_new(&path, bytes) {
+        let staged = host::stage_new(&path, bytes)?;
+        check()?;
+        match host::publish_new(&path, staged) {
             Ok(()) => Ok(()),
             Err(_)
                 if self
@@ -1079,28 +1092,63 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
         .transpose()
 }
 
-// The runner may have exited between committing the terminal checkpoint
-// and publishing its failure record. Readers must never advance the reducer.
-pub(super) fn managed_terminal_failed(
-    state_dir: PathBuf,
+enum ManagedCompletion {
+    Pending,
+    Rejected(Rejection),
+    Ready(PreparedSeal),
+}
+
+fn managed_completion(
+    access: &managed::Access,
+    store: &Store,
     run_id: &str,
-    pin_digest: &str,
-) -> Result<bool> {
-    let state = State(state_dir);
-    if !state.store_path().try_exists().map_err(refused)? {
-        return Ok(false);
-    }
-    let Some(bytes) = state
-        .store_readonly()?
+) -> Result<ManagedCompletion> {
+    let pin = &access.job.pin_digest;
+    let Some(bytes) = store
         .checkpoint(run_id, &terminal_frame())
         .map_err(refused)?
     else {
-        return Ok(false);
+        // Only an explicitly ambiguous dispatch is conclusive. A reserved
+        // effect may still be in flight. Never change usage or retry a call.
+        if let Some(run) = store.inspect_run(run_id).map_err(refused)? {
+            if run.pin_digest != *pin {
+                return Err(refused("E_SUBJECT_MISMATCH"));
+            }
+            if run
+                .effects
+                .iter()
+                .any(|effect| effect.state == afl_engine::storage::EffectStateKind::Ambiguous)
+            {
+                return Ok(ManagedCompletion::Rejected(Rejection::Uncertain));
+            }
+        }
+        return Ok(ManagedCompletion::Pending);
     };
-    Ok(!matches!(
-        decode_terminal(&bytes, run_id, pin_digest)?,
-        TerminalOutcome::Succeeded { .. }
-    ))
+    let TerminalOutcome::Succeeded { outputs } = decode_terminal(&bytes, run_id, pin)? else {
+        return Ok(ManagedCompletion::Rejected(Rejection::Failed));
+    };
+    match access.prepare_seal(store, run_id, &outputs) {
+        Ok(seal) => Ok(ManagedCompletion::Ready(seal)),
+        Err("E_SIZE_LIMIT") => Ok(ManagedCompletion::Rejected(Rejection::Oversized)),
+        Err("E_INCOMPLETE_EXECUTION") => Ok(ManagedCompletion::Rejected(Rejection::Incomplete)),
+        Err(code) => Err(refused(code)),
+    }
+}
+
+// The runner may have exited between committing the outcome and publishing
+// a rejection. The read-only path must neither advance nor settle effects.
+pub(super) fn managed_terminal_rejection(
+    access: &managed::Access,
+    run_id: &str,
+) -> Result<Option<Rejection>> {
+    let state = State(access.state_dir().map_err(refused)?);
+    if !state.store_path().try_exists().map_err(refused)? {
+        return Ok(None);
+    }
+    match managed_completion(access, &state.store_readonly()?, run_id)? {
+        ManagedCompletion::Rejected(reason) => Ok(Some(reason)),
+        _ => Ok(None),
+    }
 }
 
 fn decode_terminal(bytes: &[u8], run_id: &str, pin_digest: &str) -> Result<TerminalOutcome> {
@@ -1245,11 +1293,21 @@ fn advance<'a>(
             return decisions::status(store, &key, context, host);
         }
         Err(
+            error @ (reducer::Error::UnknownOutcome(_) | reducer::Error::UncertainDispatch { .. }),
+        ) => {
+            let Some(access) = &host.managed else {
+                return Err(refused(error));
+            };
+            // Protected recovery can only seal. Persist the distinct rejected
+            // outcome without converting an unresolved call into a failure.
+            let reason = Rejection::Uncertain;
+            access.record_failure(run, reason).map_err(refused)?;
+            return Err(refused(reason.code()));
+        }
+        Err(
             error @ (reducer::Error::Store(_)
             | reducer::Error::Json(_)
             | reducer::Error::Approval(_)
-            | reducer::Error::UnknownOutcome(_)
-            | reducer::Error::UncertainDispatch { .. }
             | reducer::Error::Deadline
             | reducer::Error::SubrunCapacity
             | reducer::Error::Subrun(
