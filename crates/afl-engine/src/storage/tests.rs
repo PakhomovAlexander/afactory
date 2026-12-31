@@ -345,7 +345,19 @@ fn store_refuses_hard_links_and_insecure_file_modes_without_changes() {
         fs::write(&sidecar, b"existing sidecar").unwrap();
         fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
         let before = fingerprint(dir.path());
-        assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
+        let expected_uid = format!("uid {}", nix::unistd::geteuid().as_raw());
+        let expected_sidecar = fs::canonicalize(&sidecar).unwrap();
+        let sidecar_err = Store::open(&path).err().expect("expected NotPrivate");
+        assert!(
+            matches!(
+                &sidecar_err,
+                Error::NotPrivate(detail)
+                    if detail.contains(&expected_sidecar.display().to_string())
+                        && detail.contains(&expected_uid)
+                        && detail.contains("0644")
+            ),
+            "expected exact sidecar path, uid, and mode in NotPrivate: {sidecar_err}"
+        );
         assert!(
             fingerprint(dir.path()) == before,
             "refusal changed fixture files"
@@ -366,7 +378,19 @@ fn store_refuses_hard_links_and_insecure_file_modes_without_changes() {
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
     let before = fingerprint(dir.path());
-    assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
+    let expected_uid = format!("uid {}", nix::unistd::geteuid().as_raw());
+    let expected_main = fs::canonicalize(&path).unwrap();
+    let err = Store::open(&path).err().expect("expected NotPrivate");
+    assert!(
+        matches!(
+            &err,
+            Error::NotPrivate(detail)
+                if detail.contains(&expected_main.display().to_string())
+                    && detail.contains(&expected_uid)
+                    && detail.contains("0640")
+        ),
+        "expected main path, uid, and mode diagnostic in NotPrivate: {err}"
+    );
     assert!(
         fingerprint(dir.path()) == before,
         "refusal changed fixture files"
@@ -374,6 +398,25 @@ fn store_refuses_hard_links_and_insecure_file_modes_without_changes() {
 
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let mut store = Store::open(&path).unwrap();
+    // Subrun lease with insecure mode reports complete lease path, uid, and octal mode.
+    let lease_file = dir.path().join("store.sqlite-afl-subrun");
+    fs::write(&lease_file, b"").unwrap();
+    fs::set_permissions(&lease_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let expected_lease = fs::canonicalize(&lease_file).unwrap();
+    let lease_err = store
+        .subrun_execution_lease()
+        .expect_err("expected NotPrivate for insecure lease");
+    assert!(
+        matches!(
+            &lease_err,
+            Error::NotPrivate(detail)
+                if detail.contains(&expected_lease.display().to_string())
+                    && detail.contains(&expected_uid)
+                    && detail.contains("0644")
+        ),
+        "expected full lease path, uid, and mode in NotPrivate: {lease_err}"
+    );
+    fs::remove_file(&lease_file).unwrap();
     store.record_run("run-1", &header()).unwrap();
     for suffix in ["", "-wal", "-shm"] {
         let stat = fs::metadata(dir.path().join(format!("store.sqlite{suffix}"))).unwrap();
@@ -393,11 +436,32 @@ fn store_refuses_a_parent_that_other_users_can_replace_entries_in() {
     let original = fs::read(&path).unwrap();
 
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(matches!(Store::open(&path), Err(Error::NotPrivate)));
-    assert!(matches!(
-        Store::create(subdir.join("unexpected.sqlite")),
-        Err(Error::NotPrivate)
-    ));
+    let expected_uid = format!("uid {}", nix::unistd::geteuid().as_raw());
+    let expected_dir = fs::canonicalize(dir.path()).unwrap();
+    let open_err = Store::open(&path).err().expect("expected NotPrivate");
+    assert!(
+        matches!(
+            &open_err,
+            Error::NotPrivate(detail)
+                if detail.contains("0777")
+                    && detail.contains(&expected_uid)
+                    && detail.contains(&expected_dir.display().to_string())
+        ),
+        "expected path, uid, and mode in NotPrivate: {open_err}"
+    );
+    let create_err = Store::create(subdir.join("unexpected.sqlite"))
+        .err()
+        .expect("expected NotPrivate");
+    assert!(
+        matches!(
+            &create_err,
+            Error::NotPrivate(detail)
+                if detail.contains("0777")
+                    && detail.contains(&expected_uid)
+                    && detail.contains(&expected_dir.display().to_string())
+        ),
+        "expected ancestor path, uid, and mode in NotPrivate: {create_err}"
+    );
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(fs::read_dir(subdir).unwrap().count(), 0);
 }
@@ -2454,11 +2518,11 @@ for p, start, length in [(sys.argv[1], 0x40000002, 510), (sys.argv[2], 128, 1)]:
     // rejecting a newly opened `-shm` fd) and full `Store::open_readonly`.
     assert!(matches!(
         super::schema::read_shm_header_retained(&location, &shm_stat),
-        Err(Error::NotPrivate)
+        Err(Error::NotPrivate(_))
     ));
     assert!(matches!(
         Store::open_readonly(&path),
-        Err(Error::NotPrivate)
+        Err(Error::NotPrivate(_))
     ));
     assert_locks_intact();
 
@@ -3196,7 +3260,7 @@ with open(sys.argv[1], 'rb+') as f:
     chmod_child("0644");
     assert!(matches!(
         Store::open_readonly(&path),
-        Err(Error::NotPrivate)
+        Err(Error::NotPrivate(_))
     ));
     assert_other_db_locked();
 

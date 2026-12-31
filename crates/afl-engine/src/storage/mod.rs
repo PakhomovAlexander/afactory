@@ -72,8 +72,8 @@ pub enum Error {
     BudgetExceeded,
     #[error("Store path or SQLite sidecar already exists")]
     AlreadyExists,
-    #[error("expected a private Store owned by the current user")]
-    NotPrivate,
+    #[error("expected a private Store owned by the current user: {0}")]
+    NotPrivate(String),
     #[error("unrecognized or malformed afl/store@38 database")]
     Unrecognized,
     #[error("run is fenced by an active or committed live migration")]
