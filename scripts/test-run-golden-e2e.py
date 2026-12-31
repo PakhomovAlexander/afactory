@@ -12,10 +12,13 @@ and seed-8 reconciliation invariants).
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
 import importlib.util
+import io
 import json
+import math
 import os
 import re
 import shutil
@@ -3525,14 +3528,16 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                         self.assertIn("\ufffd", "\n".join(stderr_rep["errors"]))
 
     def test_overflowing_json_float_1e400_rejected_and_emits_strict_rfc8259_report(self):
-        # 1. parse_json_strict rejects overflowing floats (1e400, -1e400, 1e309) and -0.0,
-        # while allowing normal finite floats.
-        self.assertEqual(HARNESS.parse_json_strict('{"ok": 0.0, "v": -3.25}', "ok"), {"ok": 0.0, "v": -3.25})
+        # 1. parse_json_strict rejects overflowing non-finite floats (1e400, -1e400, 1e309),
+        # while allowing normal finite IEEE-754 floats including -0.0.
+        self.assertEqual(
+            HARNESS.parse_json_strict('{"ok": 0.0, "neg0": -0.0, "v": -3.25}', "ok"),
+            {"ok": 0.0, "neg0": -0.0, "v": -3.25},
+        )
         for bad_json, needle in (
             ('{"seed_start": 1e400}', "non-finite JSON float literal"),
             ('{"seed_start": -1e400}', "non-finite JSON float literal"),
             ('{"seed_start": 1e309}', "non-finite JSON float literal"),
-            ('{"val": -0.0}', "negative-zero JSON float literal"),
         ):
             with self.subTest(raw=bad_json):
                 with self.assertRaisesRegex(ValueError, needle):
@@ -4783,6 +4788,151 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                     self.assertEqual(stdout_doc, file_doc)
                     self.assertFalse(file_doc["passed"])
                     self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+
+    def test_wide_containers_use_iterator_frames_and_zero_key_set_copies(self):
+        # Round-13 Fix 1: iterator-frame DFS keeps traversal memory O(depth) on wide dicts/lists,
+        # and malformed events / case rows with many extra keys never materialize set(obj.keys()).
+        u64_over = 1 << 64
+        wide_dict = {f"k_{i:05d}": i for i in range(50_000)}
+        wide_dict["k_bad_1"] = u64_over
+        wide_dict["k_bad_2"] = -(1 << 63) - 1
+        wide_list = list(range(50_000))
+        wide_list[49_999] = u64_over
+
+        t0 = time.monotonic()
+        d_count, d_samples = HARNESS._find_rust_int_range_violations(wide_dict, "wide-dict")
+        l_count, l_samples = HARNESS._find_rust_int_range_violations(wide_list, "wide-list")
+        HARNESS._reject_surrogates(wide_dict, "wide-dict")
+        self.assertTrue(HARNESS._strict_json_equal(wide_dict, dict(wide_dict)))
+        self.assertTrue(HARNESS._strict_json_equal(wide_list, list(wide_list)))
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual(d_count, 2)
+        self.assertEqual(len(d_samples), 2)
+        self.assertEqual(l_count, 1)
+        self.assertEqual(len(l_samples), 1)
+
+        # Malformed event and malformed case row with 5,000 unexpected keys each:
+        # bounded samples + total=5000 + no full-set sorting!
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+        extra_5000 = {f"extra_key_{i:04d}": i for i in range(4999, -1, -1)}
+
+        real_sorted = sorted
+        max_sorted_len = 0
+
+        def _spy_sorted(iterable: Any, /, *args: Any, **kwargs: Any) -> list[Any]:
+            nonlocal max_sorted_len
+            materialized = list(iterable)
+            if len(materialized) > max_sorted_len:
+                max_sorted_len = len(materialized)
+            return real_sorted(materialized, *args, **kwargs)
+
+        # (a) Malformed event with 5,000 extra keys
+        rep_ev = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        rep_ev["suites"][0]["cases"][0]["events"][0].update(extra_5000)
+        raw_ev = json.dumps(rep_ev)
+        max_sorted_len = 0
+        with mock.patch("builtins.sorted", side_effect=_spy_sorted):
+            res_ev = HARNESS.validate_simulation_report(
+                _make_cmd_result(raw_ev), sc, exp_suite, 1, valid_ir_digest
+            )
+        self.assertLessEqual(max_sorted_len, 20)
+        self.assertFalse(res_ev["passed"])
+        ev_errs = [e for e in res_ev["errors"] if "events[0] keys mismatch" in e]
+        self.assertEqual(len(ev_errs), 1, res_ev["errors"])
+        self.assertIn("total=5000", ev_errs[0])
+        self.assertIn("'extra_key_0000'", ev_errs[0])
+        self.assertIn("'extra_key_0004'", ev_errs[0])
+
+        # (b) Malformed case row with 5,000 extra keys
+        rep_case = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        rep_case["suites"][0]["cases"][0].update(extra_5000)
+        raw_case = json.dumps(rep_case)
+        max_sorted_len = 0
+        with mock.patch("builtins.sorted", side_effect=_spy_sorted):
+            res_case = HARNESS.validate_simulation_report(
+                _make_cmd_result(raw_case), sc, exp_suite, 1, valid_ir_digest
+            )
+        self.assertLessEqual(max_sorted_len, 20)
+        self.assertFalse(res_case["passed"])
+        case_errs = [e for e in res_case["errors"] if "cases[0] keys mismatch" in e]
+        self.assertEqual(len(case_errs), 1, res_case["errors"])
+        self.assertIn("total=5000", case_errs[0])
+        self.assertIn("'extra_key_0000'", case_errs[0])
+
+    def test_negative_zero_float_accepted_in_extra_simulation_output(self):
+        # Round-13 Fix 2: valid finite IEEE-754 `-0.0` MUST be accepted by parse_json_strict
+        # and inside additional simulation outputs (while non-finite floats remain rejected).
+        parsed = HARNESS.parse_json_strict('{"neg_zero": -0.0}', "neg-zero")
+        self.assertTrue(math.isfinite(parsed["neg_zero"]))
+        self.assertEqual(math.copysign(1.0, parsed["neg_zero"]), -1.0)
+
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+
+        rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        rep["suites"][0]["cases"][0]["outputs"]["extra_metric"] = -0.0
+        raw_json = json.dumps(rep)
+        self.assertIn("-0.0", raw_json)
+
+        res = HARNESS.validate_simulation_report(
+            _make_cmd_result(raw_json), sc, exp_suite, 1, valid_ir_digest
+        )
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(res["unique_passes"], len(exp_suite.cases))
+
+    def test_default_suite_dir_resolution_failure_emits_pure_ascii_json_and_writes_out(self):
+        # Round-13 Fix 3 (Astra Point 2): default --suite-dir resolution must occur INSIDE main()'s
+        # top-level exception boundary so OSError/RuntimeError emits pure-ASCII JSON to stdout,
+        # stderr, AND writable --out instead of escaping with a Python traceback.
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, exc_obj in (
+                ("runtime_error_resolve_loop", RuntimeError("simulated symlink loop on default suite dir")),
+                ("os_error_cwd_gone", OSError("simulated unavailable filesystem")),
+            ):
+                with self.subTest(case=label):
+                    out_file = Path(tmp) / f"default-suite-{label}.json"
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    with (
+                        mock.patch.object(HARNESS, "_default_suite_dir", side_effect=exc_obj),
+                        contextlib.redirect_stdout(out_buf),
+                        contextlib.redirect_stderr(err_buf),
+                    ):
+                        rc = HARNESS.main(
+                            [
+                                "--af-bin",
+                                "/usr/bin/true",
+                                "--redact",
+                                "--out",
+                                str(out_file),
+                            ]
+                        )
+                    self.assertEqual(rc, 1)
+                    self.assertTrue(out_file.is_file(), f"--out was not written for {label}")
+                    stdout_raw = out_buf.getvalue()
+                    stderr_raw = err_buf.getvalue()
+                    file_raw = out_file.read_text(encoding="ascii")
+                    for stream_name, raw in (
+                        ("stdout", stdout_raw),
+                        ("--out", file_raw),
+                        ("stderr", stderr_raw),
+                    ):
+                        self.assertTrue(raw.isascii(), f"{stream_name} must be pure ASCII")
+                    stdout_doc = HARNESS.parse_json_strict(stdout_raw, "stdout")
+                    file_doc = HARNESS.parse_json_strict(file_raw, "--out")
+                    stderr_doc = HARNESS.parse_json_strict(stderr_raw, "stderr")
+                    self.assertEqual(stdout_doc, file_doc)
+                    self.assertFalse(file_doc["passed"])
+                    self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+                    self.assertTrue(
+                        any(type(exc_obj).__name__ in e for e in stderr_doc["errors"]),
+                        stderr_doc,
+                    )
 
 
 if __name__ == "__main__":

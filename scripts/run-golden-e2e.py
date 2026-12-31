@@ -431,28 +431,46 @@ def _is_sha256_digest(value: Any) -> bool:
 
 
 def _strict_json_equal(actual: Any, expected: Any) -> bool:
-    """Iteratively compare JSON values with strict type distinction (bool != int/float)."""
-    stack: list[tuple[Any, Any]] = [(actual, expected)]
-    while stack:
-        a, b = stack.pop()
+    """Iteratively compare JSON values with strict type distinction (bool != int/float).
+
+    Uses iterator frames so auxiliary stack memory is strictly O(nesting depth).
+    """
+
+    def _push_or_compare(a: Any, b: Any, frames: list[Any]) -> bool:
         if type(a) is bool or type(b) is bool:
-            if type(a) is not type(b) or a != b:
-                return False
-            continue
+            return type(a) is type(b) and a == b
         if type(a) is dict and type(b) is dict:
-            if a.keys() != b.keys():
+            if len(a) != len(b):
                 return False
-            for k in b:
-                stack.append((a[k], b[k]))
-            continue
+            frames.append((True, a, iter(b.items())))
+            return True
         if type(a) is list and type(b) is list:
             if len(a) != len(b):
                 return False
-            for x, y in zip(a, b):
-                stack.append((x, y))
+            frames.append((False, None, zip(a, b)))
+            return True
+        return type(a) is type(b) and a == b
+
+    frames: list[Any] = []
+    if not _push_or_compare(actual, expected, frames):
+        return False
+    while frames:
+        is_dict, a_dict, it = frames[-1]
+        try:
+            item = next(it)
+        except StopIteration:
+            frames.pop()
             continue
-        if type(a) is not type(b) or a != b:
-            return False
+        if is_dict:
+            k, b_val = item
+            if k not in a_dict:
+                return False
+            if not _push_or_compare(a_dict[k], b_val, frames):
+                return False
+        else:
+            a_val, b_val = item
+            if not _push_or_compare(a_val, b_val, frames):
+                return False
     return True
 
 
@@ -563,31 +581,57 @@ def _format_bounded_value(
     return f"<{type(value).__name__}>"
 
 
+def _keys_match_exact(obj: dict[Any, Any], expected: set[str] | frozenset[str]) -> bool:
+    """Check obj.keys() == expected in O(|expected|) time and O(1) memory without copying keys."""
+    return len(obj) == len(expected) and all(k in obj for k in expected)
+
+
+def _keys_match_allowed(
+    obj: dict[Any, Any],
+    required: set[str] | frozenset[str],
+    allowed: set[str] | frozenset[str],
+) -> bool:
+    """Check required <= obj.keys() <= allowed in O(|allowed|) time and O(1) memory."""
+    if len(obj) < len(required) or len(obj) > len(allowed):
+        return False
+    return all(k in obj for k in required) and all(k in allowed for k in obj)
+
+
 def _format_bounded_keys(
-    keys: set[Any], max_items: int = MAX_DIAGNOSTIC_SAMPLES
+    keys: Any,
+    *,
+    exclude: set[str] | frozenset[str] | None = None,
+    max_items: int = MAX_DIAGNOSTIC_SAMPLES,
 ) -> str:
-    """Select and format up to max_items keys in O(|keys| log max_items) without sorting all keys."""
-    total = len(keys)
+    """Select and format up to max_items keys in one linear pass with O(1) extra memory."""
+    total = 0
+    sample: list[str] = []
+    for k in keys:
+        if exclude is not None and k in exclude:
+            continue
+        total += 1
+        rendered = _format_bounded_value(k, max_chars=MAX_DIAG_KEY_CHARS, max_depth=0)
+        if len(sample) < max_items:
+            sample.append(rendered)
+            sample.sort()
+        elif rendered < sample[-1]:
+            sample[-1] = rendered
+            sample.sort()
     if total == 0:
         return "[]"
-    sample = heapq.nsmallest(
-        max_items,
-        (_format_bounded_value(k, max_chars=MAX_DIAG_KEY_CHARS, max_depth=0) for k in keys),
-    )
     if total > max_items:
         return f"[{', '.join(sample)}, ... (+{total - max_items} more, total={total})]"
     return f"[{', '.join(sample)}]"
 
 
 def _format_key_mismatch(
-    actual_keys: set[Any],
+    obj: dict[Any, Any],
     required_keys: set[str] | frozenset[str],
     allowed_keys: set[str] | frozenset[str] | None = None,
 ) -> str:
     allowed = required_keys if allowed_keys is None else allowed_keys
-    missing = sorted(required_keys - actual_keys)
-    extra = actual_keys - allowed
-    return f"(missing={missing}, extra={_format_bounded_keys(extra)})"
+    missing = sorted(k for k in required_keys if k not in obj)
+    return f"(missing={missing}, extra={_format_bounded_keys(obj, exclude=allowed)})"
 
 
 def _format_bounded_pair(pair: tuple[str, str, int]) -> str:
@@ -601,41 +645,79 @@ def _format_bounded_pair(pair: tuple[str, str, int]) -> str:
 def _find_rust_int_range_violations(
     root: Any, label: str, max_samples: int = MAX_DIAGNOSTIC_SAMPLES
 ) -> tuple[int, list[str]]:
-    """Iteratively check all JSON integers (excluding bool) against Rust [i64::MIN, u64::MAX]."""
+    """Iteratively check all JSON integers (excluding bool) against Rust [i64::MIN, u64::MAX].
+
+    Uses iterator frames on an explicit stack so auxiliary traversal memory is strictly
+    O(nesting depth) regardless of container width.
+    """
     total = 0
     samples: list[str] = []
-    stack: list[tuple[str, Any]] = [("$", root)]
-    while stack:
-        path, val = stack.pop()
-        if _is_strict_int(val):
-            if val < I64_MIN or val > U64_MAX:
-                total += 1
-                if len(samples) < max_samples:
-                    samples.append(
-                        f"{label}: integer at {path} out of Rust [i64::MIN, u64::MAX] range: "
-                        f"{_format_bounded_value(val, max_chars=48)}"
+
+    if isinstance(root, dict):
+        frames: list[tuple[str, bool, Any]] = [("$", True, iter(root.items()))]
+    elif isinstance(root, list):
+        frames = [("$", False, iter(enumerate(root)))]
+    else:
+        if _is_strict_int(root) and (root < I64_MIN or root > U64_MAX):
+            total = 1
+            if max_samples > 0:
+                samples.append(
+                    f"{label}: integer at $ out of Rust [i64::MIN, u64::MAX] range: "
+                    f"{_format_bounded_value(root, max_chars=48)}"
+                )
+        return total, samples
+
+    while frames:
+        parent_path, is_dict, it = frames[-1]
+        try:
+            key_or_idx, child = next(it)
+        except StopIteration:
+            frames.pop()
+            continue
+        if isinstance(child, dict):
+            if len(samples) < max_samples:
+                if len(parent_path) < 120:
+                    seg = (
+                        _format_bounded_value(key_or_idx, max_chars=32, max_depth=0)
+                        if is_dict
+                        else str(key_or_idx)
                     )
-        elif isinstance(val, dict):
-            want_path = len(samples) < max_samples
-            items = list(val.items())
-            for k, v in reversed(items):
-                if want_path:
-                    if len(path) < 120:
-                        k_disp = _format_bounded_value(k, max_chars=32, max_depth=0)
-                        child_path = f"{path}[{k_disp}]"
-                    else:
-                        child_path = path + "[...]"
+                    child_path = f"{parent_path}[{seg}]"
                 else:
-                    child_path = ""
-                stack.append((child_path, v))
-        elif isinstance(val, list):
-            want_path = len(samples) < max_samples
-            for idx in range(len(val) - 1, -1, -1):
-                if want_path:
-                    child_path = f"{path}[{idx}]" if len(path) < 120 else path + "[...]"
+                    child_path = parent_path + "[...]"
+            else:
+                child_path = ""
+            frames.append((child_path, True, iter(child.items())))
+        elif isinstance(child, list):
+            if len(samples) < max_samples:
+                if len(parent_path) < 120:
+                    seg = (
+                        _format_bounded_value(key_or_idx, max_chars=32, max_depth=0)
+                        if is_dict
+                        else str(key_or_idx)
+                    )
+                    child_path = f"{parent_path}[{seg}]"
                 else:
-                    child_path = ""
-                stack.append((child_path, val[idx]))
+                    child_path = parent_path + "[...]"
+            else:
+                child_path = ""
+            frames.append((child_path, False, iter(enumerate(child))))
+        elif _is_strict_int(child) and (child < I64_MIN or child > U64_MAX):
+            total += 1
+            if len(samples) < max_samples:
+                if len(parent_path) < 120:
+                    seg = (
+                        _format_bounded_value(key_or_idx, max_chars=32, max_depth=0)
+                        if is_dict
+                        else str(key_or_idx)
+                    )
+                    child_path = f"{parent_path}[{seg}]"
+                else:
+                    child_path = parent_path + "[...]"
+                samples.append(
+                    f"{label}: integer at {child_path} out of Rust [i64::MIN, u64::MAX] range: "
+                    f"{_format_bounded_value(child, max_chars=48)}"
+                )
     return total, samples
 
 
@@ -656,8 +738,6 @@ def _parse_finite_float(token: str) -> float:
     val = float(token)
     if not math.isfinite(val):
         raise ValueError(f"non-finite JSON float literal {_format_bounded_value(token, max_chars=48)}")
-    if val == 0.0 and math.copysign(1.0, val) < 0:
-        raise ValueError(f"negative-zero JSON float literal {_format_bounded_value(token, max_chars=48)}")
     return val
 
 
@@ -665,27 +745,45 @@ SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
 def _reject_surrogates(value: Any, label: str, max_depth: int = MAX_JSON_DEPTH) -> None:
-    """Iteratively reject unpaired UTF-16 surrogates and excessive nesting depth (> max_depth)."""
-    stack: list[tuple[Any, int]] = [(value, 0)]
-    while stack:
-        item, depth = stack.pop()
-        if depth > max_depth:
+    """Iteratively reject unpaired UTF-16 surrogates and excessive nesting depth (> max_depth).
+
+    Uses iterator frames so auxiliary stack memory is strictly O(nesting depth).
+    """
+    if isinstance(value, str):
+        if SURROGATE_RE.search(value):
+            raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON string")
+        return
+    if isinstance(value, dict):
+        frames: list[tuple[bool, Any, int]] = [(True, iter(value.items()), 1)]
+    elif isinstance(value, list):
+        frames = [(False, iter(value), 1)]
+    else:
+        return
+
+    while frames:
+        is_dict, it, child_depth = frames[-1]
+        try:
+            entry = next(it)
+        except StopIteration:
+            frames.pop()
+            continue
+        if is_dict:
+            k, child = entry
+            if isinstance(k, str) and SURROGATE_RE.search(k):
+                raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON key")
+        else:
+            child = entry
+        if child_depth > max_depth:
             raise ValueError(
                 f"{label}: JSON nesting depth exceeds maximum ({max_depth})"
             )
-        if isinstance(item, str):
-            if SURROGATE_RE.search(item):
+        if isinstance(child, str):
+            if SURROGATE_RE.search(child):
                 raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON string")
-        elif isinstance(item, dict):
-            next_depth = depth + 1
-            for k, v in item.items():
-                if isinstance(k, str) and SURROGATE_RE.search(k):
-                    raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON key")
-                stack.append((v, next_depth))
-        elif isinstance(item, list):
-            next_depth = depth + 1
-            for elem in item:
-                stack.append((elem, next_depth))
+        elif isinstance(child, dict):
+            frames.append((True, iter(child.items()), child_depth + 1))
+        elif isinstance(child, list):
+            frames.append((False, iter(child), child_depth + 1))
 
 
 def _sanitize_surrogate_str(text: str) -> str:
@@ -1028,12 +1126,11 @@ def validate_check_output(
 def _validate_monitor_operands(operands: Any, label: str) -> None:
     if not isinstance(operands, dict):
         raise ValueError(f"{label}: monitor operands must be an object")
-    keys = set(operands.keys())
     has_grant = "grant" in operands
     expected = MONITOR_OPERAND_REQ_KEYS | ({"grant"} if has_grant else set())
-    if keys != expected:
+    if not _keys_match_exact(operands, expected):
         raise ValueError(
-            f"{label}: monitor operands keys mismatch {_format_key_mismatch(keys, expected)}"
+            f"{label}: monitor operands keys mismatch {_format_key_mismatch(operands, expected)}"
         )
     if not isinstance(operands["name"], str):
         raise ValueError(f"{label}: monitor name must be a string")
@@ -1045,7 +1142,7 @@ def _validate_monitor_operands(operands: Any, label: str) -> None:
         )
     if has_grant:
         grant = operands["grant"]
-        if not isinstance(grant, dict) or set(grant.keys()) != MONITOR_GRANT_KEYS:
+        if not isinstance(grant, dict) or not _keys_match_exact(grant, MONITOR_GRANT_KEYS):
             raise ValueError(f"{label}: invalid monitor grant object")
         if not isinstance(grant["name"], str) or not isinstance(grant["authority"], str):
             raise ValueError(f"{label}: invalid monitor grant name/authority")
@@ -1088,10 +1185,9 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
     """
     if not isinstance(ir, dict):
         raise ValueError(f"{label}: missing or non-object ir")
-    ir_keys = set(ir.keys())
-    if ir_keys != IR_TOP_KEYS:
+    if not _keys_match_exact(ir, IR_TOP_KEYS):
         raise ValueError(
-            f"{label}: ir keys mismatch {_format_key_mismatch(ir_keys, IR_TOP_KEYS)}"
+            f"{label}: ir keys mismatch {_format_key_mismatch(ir, IR_TOP_KEYS)}"
         )
     if (
         ir["schema"] != EXPECTED_IR_SCHEMA
@@ -1118,7 +1214,7 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
     for idx, field in enumerate(inputs):
         if (
             not isinstance(field, dict)
-            or set(field.keys()) != IR_INPUT_KEYS
+            or not _keys_match_exact(field, IR_INPUT_KEYS)
             or not isinstance(field["name"], str)
             or not isinstance(field["type"], dict)
             or (field["range"] is not None and not isinstance(field["range"], list))
@@ -1133,7 +1229,7 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
     for idx, field in enumerate(outputs):
         if (
             not isinstance(field, dict)
-            or set(field.keys()) != IR_OUTPUT_KEYS
+            or not _keys_match_exact(field, IR_OUTPUT_KEYS)
             or not isinstance(field["name"], str)
             or not isinstance(field["value"], dict)
         ):
@@ -1146,7 +1242,7 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
     for idx, opcode in enumerate(opcodes):
         if (
             not isinstance(opcode, dict)
-            or set(opcode.keys()) != IR_OPCODE_KEYS
+            or not _keys_match_exact(opcode, IR_OPCODE_KEYS)
             or not isinstance(opcode["path"], str)
             or not isinstance(opcode["op"], str)
             or opcode["op"] not in IDENTITY_OPCODES
@@ -1172,7 +1268,7 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
     for idx, edge in enumerate(edges):
         if (
             not isinstance(edge, dict)
-            or set(edge.keys()) != IR_EDGE_KEYS
+            or not _keys_match_exact(edge, IR_EDGE_KEYS)
             or not isinstance(edge["from"], str)
             or not isinstance(edge["to"], str)
         ):
@@ -1237,11 +1333,10 @@ def validate_compile_output(
         payload = parse_json_strict(cmd_res["stdout"], "compile")
         if not isinstance(payload, dict):
             raise ValueError("compile: top-level JSON must be an object")
-        top_keys = set(payload.keys())
-        if top_keys != COMPILATION_TOP_KEYS:
+        if not _keys_match_exact(payload, COMPILATION_TOP_KEYS):
             raise ValueError(
                 f"compile: top-level keys mismatch "
-                f"{_format_key_mismatch(top_keys, COMPILATION_TOP_KEYS)}"
+                f"{_format_key_mismatch(payload, COMPILATION_TOP_KEYS)}"
             )
         schema = payload.get("schema")
         entry["schema"] = schema if isinstance(schema, str) and len(schema) <= 128 else None
@@ -1256,11 +1351,10 @@ def validate_compile_output(
         source_map = payload.get("source_map")
         if not isinstance(source_map, dict):
             raise ValueError("compile: missing or non-object source_map")
-        sm_keys = set(source_map.keys())
-        if sm_keys != SOURCEMAP_KEYS:
+        if not _keys_match_exact(source_map, SOURCEMAP_KEYS):
             raise ValueError(
                 f"compile: source_map keys mismatch "
-                f"{_format_key_mismatch(sm_keys, SOURCEMAP_KEYS)}"
+                f"{_format_key_mismatch(source_map, SOURCEMAP_KEYS)}"
             )
         spans = source_map.get("spans")
         if not isinstance(spans, dict):
@@ -1269,7 +1363,7 @@ def validate_compile_output(
             if (
                 not isinstance(span_key, str)
                 or not isinstance(loc, dict)
-                or set(loc.keys()) != SOURCEMAP_LOCATION_KEYS
+                or not _keys_match_exact(loc, SOURCEMAP_LOCATION_KEYS)
                 or not isinstance(loc["file"], str)
                 or not _is_u64(loc["line"])
                 or not _is_u64(loc["col"])
@@ -1427,14 +1521,13 @@ def _validate_case_events(
             had_structural_event_error = True
             _record(lambda i=idx: f"{ctx}: events[{i}] must be an object")
             continue
-        ev_keys = set(ev.keys())
-        if ev_keys != EVENT_KEYS:
+        if not _keys_match_exact(ev, EVENT_KEYS):
             had_structural_event_error = True
             _record(
-                lambda i=idx, k=ev_keys: (
+                lambda i=idx, e=ev: (
                     f"{ctx}: events[{i}] keys mismatch: "
-                    f"missing={sorted(EVENT_KEYS - k)}, "
-                    f"extra={_format_bounded_keys(k - EVENT_KEYS)}"
+                    f"missing={sorted(k for k in EVENT_KEYS if k not in e)}, "
+                    f"extra={_format_bounded_keys(e, exclude=EVENT_KEYS)}"
                 )
             )
             continue
@@ -1617,10 +1710,9 @@ def validate_simulation_report(
         summary["error"] = errors[0]
         return summary
 
-    top_keys = set(parsed.keys())
-    if top_keys != REPORT_TOP_KEYS:
+    if not _keys_match_exact(parsed, REPORT_TOP_KEYS):
         errors.append(
-            f"simulation: top-level keys mismatch {_format_key_mismatch(top_keys, REPORT_TOP_KEYS)}"
+            f"simulation: top-level keys mismatch {_format_key_mismatch(parsed, REPORT_TOP_KEYS)}"
         )
 
     schema = parsed.get("schema")
@@ -1711,10 +1803,9 @@ def validate_simulation_report(
         summary["error"] = "; ".join(errors[:5])
         return summary
 
-    suite_keys = set(suite.keys())
-    if suite_keys != SUITE_REPORT_KEYS:
+    if not _keys_match_exact(suite, SUITE_REPORT_KEYS):
         errors.append(
-            f"simulation: suites[0] keys mismatch {_format_key_mismatch(suite_keys, SUITE_REPORT_KEYS)}"
+            f"simulation: suites[0] keys mismatch {_format_key_mismatch(suite, SUITE_REPORT_KEYS)}"
         )
 
     suite_file = suite.get("file")
@@ -1793,13 +1884,12 @@ def validate_simulation_report(
             _record_case_error(f"simulation: cases[{idx}] must be an object")
             continue
 
-        case_keys = set(case.keys())
-        keys_match = case_keys == CASE_REPORT_KEYS
+        keys_match = _keys_match_exact(case, CASE_REPORT_KEYS)
         if not keys_match:
             if len(per_case_error_samples) < max_diag_sample:
                 _record_case_error(
                     f"simulation: cases[{idx}] keys mismatch "
-                    f"{_format_key_mismatch(case_keys, CASE_REPORT_KEYS)}"
+                    f"{_format_key_mismatch(case, CASE_REPORT_KEYS)}"
                 )
             else:
                 per_case_error_count += 1
@@ -1998,7 +2088,7 @@ def validate_simulation_report(
             _case_err(f"{ctx}: invalid audited_dropped_signers")
 
         cost = case["cost"]
-        if not isinstance(cost, dict) or set(cost.keys()) != COST_KEYS:
+        if not isinstance(cost, dict) or not _keys_match_exact(cost, COST_KEYS):
             _case_err(f"{ctx}: invalid cost object")
         else:
             if type(cost["paid_budget_verified"]) is not bool:
@@ -2019,7 +2109,7 @@ def validate_simulation_report(
         counts = case["counts"]
         valid_counts = (
             isinstance(counts, dict)
-            and set(counts.keys()) == COUNT_KEYS
+            and _keys_match_exact(counts, COUNT_KEYS)
             and all(_is_u64(counts[k]) for k in COUNT_FIELDS)
         )
         if not valid_counts:
@@ -2545,15 +2635,12 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
     if not isinstance(target, dict):
         raise ValueError(f"{label}: target entry must be an object")
     kind = target.get("kind")
-    keys = set(target.keys())
     if kind == "python":
         opt = {"libc"}
-        if not TARGET_PYTHON_REQ_KEYS.issubset(keys) or not keys.issubset(
-            TARGET_PYTHON_REQ_KEYS | opt
-        ):
+        if not _keys_match_allowed(target, TARGET_PYTHON_REQ_KEYS, TARGET_PYTHON_REQ_KEYS | opt):
             raise ValueError(
                 f"{label}: python target keys mismatch "
-                f"{_format_key_mismatch(keys, TARGET_PYTHON_REQ_KEYS, TARGET_PYTHON_REQ_KEYS | opt)}"
+                f"{_format_key_mismatch(target, TARGET_PYTHON_REQ_KEYS, TARGET_PYTHON_REQ_KEYS | opt)}"
             )
         os_name = target["os"]
         if os_name not in ("linux", "macos", "windows"):
@@ -2600,12 +2687,10 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
         return ordered
     if kind == "rust":
         opt = {"libc"}
-        if not TARGET_RUST_REQ_KEYS.issubset(keys) or not keys.issubset(
-            TARGET_RUST_REQ_KEYS | opt
-        ):
+        if not _keys_match_allowed(target, TARGET_RUST_REQ_KEYS, TARGET_RUST_REQ_KEYS | opt):
             raise ValueError(
                 f"{label}: rust target keys mismatch "
-                f"{_format_key_mismatch(keys, TARGET_RUST_REQ_KEYS, TARGET_RUST_REQ_KEYS | opt)}"
+                f"{_format_key_mismatch(target, TARGET_RUST_REQ_KEYS, TARGET_RUST_REQ_KEYS | opt)}"
             )
         os_name = target["os"]
         if os_name not in ("linux", "macos", "windows"):
@@ -2638,9 +2723,9 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
         )
         return ordered
     if kind == "wasm":
-        if keys != TARGET_WASM_KEYS:
+        if not _keys_match_exact(target, TARGET_WASM_KEYS):
             raise ValueError(
-                f"{label}: wasm target keys mismatch {_format_key_mismatch(keys, TARGET_WASM_KEYS)}"
+                f"{label}: wasm target keys mismatch {_format_key_mismatch(target, TARGET_WASM_KEYS)}"
             )
         if target["os"] != "wasi" or target["target"] != "wasm32-wasip2":
             raise ValueError(f"{label}: invalid wasm target os/target")
@@ -2668,10 +2753,9 @@ def validate_and_hash_lock_closure(
     """
     if not isinstance(closure, dict):
         raise ValueError(f"{label}: closure must be an object")
-    closure_keys = set(closure.keys())
-    if closure_keys != LOCK_CLOSURE_KEYS:
+    if not _keys_match_exact(closure, LOCK_CLOSURE_KEYS):
         raise ValueError(
-            f"{label}: closure keys mismatch {_format_key_mismatch(closure_keys, LOCK_CLOSURE_KEYS)}"
+            f"{label}: closure keys mismatch {_format_key_mismatch(closure, LOCK_CLOSURE_KEYS)}"
         )
     source_digest = closure["source_digest"]
     if not _is_sha256_digest(source_digest):
@@ -2708,10 +2792,9 @@ def validate_and_hash_lock_closure(
         pkg_ctx = f"{label}: closure.packages[{idx}]"
         if not isinstance(pkg, dict):
             raise ValueError(f"{pkg_ctx} must be an object")
-        pkg_keys = set(pkg.keys())
-        if pkg_keys != LOCK_PACKAGE_KEYS:
+        if not _keys_match_exact(pkg, LOCK_PACKAGE_KEYS):
             raise ValueError(
-                f"{pkg_ctx} keys mismatch {_format_key_mismatch(pkg_keys, LOCK_PACKAGE_KEYS)}"
+                f"{pkg_ctx} keys mismatch {_format_key_mismatch(pkg, LOCK_PACKAGE_KEYS)}"
             )
         selector = pkg["selector"]
         if not isinstance(selector, str) or not PACKAGE_SELECTOR_RE.fullmatch(selector):
@@ -2746,7 +2829,7 @@ def validate_and_hash_lock_closure(
             raise ValueError(f"{pkg_ctx}.artifacts must be an array")
         ordered_artifacts: list[dict[str, str]] = []
         for aidx, art in enumerate(artifacts):
-            if not isinstance(art, dict) or set(art.keys()) != LOCK_ARTIFACT_KEYS:
+            if not isinstance(art, dict) or not _keys_match_exact(art, LOCK_ARTIFACT_KEYS):
                 raise ValueError(f"{pkg_ctx}.artifacts[{aidx}] must have path and digest")
             if not isinstance(art["path"], str) or not art["path"]:
                 raise ValueError(f"{pkg_ctx}.artifacts[{aidx}].path invalid")
@@ -3016,10 +3099,9 @@ def _validate_glob_pattern(pattern: Any, label: str) -> str:
 def _validate_key_quorum(quorum: Any, label: str) -> dict[str, Any]:
     if not isinstance(quorum, dict):
         raise ValueError(f"{label}: expected quorum table")
-    keys = set(quorum.keys())
-    if keys != KEY_QUORUM_KEYS:
+    if not _keys_match_exact(quorum, KEY_QUORUM_KEYS):
         raise ValueError(
-            f"{label}: quorum keys mismatch {_format_key_mismatch(keys, KEY_QUORUM_KEYS)}"
+            f"{label}: quorum keys mismatch {_format_key_mismatch(quorum, KEY_QUORUM_KEYS)}"
         )
     threshold = quorum["threshold"]
     if not _is_strict_int(threshold) or threshold < 1:
@@ -3049,7 +3131,7 @@ def _validate_trust_proofs(
         raise ValueError(f"{label}: expected non-empty signature list")
     valid_signers: set[str] = set()
     for idx, proof in enumerate(proofs):
-        if not isinstance(proof, dict) or set(proof.keys()) != TRUST_PROOF_KEYS:
+        if not isinstance(proof, dict) or not _keys_match_exact(proof, TRUST_PROOF_KEYS):
             raise ValueError(f"{label}[{idx}]: proof must have signer and signature")
         signer = proof["signer"]
         sig = proof["signature"]
@@ -3085,10 +3167,9 @@ def validate_trust_dev_init_output(
         parsed = parse_json_strict(cmd_res["stdout"], "trust-dev-init")
         if not isinstance(parsed, dict):
             raise ValueError("trust-dev-init: expected JSON object")
-        keys = set(parsed.keys())
-        if keys != TRUST_INIT_OUT_KEYS:
+        if not _keys_match_exact(parsed, TRUST_INIT_OUT_KEYS):
             raise ValueError(
-                f"trust-dev-init: keys mismatch {_format_key_mismatch(keys, TRUST_INIT_OUT_KEYS)}"
+                f"trust-dev-init: keys mismatch {_format_key_mismatch(parsed, TRUST_INIT_OUT_KEYS)}"
             )
         trust_out = parsed["trust"]
         if not isinstance(trust_out, str) or not trust_out:
@@ -3105,11 +3186,10 @@ def validate_trust_dev_init_output(
         except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as exc:
             raise ValueError(f"trust-dev-init: invalid TOML in trust file: {exc}") from exc
 
-        doc_keys = set(doc.keys())
-        if doc_keys != DEV_TRUST_TOP_KEYS:
+        if not _keys_match_exact(doc, DEV_TRUST_TOP_KEYS):
             raise ValueError(
                 f"trust-dev-init: DevTrust keys mismatch "
-                f"{_format_key_mismatch(doc_keys, DEV_TRUST_TOP_KEYS)}"
+                f"{_format_key_mismatch(doc, DEV_TRUST_TOP_KEYS)}"
             )
         if doc["schema"] != EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA:
             raise ValueError(
@@ -3120,11 +3200,10 @@ def validate_trust_dev_init_output(
         anchor = doc["anchor"]
         if not isinstance(anchor, dict):
             raise ValueError("trust-dev-init: trust file missing anchor table")
-        anchor_keys = set(anchor.keys())
-        if anchor_keys != TRUST_ANCHOR_KEYS:
+        if not _keys_match_exact(anchor, TRUST_ANCHOR_KEYS):
             raise ValueError(
                 f"trust-dev-init: anchor keys mismatch "
-                f"{_format_key_mismatch(anchor_keys, TRUST_ANCHOR_KEYS)}"
+                f"{_format_key_mismatch(anchor, TRUST_ANCHOR_KEYS)}"
             )
         min_serial = anchor["minimum_serial"]
         if not _is_strict_int(min_serial) or min_serial < 1 or min_serial > JCS_MAX_SAFE_INT:
@@ -3144,13 +3223,12 @@ def validate_trust_dev_init_output(
         except (tomllib.TOMLDecodeError, RecursionError) as exc:
             raise ValueError(f"trust-dev-init: invalid embedded trust TOML: {exc}") from exc
 
-        inner_keys = set(inner.keys())
-        if not TRUST_BODY_REQ_KEYS.issubset(inner_keys) or not inner_keys.issubset(
-            TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS
+        if not _keys_match_allowed(
+            inner, TRUST_BODY_REQ_KEYS, TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS
         ):
             raise ValueError(
                 f"trust-dev-init: embedded afl-trust/1 keys mismatch "
-                f"{_format_key_mismatch(inner_keys, TRUST_BODY_REQ_KEYS, TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS)}"
+                f"{_format_key_mismatch(inner, TRUST_BODY_REQ_KEYS, TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS)}"
             )
         if inner["schema"] != EXPECTED_TRUST_SCHEMA:
             raise ValueError(
@@ -3184,7 +3262,7 @@ def validate_trust_dev_init_output(
         for pname, pentry in principals.items():
             if not isinstance(pname, str) or not PRINCIPAL_RE.fullmatch(pname):
                 raise ValueError(f"trust-dev-init: invalid principal name {pname!r}")
-            if not isinstance(pentry, dict) or set(pentry.keys()) != TRUST_PRINCIPAL_KEYS:
+            if not isinstance(pentry, dict) or not _keys_match_exact(pentry, TRUST_PRINCIPAL_KEYS):
                 raise ValueError(f"trust-dev-init: principal {pname!r} must declare only pubkey")
             pk = pentry["pubkey"]
             pk_raw, _ = _ed_decode_pubkey(pk, f"trust-dev-init: principal {pname!r}")
@@ -3218,13 +3296,12 @@ def validate_trust_dev_init_output(
                 raise ValueError(f"trust-dev-init: invalid workflow identifier {wname!r}")
             if not isinstance(wpol, dict):
                 raise ValueError(f"trust-dev-init: workflow {wname!r} must be a table")
-            wkeys = set(wpol.keys())
-            if not TRUST_WORKFLOW_REQ_KEYS.issubset(wkeys) or not wkeys.issubset(
-                TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS
+            if not _keys_match_allowed(
+                wpol, TRUST_WORKFLOW_REQ_KEYS, TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS
             ):
                 raise ValueError(
                     f"trust-dev-init: workflow {wname!r} keys mismatch "
-                    f"{_format_key_mismatch(wkeys, TRUST_WORKFLOW_REQ_KEYS, TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS)}"
+                    f"{_format_key_mismatch(wpol, TRUST_WORKFLOW_REQ_KEYS, TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS)}"
                 )
             if not isinstance(wpol["repositories"], list) or not wpol["repositories"] or not all(
                 isinstance(r, str) and bool(r) for r in wpol["repositories"]
@@ -3289,13 +3366,12 @@ def validate_trust_dev_init_output(
         for pkg_name, pkg_pol in packages.items():
             if not isinstance(pkg_name, str) or not pkg_name or not isinstance(pkg_pol, dict):
                 raise ValueError(f"trust-dev-init: invalid package policy entry {pkg_name!r}")
-            pkeys = set(pkg_pol.keys())
-            if not TRUST_PACKAGE_REQ_KEYS.issubset(pkeys) or not pkeys.issubset(
-                TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS
+            if not _keys_match_allowed(
+                pkg_pol, TRUST_PACKAGE_REQ_KEYS, TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS
             ):
                 raise ValueError(
                     f"trust-dev-init: package {pkg_name!r} keys mismatch "
-                    f"{_format_key_mismatch(pkeys, TRUST_PACKAGE_REQ_KEYS, TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS)}"
+                    f"{_format_key_mismatch(pkg_pol, TRUST_PACKAGE_REQ_KEYS, TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS)}"
                 )
             p_ops = pkg_pol["allowed_ops"]
             if not isinstance(p_ops, list) or not all(isinstance(op, str) and bool(op) for op in p_ops):
@@ -3411,13 +3487,12 @@ def validate_trust_dev_init_output(
                         raise ValueError(
                             f"trust-dev-init: embedded grants[{gw_name!r}][{g_name!r}] must be a table"
                         )
-                    gkeys = set(g_entry.keys())
-                    if not TRUST_GRANT_REQ_KEYS.issubset(gkeys) or not gkeys.issubset(
-                        TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS
+                    if not _keys_match_allowed(
+                        g_entry, TRUST_GRANT_REQ_KEYS, TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS
                     ):
                         raise ValueError(
                             f"trust-dev-init: grant {gw_name}.{g_name} keys mismatch "
-                            f"{_format_key_mismatch(gkeys, TRUST_GRANT_REQ_KEYS, TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS)}"
+                            f"{_format_key_mismatch(g_entry, TRUST_GRANT_REQ_KEYS, TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS)}"
                         )
                     if not isinstance(g_entry["authority_group"], str) or not g_entry["authority_group"]:
                         raise ValueError(
@@ -3493,10 +3568,9 @@ def validate_pkg_lock_output(
         parsed = parse_json_strict(cmd_res["stdout"], "pkg lock")
         if not isinstance(parsed, dict):
             raise ValueError("pkg lock: expected JSON object")
-        keys = set(parsed.keys())
-        if keys != PKG_LOCK_OUT_KEYS:
+        if not _keys_match_exact(parsed, PKG_LOCK_OUT_KEYS):
             raise ValueError(
-                f"pkg lock: keys mismatch {_format_key_mismatch(keys, PKG_LOCK_OUT_KEYS)}"
+                f"pkg lock: keys mismatch {_format_key_mismatch(parsed, PKG_LOCK_OUT_KEYS)}"
             )
         lock_out = parsed["lock"]
         closure_digest = parsed["closure_digest"]
@@ -3514,10 +3588,9 @@ def validate_pkg_lock_output(
         lock_doc = parse_json_strict(lock_bytes.decode("utf-8"), "afl.lock")
         if not isinstance(lock_doc, dict):
             raise ValueError("pkg lock: afl.lock must be a JSON object")
-        lock_keys = set(lock_doc.keys())
-        if lock_keys != LOCK_TOP_KEYS:
+        if not _keys_match_exact(lock_doc, LOCK_TOP_KEYS):
             raise ValueError(
-                f"pkg lock: afl.lock keys mismatch {_format_key_mismatch(lock_keys, LOCK_TOP_KEYS)}"
+                f"pkg lock: afl.lock keys mismatch {_format_key_mismatch(lock_doc, LOCK_TOP_KEYS)}"
             )
         if lock_doc["schema"] != EXPECTED_LOCK_SCHEMA:
             raise ValueError(
@@ -3568,10 +3641,9 @@ def validate_pin_output(
         parsed = parse_json_strict(cmd_res["stdout"], "pin")
         if not isinstance(parsed, dict):
             raise ValueError("pin: expected JSON object")
-        keys = set(parsed.keys())
-        if keys != PIN_OUT_KEYS:
+        if not _keys_match_exact(parsed, PIN_OUT_KEYS):
             raise ValueError(
-                f"pin: unexpected top-level keys {_format_bounded_keys(keys)}; expected exact "
+                f"pin: unexpected top-level keys {_format_bounded_keys(parsed)}; expected exact "
                 f"{sorted(PIN_OUT_KEYS)} (publication_pin is invalid for unsafe-local probe)"
             )
         pin_digest = parsed["pin_digest"]
@@ -3581,10 +3653,9 @@ def validate_pin_output(
         pin_obj = parsed["pin"]
         if not isinstance(pin_obj, dict):
             raise ValueError("pin: pin field must be a JSON object")
-        pin_keys = set(pin_obj.keys())
-        if pin_keys != PIN_OBJECT_KEYS:
+        if not _keys_match_exact(pin_obj, PIN_OBJECT_KEYS):
             raise ValueError(
-                f"pin: afl/pin@1 keys mismatch {_format_key_mismatch(pin_keys, PIN_OBJECT_KEYS)}"
+                f"pin: afl/pin@1 keys mismatch {_format_key_mismatch(pin_obj, PIN_OBJECT_KEYS)}"
             )
         if pin_obj["schema"] != EXPECTED_PIN_SCHEMA:
             raise ValueError(
@@ -3984,6 +4055,10 @@ def _emit_report_and_stderr(
     return 0
 
 
+def _default_suite_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "examples" / "golden-e2e"
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     out_hint, redact_hint, mode_hint = _extract_cli_hints(raw_argv)
@@ -3996,8 +4071,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--suite-dir",
-        default=str(Path(__file__).resolve().parent.parent / "examples" / "golden-e2e"),
-        help="Directory containing golden .afl and .afl.sim.json files",
+        default=None,
+        help="Directory containing golden .afl and .afl.sim.json files (defaults to examples/golden-e2e)",
     )
     parser.add_argument(
         "--mode",
@@ -4034,7 +4109,8 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         af_bin = resolve_af_bin(args.af_bin, redact=args.redact)
-        suite_dir = Path(args.suite_dir).expanduser().resolve()
+        raw_suite_dir = _default_suite_dir() if args.suite_dir is None else Path(args.suite_dir)
+        suite_dir = raw_suite_dir.expanduser().resolve()
         if args.mode == "offline":
             result = run_offline(
                 af_bin,
