@@ -55,7 +55,7 @@ def copy_catalog_sources(root):
 
 
 def copy_task_policy_sources(root, *, copy_schemas=True):
-    for name in ('.af/code-policy.toml', '.af/report-policy.toml', '.af/task-catalog.toml',
+    for name in ('.af/code-policy.toml', '.af/report-policy.toml',
                  'fixtures/issue-workflows/approved-code-policy.toml',
                  'fixtures/issue-workflows/approved-report-policy.toml',
                  'fixtures/issue-workflows/replacement-catalog.toml',
@@ -67,8 +67,8 @@ def copy_task_policy_sources(root, *, copy_schemas=True):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, path)
-    for path in ('.af/task-packages', 'fixtures/issue-workflows/task-packages'):
-        shutil.copytree(ROOT / path, root / path)
+    packages = 'fixtures/issue-workflows/task-packages'
+    shutil.copytree(ROOT / packages, root / packages)
 
 
 def copy_aflip_sources(root):
@@ -2196,90 +2196,83 @@ class Metrics(unittest.TestCase):
 
 
 class TaskGateConfig(unittest.TestCase):
-    def test_policy_checks_review_settings_in_both_catalogs(self):
+    def test_policy_checks_fixture_catalog_review_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             copy_task_policy_sources(root)
-            for relative in ('.af/task-catalog.toml',
-                             'fixtures/issue-workflows/replacement-catalog.toml'):
-                path = root / relative
-                original = path.read_text()
-                for old, new, diagnostic in (
-                    ('"gate" = "major"', '"gate" = "invalid"', r'review\.gate'),
-                    ('"gate" = "major"', '"gate" = []', r'review\.gate'),
-                    ('"bugs" = "advisory"', '"bugs" = "optional"', r'review\.reviewers\.bugs'),
-                    ('"bugs" = "advisory"', '"bugs" = true', r'review\.reviewers\.bugs'),
-                    ('"bugs" = "advisory"', '"source" = "advisory"', r'review\.reviewers name'),
-                    ('"max_rounds" = 2', '"max_rounds" = 17', 'review settings'),
-                    ('"clean_rounds" = 1', '"clean_rounds" = true', r'review\.clean_rounds'),
-                    ('"generation" = 2', '"extra" = 2', 'unknown member "extra"'),
-                    ('"generation" = 2', '"generation" = 2.0', 'review settings'),
-                ):
-                    with self.subTest(catalog=relative, replacement=new):
-                        self.assertIn(old, original)
-                        path.write_text(original.replace(old, new, 1))
-                        with self.assertRaisesRegex(ValueError, diagnostic) as failed:
-                            tc.audit_task_policy(root)
-                        self.assertIn(path.name, str(failed.exception))
-                for gate in ('minor', 'major', 'blocker'):
-                    path.write_text(original.replace('"gate" = "major"', f'"gate" = "{gate}"')
-                                    .replace('"bugs" = "advisory"', '"bugs" = "required"'))
-                    tc.audit_task_policy(root)
-                path.write_text(original)
+            relative = 'fixtures/issue-workflows/replacement-catalog.toml'
+            path = root / relative
+            original = path.read_text()
+            for old, new, diagnostic in (
+                ('"gate" = "major"', '"gate" = "invalid"', r'review\.gate'),
+                ('"gate" = "major"', '"gate" = []', r'review\.gate'),
+                ('"bugs" = "advisory"', '"bugs" = "optional"', r'review\.reviewers\.bugs'),
+                ('"bugs" = "advisory"', '"bugs" = true', r'review\.reviewers\.bugs'),
+                ('"bugs" = "advisory"', '"source" = "advisory"', r'review\.reviewers name'),
+                ('"max_rounds" = 2', '"max_rounds" = 17', 'review settings'),
+                ('"clean_rounds" = 1', '"clean_rounds" = true', r'review\.clean_rounds'),
+                ('"generation" = 2', '"extra" = 2', 'unknown member "extra"'),
+                ('"generation" = 2', '"generation" = 2.0', 'review settings'),
+            ):
+                with self.subTest(catalog=relative, replacement=new):
+                    self.assertIn(old, original)
+                    path.write_text(original.replace(old, new, 1))
+                    with self.assertRaisesRegex(ValueError, diagnostic) as failed:
+                        tc.audit_task_policy(root)
+                    self.assertIn(path.name, str(failed.exception))
+            for gate in ('minor', 'major', 'blocker'):
+                path.write_text(original.replace('"gate" = "major"', f'"gate" = "{gate}"')
+                                .replace('"bugs" = "advisory"', '"bugs" = "required"'))
+                tc.audit_task_policy(root)
+            path.write_text(original)
 
-    def test_policy_checks_closed_catalog_shape_in_both_copies(self):
+    def test_policy_checks_closed_fixture_catalog_shape(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             copy_task_policy_sources(root)
-            for relative in ('.af/task-catalog.toml',
-                             'fixtures/issue-workflows/replacement-catalog.toml'):
-                path = root / relative
-                original = path.read_text()
-                for old, new, diagnostic in (
-                    ('"no_match" = "refuse"', '"unexpected" = true', 'unknown member'),
-                    ('"no_match" = "refuse"', '', 'unexpected catalog fields'),
-                    ('["packages"."backlog/triage"]', '["packages"."bad package"]', 'invalid member name'),
-                    ('["packages"."backlog/triage"]', '["packages"."backlog//triage"]',
-                     'invalid native package name'),
-                    ('"digest" = "sha256:', '"digest" = "sha999:', 'packages.backlog/triage.digest'),
-                    ('"distinct_models" = true', '"unknown" = true', 'missing distinct_models'),
-                    ('"command_workers_by_package" = true', '"command_workers_by_package" = 1',
-                     'independence.command_workers_by_package'),
-                    ('["kinds"]', '["kinds"', 'Expected'),
-                    ('"triage" = "backlog/triage-kind"', '"triage" = "backlog/triage"', 'kinds.triage'),
-                    ('"tokens" = 32768', '"tokens" = 9007199254740992', 'provider_admission.tokens'),
-                    ('"wall_ms" = 45000', '"wall_ms" = true', 'provider_admission.wall_ms'),
-                    ('"backlog/triage-author" = "codex-personal"', '"backlog/triage-author" = "../account"',
-                     'providers.backlog/triage-author'),
-                ):
-                    with self.subTest(catalog=relative, replacement=new):
-                        self.assertIn(old, original)
-                        path.write_text(original.replace(old, new, 1))
-                        with self.assertRaisesRegex(ValueError, re.escape(diagnostic)) as failed:
-                            tc.audit_task_policy(root)
-                        self.assertIn(path.name, str(failed.exception))
-                path.write_text(original)
+            relative = 'fixtures/issue-workflows/replacement-catalog.toml'
+            path = root / relative
+            original = path.read_text()
+            for old, new, diagnostic in (
+                ('"no_match" = "refuse"', '"unexpected" = true', 'unknown member'),
+                ('"no_match" = "refuse"', '', 'unexpected catalog fields'),
+                ('["packages"."backlog/triage"]', '["packages"."bad package"]', 'invalid member name'),
+                ('["packages"."backlog/triage"]', '["packages"."backlog//triage"]',
+                 'invalid native package name'),
+                ('"digest" = "sha256:', '"digest" = "sha999:', 'packages.backlog/triage.digest'),
+                ('"distinct_models" = true', '"unknown" = true', 'missing distinct_models'),
+                ('"command_workers_by_package" = true', '"command_workers_by_package" = 1',
+                 'independence.command_workers_by_package'),
+                ('["kinds"]', '["kinds"', 'Expected'),
+                ('"triage" = "backlog/triage-kind"', '"triage" = "backlog/triage"', 'kinds.triage'),
+                ('"tokens" = 32768', '"tokens" = 9007199254740992', 'provider_admission.tokens'),
+                ('"wall_ms" = 45000', '"wall_ms" = true', 'provider_admission.wall_ms'),
+                ('"backlog/triage-author" = "codex-personal"', '"backlog/triage-author" = "../account"',
+                 'providers.backlog/triage-author'),
+            ):
+                with self.subTest(catalog=relative, replacement=new):
+                    self.assertIn(old, original)
+                    path.write_text(original.replace(old, new, 1))
+                    with self.assertRaisesRegex(ValueError, re.escape(diagnostic)) as failed:
+                        tc.audit_task_policy(root)
+                    self.assertIn(path.name, str(failed.exception))
+            path.write_text(original)
 
             (root / 'fixtures/issue-workflows/approved-report-policy.toml').unlink()
             with self.assertRaisesRegex(ValueError, r'replacement-catalog.toml: report_policy'):
                 tc.audit_task_policy(root)
 
-    def test_policy_parity_allows_operator_bindings_and_refuses_drift(self):
+    def test_policy_refuses_fixture_schema_and_project_code_policy_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             copy_task_policy_sources(root)
-            # The live and fixture catalogs already bind kimi-implementer differently.
             tc.audit_task_policy(root)
-            live = root / '.af/task-catalog.toml'
-            original = live.read_text()
-            live.write_text(original.replace('"allow_targeted_repairs" = false',
-                                             '"allow_targeted_repairs" = true'))
-            with self.assertRaisesRegex(ValueError, 'allow_targeted_repairs differs'):
+            catalog = root / 'fixtures/issue-workflows/replacement-catalog.toml'
+            original = catalog.read_text()
+            catalog.write_text(original.replace('"af.task-catalog/2"', '"af.task-catalog/99"'))
+            with self.assertRaisesRegex(ValueError, r'replacement-catalog.toml.schema'):
                 tc.audit_task_policy(root)
-            live.write_text(original.replace('"af.task-catalog/2"', '"af.task-catalog/99"'))
-            with self.assertRaisesRegex(ValueError, 'task-catalog.toml.schema'):
-                tc.audit_task_policy(root)
-            live.write_text(original)
+            catalog.write_text(original)
             (root / '.af/code-policy.toml').write_text('schema = "af.code-task-policy/1"\n')
             with self.assertRaisesRegex(ValueError, 'differs from approved-code-policy'):
                 tc.audit_task_policy(root)
@@ -2563,96 +2556,95 @@ class TaskGateConfig(unittest.TestCase):
             failed, labels = run_task(FAIL_INVENTORY='1')
             self.assertNotEqual(failed.returncode, 0)
             self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy', 'contract-inventory'])
-            for relative in ('.af/task-catalog.toml',
-                             'fixtures/issue-workflows/replacement-catalog.toml'):
-                catalog = root / relative
-                original = catalog.read_text()
-                author = '"backlog/triage-author"'
-                child = '"issue-internal/review"'
-                alias = 'Codex_local-2'.ljust(128, 'X')
+            relative = 'fixtures/issue-workflows/replacement-catalog.toml'
+            catalog = root / relative
+            original = catalog.read_text()
+            author = '"backlog/triage-author"'
+            child = '"issue-internal/review"'
+            alias = 'Codex_local-2'.ljust(128, 'X')
 
-                def without_pin(name):
-                    updated, count = re.subn(
-                        rf'(?m)^\["packages"\.{re.escape(name)}\]\n[^\[]*', '', original)
-                    self.assertEqual(count, 1)
-                    return updated
+            def without_pin(name):
+                updated, count = re.subn(
+                    rf'(?m)^\["packages"\.{re.escape(name)}\]\n[^\[]*', '', original)
+                self.assertEqual(count, 1)
+                return updated
 
-                cases = (
-                    ('"gate" = "major"', '"gate" = "invalid"', 'review.gate'),
-                    ('"version" = "1.0.1"', '"version" = "1.0"', 'packages.backlog/triage.version'),
-                    ('"version" = "1.0.1"', '"version" = "9.0.0"', 'disagrees with its pin'),
-                    ('".af/task-packages/backlog/triage"', '"../outside"', 'packages.backlog/triage.path'),
-                    ('"triage" = "backlog/triage-kind"', '"triage" = "absent"', 'kinds.triage'),
-                    ('"tokens" = 32768', '"tokens" = 0', 'provider_admission.tokens'),
-                    ('"backlog/triage-author" = "codex-personal"', '"absent" = "codex-personal"',
-                     'providers: expected bindings'),
-                    ('"codex-personal"', f'"{alias}X"', 'invalid Provider alias'),
-                    ('"codex-personal"', '"_codex-local"', 'invalid Provider alias'),
-                )
-                invalid_catalogs = []
-                for old, new, diagnostic in cases:
-                    self.assertIn(old, original)
-                    invalid_catalogs.append((new, original.replace(old, new, 1), diagnostic))
-                invalid_catalogs.extend((
-                    ('missing worker and provider', without_pin(author).replace(
-                        f'{author} = "codex-personal"\n', '', 1),
-                     "Pipeline backlog/triage slot author: expected pinned Worker 'backlog/triage-author'"),
-                    ('missing child pipeline', without_pin(child),
-                     "expected pinned child Pipeline 'issue-internal/review'"),
-                ))
-                triage = catalog.parent / 'task-packages/backlog/triage/pipeline.toml'
-                caller = catalog.parent / 'task-packages/impl/default-codex/pipeline.toml'
-                invalid_manifests = (
-                    (triage, f'worker = {author}', 'worker = "backlog/triage-kind"',
-                     "expected pinned Worker 'backlog/triage-kind'"),
-                    (caller, f'"pipeline" = {child}', f'"pipeline" = {author}',
-                     "expected pinned child Pipeline 'backlog/triage-author'"),
-                )
+            cases = (
+                ('"gate" = "major"', '"gate" = "invalid"', 'review.gate'),
+                ('"version" = "1.0.1"', '"version" = "1.0"', 'packages.backlog/triage.version'),
+                ('"version" = "1.0.1"', '"version" = "9.0.0"', 'disagrees with its pin'),
+                ('".af/task-packages/backlog/triage"', '"../outside"', 'packages.backlog/triage.path'),
+                ('"triage" = "backlog/triage-kind"', '"triage" = "absent"', 'kinds.triage'),
+                ('"tokens" = 32768', '"tokens" = 0', 'provider_admission.tokens'),
+                ('"backlog/triage-author" = "codex-personal"', '"absent" = "codex-personal"',
+                 'providers: expected bindings'),
+                ('"codex-personal"', f'"{alias}X"', 'invalid Provider alias'),
+                ('"codex-personal"', '"_codex-local"', 'invalid Provider alias'),
+            )
+            invalid_catalogs = []
+            for old, new, diagnostic in cases:
+                self.assertIn(old, original)
+                invalid_catalogs.append((new, original.replace(old, new, 1), diagnostic))
+            invalid_catalogs.extend((
+                ('missing worker and provider', without_pin(author).replace(
+                    f'{author} = "codex-personal"\n', '', 1),
+                 "Pipeline backlog/triage slot author: expected pinned Worker 'backlog/triage-author'"),
+                ('missing child pipeline', without_pin(child),
+                 "expected pinned child Pipeline 'issue-internal/review'"),
+            ))
+            triage = catalog.parent / 'task-packages/backlog/triage/pipeline.toml'
+            caller = catalog.parent / 'task-packages/impl/default-codex/pipeline.toml'
+            invalid_manifests = (
+                (triage, f'worker = {author}', 'worker = "backlog/triage-kind"',
+                 "expected pinned Worker 'backlog/triage-kind'"),
+                (caller, f'"pipeline" = {child}', f'"pipeline" = {author}',
+                 "expected pinned child Pipeline 'backlog/triage-author'"),
+            )
 
-                def assert_rejected(diagnostic):
-                    failed, labels = run_task()
-                    self.assertNotEqual(failed.returncode, 0)
-                    self.assertIn(catalog.name, failed.stderr)
-                    self.assertIn(diagnostic, failed.stderr)
-                    self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy'])
-                    report.unlink()
-                    failed = subprocess.run(['make', 'check-config'], cwd=root,
-                                            env=dict(base_env, AF_CHECK_REPORT=str(report)),
-                                            capture_output=True, text=True, timeout=60)
-                    self.assertNotEqual(failed.returncode, 0)
-                    self.assertIn(catalog.name, failed.stderr)
-                    self.assertIn(diagnostic, failed.stderr)
-                    self.assertEqual([json.loads(line)['label']
-                                      for line in report.read_text().splitlines()],
-                                     ['task-policy'])
-
-                for case, text, diagnostic in invalid_catalogs:
-                    with self.subTest(catalog=relative, case=case):
-                        catalog.write_text(text)
-                        assert_rejected(diagnostic)
-                catalog.write_text(original)
-                for manifest, old, new, diagnostic in invalid_manifests:
-                    with self.subTest(catalog=relative, replacement=new):
-                        contents = manifest.read_text()
-                        self.assertIn(old, contents)
-                        # copytree preserves modes from the sealed source on this private copy.
-                        manifest.chmod(manifest.stat().st_mode | stat.S_IWUSR)
-                        manifest.write_text(contents.replace(old, new, 1))
-                        try:
-                            assert_rejected(diagnostic)
-                        finally:
-                            manifest.write_text(contents)
-
-                # The real fixtures include forward references and empty lists. An operator
-                # can bind a different alias at the native length limit in each catalog.
-                catalog.write_text(original.replace('"codex-personal"', f'"{alias}"', 1))
-                result, labels = run_task()
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn('test-build', labels)
-                result = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
+            def assert_rejected(diagnostic):
+                failed, labels = run_task()
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(catalog.name, failed.stderr)
+                self.assertIn(diagnostic, failed.stderr)
+                self.assertEqual(labels, ['fmt', 'test-catalog', 'task-policy'])
+                report.unlink()
+                failed = subprocess.run(['make', 'check-config'], cwd=root,
+                                        env=dict(base_env, AF_CHECK_REPORT=str(report)),
                                         capture_output=True, text=True, timeout=60)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                catalog.write_text(original)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(catalog.name, failed.stderr)
+                self.assertIn(diagnostic, failed.stderr)
+                self.assertEqual([json.loads(line)['label']
+                                  for line in report.read_text().splitlines()],
+                                 ['task-policy'])
+
+            for case, text, diagnostic in invalid_catalogs:
+                with self.subTest(catalog=relative, case=case):
+                    catalog.write_text(text)
+                    assert_rejected(diagnostic)
+            catalog.write_text(original)
+            for manifest, old, new, diagnostic in invalid_manifests:
+                with self.subTest(catalog=relative, replacement=new):
+                    contents = manifest.read_text()
+                    self.assertIn(old, contents)
+                    # copytree preserves modes from the sealed source on this private copy.
+                    manifest.chmod(manifest.stat().st_mode | stat.S_IWUSR)
+                    manifest.write_text(contents.replace(old, new, 1))
+                    try:
+                        assert_rejected(diagnostic)
+                    finally:
+                        manifest.write_text(contents)
+
+            # The real fixtures include forward references and empty lists. An operator
+            # can bind a different alias at the native length limit in each catalog.
+            catalog.write_text(original.replace('"codex-personal"', f'"{alias}"', 1))
+            result, labels = run_task()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn('test-build', labels)
+            result = subprocess.run(['make', 'check-config'], cwd=root, env=base_env,
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            catalog.write_text(original)
             for scope, overrides in (
                 (config_scope, ()),
                 ({'AF_CHECK_CHANGED_FILES_LIST': 'docs/ordinary.md'}, ()),
