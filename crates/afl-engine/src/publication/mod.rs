@@ -747,7 +747,7 @@ impl PendingConsumer<'_> {
     }
 }
 
-fn effect_key(pin: &str, run_id: &str, frame: &FrameKey) -> (EffectKey, String) {
+pub(crate) fn effect_key(pin: &str, run_id: &str, frame: &FrameKey) -> (EffectKey, String) {
     let effect_id = digest(frame.as_str().as_bytes());
     let idem = digest(format!("afl/git-effect@1\0{pin}\0{run_id}\0{effect_id}").as_bytes());
     (

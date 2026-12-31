@@ -3167,6 +3167,14 @@ enum PreflightHookOutcome {
     Incomplete,
 }
 
+enum PreflightInlineApproval {
+    None,
+    Approved,
+    Pending,
+    Exit,
+    Incomplete,
+}
+
 #[derive(Default)]
 struct PreflightCollector {
     executed: PreflightRegistrations,
@@ -4227,23 +4235,37 @@ impl Reducer<'_> {
             }
 
             // Every other statement enters `frame()` -> `checkpointed_frame()`
-            // in `block_steps`. Check `on_step_start` hooks and decode any stored
-            // checkpoint fail-closed BEFORE evaluating or re-running the step.
-            let hook_start = self.preflight_step_hooks(
-                ops,
-                "on_step_start",
-                *step,
-                &nested,
-                journal,
-                depth,
-                collector,
-            )?;
+            // in `block_steps`. Check any inline-approval child (including its
+            // step hooks and stored checkpoint), then `on_step_start` hooks and
+            // any stored checkpoint for `step` fail-closed BEFORE evaluating or
+            // re-running the step.
+            let inline_approval =
+                self.preflight_inline_approval(ops, *step, &nested, journal, depth, collector)?;
+            let hook_start = if matches!(
+                inline_approval,
+                PreflightInlineApproval::Exit | PreflightInlineApproval::Pending
+            ) {
+                PreflightHookOutcome::Continue
+            } else {
+                self.preflight_step_hooks(
+                    ops,
+                    "on_step_start",
+                    *step,
+                    &nested,
+                    journal,
+                    depth,
+                    collector,
+                )?
+            };
             if matches!(hook_start, PreflightHookOutcome::ExitBlock) {
                 return Ok(true);
             }
             match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                 PreflightCheckpointHit::ExitBlock => return Ok(true),
                 PreflightCheckpointHit::Next => {
+                    if matches!(inline_approval, PreflightInlineApproval::Exit) {
+                        return Ok(true);
+                    }
                     match self.preflight_step_hooks(
                         ops,
                         "on_step_complete",
@@ -4259,10 +4281,19 @@ impl Reducer<'_> {
                     }
                 }
                 PreflightCheckpointHit::NotFound => {
-                    if matches!(hook_start, PreflightHookOutcome::Incomplete) {
+                    if matches!(inline_approval, PreflightInlineApproval::Exit) {
+                        return Ok(true);
+                    }
+                    if matches!(inline_approval, PreflightInlineApproval::Incomplete)
+                        || matches!(hook_start, PreflightHookOutcome::Incomplete)
+                    {
                         return Ok(false);
                     }
                 }
+            }
+
+            if decision_request_trigger(step.opcode, step.operands) {
+                self.preflight_decision_hooks(ops, *step, &nested, journal, depth, collector)?;
             }
 
             match step.opcode {
@@ -4690,6 +4721,164 @@ impl Reducer<'_> {
             }
         }
         Ok(PreflightHookOutcome::Continue)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_decision_hooks(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        if !decision_request_trigger(step.opcode, step.operands)
+            || state.hook_trigger.is_some()
+            || state.decision_hook.is_some()
+        {
+            return Ok(());
+        }
+        let hooks: Vec<(String, State)> = journal
+            .decision_hooks
+            .iter()
+            .chain(collector.executed.decision_hooks.iter())
+            .chain(collector.pending.decision_hooks.iter())
+            .cloned()
+            .collect();
+        if hooks.is_empty() {
+            return Ok(());
+        }
+        let frame = state.frame(step.path).map_err(|error| {
+            Self::preflight_error(
+                step,
+                FrameKey::new("fk1:$invalid").expect("static frame key"),
+                state,
+                collector,
+                error,
+            )
+        })?;
+        let step_id = step.path.rsplit('/').next().unwrap_or(step.path);
+        for (path, mut captured) in hooks {
+            let hook_frame = captured.frame(&path).map_err(|error| {
+                Self::preflight_error(step, frame.clone(), state, collector, error)
+            })?;
+            let hook_path = hook_frame
+                .as_str()
+                .strip_prefix("fk1:")
+                .expect("validated frame key");
+            let key = FrameKey::new(format!("{}/$hook/{hook_path}", frame.as_str())).map_err(
+                |error| Self::preflight_error(step, frame.clone(), state, collector, error.into()),
+            )?;
+            if let Some(bytes) = journal
+                .store
+                .with(|store| store.checkpoint(journal.run_id, &key))
+                .map_err(|err| {
+                    Self::preflight_error(step, key.clone(), state, collector, err.into())
+                })?
+            {
+                let cp = Checkpoint::decode(&bytes).map_err(|err| {
+                    Self::preflight_error(step, key.clone(), state, collector, err)
+                })?;
+                collector.record_checkpoint(&cp);
+            }
+            if depth < MAX_PREFLIGHT_SUBFLOW_DEPTH
+                && self
+                    .hook_matches(ops, &path, &captured, step_id)
+                    .unwrap_or(false)
+            {
+                captured.decision_hook = Some((path.clone(), frame.clone()));
+                let mut hook_collector = PreflightCollector {
+                    seen_unexecuted_call: collector.seen_unexecuted_call,
+                    ..Default::default()
+                };
+                match self.preflight_unconditional_block(
+                    ops,
+                    &path,
+                    &captured,
+                    journal,
+                    depth + 1,
+                    &mut hook_collector,
+                ) {
+                    Ok(_) => collector.merge_child_ok(hook_collector),
+                    Err(mut failure) => {
+                        collector.prepend_to_failure(&mut failure);
+                        return Err(failure);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preflight_inline_approval(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<PreflightInlineApproval, Box<PreflightFailure>> {
+        if step.opcode != "call" {
+            return Ok(PreflightInlineApproval::None);
+        }
+        let Some(approval) = effects::inline_approval(ops, step) else {
+            return Ok(PreflightInlineApproval::None);
+        };
+        let mut approval_state = state.clone();
+        approval_state.path = step.path.into();
+        approval_state.exit_bench_roots.clear();
+        let start = self.preflight_step_hooks(
+            ops,
+            "on_step_start",
+            approval,
+            &approval_state,
+            journal,
+            depth,
+            collector,
+        )?;
+        if matches!(start, PreflightHookOutcome::ExitBlock) {
+            return Ok(PreflightInlineApproval::Exit);
+        }
+        let (_, maybe_cp) =
+            Self::load_preflight_checkpoint(approval, &approval_state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
+            collector.record_checkpoint(&cp);
+            return Ok(match &cp.control {
+                Control::Cancelled(_) | Control::Escalated(_) => PreflightInlineApproval::Exit,
+                Control::Bind(val) => {
+                    match self.preflight_step_hooks(
+                        ops,
+                        "on_step_complete",
+                        approval,
+                        &approval_state,
+                        journal,
+                        depth,
+                        collector,
+                    )? {
+                        PreflightHookOutcome::ExitBlock => PreflightInlineApproval::Exit,
+                        PreflightHookOutcome::Incomplete => PreflightInlineApproval::Incomplete,
+                        PreflightHookOutcome::Continue => {
+                            if val["choice"] != "approve" {
+                                PreflightInlineApproval::Exit
+                            } else if matches!(start, PreflightHookOutcome::Incomplete) {
+                                PreflightInlineApproval::Incomplete
+                            } else {
+                                PreflightInlineApproval::Approved
+                            }
+                        }
+                    }
+                }
+                _ => PreflightInlineApproval::Incomplete,
+            });
+        }
+        self.preflight_decision_hooks(ops, approval, &approval_state, journal, depth, collector)?;
+        if matches!(start, PreflightHookOutcome::Incomplete) {
+            return Ok(PreflightInlineApproval::Incomplete);
+        }
+        Ok(PreflightInlineApproval::Pending)
     }
 
     fn try_preflight_checkpoint(
@@ -5568,22 +5757,25 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        let hook_start = self.preflight_step_hooks(
-            ops,
-            "on_step_start",
-            step,
-            state,
-            journal,
-            depth,
-            collector,
-        )?;
+        let inline_approval =
+            self.preflight_inline_approval(ops, step, state, journal, depth, collector)?;
+        let hook_start = if matches!(
+            inline_approval,
+            PreflightInlineApproval::Exit | PreflightInlineApproval::Pending
+        ) {
+            PreflightHookOutcome::Continue
+        } else {
+            self.preflight_step_hooks(ops, "on_step_start", step, state, journal, depth, collector)?
+        };
         if matches!(hook_start, PreflightHookOutcome::ExitBlock) {
             return Ok(true);
         }
         let (frame, maybe_cp) = Self::load_preflight_checkpoint(step, state, journal, collector)?;
         if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
-            if !matches!(cp.control, Control::Cancelled(_) | Control::Escalated(_)) {
+            if !matches!(inline_approval, PreflightInlineApproval::Exit)
+                && !matches!(cp.control, Control::Cancelled(_) | Control::Escalated(_))
+            {
                 return match self.preflight_step_hooks(
                     ops,
                     "on_step_complete",
@@ -5599,8 +5791,16 @@ impl Reducer<'_> {
             }
             return Ok(true);
         }
-        if matches!(hook_start, PreflightHookOutcome::Incomplete) {
+        if matches!(inline_approval, PreflightInlineApproval::Exit) {
+            return Ok(true);
+        }
+        if matches!(inline_approval, PreflightInlineApproval::Incomplete)
+            || matches!(hook_start, PreflightHookOutcome::Incomplete)
+        {
             return Ok(false);
+        }
+        if decision_request_trigger(step.opcode, step.operands) {
+            self.preflight_decision_hooks(ops, step, state, journal, depth, collector)?;
         }
         match step.opcode {
             "call" => {

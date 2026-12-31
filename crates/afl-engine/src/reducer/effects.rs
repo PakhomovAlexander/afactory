@@ -2997,7 +2997,7 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
     let Some(exec) = journal.execution else {
         return Ok(Vec::new());
     };
-    let authorities: std::collections::BTreeSet<&str> = exec
+    let mut authorities: std::collections::BTreeSet<&str> = exec
         .pin
         .operations
         .iter()
@@ -3006,6 +3006,13 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
         })
         .map(|(_, pin)| pin.authority_instance_id.as_str())
         .collect();
+    // Publication mutations (`@af/git@1.open_pr@1`, `@af/git@1.merge@1`) store
+    // their durable effects under `authority_instance_id == run_id`.
+    if exec.pin.operations.contains_key(publication::OPEN)
+        || exec.pin.operations.contains_key(publication::MERGE)
+    {
+        authorities.insert(journal.run_id);
+    }
     if authorities.is_empty() {
         return Ok(Vec::new());
     }
@@ -3039,6 +3046,10 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
                     continue;
                 };
                 if matches!(state, EffectState::Completed(_) | EffectState::Absent) {
+                    continue;
+                }
+                if publication::owns_effect(&exec.run.pin_digest, &req) {
+                    found.push(req);
                     continue;
                 }
                 let launched =
@@ -3101,6 +3112,15 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
             pool_target: None,
             local_launch_lock: None,
         };
+        if publication::owns_effect(&exec.run.pin_digest, req) {
+            if exec.host.publication(&call).is_none() {
+                return Err(Error::UncertainDispatch {
+                    frame: req.frame.as_str().into(),
+                    source: Box::new(Error::AdapterUnavailable(operation.into())),
+                });
+            }
+            continue;
+        }
         if exec.host.publication(&call).is_some() {
             continue;
         }
@@ -3182,30 +3202,37 @@ pub(super) fn reconcile_unresolved_remote_launch(
     .map_err(wrap_uncertain)?;
 
     let operation = effect.consumer.op_id.as_str();
-    let key = operation_key(exec, &effect.frame, operation, call.pin).map_err(wrap_uncertain)?;
-    if key != effect.key || key.effect_id != effect.idempotency_key {
-        return Err(wrap_uncertain(Error::Invalid("reserved effect binding")));
-    }
-
     if publication::owns_effect(&exec.run.pin_digest, effect)
         || exec.host.publication(&call).is_some()
     {
-        let observed = store.with(|store| {
-            exec.with_admission(store, |store, _, remaining| {
-                if call.cancellation.load(Ordering::Acquire) {
-                    return Err(Error::Deadline);
-                }
-                exec.authorize(&call)?;
-                call.timeout = reconciliation_timeout(step.operands, call.timeout).min(remaining);
-                let lookup = publication::lookup_dispatch(store, &exec.run, effect)
-                    .map_err(publication_error)?;
-                let sink = exec
-                    .host
-                    .publication(&call)
-                    .ok_or_else(|| Error::AdapterUnavailable(call.operation.into()))?;
-                sink.lookup(&call, &lookup)
+        if !publication::owns_effect(&exec.run.pin_digest, effect) {
+            return Err(wrap_uncertain(Error::Invalid("reserved effect binding")));
+        }
+        let sink = exec
+            .host
+            .publication(&call)
+            .ok_or_else(|| wrap_uncertain(Error::AdapterUnavailable(call.operation.into())))?;
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(wrap_uncertain(Error::Deadline));
+        }
+        exec.authorize(&call).map_err(wrap_uncertain)?;
+        let (remaining, lookup) = store
+            .with(|store| {
+                exec.with_admission(store, |store, _, remaining| {
+                    if call.cancellation.load(Ordering::Acquire) {
+                        return Err(Error::Deadline);
+                    }
+                    let lookup = publication::lookup_dispatch(store, &exec.run, effect)
+                        .map_err(publication_error)?;
+                    Ok((remaining, lookup))
+                })
             })
-        });
+            .map_err(wrap_uncertain)?;
+        call.timeout = reconciliation_timeout(step.operands, call.timeout).min(remaining);
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(wrap_uncertain(Error::Deadline));
+        }
+        let observed = sink.lookup(&call, &lookup);
         let receipt = match observed {
             Ok(Some(receipt)) => receipt,
             Ok(None) => {
@@ -3234,6 +3261,11 @@ pub(super) fn reconcile_unresolved_remote_launch(
             .with(|store| store.record_reconciliation(effect, &EffectState::Completed(bytes)))
             .map_err(|err| wrap_uncertain(err.into()))?;
         return Ok(());
+    }
+
+    let key = operation_key(exec, &effect.frame, operation, call.pin).map_err(wrap_uncertain)?;
+    if key != effect.key || key.effect_id != effect.idempotency_key {
+        return Err(wrap_uncertain(Error::Invalid("reserved effect binding")));
     }
 
     let (adapter, declaration) = exec.host.adapter(&call).map_err(wrap_uncertain)?;
@@ -3369,6 +3401,19 @@ fn remote_mutation_unresolved_launch(
     operation: &str,
     pin: &super::execution::OperationPin,
 ) -> Result<bool> {
+    if matches!(operation, publication::OPEN | publication::MERGE) {
+        let (pub_key, _) = publication::effect_key(&exec.run.pin_digest, &exec.run.run_id, frame);
+        let pub_unresolved = store.with(|store| {
+            let Some((req, state)) = store.effect(&pub_key)? else {
+                return Ok::<_, Error>(false);
+            };
+            Ok(publication::owns_effect(&exec.run.pin_digest, &req)
+                && !matches!(state, EffectState::Completed(_) | EffectState::Absent))
+        })?;
+        if pub_unresolved {
+            return Ok(true);
+        }
+    }
     let key = operation_key(exec, frame, operation, pin)?;
     store.with(|store| {
         let Some((_, state)) = store.effect(&key)? else {

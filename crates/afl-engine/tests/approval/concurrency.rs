@@ -206,6 +206,7 @@ struct ConcurrencyHost<'a> {
     suspend_poll_completed: BTreeSet<String>,
     publication_sink: DummyPublicationSink,
     watch_prepared_wait_job: Option<String>,
+    pending_decisions_after_job: Option<String>,
     state: Mutex<BarrierTracker>,
     cond: Condvar,
 }
@@ -233,9 +234,15 @@ impl<'a> ConcurrencyHost<'a> {
             suspend_poll_completed: BTreeSet::new(),
             publication_sink: DummyPublicationSink,
             watch_prepared_wait_job: None,
+            pending_decisions_after_job: None,
             state: Mutex::new(BarrierTracker::new(barrier_target)),
             cond: Condvar::new(),
         }
+    }
+
+    fn with_pending_decisions_after(mut self, job: impl Into<String>) -> Self {
+        self.pending_decisions_after_job = Some(job.into());
+        self
     }
 
     fn with_unavailable_providers(mut self, providers: BTreeSet<String>) -> Self {
@@ -631,6 +638,21 @@ impl Host for ConcurrencyHost<'_> {
     }
 
     fn decision(&self, prepared: &PreparedDecision) -> Result<Option<DecisionResponse>> {
+        if let Some(wait_job) = self.pending_decisions_after_job.as_deref() {
+            let mut guard = self.state.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !guard.finished_jobs.contains(wait_job) {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next, timeout) = self.cond.wait_timeout(guard, rem).unwrap();
+                guard = next;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+            return Ok(None);
+        }
         let choice = if prepared.choices().contains("approve") {
             "approve"
         } else {
@@ -13065,5 +13087,1287 @@ scope_keys = ["repo", "sha"]
             "{case}: ZERO dispatches allowed on preflight failure, got: {:?}",
             host2.dispatched()
         );
+    }
+}
+
+#[test]
+fn concurrent_phase1_publication_reconciliation_releases_store_lock_across_sink_lookup() {
+    // Regression for Finding 1 (`effects.rs::reconcile_unresolved_remote_launch`):
+    // When Phase 1 reconciles multiple unresolved publication mutations concurrently,
+    // `reconcile_unresolved_remote_launch` MUST release the `Store` mutex before calling
+    // `PublicationAdapter::lookup`. Both workers synchronize inside `lookup` via a bounded
+    // Condvar wait: if either worker held the `Store` mutex across `lookup`, the second
+    // worker would block inside `store.with(...)` before entering `lookup` and `peak_lookups`
+    // would be 1 instead of 2!
+    use afl_engine::{
+        publication::{
+            Approval as PubApproval, Check as PubCheck, Error as PubError, GateEvidence, GitHub,
+            GitHubIo, Pin as PubPin, Publication, PublicationLookup, Publisher, Receipt, Subject,
+            Target, inspect_diff,
+        },
+        reducer::execution::{AdmittedExecution, PublicationAdapter, PublicationCall},
+    };
+    use std::process::Command;
+
+    const PUB_PAIR_WORKFLOW: &str = r#"afl 1
+import "@af/git@1" as git
+import "@af/github@2" as gh
+import "@af/review@1" as rev
+
+workflow publish_pair {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    base_branch: git.Branch
+    base_sha: git.Sha
+    head_sha: git.Sha
+    tree_ref: ArtifactRef
+    diff_ref: ArtifactRef
+    diff_digest: Digest
+    changed_paths: List<Text>
+    evidence_digest: Digest
+    summary: Text
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  let issue_number = 19
+  step issue = call gh.fetch_issue@2(repo: in.repo, issue_number: issue_number, timeout: 1m)
+  step inspect = call git.inspect_candidate@1(repo: in.repo, base_sha: in.base_sha, head_sha: in.head_sha, diff_ref: in.diff_ref, diff_digest: in.diff_digest, timeout: 1m)
+  step gate = call rev.verify_goal@1(
+    evaluation: { accepted: true, reason: "ok" },
+    commit_sha: in.head_sha,
+    diff_digest: in.diff_digest,
+    checks_digest: in.evidence_digest,
+    changed_paths: in.changed_paths,
+    rounds_used: 1,
+    timeout: 1m
+  )
+  step approve_a = decide(
+    choice: ["open_pr", "discard"],
+    authorized_choices: ["open_pr"],
+    quorum: 1 of policy.maintainers,
+    exclude: [issue.author, issue.editors, inspect.contributors, run.started_by],
+    expires: 2m,
+    bind: [in.repo, in.base_branch, in.base_sha, issue_number, in.head_sha, in.tree_ref, in.diff_ref, in.diff_digest, in.changed_paths, in.evidence_digest, in.summary]
+  )
+  step approve_b = decide(
+    choice: ["open_pr", "discard"],
+    authorized_choices: ["open_pr"],
+    quorum: 1 of policy.maintainers,
+    exclude: [issue.author, issue.editors, inspect.contributors, run.started_by],
+    expires: 2m,
+    bind: [in.repo, in.base_branch, in.base_sha, issue_number, in.head_sha, in.tree_ref, in.diff_ref, in.diff_digest, in.changed_paths, in.evidence_digest, in.summary]
+  )
+  require approve_a is "open_pr" else cancel("Publication A declined")
+  require approve_b is "open_pr" else cancel("Publication B declined")
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    open_a: call git.open_pr@1(
+      repo: in.repo,
+      base_branch: in.base_branch,
+      base_sha: in.base_sha,
+      head_sha: in.head_sha,
+      tree_ref: in.tree_ref,
+      diff_ref: in.diff_ref,
+      diff_digest: in.diff_digest,
+      changed_paths: in.changed_paths,
+      evidence_digest: in.evidence_digest,
+      issue_number: issue_number,
+      summary: in.summary,
+      endorse_with: approve_a,
+      timeout: 1m
+    )
+    open_b: call git.open_pr@1(
+      repo: in.repo,
+      base_branch: in.base_branch,
+      base_sha: in.base_sha,
+      head_sha: in.head_sha,
+      tree_ref: in.tree_ref,
+      diff_ref: in.diff_ref,
+      diff_digest: in.diff_digest,
+      changed_paths: in.changed_paths,
+      evidence_digest: in.evidence_digest,
+      issue_number: issue_number,
+      summary: in.summary,
+      endorse_with: approve_b,
+      timeout: 1m
+    )
+  }
+  outputs { a: fan.open_a.pr_url, b: fan.open_b.pr_url }
+}
+"#;
+
+    let run_git = |repo: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    let dir = tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-q", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "Concurrency Test"]);
+    run_git(
+        &repo_dir,
+        &["config", "user.email", "concurrency@example.test"],
+    );
+    run_git(&repo_dir, &["commit", "--allow-empty", "-qm", "base"]);
+    run_git(&repo_dir, &["switch", "-qc", "candidate"]);
+    fs::write(repo_dir.join("first.txt"), "first\n").unwrap();
+    run_git(&repo_dir, &["add", "first.txt"]);
+    run_git(&repo_dir, &["commit", "-qm", "candidate"]);
+    let base_sha = run_git(&repo_dir, &["rev-parse", "main"]);
+    let head_sha = run_git(&repo_dir, &["rev-parse", "candidate"]);
+    let subject = Subject {
+        repository: REPO.into(),
+        base_branch: "main".into(),
+        base_sha: base_sha.clone(),
+        head_sha: head_sha.clone(),
+    };
+    let (evidence, patch) = inspect_diff(&repo_dir, &subject).unwrap();
+    let tree_bytes = Command::new("git")
+        .current_dir(&repo_dir)
+        .args(["cat-file", "tree", &evidence.tree_sha])
+        .output()
+        .unwrap()
+        .stdout;
+    let tree_ref = format!(
+        "artifact:{}@application/vnd.af.tree:{}",
+        afl_engine::approval::encoding::hash(&tree_bytes),
+        tree_bytes.len()
+    );
+    let diff_ref = format!(
+        "artifact:{}@text/x-patch:{}",
+        afl_engine::approval::encoding::hash(&patch),
+        patch.len()
+    );
+    let gate_evidence = GateEvidence {
+        schema: "afl/publication-gate@1".into(),
+        commit_sha: head_sha.clone(),
+        diff_digest: evidence.diff_digest.clone(),
+        checks: BTreeMap::from([(
+            "gate".into(),
+            PubCheck {
+                passed: true,
+                receipt_digest: digest('8'),
+            },
+        )]),
+        review_digest: digest('9'),
+        evaluation_digest: digest('9'),
+    };
+    let gate_bytes = afl_engine::approval::encoding::canonical(&gate_evidence).unwrap();
+    let evidence_digest = gate_evidence.evidence_digest().unwrap();
+    let pr_summary = gate_evidence.body(19).unwrap();
+
+    let fixture = Fixture::new();
+    let body = fixture
+        .trust_body_with_pr_read(true)
+        .replace(
+            r#"allowed_ops = ["open_pr", "tag", "merge", "seal_snapshot", "fetch_pr"]"#,
+            r#"allowed_ops = ["open_pr", "tag", "merge", "seal_snapshot", "fetch_pr", "inspect_candidate"]"#,
+        )
+        + &format!(
+            r#"
+[workflows.publish_pair]
+repositories = ["{REPO}"]
+allowed_ops = ["@af/github@2.fetch_issue@2", "@af/git@1.inspect_candidate@1", "@af/review@1.verify_goal@1", "@af/git@1.open_pr@1"]
+allow_self_approval = false
+quorum_group = "maintainers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#
+        );
+    let trust = VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+    let prog = pinned(dir.path(), Some(PUB_PAIR_WORKFLOW));
+    let inputs = json!({
+        "repo": REPO,
+        "base_branch": "main",
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "tree_ref": tree_ref,
+        "diff_ref": diff_ref,
+        "diff_digest": evidence.diff_digest,
+        "changed_paths": evidence.changed_paths,
+        "evidence_digest": evidence_digest,
+        "summary": pr_summary,
+    });
+    let policy = json!({
+        "allowed_repos": [REPO],
+    });
+    let pin = ExecutionPolicy {
+        origin: ClockEvidence {
+            boot_id: "pub-concurrency-boot".into(),
+            boot_ms: 0,
+            utc_lower_ms: NOW,
+            utc_upper_ms: NOW,
+        },
+        max_slew_ppm: 100_500,
+        run_ceiling: Allowance {
+            cost_microusd: 1_000_000,
+            tokens: 100,
+        },
+        operations: BTreeMap::from([
+            (
+                "@af/github@2.fetch_issue@2".into(),
+                OperationPin {
+                    adapter_digest: digest('1'),
+                    authority_instance_id: "pub-gh".into(),
+                    kind: DispatchKind::Local,
+                    ceiling: Allowance {
+                        cost_microusd: 0,
+                        tokens: 0,
+                    },
+                },
+            ),
+            (
+                "@af/git@1.inspect_candidate@1".into(),
+                OperationPin {
+                    adapter_digest: digest('2'),
+                    authority_instance_id: "pub-inspect".into(),
+                    kind: DispatchKind::Local,
+                    ceiling: Allowance {
+                        cost_microusd: 0,
+                        tokens: 0,
+                    },
+                },
+            ),
+            (
+                OPEN.into(),
+                OperationPin {
+                    adapter_digest: digest('3'),
+                    authority_instance_id: "pub-open".into(),
+                    kind: DispatchKind::RemoteMutation,
+                    ceiling: Allowance {
+                        cost_microusd: 0,
+                        tokens: 0,
+                    },
+                },
+            ),
+        ]),
+        providers: BTreeMap::new(),
+    };
+
+    let source_bytes = PUB_PAIR_WORKFLOW.as_bytes();
+    let ir_bytes = afl_engine::approval::encoding::canonical(prog.ir()).unwrap();
+    let pub_pin = PubPin {
+        source_digest: afl_engine::approval::encoding::hash(source_bytes),
+        ir_digest: afl_engine::approval::encoding::hash(&ir_bytes),
+        env_digest: digest('1'),
+        lock_digest: digest('2'),
+        trust_digest: trust.digest().into(),
+        trust_serial: trust.serial(),
+    };
+    let pub_pin_digest = pub_pin.digest().unwrap();
+    let mut ctx = prog
+        .execution_context(
+            {
+                let mut base = run(&trust, false);
+                base.workflow = prog.ir().workflow_id.clone();
+                base
+            },
+            &inputs,
+            &policy,
+            &pin,
+        )
+        .unwrap();
+    ctx.pin_digest = pub_pin_digest;
+    let db_path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&db_path).unwrap();
+    start(
+        &mut store,
+        &fixture,
+        &ctx,
+        &Admission {
+            trust: &trust,
+            revoked: &BTreeSet::new(),
+            now_ms: NOW,
+        },
+    );
+    let gate_step_frame = FrameKey::new("fk1:gate").unwrap();
+    let gate_cp = serde_json::to_vec(&json!({
+        "schema": "afl/structural-checkpoint@7",
+        "control": {
+            "transition": "bind",
+            "value": {
+                "accepted": true,
+                "reason": "ok",
+                "pr_body": "ok",
+                "evidence_digest": evidence_digest,
+                "touches_protected_paths": false
+            }
+        }
+    }))
+    .unwrap();
+    store
+        .record_checkpoint(&ctx.run_id, &gate_step_frame, &gate_cp)
+        .unwrap();
+    let gate_frame = GateEvidence::review_frame(&gate_step_frame).unwrap();
+    store
+        .record_checkpoint(&ctx.run_id, &gate_frame, &gate_bytes)
+        .unwrap();
+
+    #[derive(Default)]
+    struct RemoteState {
+        next_pr: i64,
+        prs: Vec<Value>,
+        fail_post_ambiguous: bool,
+    }
+
+    struct RemoteView<'a> {
+        base_sha: &'a str,
+        head_sha: &'a str,
+        state: &'a Mutex<RemoteState>,
+    }
+
+    impl GitHubIo for RemoteView<'_> {
+        fn get(&mut self, endpoint: &str) -> std::result::Result<Value, PubError> {
+            if let Some((_, raw_branch)) = endpoint.split_once("/git/ref/heads/") {
+                let branch = raw_branch.replace("%2F", "/");
+                let sha = if branch == "main" {
+                    self.base_sha
+                } else {
+                    self.head_sha
+                };
+                return Ok(json!({
+                    "ref": format!("refs/heads/{branch}"),
+                    "object": {"type": "commit", "sha": sha}
+                }));
+            }
+            if endpoint.contains("/pulls?") {
+                let guard = self.state.lock().unwrap();
+                if guard.fail_post_ambiguous {
+                    return Err(PubError::AmbiguousEffect);
+                }
+                let found: Vec<Value> = guard
+                    .prs
+                    .iter()
+                    .filter(|pr| {
+                        let branch = pr["head"]["ref"].as_str().unwrap_or("");
+                        endpoint.contains(&branch.replace('/', "%2F")) || endpoint.contains(branch)
+                    })
+                    .cloned()
+                    .collect();
+                return Ok(Value::Array(found));
+            }
+            if let Some((_, num_str)) = endpoint.rsplit_once("/pulls/")
+                && let Ok(num) = num_str.parse::<i64>()
+            {
+                let guard = self.state.lock().unwrap();
+                if let Some(pr) = guard
+                    .prs
+                    .iter()
+                    .find(|pr| pr["number"].as_i64() == Some(num))
+                {
+                    return Ok(pr.clone());
+                }
+            }
+            Err(PubError::AmbiguousEffect)
+        }
+
+        fn post(&mut self, endpoint: &str, body: &Value) -> std::result::Result<Value, PubError> {
+            assert!(endpoint.ends_with("/pulls"), "{endpoint}");
+            let mut guard = self.state.lock().unwrap();
+            let number = guard.next_pr;
+            guard.next_pr += 1;
+            let branch = body["head"].as_str().unwrap();
+            let pr = json!({
+                "number": number,
+                "state": "open",
+                "title": body["title"],
+                "body": body["body"],
+                "user": {"login": "publication-bot"},
+                "head": {
+                    "ref": branch,
+                    "sha": self.head_sha,
+                    "repo": {"full_name": REPO}
+                },
+                "base": {
+                    "ref": "main",
+                    "sha": self.base_sha,
+                    "repo": {"full_name": REPO}
+                }
+            });
+            guard.prs.push(pr.clone());
+            if guard.fail_post_ambiguous {
+                return Err(PubError::AmbiguousEffect);
+            }
+            Ok(pr)
+        }
+
+        fn publisher_login(&mut self) -> std::result::Result<String, PubError> {
+            Ok("publication-bot".into())
+        }
+
+        fn issue_actors(
+            &mut self,
+            _: &str,
+            _: i64,
+        ) -> std::result::Result<BTreeSet<String>, PubError> {
+            Ok(BTreeSet::from(["issue-owner".into()]))
+        }
+
+        fn push_create(
+            &mut self,
+            _: &Subject,
+            _: &str,
+            authorize_send: &dyn Fn() -> std::result::Result<(), PubError>,
+        ) -> std::result::Result<(), PubError> {
+            authorize_send()
+        }
+    }
+
+    #[derive(Default)]
+    struct LookupSync {
+        active: usize,
+        peak: usize,
+        total: usize,
+    }
+
+    struct ConcurrentPubHost<'a> {
+        trust: VerifiedTrust,
+        fixture: &'a Fixture,
+        pin: &'a ExecutionPolicy,
+        pub_pin: PubPin,
+        repo_dir: std::path::PathBuf,
+        subject: Subject,
+        gate_frame: FrameKey,
+        remote: &'a Mutex<RemoteState>,
+        cancellation: AtomicBool,
+        lookup_sync: Mutex<LookupSync>,
+        lookup_cond: Condvar,
+        require_overlap: usize,
+        evidence_diff_digest: String,
+        diff_ref: String,
+    }
+
+    impl ConcurrentPubHost<'_> {
+        fn target<'a>(&'a self, frame: &'a FrameKey) -> Publication<'a> {
+            Publication {
+                repo: &self.repo_dir,
+                subject: &self.subject,
+                frame,
+                target: Target::Open {
+                    issue: 19,
+                    gate_frame: &self.gate_frame,
+                    local_tree_ref: None,
+                },
+            }
+        }
+    }
+
+    impl Host for ConcurrentPubHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.trust
+        }
+
+        fn clock(&self) -> Result<ClockSample> {
+            Ok(ClockSample {
+                evidence: ClockEvidence {
+                    boot_id: self.pin.origin.boot_id.clone(),
+                    boot_ms: 100,
+                    utc_lower_ms: NOW + 100,
+                    utc_upper_ms: NOW + 100,
+                },
+                observed_utc_ms: NOW + 100,
+            })
+        }
+
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancellation
+        }
+
+        fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            Ok((self, &self.pin.operations[call.operation]))
+        }
+
+        fn authorize(&self, _: &RunContext, call: &Call<'_>) -> Result<()> {
+            if call.operation == OPEN
+                && (call.arguments["repo"] != REPO || call.arguments["base_branch"] != "main")
+            {
+                return Err(ReduceError::Invalid("GitHub publication host scope"));
+            }
+            Ok(())
+        }
+
+        fn decision(&self, prepared: &PreparedDecision) -> Result<Option<DecisionResponse>> {
+            Ok(Some(DecisionResponse {
+                choice: "open_pr".into(),
+                receipt: signed(prepared, "open_pr", |bytes| {
+                    vec![proof(MAINTAINER, &self.fixture.maintainer, bytes)]
+                }),
+            }))
+        }
+
+        fn publication(&self, call: &Call<'_>) -> Option<&dyn PublicationAdapter> {
+            (call.operation == OPEN).then_some(self)
+        }
+    }
+
+    impl Adapter for ConcurrentPubHost<'_> {
+        fn dispatch(&self, call: &Call<'_>, _: &EffectRequest) -> Result<Value> {
+            match call.operation {
+                "@af/github@2.fetch_issue@2" => Ok(json!({
+                    "author": OWNER,
+                    "editors": [OWNER],
+                    "title": "issue 19",
+                    "requirements_ref": format!("artifact:{}@text/plain:4", digest('7')),
+                })),
+                "@af/git@1.inspect_candidate@1" => Ok(json!({
+                    "repo": REPO,
+                    "base_sha": self.subject.base_sha,
+                    "head_sha": self.subject.head_sha,
+                    "diff_ref": self.diff_ref,
+                    "diff_digest": self.evidence_diff_digest,
+                    "contributors": [OWNER],
+                })),
+                other => Err(ReduceError::AdapterUnavailable(other.into())),
+            }
+        }
+    }
+
+    impl PublicationAdapter for ConcurrentPubHost<'_> {
+        fn prepare(
+            &self,
+            store: &mut Store,
+            call: &PublicationCall<'_>,
+            spec: approval::DecisionSpec,
+            _: &Admission<'_>,
+            ttl_ms: i64,
+            record: bool,
+        ) -> Result<PreparedDecision> {
+            let mut remote = RemoteView {
+                base_sha: &self.subject.base_sha,
+                head_sha: &self.subject.head_sha,
+                state: self.remote,
+            };
+            self.target(call.call.frame)
+                .prepare_relative(
+                    store,
+                    spec,
+                    &mut GitHub::new(REPO, &mut remote),
+                    ttl_ms,
+                    record,
+                    call.timing,
+                )
+                .map_err(|err| ReduceError::Reference(err.to_string()))
+        }
+
+        fn check_pending_consumer(
+            &self,
+            pending: &afl_engine::publication::PendingConsumer<'_>,
+        ) -> Result<()> {
+            let mut remote = RemoteView {
+                base_sha: &self.subject.base_sha,
+                head_sha: &self.subject.head_sha,
+                state: self.remote,
+            };
+            let target = self.target(pending.call.call.frame);
+            target
+                .check_pending_consumer(
+                    pending.store,
+                    pending.prepared,
+                    &pending.admission,
+                    &mut GitHub::new(REPO, &mut remote),
+                )
+                .map_err(|err| ReduceError::Reference(err.to_string()))
+        }
+
+        fn publish(
+            &self,
+            store: &mut Store,
+            call: &PublicationCall<'_>,
+            approval: PubApproval<'_>,
+            admission: &Admission<'_>,
+        ) -> Result<Value> {
+            let sign = |bytes: &[u8]| -> std::result::Result<String, PubError> {
+                Ok(proof(ADMIN, &self.fixture.admin, bytes).signature)
+            };
+            let publisher = Publisher {
+                pin: &self.pub_pin,
+                login: "publication-bot",
+                public_key: &pubkey(&self.fixture.admin),
+                sign: &sign,
+            };
+            let mut remote = RemoteView {
+                base_sha: &self.subject.base_sha,
+                head_sha: &self.subject.head_sha,
+                state: self.remote,
+            };
+            let receipt = self
+                .target(call.call.frame)
+                .publish(
+                    store,
+                    approval,
+                    admission,
+                    Some(&publisher),
+                    &mut GitHub::new(REPO, &mut remote),
+                    call.timing,
+                )
+                .map_err(|err| match err {
+                    PubError::AmbiguousEffect => {
+                        ReduceError::UnknownOutcome(call.call.frame.as_str().into())
+                    }
+                    other => ReduceError::Reference(other.to_string()),
+                })?;
+            Ok(receipt.call_result(REPO))
+        }
+
+        fn lookup(
+            &self,
+            call: &Call<'_>,
+            lookup: &PublicationLookup<'_>,
+        ) -> Result<Option<Receipt>> {
+            assert_eq!(call.arguments["repo"], REPO);
+            assert_eq!(call.arguments["base_branch"], "main");
+            {
+                let mut sync = self.lookup_sync.lock().unwrap();
+                sync.active += 1;
+                sync.total += 1;
+                if sync.active > sync.peak {
+                    sync.peak = sync.active;
+                }
+                self.lookup_cond.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while sync.peak < self.require_overlap {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (guard, timeout) = self.lookup_cond.wait_timeout(sync, rem).unwrap();
+                    sync = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+            }
+            let mut remote = RemoteView {
+                base_sha: &self.subject.base_sha,
+                head_sha: &self.subject.head_sha,
+                state: self.remote,
+            };
+            let observed = lookup
+                .observe(&mut GitHub::new(REPO, &mut remote))
+                .map_err(|err| ReduceError::Reference(err.to_string()));
+            {
+                let mut sync = self.lookup_sync.lock().unwrap();
+                sync.active -= 1;
+            }
+            observed
+        }
+    }
+
+    let remote_state = Mutex::new(RemoteState {
+        next_pr: 101,
+        prs: Vec::new(),
+        fail_post_ambiguous: true,
+    });
+    let host1 = ConcurrentPubHost {
+        trust: trust.clone(),
+        fixture: &fixture,
+        pin: &pin,
+        pub_pin: pub_pin.clone(),
+        repo_dir: repo_dir.clone(),
+        subject: subject.clone(),
+        gate_frame: gate_frame.clone(),
+        remote: &remote_state,
+        cancellation: AtomicBool::new(false),
+        lookup_sync: Mutex::new(LookupSync::default()),
+        lookup_cond: Condvar::new(),
+        require_overlap: 1,
+        evidence_diff_digest: evidence.diff_digest.clone(),
+        diff_ref: diff_ref.clone(),
+    };
+
+    // Run 1: Both parallel `git.open_pr@1` arms persist real `afl/git-dispatch@1`
+    // checkpoints and ambiguous launched effects after remote PR creation drops the reply.
+    let env = json!({});
+    let err1 = prog
+        .execute_admitted(
+            &mut store,
+            AdmittedExecution {
+                run: &ctx,
+                inputs: &inputs,
+                policy: &policy,
+                env: &env,
+                execution: &pin,
+            },
+            &host1,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err1,
+            ReduceError::UnknownOutcome(_) | ReduceError::UncertainDispatch { .. }
+        ),
+        "Run 1 must stop with unresolved publication outcome, got: {err1:?}"
+    );
+    assert_eq!(
+        remote_state.lock().unwrap().prs.len(),
+        2,
+        "Run 1 must have persisted both remote PR creations before failing"
+    );
+    drop(store);
+
+    // Run 2: Reopened Store runs Phase-1 concurrent publication reconciliation across 2 workers.
+    // Both workers MUST enter `PublicationAdapter::lookup` concurrently (`peak == 2`), proving
+    // the `Store` mutex is released before external lookup!
+    let mut store2 = Store::open(&db_path).unwrap();
+    remote_state.lock().unwrap().fail_post_ambiguous = false;
+    let host2 = ConcurrentPubHost {
+        trust,
+        fixture: &fixture,
+        pin: &pin,
+        pub_pin,
+        repo_dir,
+        subject,
+        gate_frame,
+        remote: &remote_state,
+        cancellation: AtomicBool::new(false),
+        lookup_sync: Mutex::new(LookupSync::default()),
+        lookup_cond: Condvar::new(),
+        require_overlap: 2,
+        evidence_diff_digest: evidence.diff_digest,
+        diff_ref,
+    };
+    let out2 = prog
+        .execute_admitted(
+            &mut store2,
+            AdmittedExecution {
+                run: &ctx,
+                inputs: &inputs,
+                policy: &policy,
+                env: &env,
+                execution: &pin,
+            },
+            &host2,
+        )
+        .unwrap();
+    let sync = host2.lookup_sync.lock().unwrap();
+    assert_eq!(
+        sync.peak, 2,
+        "Phase-1 publication lookups MUST overlap concurrently without holding the Store lock (peak={}, total={})",
+        sync.peak, sync.total
+    );
+    assert_eq!(sync.total, 2);
+    match out2 {
+        RunOutcome::Succeeded(outputs) => {
+            let mut urls = vec![
+                outputs["a"].as_str().unwrap().to_owned(),
+                outputs["b"].as_str().unwrap().to_owned(),
+            ];
+            urls.sort();
+            assert_eq!(
+                urls,
+                vec![
+                    format!("https://github.com/{REPO}/pull/101"),
+                    format!("https://github.com/{REPO}/pull/102"),
+                ]
+            );
+        }
+        other => panic!("Run 2 must succeed after concurrent Phase-1 reconciliation: {other:?}"),
+    }
+}
+
+#[test]
+fn inline_approval_child_checkpoint_and_step_hook_filter_corruption_fails_closed_before_phase1() {
+    // Regression for Finding 2 (`mod.rs::preflight_inline_approval`, `preflight_arm_step`,
+    // `preflight_unconditional_block`):
+    // 1. When a sibling `call` with inline approval ALREADY has a stored parent checkpoint
+    //    (and step hooks are registered), preflight MUST still load & decode its inline-approval
+    //    child checkpoint (`.../approval`) and fail closed with `UncertainDispatch(mut0_frame, src)`
+    //    BEFORE admitting Phase-1 reconciliation.
+    // 2. When a sibling `call` with inline approval is unfinished (parent & approval checkpoints
+    //    absent) and its inline-approval child has a corrupt `on_step_start` `$filter` checkpoint,
+    //    preflight MUST fail closed with `UncertainDispatch(mut0_frame, Invalid("step hook filter checkpoint"))`
+    //    BEFORE admitting Phase-1 reconciliation.
+    const PARALLEL_INLINE_APPROVAL: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook asked on_step_start(in.repo == in.repo) for tag_release {
+    let asked_marker = true
+  }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sib_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, timeout: 1m) with approval(policy.maintainers, quorum: 1, expires: 2m)
+  }
+  outputs { commit_sha: fan.mut_arm.commit_sha }
+}
+"#;
+
+    const FOREACH_INLINE_APPROVAL: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook asked on_step_start(in.repo == in.repo) for tag_release {
+    let asked_marker = true
+  }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step loop_res = for_each job in policy.jobs with (max_items: 2, parallel: 2) {
+    step item_res = branch job == "mut" {
+      true => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step sib = call git.tag@1(repo: in.repo, sha: policy.target_sha, timeout: 1m) with approval(policy.maintainers, quorum: 1, expires: 2m)
+        step after_sib = call notify.send@1(recipient: policy.maintainers, message: "after-sib", timeout: 1m)
+        emit "sib-done"
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let inputs = json!({"repo": REPO});
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "target_sha": SHA,
+        "jobs": ["mut", "sib"],
+    });
+
+    for (shape, source, mut0_frame, parent_frame, approval_frame, filter_frame) in [
+        (
+            "parallel",
+            PARALLEL_INLINE_APPROVAL,
+            "fk1:fan/mut_arm",
+            "fk1:fan/sib_arm",
+            "fk1:fan/sib_arm/approval",
+            "fk1:fan/sib_arm/approval/$on_step_start/$hook/asked/$filter",
+        ),
+        (
+            "for_each",
+            FOREACH_INLINE_APPROVAL,
+            "fk1:loop_res@0/item_res/$arm0/mut0",
+            "fk1:loop_res@1/item_res/$arm1/sib",
+            "fk1:loop_res@1/item_res/$arm1/sib/approval",
+            "fk1:loop_res@1/item_res/$arm1/sib/approval/$on_step_start/$hook/asked/$filter",
+        ),
+    ] {
+        // Part A: Completed sibling `call` (parent checkpoint present) with corrupt/unreadable
+        // inline-approval child checkpoint.
+        for fault in ["corrupt_json", "bad_schema", "store_error"] {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            // Run 1: Sibling inline-approved call completes and checkpoints BOTH parent and
+            // child approval frames, while `mut_arm` (`mut0`) persists an unresolved launch.
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([
+                    (
+                        mut0_frame.into(),
+                        JobBehavior::FailDispatch {
+                            hold_ms: 30,
+                            timeout: true,
+                        },
+                    ),
+                    (parent_frame.into(), JobBehavior::Normal { hold_ms: 0 }),
+                    (
+                        "after-sib".into(),
+                        JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                            other_job: mut0_frame.into(),
+                            timeout_ms: 3_000,
+                        },
+                    ),
+                ]),
+            );
+            let err1 = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                .unwrap_err();
+            assert!(
+                matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == mut0_frame),
+                "{shape}/{fault}: Run 1 must stop with UncertainDispatch at {mut0_frame}, got: {err1:?}"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(parent_frame).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "{shape}/{fault}: parent call checkpoint {parent_frame} must exist from Run 1"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(approval_frame).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "{shape}/{fault}: child approval checkpoint {approval_frame} must exist from Run 1"
+            );
+            drop(store);
+
+            // Inject fault specifically on the inline-approval child checkpoint while keeping
+            // the completed parent call checkpoint intact.
+            let mut store2 = Store::open(&db_path).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            match fault {
+                "corrupt_json" => {
+                    conn.execute(
+                        "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                        rusqlite::params![b"{not-json".as_slice(), &ctx.run_id, approval_frame],
+                    )
+                    .unwrap();
+                }
+                "bad_schema" => {
+                    conn.execute(
+                        "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                        rusqlite::params![
+                            br#"{"schema":"wrong","control":{"transition":"bind","value":{"choice":"approve"}}}"#
+                                .as_slice(),
+                            &ctx.run_id,
+                            approval_frame
+                        ],
+                    )
+                    .unwrap();
+                }
+                "store_error" => {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE checkpoints RENAME TO checkpoints_backup;
+                         CREATE VIEW checkpoints AS
+                           SELECT run_id, frame_key,
+                             CASE WHEN frame_key = '{approval_frame}' THEN 42 ELSE checkpoint END AS checkpoint
+                           FROM checkpoints_backup;"
+                    ))
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            drop(conn);
+
+            let host2 = ConcurrencyHost::new(
+                trust,
+                &pin,
+                0,
+                BTreeMap::from([(mut0_frame.into(), JobBehavior::ReconcileCompleted)]),
+            );
+            let err2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap_err();
+            let expected_source = match &err2 {
+                ReduceError::UncertainDispatch { frame, source } if frame == mut0_frame => {
+                    match fault {
+                        "corrupt_json" => matches!(source.as_ref(), ReduceError::Json(_)),
+                        "bad_schema" => {
+                            matches!(source.as_ref(), ReduceError::Invalid("checkpoint schema"))
+                        }
+                        "store_error" => matches!(source.as_ref(), ReduceError::Store(_)),
+                        _ => unreachable!(),
+                    }
+                }
+                _ => false,
+            };
+            assert!(
+                expected_source,
+                "{shape}/{fault}: expected UncertainDispatch({mut0_frame}, {fault}), got: {err2:?}"
+            );
+            assert!(
+                host2.reconciled().is_empty(),
+                "{shape}/{fault}: Phase 1 must NOT run when completed sibling's approval child is corrupt, got: {:?}",
+                host2.reconciled()
+            );
+            assert!(
+                host2.dispatched().is_empty(),
+                "{shape}/{fault}: ZERO dispatches allowed on corrupt approval child, got: {:?}",
+                host2.dispatched()
+            );
+        }
+
+        // Part B: Unfinished sibling `call` (approval pending, parent & approval checkpoints absent)
+        // with corrupt `on_step_start` `$filter` checkpoint on the inline-approval child.
+        {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            // Run 1: Sibling inline approval stays pending (writes `approval`'s `on_step_start`
+            // `$filter` checkpoint without checkpointing `approval` or parent call), while
+            // `mut_arm` (`mut0`) persists an unresolved RemoteMutation launch.
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([(
+                    mut0_frame.into(),
+                    JobBehavior::FailDispatch {
+                        hold_ms: 0,
+                        timeout: true,
+                    },
+                )]),
+            )
+            .with_pending_decisions_after(mut0_frame);
+            let err1 = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                .unwrap_err();
+            assert!(
+                matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == mut0_frame),
+                "{shape}/unfinished_filter: Run 1 must stop with UncertainDispatch at {mut0_frame}, got: {err1:?}"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(parent_frame).unwrap())
+                    .unwrap()
+                    .is_none(),
+                "{shape}/unfinished_filter: parent call checkpoint must be absent"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(approval_frame).unwrap())
+                    .unwrap()
+                    .is_none(),
+                "{shape}/unfinished_filter: approval child checkpoint must be absent"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(filter_frame).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "{shape}/unfinished_filter: approval child on_step_start $filter checkpoint {filter_frame} must exist"
+            );
+            drop(store);
+
+            let mut store2 = Store::open(&db_path).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                    rusqlite::params![b"not-bool".as_slice(), &ctx.run_id, filter_frame],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+            drop(conn);
+
+            let host2 = ConcurrencyHost::new(
+                trust,
+                &pin,
+                0,
+                BTreeMap::from([(mut0_frame.into(), JobBehavior::ReconcileCompleted)]),
+            );
+            let err2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &err2,
+                    ReduceError::UncertainDispatch { frame, source }
+                        if frame == mut0_frame
+                            && matches!(source.as_ref(), ReduceError::Invalid("step hook filter checkpoint"))
+                ),
+                "{shape}/unfinished_filter: expected UncertainDispatch({mut0_frame}, step hook filter checkpoint), got: {err2:?}"
+            );
+            assert!(
+                host2.reconciled().is_empty(),
+                "{shape}/unfinished_filter: Phase 1 must NOT run on corrupt approval child $filter, got: {:?}",
+                host2.reconciled()
+            );
+            assert!(
+                host2.dispatched().is_empty(),
+                "{shape}/unfinished_filter: ZERO dispatches allowed on corrupt approval child $filter, got: {:?}",
+                host2.dispatched()
+            );
+        }
     }
 }

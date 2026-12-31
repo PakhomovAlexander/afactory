@@ -61,16 +61,17 @@ pub(crate) fn completed_replay(
 
 /// A checked, already reserved publication. The adapter can only look up this mutation.
 pub struct PublicationLookup<'a> {
-    store: &'a Store,
     dispatch: Dispatch,
+    merge_claim: Option<Vec<u8>>,
+    _lifetime: std::marker::PhantomData<&'a ()>,
 }
 
 impl PublicationLookup<'_> {
     pub fn observe(&self, remote: &mut impl Remote) -> Result<Option<Receipt>> {
         let mut observe = || {
             if let Mutation::Merge { target } = &self.dispatch.mutation {
-                RunReport::from_body(&target.pr.body)?.check_merge_claim(
-                    self.store,
+                RunReport::from_body(&target.pr.body)?.check_merge_claim_bytes(
+                    self.merge_claim.as_deref(),
                     &target.idempotency_key,
                     remote.merge_identity()?.as_deref(),
                 )?;
@@ -84,14 +85,21 @@ impl PublicationLookup<'_> {
     }
 }
 
-pub(crate) fn lookup_dispatch<'a>(
-    store: &'a Store,
+pub(crate) fn lookup_dispatch(
+    store: &Store,
     run: &approval::RunContext,
     effect: &EffectRequest,
-) -> Result<PublicationLookup<'a>> {
+) -> Result<PublicationLookup<'static>> {
+    let dispatch = dispatch_replay(store, &run.pin_digest, &run.workflow, effect)?;
+    let merge_claim = if let Mutation::Merge { target } = &dispatch.mutation {
+        RunReport::from_body(&target.pr.body)?.load_merge_claim(store)?
+    } else {
+        None
+    };
     Ok(PublicationLookup {
-        store,
-        dispatch: dispatch_replay(store, &run.pin_digest, &run.workflow, effect)?,
+        dispatch,
+        merge_claim,
+        _lifetime: std::marker::PhantomData,
     })
 }
 

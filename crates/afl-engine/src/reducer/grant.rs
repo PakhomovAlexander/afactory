@@ -654,12 +654,15 @@ impl Reducer<'_> {
             }
 
             let initiate_timeout = call.timeout;
+            if call.cancellation.load(Ordering::Acquire) {
+                return Err(Error::Deadline);
+            }
+            exec.authorize(call)?;
             let launch = store.with(|store| {
                 exec.with_admission(store, |store, _, remaining| {
                     if call.cancellation.load(Ordering::Acquire) {
                         return Err(Error::Deadline);
                     }
-                    exec.authorize(call)?;
                     let (launch_clock, launch_remaining) = exec.clock(store)?;
                     call.timeout = initiate_timeout
                         .min(remaining)
@@ -1012,12 +1015,15 @@ pub(super) fn reconcile_launched_suspend_wait(
         }
 
         let initiate_timeout = call.timeout;
+        if call.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Deadline);
+        }
+        exec.authorize(call)?;
         store.with(|store| {
             exec.with_admission(store, |store, _, remaining| {
                 if call.cancellation.load(Ordering::Acquire) {
                     return Err(Error::Deadline);
                 }
-                exec.authorize(call)?;
                 let (launch_clock, launch_remaining) = exec.clock(store)?;
                 call.timeout = initiate_timeout
                     .min(remaining)
@@ -1077,12 +1083,15 @@ fn reconcile_suspend_wait(
     wait: &SuspendWaitRecord,
     phase: SuspendProbePhase,
 ) -> Result<Option<Observation>> {
+    if call.cancellation.load(Ordering::Acquire) {
+        return Err(Error::Deadline);
+    }
+    exec.authorize(call)?;
     let timeout = store.with(|store| {
         exec.with_admission(store, |store, _, remaining| {
             if call.cancellation.load(Ordering::Acquire) {
                 return Err(Error::Deadline);
             }
-            exec.authorize(call)?;
             let (clock, current_remaining) = exec.clock(store)?;
             let remaining = remaining.min(current_remaining);
             let remaining = match phase {
