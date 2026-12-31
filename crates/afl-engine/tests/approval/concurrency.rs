@@ -34,6 +34,12 @@ enum JobBehavior {
         hold_ms: u64,
         timeout: bool,
     },
+    FailDispatchAfterCheckpoint {
+        db_path: std::path::PathBuf,
+        run_id: String,
+        checkpoint_frame: String,
+        timeout_ms: u64,
+    },
     FailDispatchAfterHostCancelled {
         timeout_ms: u64,
     },
@@ -706,6 +712,33 @@ impl Adapter for ConcurrencyHost<'_> {
                 } else {
                     Err(ReduceError::Invalid("injected dispatch error"))
                 }
+            }
+            Some(JobBehavior::FailDispatchAfterCheckpoint {
+                db_path,
+                run_id,
+                checkpoint_frame,
+                timeout_ms,
+            }) => {
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let conn = rusqlite::Connection::open_with_flags(
+                    &db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                loop {
+                    let exists = conn
+                        .query_row(
+                            "SELECT 1 FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                            rusqlite::params![&run_id, &checkpoint_frame],
+                            |_| Ok(()),
+                        )
+                        .is_ok();
+                    if exists || Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(ReduceError::Connector(af_connector::Error::TimedOut))
             }
             Some(JobBehavior::FailDispatchAfterHostCancelled { timeout_ms }) => {
                 let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -12776,16 +12809,18 @@ scope_keys = ["repo", "sha"]
                 BTreeMap::from([
                     (
                         mut0_frame.into(),
-                        JobBehavior::FailDispatch {
-                            hold_ms: 0,
-                            timeout: true,
+                        JobBehavior::FailDispatchAfterCheckpoint {
+                            db_path: db_path.clone(),
+                            run_id: ctx.run_id.clone(),
+                            checkpoint_frame: let_frame.into(),
+                            timeout_ms: 5_000,
                         },
                     ),
                     (
                         "subflow-sibling".into(),
                         JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
                             other_job: mut0_frame.into(),
-                            timeout_ms: 3_000,
+                            timeout_ms: 5_000,
                         },
                     ),
                 ]),
@@ -12964,6 +12999,13 @@ scope_keys = ["repo", "sha"]
             },
         );
 
+        let wait_frame = match case {
+            "stored_let_routes_to_unavailable_adapter" => "fk1:fan/sub_arm/use_ok",
+            "corrupt_step_hook_filter" => {
+                "fk1:fan/sub_arm/picked/$arm0/note/$on_step_start/$hook/h_start/$filter"
+            }
+            _ => unreachable!(),
+        };
         let host1 = ConcurrencyHost::new(
             trust.clone(),
             &pin,
@@ -12971,16 +13013,18 @@ scope_keys = ["repo", "sha"]
             BTreeMap::from([
                 (
                     "fk1:fan/mut_arm".into(),
-                    JobBehavior::FailDispatch {
-                        hold_ms: 0,
-                        timeout: true,
+                    JobBehavior::FailDispatchAfterCheckpoint {
+                        db_path: db_path.clone(),
+                        run_id: ctx.run_id.clone(),
+                        checkpoint_frame: wait_frame.into(),
+                        timeout_ms: 5_000,
                     },
                 ),
                 (
                     "subflow-sibling".into(),
                     JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
                         other_job: "fk1:fan/mut_arm".into(),
-                        timeout_ms: 3_000,
+                        timeout_ms: 5_000,
                     },
                 ),
             ]),
@@ -13546,6 +13590,7 @@ protected_paths = []
         lookup_sync: Mutex<LookupSync>,
         lookup_cond: Condvar,
         require_overlap: usize,
+        defer_ambiguous_to_non_stopping: bool,
         evidence_diff_digest: String,
         diff_ref: String,
     }
@@ -13718,6 +13763,9 @@ protected_paths = []
                     call.timing,
                 )
                 .map_err(|err| match err {
+                    PubError::AmbiguousEffect if self.defer_ambiguous_to_non_stopping => {
+                        ReduceError::Reference("simulated-ambiguous-network-drop".into())
+                    }
                     PubError::AmbiguousEffect => {
                         ReduceError::UnknownOutcome(call.call.frame.as_str().into())
                     }
@@ -13787,12 +13835,16 @@ protected_paths = []
         lookup_sync: Mutex::new(LookupSync::default()),
         lookup_cond: Condvar::new(),
         require_overlap: 1,
+        defer_ambiguous_to_non_stopping: true,
         evidence_diff_digest: evidence.diff_digest.clone(),
         diff_ref: diff_ref.clone(),
     };
 
     // Run 1: Both parallel `git.open_pr@1` arms persist real `afl/git-dispatch@1`
     // checkpoints and ambiguous launched effects after remote PR creation drops the reply.
+    // Returning a non-stopping error under `fail_fast: false` ensures both arms deterministically
+    // reach `Publication::publish` and persist their genuine `EffectState::Ambiguous` rows
+    // without either arm cancelling the other mid-flight.
     let env = json!({});
     let err1 = prog
         .execute_admitted(
@@ -13808,11 +13860,8 @@ protected_paths = []
         )
         .unwrap_err();
     assert!(
-        matches!(
-            err1,
-            ReduceError::UnknownOutcome(_) | ReduceError::UncertainDispatch { .. }
-        ),
-        "Run 1 must stop with unresolved publication outcome, got: {err1:?}"
+        matches!(err1, ReduceError::Reference(_)),
+        "Run 1 must stop after both arms persist ambiguous publication effects, got: {err1:?}"
     );
     assert_eq!(
         remote_state.lock().unwrap().prs.len(),
@@ -13839,6 +13888,7 @@ protected_paths = []
         lookup_sync: Mutex::new(LookupSync::default()),
         lookup_cond: Condvar::new(),
         require_overlap: 2,
+        defer_ambiguous_to_non_stopping: false,
         evidence_diff_digest: evidence.diff_digest,
         diff_ref,
     };
@@ -14086,7 +14136,8 @@ scope_keys = ["repo", "sha"]
             );
 
             // Run 1: Sibling inline-approved call completes and checkpoints BOTH parent and
-            // child approval frames, while `mut_arm` (`mut0`) persists an unresolved launch.
+            // child approval frames, while `mut_arm` (`mut0`) persists an unresolved launch
+            // and waits until `parent_frame` is durably committed before returning TimedOut.
             let host1 = ConcurrencyHost::new(
                 trust.clone(),
                 &pin,
@@ -14094,9 +14145,11 @@ scope_keys = ["repo", "sha"]
                 BTreeMap::from([
                     (
                         mut0_frame.into(),
-                        JobBehavior::FailDispatch {
-                            hold_ms: 30,
-                            timeout: true,
+                        JobBehavior::FailDispatchAfterCheckpoint {
+                            db_path: db_path.clone(),
+                            run_id: ctx.run_id.clone(),
+                            checkpoint_frame: parent_frame.into(),
+                            timeout_ms: 5_000,
                         },
                     ),
                     (parent_frame.into(), JobBehavior::Normal { hold_ms: 0 }),
@@ -14104,7 +14157,7 @@ scope_keys = ["repo", "sha"]
                         "after-sib".into(),
                         JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
                             other_job: mut0_frame.into(),
-                            timeout_ms: 3_000,
+                            timeout_ms: 5_000,
                         },
                     ),
                 ]),
@@ -14285,16 +14338,19 @@ scope_keys = ["repo", "sha"]
 
             // Run 1: Sibling inline approval stays pending (writes `approval`'s `on_step_start`
             // `$filter` checkpoint without checkpointing `approval` or parent call), while
-            // `mut_arm` (`mut0`) persists an unresolved RemoteMutation launch.
+            // `mut_arm` (`mut0`) persists an unresolved RemoteMutation launch and waits until
+            // `filter_frame` is durably committed before returning TimedOut.
             let host1 = ConcurrencyHost::new(
                 trust.clone(),
                 &pin,
                 0,
                 BTreeMap::from([(
                     mut0_frame.into(),
-                    JobBehavior::FailDispatch {
-                        hold_ms: 0,
-                        timeout: true,
+                    JobBehavior::FailDispatchAfterCheckpoint {
+                        db_path: db_path.clone(),
+                        run_id: ctx.run_id.clone(),
+                        checkpoint_frame: filter_frame.into(),
+                        timeout_ms: 5_000,
                     },
                 )]),
             )
