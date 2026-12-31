@@ -1089,9 +1089,10 @@ protected_paths = []
         })
         .to_string(),
     );
-    let (_, over_err) = signed_start(&f, &pin, 3);
+    let (_, over_err) = signed_start(&f, &pin, 1);
+    assert_eq!(over_err["status"], "failed", "{over_err}");
     assert!(
-        over_err["error"]
+        over_err["reason"]
             .as_str()
             .is_some_and(|msg| msg.contains("E_PROMPT_TOO_LARGE")),
         "expected E_PROMPT_TOO_LARGE for oversized Claude mount: {over_err}"

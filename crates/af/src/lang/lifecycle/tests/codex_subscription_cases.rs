@@ -719,7 +719,7 @@ protected_paths = []
     // Refused before the provider process started, so the run ends.
     assert_eq!(failed["status"], "failed", "{failed}");
     assert!(
-        failed["error"]
+        failed["reason"]
             .as_str()
             .is_some_and(|msg| msg.contains("E_PROMPT_TOO_LARGE")),
         "expected typed E_PROMPT_TOO_LARGE for oversized mount: {failed}"
@@ -750,9 +750,10 @@ fn codex_prompt_oversize_and_auth_material_return_typed_diagnostics() {
     // Prompt containing a literal auth-material marker fails with [E_REDACT_AUTH_MATERIAL] before launch.
     let marker = format!("Do not emit {}", "refresh_token");
     f.write("inputs.json", &json!({"excerpt": marker}).to_string());
-    let (_, auth_err) = signed_start(&f, &pin, 3);
+    let (_, auth_err) = signed_start(&f, &pin, 1);
+    assert_eq!(auth_err["status"], "failed", "{auth_err}");
     assert!(
-        auth_err["error"]
+        auth_err["reason"]
             .as_str()
             .is_some_and(|msg| msg.contains("E_REDACT_AUTH_MATERIAL")),
         "expected E_REDACT_AUTH_MATERIAL, got: {auth_err}"
@@ -762,9 +763,10 @@ fn codex_prompt_oversize_and_auth_material_return_typed_diagnostics() {
     // Prompt exceeding request_limit fails with [E_PROMPT_TOO_LARGE] before launch.
     let huge = "a".repeat(20_000);
     f.write("inputs.json", &json!({"excerpt": huge}).to_string());
-    let (_, size_err) = signed_start(&f, &pin, 3);
+    let (_, size_err) = signed_start(&f, &pin, 1);
+    assert_eq!(size_err["status"], "failed", "{size_err}");
     assert!(
-        size_err["error"]
+        size_err["reason"]
             .as_str()
             .is_some_and(|msg| msg.contains("E_PROMPT_TOO_LARGE")),
         "expected E_PROMPT_TOO_LARGE, got: {size_err}"
