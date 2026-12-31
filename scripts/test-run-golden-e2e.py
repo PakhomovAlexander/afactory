@@ -4493,6 +4493,297 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
         self.assertTrue(any("keys mismatch" in e for e in res2["errors"]), res2["errors"])
         self.assertTrue(any("1 duplicate (file, case, seed) pair" in e for e in res2["errors"]), res2["errors"])
 
+    def test_deeply_nested_json_rejected_cleanly_without_recursion_error(self):
+        # Round-12 Fix 1: deeply nested JSON must fail closed cleanly (never RecursionError)
+        # both in parse_json_strict (both >Python recursion limit and >MAX_JSON_DEPTH=128)
+        # and in end-to-end subprocess simulation reporting under active ASCII stdio.
+        deep_2000 = "[" * 2000 + "1" + "]" * 2000
+        with self.assertRaisesRegex(ValueError, "malformed JSON|JSON nesting depth exceeds maximum"):
+            HARNESS.parse_json_strict(deep_2000, "deep-2000")
+
+        deep_200 = "[" * 200 + "1" + "]" * 200
+        with self.assertRaisesRegex(ValueError, "JSON nesting depth exceeds maximum"):
+            HARNESS.parse_json_strict(deep_200, "deep-200")
+
+        # Explicitly exercise RecursionError from json.loads regardless of Python's C stack depth.
+        with mock.patch("json.loads", side_effect=RecursionError("maximum recursion depth exceeded")):
+            with self.assertRaisesRegex(ValueError, "malformed JSON"):
+                HARNESS.parse_json_strict("[]", "rec-err")
+
+        # Iterative _strict_json_equal handles deep nested lists cleanly without RecursionError.
+        a: Any = 1
+        b: Any = 1
+        c: Any = 2
+        for _ in range(400):
+            a = [a]
+            b = [b]
+            c = [c]
+        self.assertTrue(HARNESS._strict_json_equal(a, b))
+        self.assertFalse(HARNESS._strict_json_equal(a, c))
+
+        # End-to-end subprocess checks with deeply nested simulation stdout (depth 2000 & 200)
+        ascii_env = self._make_verified_ascii_stdio_env()
+        for label, depth in (("recursion_limit_2000", 2000), ("depth_cap_200", 200)):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fake_af = Path(tmp) / "fake-af"
+                    _write_fake_af_script(fake_af)
+                    deep_af = Path(tmp) / f"deep-{depth}-af"
+                    out_file = Path(tmp) / "deep-report.json"
+                    deep_af.write_text(
+                        f"""#!{sys.executable}
+import subprocess, sys
+args = sys.argv[1:]
+if len(args) >= 3 and args[:2] == ["lang", "test"] and "--scaffold-mocks" not in args:
+    d = {depth}
+    sys.stdout.write("[" * d + "1" + "]" * d)
+    sys.exit(0)
+sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
+""",
+                        encoding="utf-8",
+                    )
+                    deep_af.chmod(0o755)
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            str(SCRIPT),
+                            "--mode",
+                            "offline",
+                            "--af-bin",
+                            str(deep_af),
+                            "--seeds",
+                            "1",
+                            "--redact",
+                            "--out",
+                            str(out_file),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="ascii",
+                        errors="strict",
+                        env=ascii_env,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertNotIn("RecursionError", res.stderr)
+                    self.assertTrue(out_file.is_file())
+                    out_raw = out_file.read_text(encoding="ascii")
+                    stdout_doc = HARNESS.parse_json_strict(res.stdout, "stdout")
+                    file_doc = HARNESS.parse_json_strict(out_raw, "--out")
+                    stderr_doc = HARNESS.parse_json_strict(res.stderr, "stderr")
+                    self.assertEqual(stdout_doc, file_doc)
+                    self.assertFalse(file_doc["passed"])
+                    self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+
+    def test_top_level_cli_boundary_catches_expanduser_symlink_loop_and_tempdir_failures(self):
+        # Round-12 Fix 2: Path.expanduser() RuntimeError (~nonexistent_user), Path.resolve()
+        # symlink loop RuntimeError, and unwritable/missing TMPDIR OSError must all emit pure-ASCII
+        # strict RFC 8259 JSON on stdout, writable --out, and stderr with zero Python tracebacks.
+        ascii_env = self._make_verified_ascii_stdio_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # (a) --af-bin ~nonexistent_user_xyz -> Path.expanduser() RuntimeError
+            out_tilde = tmp_path / "tilde.json"
+            res_tilde = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    "~nonexistent_user_xyz_ga02_9999/af",
+                    "--redact",
+                    "--out",
+                    str(out_tilde),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="ascii",
+                errors="strict",
+                env=ascii_env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(res_tilde.returncode, 1, res_tilde.stderr)
+            self.assertNotIn("Traceback", res_tilde.stderr)
+            self.assertTrue(out_tilde.is_file())
+            doc_tilde = HARNESS.parse_json_strict(out_tilde.read_text(encoding="ascii"), "--out")
+            self.assertEqual(HARNESS.parse_json_strict(res_tilde.stdout, "stdout"), doc_tilde)
+            err_tilde = HARNESS.parse_json_strict(res_tilde.stderr, "stderr")
+            self.assertFalse(doc_tilde["passed"])
+            self.assertEqual(err_tilde["error"], "golden e2e harness failed")
+
+            # (b) --suite-dir symlink loop -> Path.resolve() RuntimeError
+            loop_a = tmp_path / "loop_a"
+            loop_b = tmp_path / "loop_b"
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+            out_loop = tmp_path / "loop.json"
+            res_loop = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    "/usr/bin/true",
+                    "--suite-dir",
+                    str(loop_a),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                    "--out",
+                    str(out_loop),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="ascii",
+                errors="strict",
+                env=ascii_env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(res_loop.returncode, 1, res_loop.stderr)
+            self.assertNotIn("Traceback", res_loop.stderr)
+            self.assertTrue(out_loop.is_file())
+            doc_loop = HARNESS.parse_json_strict(out_loop.read_text(encoding="ascii"), "--out")
+            self.assertEqual(HARNESS.parse_json_strict(res_loop.stdout, "stdout"), doc_loop)
+            err_loop = HARNESS.parse_json_strict(res_loop.stderr, "stderr")
+            self.assertFalse(doc_loop["passed"])
+            self.assertEqual(err_loop["error"], "golden e2e harness failed")
+
+            # (c) Unwritable / nonexistent TMPDIR for both offline and live-admission-probe
+            bad_tmpdir = tmp_path / "no-such-tmpdir" / "nested"
+            bad_tmp_env = dict(ascii_env, TMPDIR=str(bad_tmpdir), TEMP=str(bad_tmpdir), TMP=str(bad_tmpdir))
+            for mode in ("offline", "live-admission-probe"):
+                with self.subTest(bad_tmpdir_mode=mode):
+                    out_tmp = tmp_path / f"bad-tmpdir-{mode}.json"
+                    res_tmp = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            str(SCRIPT),
+                            "--mode",
+                            mode,
+                            "--af-bin",
+                            "/usr/bin/true",
+                            "--seeds",
+                            "1",
+                            "--redact",
+                            "--out",
+                            str(out_tmp),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="ascii",
+                        errors="strict",
+                        env=bad_tmp_env,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(res_tmp.returncode, 1, res_tmp.stderr)
+                    self.assertNotIn("Traceback", res_tmp.stderr)
+                    self.assertTrue(out_tmp.is_file())
+                    doc_tmp = HARNESS.parse_json_strict(out_tmp.read_text(encoding="ascii"), "--out")
+                    self.assertEqual(HARNESS.parse_json_strict(res_tmp.stdout, "stdout"), doc_tmp)
+                    err_tmp = HARNESS.parse_json_strict(res_tmp.stderr, "stderr")
+                    self.assertFalse(doc_tmp["passed"])
+                    self.assertEqual(err_tmp["error"], "golden e2e harness failed")
+
+    def test_large_invalid_events_array_bounds_samples_in_place_with_exact_count(self):
+        # Round-12 Fix 3: _validate_case_events and validate_simulation_report must bound event
+        # diagnostic samples in-place without allocating 10k strings while keeping exact counts.
+        n_bad = 10_000
+        bad_events = ["not-a-dict" for _ in range(n_bad)]
+        counts = {
+            "effect_calls": 1,
+            "remote_mutations": 0,
+            "receipts_consumed": 0,
+            "agent_attempts": 1,
+            "fault_reconciliations": 0,
+        }
+        t0 = time.monotonic()
+        ev_count, ev_samples = HARNESS._validate_case_events(bad_events, counts, "ctx")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(ev_count, n_bad)
+        self.assertEqual(len(ev_samples), HARNESS.MAX_DIAGNOSTIC_SAMPLES)
+        self.assertIn("events[0] must be an object", ev_samples[0])
+        self.assertIn("events[4] must be an object", ev_samples[4])
+
+        # Propagated accurately through validate_simulation_report with omitted-error count.
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+        rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        rep["suites"][0]["cases"][0]["events"] = bad_events
+        res = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(rep)), sc, exp_suite, 1, valid_ir_digest
+        )
+        self.assertFalse(res["passed"])
+        self.assertLessEqual(len(res["errors"]), 12)
+        self.assertTrue(
+            any(f"{n_bad - HARNESS.MAX_DIAGNOSTIC_SAMPLES} additional per-case errors omitted" in e for e in res["errors"]),
+            res["errors"],
+        )
+
+    def test_extract_cli_hints_preserves_out_after_missing_option_value(self):
+        # Round-12 Fix 4 (Astra Point 1): missing option value before --out (e.g. `--mode --out path`)
+        # must NOT consume `--out` as the value of `--mode`; failed pure-ASCII JSON MUST be written to --out!
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--mode", "--out", "/tmp/report.json"]),
+            ("/tmp/report.json", False, "offline"),
+        )
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--mode", "--redact", "--out", "/tmp/report.json"]),
+            ("/tmp/report.json", True, "offline"),
+        )
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--seeds", "--out=/tmp/report.json"]),
+            ("/tmp/report.json", False, "offline"),
+        )
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--af-bin", "--out", "/tmp/report.json"]),
+            ("/tmp/report.json", False, "offline"),
+        )
+        self.assertEqual(
+            HARNESS._extract_cli_hints(["--", "--out", "/tmp/ignored.json"]),
+            (None, False, "offline"),
+        )
+
+        ascii_env = self._make_verified_ascii_stdio_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, argv_builder in (
+                ("mode_then_out", lambda p: ["--mode", "--out", str(p)]),
+                ("mode_redact_out", lambda p: ["--mode", "--redact", "--out", str(p)]),
+                ("af_bin_then_out", lambda p: ["--af-bin", "--out", str(p)]),
+                ("seeds_then_out_eq", lambda p: ["--seeds", f"--out={p}"]),
+            ):
+                with self.subTest(case=label):
+                    out_path = Path(tmp) / f"{label}.json"
+                    res = subprocess.run(
+                        [sys.executable, "-B", str(SCRIPT), *argv_builder(out_path)],
+                        capture_output=True,
+                        text=True,
+                        encoding="ascii",
+                        errors="strict",
+                        env=ascii_env,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 2, res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertTrue(out_path.is_file(), f"--out was not written for {label}")
+                    out_raw = out_path.read_text(encoding="ascii")
+                    stdout_doc = HARNESS.parse_json_strict(res.stdout, "stdout")
+                    file_doc = HARNESS.parse_json_strict(out_raw, "--out")
+                    stderr_doc = HARNESS.parse_json_strict(res.stderr, "stderr")
+                    self.assertEqual(stdout_doc, file_doc)
+                    self.assertFalse(file_doc["passed"])
+                    self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+
 
 if __name__ == "__main__":
     unittest.main()

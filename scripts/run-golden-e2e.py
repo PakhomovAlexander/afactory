@@ -431,20 +431,29 @@ def _is_sha256_digest(value: Any) -> bool:
 
 
 def _strict_json_equal(actual: Any, expected: Any) -> bool:
-    """Compare JSON values with strict type distinction (bool != int/float)."""
-    if type(actual) is bool or type(expected) is bool:
-        return type(actual) is type(expected) and actual == expected
-    if type(actual) is dict and type(expected) is dict:
-        if actual.keys() != expected.keys():
+    """Iteratively compare JSON values with strict type distinction (bool != int/float)."""
+    stack: list[tuple[Any, Any]] = [(actual, expected)]
+    while stack:
+        a, b = stack.pop()
+        if type(a) is bool or type(b) is bool:
+            if type(a) is not type(b) or a != b:
+                return False
+            continue
+        if type(a) is dict and type(b) is dict:
+            if a.keys() != b.keys():
+                return False
+            for k in b:
+                stack.append((a[k], b[k]))
+            continue
+        if type(a) is list and type(b) is list:
+            if len(a) != len(b):
+                return False
+            for x, y in zip(a, b):
+                stack.append((x, y))
+            continue
+        if type(a) is not type(b) or a != b:
             return False
-        return all(_strict_json_equal(actual[k], expected[k]) for k in expected)
-    if type(actual) is list and type(expected) is list:
-        if len(actual) != len(expected):
-            return False
-        return all(_strict_json_equal(a, b) for a, b in zip(actual, expected))
-    if type(actual) is not type(expected):
-        return False
-    return actual == expected
+    return True
 
 
 MAX_DIAGNOSTIC_SAMPLES = 5
@@ -452,6 +461,7 @@ MAX_DIAG_VALUE_CHARS = 120
 MAX_DIAG_KEY_CHARS = 64
 MAX_DIAG_ITEMS = 5
 MAX_DIAG_DEPTH = 2
+MAX_JSON_DEPTH = 128
 
 
 def _format_bounded_value(
@@ -654,21 +664,28 @@ def _parse_finite_float(token: str) -> float:
 SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 
-def _reject_surrogates(value: Any, label: str) -> None:
-    """Reject unpaired UTF-16 surrogate code points (U+D800..U+DFFF) across parsed JSON."""
-    stack: list[Any] = [value]
+def _reject_surrogates(value: Any, label: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    """Iteratively reject unpaired UTF-16 surrogates and excessive nesting depth (> max_depth)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
     while stack:
-        item = stack.pop()
+        item, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError(
+                f"{label}: JSON nesting depth exceeds maximum ({max_depth})"
+            )
         if isinstance(item, str):
             if SURROGATE_RE.search(item):
                 raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON string")
         elif isinstance(item, dict):
+            next_depth = depth + 1
             for k, v in item.items():
                 if isinstance(k, str) and SURROGATE_RE.search(k):
                     raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON key")
-                stack.append(v)
+                stack.append((v, next_depth))
         elif isinstance(item, list):
-            stack.extend(item)
+            next_depth = depth + 1
+            for elem in item:
+                stack.append((elem, next_depth))
 
 
 def _sanitize_surrogate_str(text: str) -> str:
@@ -677,17 +694,21 @@ def _sanitize_surrogate_str(text: str) -> str:
     return SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", text)
 
 
-def _sanitize_report_value(value: Any) -> Any:
-    """Sanitize unpaired surrogates and any non-finite floats so RFC 8259 ASCII JSON output never fails."""
+def _sanitize_report_value(value: Any, _depth: int = 0) -> Any:
+    """Sanitize unpaired surrogates, non-finite floats, and deep structures for pure-ASCII JSON."""
+    if _depth > MAX_JSON_DEPTH:
+        return "<max-depth-exceeded>"
     if isinstance(value, str):
         return _sanitize_surrogate_str(value)
     if type(value) is float and not math.isfinite(value):
         return f"<non-finite-float:{value!r}>"
     if isinstance(value, list):
-        return [_sanitize_report_value(item) for item in value]
+        return [_sanitize_report_value(item, _depth + 1) for item in value]
     if isinstance(value, dict):
         return {
-            (_sanitize_surrogate_str(k) if isinstance(k, str) else k): _sanitize_report_value(v)
+            (_sanitize_surrogate_str(k) if isinstance(k, str) else k): _sanitize_report_value(
+                v, _depth + 1
+            )
             for k, v in value.items()
         }
     return value
@@ -714,7 +735,7 @@ def parse_json_strict(raw: str, label: str) -> Any:
             parse_constant=_reject_nonfinite_constant,
             parse_float=_parse_finite_float,
         )
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"{label}: malformed JSON: {exc}") from exc
     _reject_surrogates(parsed, label)
     return parsed
@@ -1177,6 +1198,8 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
         ).encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError(f"{label}: ir contains non-UTF-8-encodable surrogate code point") from exc
+    except RecursionError as exc:
+        raise ValueError(f"{label}: ir nesting depth exceeds serialization limit") from exc
     recomputed = sha256_bytes(encoded)
     if claimed_digest != recomputed:
         raise ValueError(
@@ -1364,13 +1387,28 @@ def validate_scaffold_mocks_output(
 
 
 def _validate_case_events(
-    events: Any, counts: dict[str, int], ctx: str
-) -> list[str]:
-    errors: list[str] = []
+    events: Any,
+    counts: dict[str, int],
+    ctx: str,
+    *,
+    max_samples: int = MAX_DIAGNOSTIC_SAMPLES,
+) -> tuple[int, list[str]]:
+    """Validate event list invariants with in-place bounded diagnostics: (error_count, samples)."""
+    error_count = 0
+    samples: list[str] = []
+
+    def _record(msg_fn: Any) -> None:
+        nonlocal error_count
+        error_count += 1
+        if len(samples) < max_samples:
+            samples.append(msg_fn() if callable(msg_fn) else msg_fn)
+
     if not isinstance(events, list):
-        return [f"{ctx}: events must be an array"]
+        _record(f"{ctx}: events must be an array")
+        return error_count, samples
     if not events:
-        return [f"{ctx}: events must be non-empty"]
+        _record(f"{ctx}: events must be non-empty")
+        return error_count, samples
 
     prev_seq: int | None = None
     prev_boot: int | None = None
@@ -1382,89 +1420,113 @@ def _validate_case_events(
         "remote_reconciled": 0,
     }
     first_by_kind: dict[str, dict[str, Any]] = {}
+    had_structural_event_error = False
 
     for idx, ev in enumerate(events):
         if not isinstance(ev, dict):
-            errors.append(f"{ctx}: events[{idx}] must be an object")
-            return errors
+            had_structural_event_error = True
+            _record(lambda i=idx: f"{ctx}: events[{i}] must be an object")
+            continue
         ev_keys = set(ev.keys())
         if ev_keys != EVENT_KEYS:
-            errors.append(
-                f"{ctx}: events[{idx}] keys mismatch: "
-                f"missing={sorted(EVENT_KEYS - ev_keys)}, "
-                f"extra={_format_bounded_keys(ev_keys - EVENT_KEYS)}"
+            had_structural_event_error = True
+            _record(
+                lambda i=idx, k=ev_keys: (
+                    f"{ctx}: events[{i}] keys mismatch: "
+                    f"missing={sorted(EVENT_KEYS - k)}, "
+                    f"extra={_format_bounded_keys(k - EVENT_KEYS)}"
+                )
             )
-            return errors
+            continue
         seq = ev["sequence"]
         boot = ev["boot_ms"]
         step = ev["step"]
         kind = ev["kind"]
         if not _is_u64(seq):
-            errors.append(f"{ctx}: events[{idx}].sequence invalid: {_format_bounded_value(seq)}")
-            return errors
+            had_structural_event_error = True
+            _record(
+                lambda i=idx, s=seq: f"{ctx}: events[{i}].sequence invalid: {_format_bounded_value(s)}"
+            )
+            continue
         if not _is_u64(boot):
-            errors.append(f"{ctx}: events[{idx}].boot_ms invalid: {_format_bounded_value(boot)}")
-            return errors
+            had_structural_event_error = True
+            _record(
+                lambda i=idx, b=boot: f"{ctx}: events[{i}].boot_ms invalid: {_format_bounded_value(b)}"
+            )
+            continue
         if not isinstance(step, str) or not isinstance(kind, str):
-            errors.append(f"{ctx}: events[{idx}] step/kind must be strings")
-            return errors
+            had_structural_event_error = True
+            _record(lambda i=idx: f"{ctx}: events[{i}] step/kind must be strings")
+            continue
         if idx == 0 and seq != 0:
-            errors.append(f"{ctx}: events[0].sequence must be 0, got {seq}")
-            return errors
-        if prev_seq is not None and seq != prev_seq + 1:
-            errors.append(f"{ctx}: non-consecutive event sequence {prev_seq} -> {seq}")
-            return errors
+            _record(lambda s=seq: f"{ctx}: events[0].sequence must be 0, got {s}")
+        elif prev_seq is not None and seq != prev_seq + 1:
+            _record(
+                lambda ps=prev_seq, s=seq: f"{ctx}: non-consecutive event sequence {ps} -> {s}"
+            )
         if prev_boot is not None and boot < prev_boot:
-            errors.append(f"{ctx}: non-monotonic event boot_ms {prev_boot} -> {boot}")
-            return errors
+            _record(
+                lambda pb=prev_boot, b=boot: f"{ctx}: non-monotonic event boot_ms {pb} -> {b}"
+            )
         prev_seq = seq
         prev_boot = boot
         if kind in kind_counts:
             kind_counts[kind] += 1
             first_by_kind.setdefault(kind, ev)
 
-    if kind_counts["remote_committed"] != counts["remote_mutations"]:
-        errors.append(
-            f"{ctx}: remote_committed events ({kind_counts['remote_committed']}) != "
-            f"counts.remote_mutations ({counts['remote_mutations']})"
-        )
-    if kind_counts["receipt_consumed"] != counts["receipts_consumed"]:
-        errors.append(
-            f"{ctx}: receipt_consumed events ({kind_counts['receipt_consumed']}) != "
-            f"counts.receipts_consumed ({counts['receipts_consumed']})"
-        )
-    if kind_counts["remote_reconciled"] != counts["fault_reconciliations"]:
-        errors.append(
-            f"{ctx}: remote_reconciled events ({kind_counts['remote_reconciled']}) != "
-            f"counts.fault_reconciliations ({counts['fault_reconciliations']})"
-        )
-    if kind_counts["completion_lost"] != kind_counts["remote_reconciled"]:
-        errors.append(
-            f"{ctx}: completion_lost events ({kind_counts['completion_lost']}) != "
-            f"remote_reconciled events ({kind_counts['remote_reconciled']})"
-        )
-    if counts["fault_reconciliations"] > 0:
-        needed = (
-            "remote_committed",
-            "completion_lost",
-            "reconcile_started",
-            "remote_reconciled",
-        )
-        missing = [k for k in needed if k not in first_by_kind]
-        if missing:
-            errors.append(f"{ctx}: reconciliation missing events {missing}")
-        else:
-            ordered = [first_by_kind[k] for k in needed]
-            steps = {e["step"] for e in ordered}
-            if len(steps) != 1:
-                errors.append(
-                    f"{ctx}: reconciliation events span multiple steps "
-                    f"{_format_bounded_value(sorted(steps))}"
+    if not had_structural_event_error:
+        if kind_counts["remote_committed"] != counts["remote_mutations"]:
+            _record(
+                lambda: (
+                    f"{ctx}: remote_committed events ({kind_counts['remote_committed']}) != "
+                    f"counts.remote_mutations ({counts['remote_mutations']})"
                 )
-            seqs = [e["sequence"] for e in ordered]
-            if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
-                errors.append(f"{ctx}: reconciliation events out of order: {seqs}")
-    return errors
+            )
+        if kind_counts["receipt_consumed"] != counts["receipts_consumed"]:
+            _record(
+                lambda: (
+                    f"{ctx}: receipt_consumed events ({kind_counts['receipt_consumed']}) != "
+                    f"counts.receipts_consumed ({counts['receipts_consumed']})"
+                )
+            )
+        if kind_counts["remote_reconciled"] != counts["fault_reconciliations"]:
+            _record(
+                lambda: (
+                    f"{ctx}: remote_reconciled events ({kind_counts['remote_reconciled']}) != "
+                    f"counts.fault_reconciliations ({counts['fault_reconciliations']})"
+                )
+            )
+        if kind_counts["completion_lost"] != kind_counts["remote_reconciled"]:
+            _record(
+                lambda: (
+                    f"{ctx}: completion_lost events ({kind_counts['completion_lost']}) != "
+                    f"remote_reconciled events ({kind_counts['remote_reconciled']})"
+                )
+            )
+        if counts["fault_reconciliations"] > 0:
+            needed = (
+                "remote_committed",
+                "completion_lost",
+                "reconcile_started",
+                "remote_reconciled",
+            )
+            missing = [k for k in needed if k not in first_by_kind]
+            if missing:
+                _record(lambda m=missing: f"{ctx}: reconciliation missing events {m}")
+            else:
+                ordered = [first_by_kind[k] for k in needed]
+                steps = {e["step"] for e in ordered}
+                if len(steps) != 1:
+                    _record(
+                        lambda st=steps: (
+                            f"{ctx}: reconciliation events span multiple steps "
+                            f"{_format_bounded_value(sorted(st))}"
+                        )
+                    )
+                seqs = [e["sequence"] for e in ordered]
+                if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
+                    _record(lambda sq=seqs: f"{ctx}: reconciliation events out of order: {sq}")
+    return error_count, samples
 
 
 def validate_simulation_report(
@@ -1827,94 +1889,120 @@ def validate_simulation_report(
             # Pair & duplicate accounting already completed above; do not admit schema-invalid rows.
             continue
 
-        case_errors: list[str] = []
+        case_failed = False
+
+        def _case_err(msg_or_fn: Any) -> None:
+            nonlocal case_failed, per_case_error_count
+            case_failed = True
+            per_case_error_count += 1
+            if len(per_case_error_samples) < max_diag_sample:
+                per_case_error_samples.append(msg_or_fn() if callable(msg_or_fn) else msg_or_fn)
+
+        def _case_err_batch(count: int, batch_samples: list[str]) -> None:
+            nonlocal case_failed, per_case_error_count
+            if count <= 0:
+                return
+            case_failed = True
+            per_case_error_count += count
+            remaining = max_diag_sample - len(per_case_error_samples)
+            if remaining > 0:
+                per_case_error_samples.extend(batch_samples[:remaining])
+
         if case["passed"] is not True:
-            case_errors.append(
-                f"{ctx}: passed is {_format_bounded_value(case['passed'])}, expected True"
+            _case_err(
+                lambda: f"{ctx}: passed is {_format_bounded_value(case['passed'])}, expected True"
             )
 
         failures = case["failures"]
         if not isinstance(failures, list) or failures:
-            case_errors.append(
-                f"{ctx}: expected empty failures list, got {_format_bounded_value(failures)}"
+            _case_err(
+                lambda: f"{ctx}: expected empty failures list, got {_format_bounded_value(failures)}"
             )
 
         exp = expected_by_name[name]
         status = case["status"]
         if not isinstance(status, str) or status != exp.status:
-            case_errors.append(
-                f"{ctx}: outcome status mismatch: expected {exp.status!r}, "
-                f"got {_format_bounded_value(status)}"
+            _case_err(
+                lambda: (
+                    f"{ctx}: outcome status mismatch: expected {exp.status!r}, "
+                    f"got {_format_bounded_value(status)}"
+                )
             )
 
         reason = case["reason"]
         if reason is not None and (not isinstance(reason, str) or reason not in VALID_REASONS):
-            case_errors.append(f"{ctx}: invalid reason {_format_bounded_value(reason)}")
+            _case_err(lambda: f"{ctx}: invalid reason {_format_bounded_value(reason)}")
         if exp.reason is not None and reason != exp.reason:
-            case_errors.append(
-                f"{ctx}: outcome reason mismatch: expected {exp.reason!r}, "
-                f"got {_format_bounded_value(reason)}"
+            _case_err(
+                lambda: (
+                    f"{ctx}: outcome reason mismatch: expected {exp.reason!r}, "
+                    f"got {_format_bounded_value(reason)}"
+                )
             )
         if exp.reason is None and exp.status == "succeeded" and reason is not None:
-            case_errors.append(
-                f"{ctx}: unexpected non-null reason {_format_bounded_value(reason)} on succeeded case"
+            _case_err(
+                lambda: f"{ctx}: unexpected non-null reason {_format_bounded_value(reason)} on succeeded case"
             )
 
         error_code = case["error_code"]
         if error_code is not None and not isinstance(error_code, str):
-            case_errors.append(f"{ctx}: invalid error_code {_format_bounded_value(error_code)}")
+            _case_err(lambda: f"{ctx}: invalid error_code {_format_bounded_value(error_code)}")
         if exp.error_code is not None and error_code != exp.error_code:
-            case_errors.append(
-                f"{ctx}: error_code mismatch: expected {exp.error_code!r}, "
-                f"got {_format_bounded_value(error_code)}"
+            _case_err(
+                lambda: (
+                    f"{ctx}: error_code mismatch: expected {exp.error_code!r}, "
+                    f"got {_format_bounded_value(error_code)}"
+                )
             )
         if exp.error_code is None and exp.status == "succeeded" and error_code is not None:
-            case_errors.append(
-                f"{ctx}: unexpected non-null error_code {_format_bounded_value(error_code)} on succeeded case"
+            _case_err(
+                lambda: f"{ctx}: unexpected non-null error_code {_format_bounded_value(error_code)} on succeeded case"
             )
 
         if case["detail"] is not None and not isinstance(case["detail"], str):
-            case_errors.append(f"{ctx}: detail must be string or null")
+            _case_err(f"{ctx}: detail must be string or null")
 
         outputs = case["outputs"]
         if not isinstance(outputs, dict):
-            case_errors.append(f"{ctx}: outputs must be an object")
+            _case_err(f"{ctx}: outputs must be an object")
         else:
             for out_k, out_v in exp.outputs.items():
                 if out_k not in outputs or not _strict_json_equal(outputs[out_k], out_v):
                     actual_v = outputs.get(out_k)
-                    case_errors.append(
-                        f"{ctx}: output {out_k!r} mismatch: expected {_format_bounded_value(out_v)} "
-                        f"({type(out_v).__name__}), got {_format_bounded_value(actual_v)} "
-                        f"({type(actual_v).__name__})"
+                    _case_err(
+                        lambda k=out_k, ev=out_v, av=actual_v: (
+                            f"{ctx}: output {k!r} mismatch: expected {_format_bounded_value(ev)} "
+                            f"({type(ev).__name__}), got {_format_bounded_value(av)} "
+                            f"({type(av).__name__})"
+                        )
                     )
+            out_budget = max(0, max_diag_sample - len(per_case_error_samples))
             out_int_vio_count, out_int_vio_samples = _find_rust_int_range_violations(
-                outputs, f"{ctx}: outputs"
+                outputs, f"{ctx}: outputs", max_samples=out_budget
             )
-            if out_int_vio_count > 0:
-                case_errors.extend(out_int_vio_samples)
+            _case_err_batch(out_int_vio_count, out_int_vio_samples)
 
         for field_name in ("boot_ms", "active_ms", "valid_quorum_count"):
             if not _is_u64(case[field_name]):
-                case_errors.append(
-                    f"{ctx}: invalid {field_name}={_format_bounded_value(case[field_name])}"
+                _case_err(
+                    lambda fn=field_name: f"{ctx}: invalid {fn}={_format_bounded_value(case[fn])}"
                 )
         if not _is_i64(case["utc_ms"]):
-            case_errors.append(f"{ctx}: invalid utc_ms={_format_bounded_value(case['utc_ms'])}")
+            _case_err(lambda: f"{ctx}: invalid utc_ms={_format_bounded_value(case['utc_ms'])}")
         if not isinstance(case["audited_dropped_signers"], dict) or not all(
             isinstance(k, str)
             and isinstance(v, list)
             and all(isinstance(item, str) for item in v)
             for k, v in case["audited_dropped_signers"].items()
         ):
-            case_errors.append(f"{ctx}: invalid audited_dropped_signers")
+            _case_err(f"{ctx}: invalid audited_dropped_signers")
 
         cost = case["cost"]
         if not isinstance(cost, dict) or set(cost.keys()) != COST_KEYS:
-            case_errors.append(f"{ctx}: invalid cost object")
+            _case_err(f"{ctx}: invalid cost object")
         else:
             if type(cost["paid_budget_verified"]) is not bool:
-                case_errors.append(f"{ctx}: cost.paid_budget_verified must be boolean")
+                _case_err(f"{ctx}: cost.paid_budget_verified must be boolean")
             else:
                 observed_cost_count += 1
                 if not cost["paid_budget_verified"]:
@@ -1922,8 +2010,10 @@ def validate_simulation_report(
             for usd_field in ("settled_ceiling_usd", "outstanding_ceiling_usd"):
                 usd_val = cost[usd_field]
                 if not isinstance(usd_val, str) or not DECIMAL_USD_RE.fullmatch(usd_val):
-                    case_errors.append(
-                        f"{ctx}: invalid cost.{usd_field}={_format_bounded_value(usd_val)}"
+                    _case_err(
+                        lambda uf=usd_field, uv=usd_val: (
+                            f"{ctx}: invalid cost.{uf}={_format_bounded_value(uv)}"
+                        )
                     )
 
         counts = case["counts"]
@@ -1933,46 +2023,50 @@ def validate_simulation_report(
             and all(_is_u64(counts[k]) for k in COUNT_FIELDS)
         )
         if not valid_counts:
-            case_errors.append(f"{ctx}: invalid counts object {_format_bounded_value(counts)}")
+            _case_err(lambda: f"{ctx}: invalid counts object {_format_bounded_value(counts)}")
         else:
             rm = counts["remote_mutations"]
             rc = counts["receipts_consumed"]
             fr = counts["fault_reconciliations"]
             reconciliations_total += fr
 
-            case_errors.extend(_validate_case_events(case["events"], counts, ctx))
+            ev_budget = max(0, max_diag_sample - len(per_case_error_samples))
+            ev_err_count, ev_err_samples = _validate_case_events(
+                case["events"], counts, ctx, max_samples=ev_budget
+            )
+            _case_err_batch(ev_err_count, ev_err_samples)
 
             if exp.status in DENIAL_OR_ESCALATION_STATUSES:
                 denial_checked += 1
                 denial_writes += rm
                 if rm != 0:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: denial/escalation case had unexpected write: remote_mutations={rm} (expected 0)"
                     )
                 if rc != 0:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: denial/escalation case consumed receipt: receipts_consumed={rc} (expected 0)"
                     )
                 if fr != 0:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: denial/escalation case had reconciliation: fault_reconciliations={fr} (expected 0)"
                     )
             else:
                 exp_writes = sc.expected_remote_mutations_on_success
                 if rm != exp_writes:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: unexpected remote_mutations={rm} (expected {exp_writes})"
                     )
                 if rc != exp_writes:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: unexpected receipts_consumed={rc} (expected {exp_writes})"
                     )
                 if exp_writes == 0 and fr != 0:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: unexpected fault_reconciliations={fr} on zero-write workflow"
                     )
                 if exp_writes > 0 and fr > exp_writes:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: fault_reconciliations={fr} exceeds expected writes ({exp_writes})"
                     )
 
@@ -1983,22 +2077,19 @@ def validate_simulation_report(
             ):
                 recovery_seed_8 = {k: counts[k] for k in COUNT_FIELDS}
                 if rm != 1:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: seed 8 must have 1 simulated write (remote_mutations=1), got {rm}"
                     )
                 if rc != 1:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: seed 8 must have 1 consumed receipt (receipts_consumed=1), got {rc}"
                     )
                 if fr != 1:
-                    case_errors.append(
+                    _case_err(
                         f"{ctx}: seed 8 must have 1 reconciliation (fault_reconciliations=1), got {fr}"
                     )
 
-        if case_errors:
-            for err_msg in case_errors:
-                _record_case_error(err_msg)
-        elif is_expected_pair and pair is not None:
+        if not case_failed and is_expected_pair and pair is not None:
             passed_unique_pairs.add(pair)
 
     # Aggregate completeness diagnostics: always emitted (never truncated by per-case or duplicate spam)
@@ -2112,7 +2203,10 @@ USER_HOME_PREFIX_RE = re.compile(r"/(?:Users|home)/[^/\s:'\",;)\]]+")
 
 
 def _redact_text(text: str) -> str:
-    home = str(Path.home().resolve())
+    try:
+        home = str(Path.home().resolve())
+    except (OSError, RuntimeError):
+        home = ""
     if len(home) > 1 and home not in ("/tmp", "/private/tmp", "/var"):
         text = re.sub(
             re.escape(home) + r"(?=/|\s|['\",;)\]]|$)",
@@ -2126,12 +2220,14 @@ def _redact_path(path_str: str) -> str:
     return _redact_text(path_str)
 
 
-def redact_value(value: Any) -> Any:
+def redact_value(value: Any, _depth: int = 0) -> Any:
     """Recursively scrub local home directory paths from all strings and JSON object keys."""
+    if _depth > MAX_JSON_DEPTH:
+        return "<max-depth-exceeded>"
     if isinstance(value, str):
         return _redact_text(value)
     if isinstance(value, list):
-        return [redact_value(item) for item in value]
+        return [redact_value(item, _depth + 1) for item in value]
     if isinstance(value, dict):
         redacted: dict[Any, Any] = {}
         for raw_key, raw_val in value.items():
@@ -2141,7 +2237,7 @@ def redact_value(value: Any) -> Any:
                 while f"{key} ({suffix})" in redacted:
                     suffix += 1
                 key = f"{key} ({suffix})"
-            redacted[key] = redact_value(raw_val)
+            redacted[key] = redact_value(raw_val, _depth + 1)
         return redacted
     return value
 
@@ -2159,7 +2255,12 @@ def validate_offline_trust(af_bin: str) -> dict[str, Any]:
         "preimage_digest": None,
         "error": None,
     }
-    with tempfile.TemporaryDirectory(prefix="af-golden-trust-") as tmp:
+    try:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="af-golden-trust-")
+    except OSError as exc:
+        summary["error"] = f"trust verification tempdir setup failed: {exc}"
+        return summary
+    with tmp_ctx as tmp:
         tmp_path = Path(tmp)
         state_dir = tmp_path / "state"
         state_dir.mkdir(mode=0o700)
@@ -2430,10 +2531,13 @@ def _copy_writable_tree(src: Path, dst: Path) -> None:
 
 
 def _paths_match(actual_raw: str, expected_path: Path, base_dir: Path | None = None) -> bool:
-    actual = Path(actual_raw)
-    if not actual.is_absolute() and base_dir is not None:
-        actual = base_dir / actual
-    return actual.resolve() == expected_path.resolve()
+    try:
+        actual = Path(actual_raw)
+        if not actual.is_absolute() and base_dir is not None:
+            actual = base_dir / actual
+        return actual.resolve() == expected_path.resolve()
+    except (OSError, RuntimeError):
+        return False
 
 
 def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
@@ -2683,6 +2787,8 @@ def validate_and_hash_lock_closure(
         raise ValueError(
             f"{label}: closure contains non-UTF-8-encodable surrogate code point"
         ) from exc
+    except RecursionError as exc:
+        raise ValueError(f"{label}: closure nesting depth exceeds serialization limit") from exc
 
 
 _ED_P = (1 << 255) - 19
@@ -2996,7 +3102,7 @@ def validate_trust_dev_init_output(
             raise ValueError("trust-dev-init: generated trust file is empty")
         try:
             doc = tomllib.loads(trust_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as exc:
             raise ValueError(f"trust-dev-init: invalid TOML in trust file: {exc}") from exc
 
         doc_keys = set(doc.keys())
@@ -3035,7 +3141,7 @@ def validate_trust_dev_init_output(
             raise ValueError("trust-dev-init: trust file missing embedded trust document")
         try:
             inner = tomllib.loads(inner_raw)
-        except tomllib.TOMLDecodeError as exc:
+        except (tomllib.TOMLDecodeError, RecursionError) as exc:
             raise ValueError(f"trust-dev-init: invalid embedded trust TOML: {exc}") from exc
 
         inner_keys = set(inner.keys())
@@ -3549,7 +3655,22 @@ def run_live_admission_probe(
         "errors": [version_error] if version_error else [],
         "probes": [],
     }
-    with tempfile.TemporaryDirectory(prefix="af-golden-probe-") as tmp:
+    try:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="af-golden-probe-")
+    except OSError as exc:
+        report["errors"].append(f"probe tempdir setup failed: {exc}")
+        report["trust_dev_init"] = {
+            "exit_code": None,
+            "ok": False,
+            "trust_document_digest": None,
+            "trust_digest": None,
+            "error": f"probe tempdir setup failed: {exc}",
+        }
+        if redact:
+            report = redact_value(report)
+            report["host"] = "<redacted>"
+        return report
+    with tmp_ctx as tmp:
         tmp_path = Path(tmp)
         work_dir = tmp_path / "suite"
         try:
@@ -3673,8 +3794,36 @@ class _JsonArgumentParser(argparse.ArgumentParser):
         raise _CliError(message, exit_code=2)
 
 
+_KNOWN_CLI_OPTIONS = frozenset(
+    {
+        "-h",
+        "--help",
+        "--af-bin",
+        "--suite-dir",
+        "--mode",
+        "--seeds",
+        "--compile-schema",
+        "--redact",
+        "--out",
+    }
+)
+
+
+def _is_option_token(tok: str) -> bool:
+    if tok in _KNOWN_CLI_OPTIONS or tok == "--":
+        return True
+    for opt in _KNOWN_CLI_OPTIONS:
+        if opt.startswith("--") and tok.startswith(opt + "="):
+            return True
+    return False
+
+
 def _extract_cli_hints(raw_argv: list[str]) -> tuple[str | None, bool, str]:
-    """Best-effort extraction of --out, --redact, and --mode from raw argv before parsing."""
+    """Best-effort extraction of --out, --redact, and --mode from raw argv before parsing.
+
+    Never consumes a subsequent option token (e.g. `--mode --out report.json` or
+    `--af-bin --out report.json`) as the value of a preceding option.
+    """
     out_hint: str | None = None
     redact_hint = False
     mode_hint = "offline"
@@ -3685,24 +3834,29 @@ def _extract_cli_hints(raw_argv: list[str]) -> tuple[str | None, bool, str]:
             break
         if tok == "--redact":
             redact_hint = True
-        elif tok == "--out" and i + 1 < len(raw_argv):
-            cand = raw_argv[i + 1]
-            if cand and not cand.startswith("-"):
-                out_hint = cand
-            i += 1
+        elif tok == "--out":
+            if i + 1 < len(raw_argv):
+                cand = raw_argv[i + 1]
+                if cand and not _is_option_token(cand) and not cand.startswith("-"):
+                    out_hint = cand
+                    i += 1
         elif tok.startswith("--out="):
             cand = tok[len("--out=") :]
             if cand:
                 out_hint = cand
-        elif tok == "--mode" and i + 1 < len(raw_argv):
-            cand = raw_argv[i + 1]
-            if cand in ("offline", "live-admission-probe"):
-                mode_hint = cand
-            i += 1
+        elif tok == "--mode":
+            if i + 1 < len(raw_argv):
+                cand = raw_argv[i + 1]
+                if cand in ("offline", "live-admission-probe"):
+                    mode_hint = cand
+                    i += 1
         elif tok.startswith("--mode="):
             cand = tok[len("--mode=") :]
             if cand in ("offline", "live-admission-probe"):
                 mode_hint = cand
+        elif tok in ("--af-bin", "--suite-dir", "--seeds", "--compile-schema"):
+            if i + 1 < len(raw_argv) and not _is_option_token(raw_argv[i + 1]):
+                i += 1
         i += 1
     return out_hint, redact_hint, mode_hint
 
@@ -3710,13 +3864,25 @@ def _extract_cli_hints(raw_argv: list[str]) -> tuple[str | None, bool, str]:
 def resolve_af_bin(explicit: str | None, redact: bool = False) -> str:
     """Resolve the af binary under test portably without machine-specific paths."""
     if explicit:
-        candidate = Path(explicit).expanduser()
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate.resolve())
+        shown = _redact_text(explicit) if redact else explicit
+        try:
+            candidate = Path(explicit).expanduser()
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate.resolve())
+        except (OSError, RuntimeError) as exc:
+            err_detail = _redact_text(str(exc)) if redact else str(exc)
+            raise _CliError(
+                f"--af-bin path invalid ({shown}): {err_detail}", exit_code=1
+            ) from exc
         found = shutil.which(explicit)
         if found:
-            return str(Path(found).resolve())
-        shown = _redact_text(explicit) if redact else explicit
+            try:
+                return str(Path(found).resolve())
+            except (OSError, RuntimeError) as exc:
+                err_detail = _redact_text(str(exc)) if redact else str(exc)
+                raise _CliError(
+                    f"--af-bin resolution failed ({shown}): {err_detail}", exit_code=1
+                ) from exc
         raise _CliError(f"--af-bin not found or not executable: {shown}", exit_code=1)
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -3743,13 +3909,13 @@ def _emit_report_and_stderr(
 ) -> int:
     """Emit pure-ASCII RFC 8259 JSON to --out (when writable), stdout, and (on failure) stderr."""
     if out_path_str:
-        out_path = Path(out_path_str)
         safe_pre = _sanitize_report_value(result)
         encoded_pre = json.dumps(safe_pre, indent=2, ensure_ascii=True, allow_nan=False)
         try:
+            out_path = Path(out_path_str)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(encoded_pre + "\n", encoding="utf-8")
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             write_err = f"failed to write --out report: {exc}"
             if redact:
                 write_err = _redact_text(write_err)
@@ -3868,6 +4034,17 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         af_bin = resolve_af_bin(args.af_bin, redact=args.redact)
+        suite_dir = Path(args.suite_dir).expanduser().resolve()
+        if args.mode == "offline":
+            result = run_offline(
+                af_bin,
+                suite_dir,
+                args.seeds,
+                compile_schema=args.compile_schema,
+                redact=args.redact,
+            )
+        else:
+            result = run_live_admission_probe(af_bin, suite_dir, redact=args.redact)
     except _CliError as exc:
         err_text = (
             exc.message
@@ -3893,23 +4070,35 @@ def main(argv: list[str] | None = None) -> int:
             redact=redact_hint,
             failure_exit_code=exc.exit_code,
         )
-
-    suite_dir = Path(args.suite_dir).resolve()
-    if args.mode == "offline":
-        result = run_offline(
-            af_bin,
-            suite_dir,
-            args.seeds,
-            compile_schema=args.compile_schema,
-            redact=args.redact,
+    except Exception as exc:
+        raw_err = f"{type(exc).__name__}: {exc}"
+        err_text = (
+            raw_err if len(raw_err) <= 400 else raw_err[:380] + f"... (len={len(raw_err)})"
         )
-    else:
-        result = run_live_admission_probe(af_bin, suite_dir, redact=args.redact)
+        err_result: dict[str, Any] = {
+            "mode": mode_hint,
+            "passed": False,
+            "host": "<redacted>" if redact_hint else platform.node(),
+            "os": platform.platform(),
+            "af_bin": None,
+            "af_version": "",
+            "af_version_ok": False,
+            "errors": [err_text],
+        }
+        if redact_hint:
+            err_result = redact_value(err_result)
+            err_result["host"] = "<redacted>"
+        return _emit_report_and_stderr(
+            err_result,
+            out_path_str=out_hint,
+            redact=redact_hint,
+            failure_exit_code=1,
+        )
 
     return _emit_report_and_stderr(
         result,
-        out_path_str=args.out,
-        redact=args.redact,
+        out_path_str=out_hint,
+        redact=redact_hint,
         failure_exit_code=1,
     )
 
