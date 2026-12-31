@@ -1469,11 +1469,11 @@ impl Reducer<'_> {
             return Ok(true);
         };
         let frame = state.frame(step.path)?;
-        if journal
+        if let Some(bytes) = journal
             .store
             .with(|store| store.checkpoint(journal.run_id, &frame))?
-            .is_some()
         {
+            Checkpoint::decode(&bytes)?;
             return Ok(true);
         }
         let operation = string(&step.operands["operation"])?;
@@ -1645,11 +1645,11 @@ impl Reducer<'_> {
             return Ok(());
         };
         let frame = state.frame(step.path)?;
-        if journal
+        if let Some(bytes) = journal
             .store
             .with(|store| store.checkpoint(journal.run_id, &frame))?
-            .is_some()
         {
+            Checkpoint::decode(&bytes)?;
             return Ok(());
         }
         let watch = &step.operands["watch"];

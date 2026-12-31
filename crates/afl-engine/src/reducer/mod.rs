@@ -1385,14 +1385,26 @@ fn validate_auxiliary_checkpoint(frame: &str, bytes: &[u8], ir: Option<&Ir>) -> 
         && let Some((trigger, hook_tail)) = body.split_once("/$hook/")
     {
         if let Some(declaration) = hook_tail.strip_suffix("/$filter") {
-            let Some((base_trigger, _)) = split_step_hook_trigger(trigger) else {
+            let Some((base_trigger, event)) = split_step_hook_trigger(trigger) else {
                 return Err(Error::Invalid("step hook filter checkpoint frame"));
             };
             if declaration.is_empty() || declaration.contains("/$hook/") {
                 return Err(Error::Invalid("step hook filter checkpoint frame"));
             }
-            parse_structural_segments(base_trigger, ir, false)?;
-            parse_structural_segments(declaration, ir, false)?;
+            let base_segs = parse_structural_segments(base_trigger, ir, false)?;
+            let decl_segs = parse_structural_segments(declaration, ir, false)?;
+            if let Some(ir) = ir {
+                validate_step_hook_binding(
+                    ir,
+                    &base_segs,
+                    base_trigger,
+                    event,
+                    &decl_segs,
+                    declaration,
+                    true,
+                    true,
+                )?;
+            }
             read_step_hook_filter(bytes)?;
             return Ok(true);
         }
@@ -1403,8 +1415,20 @@ fn validate_auxiliary_checkpoint(frame: &str, bytes: &[u8], ir: Option<&Ir>) -> 
             if event != "on_error" || declaration.is_empty() || declaration.contains("/$hook/") {
                 return Err(Error::Invalid("step hook error checkpoint frame"));
             }
-            parse_structural_segments(base_trigger, ir, false)?;
-            parse_structural_segments(declaration, ir, false)?;
+            let base_segs = parse_structural_segments(base_trigger, ir, false)?;
+            let decl_segs = parse_structural_segments(declaration, ir, false)?;
+            if let Some(ir) = ir {
+                validate_step_hook_binding(
+                    ir,
+                    &base_segs,
+                    base_trigger,
+                    event,
+                    &decl_segs,
+                    declaration,
+                    true,
+                    false,
+                )?;
+            }
             if bytes != b"true" {
                 return Err(Error::Invalid("step hook error checkpoint"));
             }
@@ -1555,6 +1579,119 @@ fn parse_structural_segments<'a>(
     Ok(segments)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn validate_step_hook_binding(
+    ir: &Ir,
+    base_segs: &[ParsedSegment<'_>],
+    base_trigger_raw: &str,
+    event: &str,
+    hook_segs: &[ParsedSegment<'_>],
+    hook_raw: &str,
+    require_declaration_only: bool,
+    require_filter: bool,
+) -> Result<()> {
+    let trigger_canonical = canonical_path_through(base_segs, base_segs.len() - 1);
+    let Some(trigger_op) = ir.opcodes.iter().find(|op| op.path == trigger_canonical) else {
+        return Err(Error::Invalid("step hook checkpoint frame"));
+    };
+    if !Step::from(trigger_op).is_step() {
+        return Err(Error::Invalid("step hook checkpoint frame"));
+    }
+
+    let (hook_op, decl_idx) = if require_declaration_only {
+        let decl_canonical = canonical_path_through(hook_segs, hook_segs.len() - 1);
+        let Some(op) = ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == decl_canonical && op.op == "hook")
+        else {
+            return Err(Error::Invalid("step hook checkpoint frame"));
+        };
+        (op, hook_segs.len() - 1)
+    } else {
+        let mut found = None;
+        for idx in 0..hook_segs.len().saturating_sub(1) {
+            let prefix = canonical_path_through(hook_segs, idx);
+            if let Some(op) = ir
+                .opcodes
+                .iter()
+                .find(|op| op.path == prefix && op.op == "hook")
+            {
+                found = Some((op, idx));
+                break;
+            }
+        }
+        let Some(found) = found else {
+            return Err(Error::Invalid("step hook checkpoint frame"));
+        };
+        found
+    };
+
+    if hook_op.operands["event"].as_str() != Some(event) {
+        return Err(Error::Invalid("step hook event mismatch"));
+    }
+    if require_filter && hook_op.operands["filter"].is_null() {
+        return Err(Error::Invalid("step hook filter checkpoint frame"));
+    }
+    let target = base_segs
+        .last()
+        .map(|seg| seg.name)
+        .ok_or(Error::Invalid("step hook checkpoint frame"))?;
+    if !hook_op.operands["target"].is_null() && hook_op.operands["target"].as_str() != Some(target)
+    {
+        return Err(Error::Invalid("step hook target mismatch"));
+    }
+    let decl_raw: String = hook_raw
+        .split('/')
+        .take(decl_idx + 1)
+        .collect::<Vec<_>>()
+        .join("/");
+    let registration_frame = FrameKey::new(format!("fk1:{decl_raw}"))?;
+    let trigger_frame = FrameKey::new(format!("fk1:{base_trigger_raw}"))?;
+    if !step_hook_in_scope(&registration_frame, &trigger_frame) {
+        return Err(Error::Invalid("step hook scope mismatch"));
+    }
+    Ok(())
+}
+
+fn validate_non_step_hook_binding(
+    ir: &Ir,
+    trigger: &str,
+    hook_segs: &[ParsedSegment<'_>],
+) -> Result<()> {
+    let mut found = None;
+    for idx in 0..hook_segs.len() {
+        let prefix = canonical_path_through(hook_segs, idx);
+        if let Some(op) = ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == prefix && op.op == "hook")
+        {
+            found = Some((op, idx));
+            break;
+        }
+    }
+    let Some((hook_op, decl_idx)) = found else {
+        return Err(Error::Invalid("checkpoint frame"));
+    };
+    let event = hook_op.operands["event"].as_str().unwrap_or_default();
+    if trigger == "$drain" {
+        if event != "on_drain" || decl_idx + 1 >= hook_segs.len() {
+            return Err(Error::Invalid("checkpoint frame"));
+        }
+    } else if event == "on_decision_requested" {
+        // Decision request hooks may record both a registration checkpoint at the hook
+        // declaration frame and body step checkpoints beneath it.
+    } else if matches!(event, "on_exhaust" | "on_timeout") {
+        if decl_idx + 1 >= hook_segs.len() {
+            return Err(Error::Invalid("checkpoint frame"));
+        }
+    } else {
+        return Err(Error::Invalid("checkpoint frame"));
+    }
+    Ok(())
+}
+
 fn parse_structural_frame<'a>(
     frame: &'a str,
     ir: Option<&Ir>,
@@ -1570,12 +1707,28 @@ fn parse_structural_frame<'a>(
         if trigger.is_empty() || hook_body.is_empty() || hook_body.contains("/$hook/") {
             return Err(Error::Invalid("checkpoint frame"));
         }
-        if let Some((base_trigger, _)) = split_step_hook_trigger(trigger) {
-            parse_structural_segments(base_trigger, ir, false)?;
+        if let Some((base_trigger, event)) = split_step_hook_trigger(trigger) {
+            let base_segs = parse_structural_segments(base_trigger, ir, false)?;
+            let hook_segs = parse_structural_segments(hook_body, ir, false)?;
+            if let Some(ir) = ir {
+                validate_step_hook_binding(
+                    ir,
+                    &base_segs,
+                    base_trigger,
+                    event,
+                    &hook_segs,
+                    hook_body,
+                    false,
+                    false,
+                )?;
+            }
         } else {
             parse_structural_segments(trigger, ir, true)?;
+            let hook_segs = parse_structural_segments(hook_body, ir, false)?;
+            if let Some(ir) = ir {
+                validate_non_step_hook_binding(ir, trigger, &hook_segs)?;
+            }
         }
-        parse_structural_segments(hook_body, ir, false)?;
         return Ok(ParsedStructuralFrame::Hook);
     }
     Ok(ParsedStructuralFrame::Path(parse_structural_segments(
@@ -4079,8 +4232,15 @@ impl Reducer<'_> {
                         let existing = journal
                             .store
                             .with(|store| store.obligation_settled(journal.run_id, &frame))
-                            .ok()
-                            .flatten();
+                            .map_err(|err| {
+                                Self::preflight_error(
+                                    *step,
+                                    frame.clone(),
+                                    &nested,
+                                    collector,
+                                    err.into(),
+                                )
+                            })?;
                         if existing.unwrap_or(false) {
                             nested.settled_obligations.insert(frame.clone());
                         }
@@ -4152,7 +4312,7 @@ impl Reducer<'_> {
                     }
                 }
                 "call" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                         PreflightCheckpointHit::Next => continue,
                         PreflightCheckpointHit::ExitBlock => return Ok(true),
                         PreflightCheckpointHit::NotFound => {}
@@ -4169,26 +4329,17 @@ impl Reducer<'_> {
                         }
                         Ok(false) => return Ok(false),
                         Err(error) => {
-                            let Ok(frame) = nested.frame(step.path) else {
-                                return Ok(false);
-                            };
-                            let target =
-                                step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
-                            return Err(Box::new(PreflightFailure {
-                                frame,
-                                target,
-                                state: nested,
-                                executed_registrations: std::mem::take(&mut collector.executed),
-                                registrations: std::mem::take(&mut collector.pending),
-                                has_executed_evidence: collector.has_executed_evidence,
-                                unresolved_remote_launch: collector.unresolved_remote_launch.take(),
-                                error,
-                            }));
+                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(
+                                *step, frame, &nested, collector, error,
+                            ));
                         }
                     }
                 }
                 "subflow" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                         PreflightCheckpointHit::Next => continue,
                         PreflightCheckpointHit::ExitBlock => return Ok(true),
                         PreflightCheckpointHit::NotFound => {}
@@ -4205,7 +4356,7 @@ impl Reducer<'_> {
                     }
                 }
                 "parallel" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                         PreflightCheckpointHit::Next => continue,
                         PreflightCheckpointHit::ExitBlock => return Ok(true),
                         PreflightCheckpointHit::NotFound => {}
@@ -4217,7 +4368,7 @@ impl Reducer<'_> {
                     }
                 }
                 "for_each" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                         PreflightCheckpointHit::Next => continue,
                         PreflightCheckpointHit::ExitBlock => return Ok(true),
                         PreflightCheckpointHit::NotFound => {}
@@ -4229,7 +4380,7 @@ impl Reducer<'_> {
                     }
                 }
                 "revise" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                         PreflightCheckpointHit::Next => continue,
                         PreflightCheckpointHit::ExitBlock => return Ok(true),
                         PreflightCheckpointHit::NotFound => {}
@@ -4241,7 +4392,7 @@ impl Reducer<'_> {
                     }
                 }
                 "for" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                         PreflightCheckpointHit::Next => continue,
                         PreflightCheckpointHit::ExitBlock => return Ok(true),
                         PreflightCheckpointHit::NotFound => {}
@@ -4253,7 +4404,7 @@ impl Reducer<'_> {
                     }
                 }
                 "monitor" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                         PreflightCheckpointHit::Next => continue,
                         PreflightCheckpointHit::ExitBlock => return Ok(true),
                         PreflightCheckpointHit::NotFound => {}
@@ -4265,7 +4416,7 @@ impl Reducer<'_> {
                     }
                 }
                 "branch" | "match" => {
-                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
                         PreflightCheckpointHit::Next => continue,
                         PreflightCheckpointHit::ExitBlock => return Ok(true),
                         PreflightCheckpointHit::NotFound => {}
@@ -4326,14 +4477,65 @@ impl Reducer<'_> {
                     }
                     return Ok(true);
                 }
-                _ => match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector) {
-                    PreflightCheckpointHit::Next => continue,
-                    PreflightCheckpointHit::ExitBlock => return Ok(true),
-                    PreflightCheckpointHit::NotFound => return Ok(false),
-                },
+                _ => {
+                    match Self::try_preflight_checkpoint(*step, &mut nested, journal, collector)? {
+                        PreflightCheckpointHit::Next => continue,
+                        PreflightCheckpointHit::ExitBlock => return Ok(true),
+                        PreflightCheckpointHit::NotFound => return Ok(false),
+                    }
+                }
             }
         }
         Ok(true)
+    }
+
+    fn preflight_error(
+        step: Step<'_>,
+        frame: FrameKey,
+        state: &State,
+        collector: &mut PreflightCollector,
+        error: Error,
+    ) -> Box<PreflightFailure> {
+        let target = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
+        Box::new(PreflightFailure {
+            frame,
+            target,
+            state: state.clone(),
+            executed_registrations: std::mem::take(&mut collector.executed),
+            registrations: std::mem::take(&mut collector.pending),
+            has_executed_evidence: collector.has_executed_evidence,
+            unresolved_remote_launch: collector.unresolved_remote_launch.take(),
+            error,
+        })
+    }
+
+    fn load_preflight_checkpoint(
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(FrameKey, Option<Checkpoint>), Box<PreflightFailure>> {
+        let frame = state.frame(step.path).map_err(|error| {
+            Self::preflight_error(
+                step,
+                FrameKey::new("fk1:$invalid").expect("static frame key"),
+                state,
+                collector,
+                error,
+            )
+        })?;
+        let bytes = journal
+            .store
+            .with(|store| store.checkpoint(journal.run_id, &frame))
+            .map_err(|err| {
+                Self::preflight_error(step, frame.clone(), state, collector, err.into())
+            })?;
+        let Some(bytes) = bytes else {
+            return Ok((frame, None));
+        };
+        let cp = Checkpoint::decode(&bytes)
+            .map_err(|err| Self::preflight_error(step, frame.clone(), state, collector, err))?;
+        Ok((frame, Some(cp)))
     }
 
     fn try_preflight_checkpoint(
@@ -4341,46 +4543,40 @@ impl Reducer<'_> {
         state: &mut State,
         journal: &Journal<'_, '_, '_>,
         collector: &mut PreflightCollector,
-    ) -> PreflightCheckpointHit {
-        if let Ok(frame) = state.frame(step.path)
-            && let Ok(Some(bytes)) = journal
-                .store
-                .with(|store| store.checkpoint(journal.run_id, &frame))
-            && let Ok(cp) = Checkpoint::decode(&bytes)
-        {
-            collector.record_checkpoint(&cp);
-            match cp.control {
-                Control::Next => return PreflightCheckpointHit::Next,
-                Control::Bind(val) => {
-                    state.values.insert(step.path.into(), val);
-                    let short = step.path.rsplit('/').next().unwrap_or(step.path);
-                    state.settled.insert(short.to_owned());
-                    return PreflightCheckpointHit::Next;
-                }
-                Control::Emit(val) => {
-                    if !collector.seen_unexecuted_call {
-                        collector.block_exit = Some(PreflightBlockExit::Emit(val));
-                    }
-                    return PreflightCheckpointHit::ExitBlock;
-                }
-                Control::Continue(val) => {
-                    if !collector.seen_unexecuted_call {
-                        collector.block_exit = Some(PreflightBlockExit::Continue(val));
-                    }
-                    return PreflightCheckpointHit::ExitBlock;
-                }
-                Control::Break(_) => {
-                    if !collector.seen_unexecuted_call {
-                        collector.block_exit = Some(PreflightBlockExit::Break);
-                    }
-                    return PreflightCheckpointHit::ExitBlock;
-                }
-                Control::Cancelled(_) | Control::Escalated(_) => {
-                    return PreflightCheckpointHit::ExitBlock;
-                }
+    ) -> std::result::Result<PreflightCheckpointHit, Box<PreflightFailure>> {
+        let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)?
+        else {
+            return Ok(PreflightCheckpointHit::NotFound);
+        };
+        collector.record_checkpoint(&cp);
+        Ok(match cp.control {
+            Control::Next => PreflightCheckpointHit::Next,
+            Control::Bind(val) => {
+                state.values.insert(step.path.into(), val);
+                let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                state.settled.insert(short.to_owned());
+                PreflightCheckpointHit::Next
             }
-        }
-        PreflightCheckpointHit::NotFound
+            Control::Emit(val) => {
+                if !collector.seen_unexecuted_call {
+                    collector.block_exit = Some(PreflightBlockExit::Emit(val));
+                }
+                PreflightCheckpointHit::ExitBlock
+            }
+            Control::Continue(val) => {
+                if !collector.seen_unexecuted_call {
+                    collector.block_exit = Some(PreflightBlockExit::Continue(val));
+                }
+                PreflightCheckpointHit::ExitBlock
+            }
+            Control::Break(_) => {
+                if !collector.seen_unexecuted_call {
+                    collector.block_exit = Some(PreflightBlockExit::Break);
+                }
+                PreflightCheckpointHit::ExitBlock
+            }
+            Control::Cancelled(_) | Control::Escalated(_) => PreflightCheckpointHit::ExitBlock,
+        })
     }
 
     fn preflight_subflow_step(
@@ -4395,16 +4591,8 @@ impl Reducer<'_> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        let Ok(frame) = state.frame(step.path) else {
-            return Ok(false);
-        };
-        if let Ok(Some(bytes)) = journal
-            .store
-            .with(|store| store.checkpoint(journal.run_id, &frame))
-        {
-            if let Ok(cp) = Checkpoint::decode(&bytes) {
-                collector.record_checkpoint(&cp);
-            }
+        if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
+            collector.record_checkpoint(&cp);
             return Ok(true);
         }
         let mut sub_state = state.clone();
@@ -4455,16 +4643,8 @@ impl Reducer<'_> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        let Ok(frame) = state.frame(step.path) else {
-            return Ok(false);
-        };
-        if let Ok(Some(bytes)) = journal
-            .store
-            .with(|store| store.checkpoint(journal.run_id, &frame))
-        {
-            if let Ok(cp) = Checkpoint::decode(&bytes) {
-                collector.record_checkpoint(&cp);
-            }
+        if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
+            collector.record_checkpoint(&cp);
             return Ok(true);
         }
         let Ok(raw_arms) = array(&step.operands["arms"]) else {
@@ -4584,16 +4764,8 @@ impl Reducer<'_> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        let Ok(frame) = state.frame(step.path) else {
-            return Ok(false);
-        };
-        if let Ok(Some(bytes)) = journal
-            .store
-            .with(|store| store.checkpoint(journal.run_id, &frame))
-        {
-            if let Ok(cp) = Checkpoint::decode(&bytes) {
-                collector.record_checkpoint(&cp);
-            }
+        if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
+            collector.record_checkpoint(&cp);
             return Ok(true);
         }
         let args = step.operands;
@@ -4739,16 +4911,8 @@ impl Reducer<'_> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        let Ok(frame) = state.frame(step.path) else {
-            return Ok(false);
-        };
-        if let Ok(Some(bytes)) = journal
-            .store
-            .with(|store| store.checkpoint(journal.run_id, &frame))
-        {
-            if let Ok(cp) = Checkpoint::decode(&bytes) {
-                collector.record_checkpoint(&cp);
-            }
+        if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
+            collector.record_checkpoint(&cp);
             return Ok(true);
         }
         let args = step.operands;
@@ -4845,16 +5009,8 @@ impl Reducer<'_> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        let Ok(frame) = state.frame(step.path) else {
-            return Ok(false);
-        };
-        if let Ok(Some(bytes)) = journal
-            .store
-            .with(|store| store.checkpoint(journal.run_id, &frame))
-        {
-            if let Ok(cp) = Checkpoint::decode(&bytes) {
-                collector.record_checkpoint(&cp);
-            }
+        if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
+            collector.record_checkpoint(&cp);
             return Ok(true);
         }
         let args = step.operands;
@@ -4962,30 +5118,13 @@ impl Reducer<'_> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        let Ok(frame) = state.frame(step.path) else {
-            return Ok(false);
-        };
-        if let Ok(Some(bytes)) = journal
-            .store
-            .with(|store| store.checkpoint(journal.run_id, &frame))
-        {
-            if let Ok(cp) = Checkpoint::decode(&bytes) {
-                collector.record_checkpoint(&cp);
-            }
+        let (frame, maybe_cp) = Self::load_preflight_checkpoint(step, state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
+            collector.record_checkpoint(&cp);
             return Ok(true);
         }
         if let Err(error) = self.preflight_watch_adapter(step, state, journal) {
-            let target = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
-            return Err(Box::new(PreflightFailure {
-                frame,
-                target,
-                state: state.clone(),
-                executed_registrations: std::mem::take(&mut collector.executed),
-                registrations: std::mem::take(&mut collector.pending),
-                has_executed_evidence: collector.has_executed_evidence,
-                unresolved_remote_launch: collector.unresolved_remote_launch.take(),
-                error,
-            }));
+            return Err(Self::preflight_error(step, frame, state, collector, error));
         }
         collector.seen_unexecuted_call = true;
         Ok(false)
@@ -5003,16 +5142,8 @@ impl Reducer<'_> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        let Ok(frame) = state.frame(step.path) else {
-            return Ok(false);
-        };
-        if let Ok(Some(bytes)) = journal
-            .store
-            .with(|store| store.checkpoint(journal.run_id, &frame))
-        {
-            if let Ok(cp) = Checkpoint::decode(&bytes) {
-                collector.record_checkpoint(&cp);
-            }
+        if let (_, Some(cp)) = Self::load_preflight_checkpoint(step, state, journal, collector)? {
+            collector.record_checkpoint(&cp);
             return Ok(true);
         }
         let args = step.operands;
@@ -5107,14 +5238,10 @@ impl Reducer<'_> {
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
         match step.opcode {
             "call" => {
-                if let Ok(frame) = state.frame(step.path)
-                    && let Ok(Some(bytes)) = journal
-                        .store
-                        .with(|store| store.checkpoint(journal.run_id, &frame))
-                {
-                    if let Ok(cp) = Checkpoint::decode(&bytes) {
-                        collector.record_checkpoint(&cp);
-                    }
+                let (frame, maybe_cp) =
+                    Self::load_preflight_checkpoint(step, state, journal, collector)?;
+                if let Some(cp) = maybe_cp {
+                    collector.record_checkpoint(&cp);
                     return Ok(true);
                 }
                 match self.preflight_call_adapter(
@@ -5129,22 +5256,7 @@ impl Reducer<'_> {
                         Ok(true)
                     }
                     Ok(false) => Ok(false),
-                    Err(error) => {
-                        let Ok(frame) = state.frame(step.path) else {
-                            return Ok(false);
-                        };
-                        let target = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
-                        Err(Box::new(PreflightFailure {
-                            frame,
-                            target,
-                            state: state.clone(),
-                            executed_registrations: std::mem::take(&mut collector.executed),
-                            registrations: std::mem::take(&mut collector.pending),
-                            has_executed_evidence: collector.has_executed_evidence,
-                            unresolved_remote_launch: collector.unresolved_remote_launch.take(),
-                            error,
-                        }))
-                    }
+                    Err(error) => Err(Self::preflight_error(step, frame, state, collector, error)),
                 }
             }
             "subflow" => self.preflight_subflow_step(ops, step, state, journal, depth, collector),
@@ -5161,11 +5273,8 @@ impl Reducer<'_> {
                 self.preflight_branch_or_match_step(ops, step, state, journal, depth, collector)
             }
             _ => {
-                if let Ok(frame) = state.frame(step.path)
-                    && let Ok(Some(bytes)) = journal
-                        .store
-                        .with(|store| store.checkpoint(journal.run_id, &frame))
-                    && let Ok(cp) = Checkpoint::decode(&bytes)
+                if let (_, Some(cp)) =
+                    Self::load_preflight_checkpoint(step, state, journal, collector)?
                 {
                     collector.record_checkpoint(&cp);
                     return Ok(true);
@@ -5182,6 +5291,7 @@ impl Reducer<'_> {
         arms: &[ParallelArmSpec<'_>],
         state: &State,
         journal: &Journal<'_, '_, '_>,
+        preflight_all_when_clean: bool,
     ) -> std::result::Result<Vec<crate::storage::EffectRequest>, Box<PreflightFailure>> {
         if !journal.in_teardown
             && journal
@@ -5208,6 +5318,9 @@ impl Reducer<'_> {
                 }));
             }
         };
+        if !preflight_all_when_clean && unresolved_requests.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut unresolved_remote_launch = unresolved_requests.first().map(|req| req.frame.clone());
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(arms.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
@@ -5282,6 +5395,7 @@ impl Reducer<'_> {
         items: &[Value],
         state: &State,
         journal: &Journal<'_, '_, '_>,
+        preflight_all_when_clean: bool,
     ) -> std::result::Result<Vec<crate::storage::EffectRequest>, Box<PreflightFailure>> {
         if !journal.in_teardown
             && journal
@@ -5308,6 +5422,9 @@ impl Reducer<'_> {
                 }));
             }
         };
+        if !preflight_all_when_clean && unresolved_requests.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut unresolved_remote_launch = unresolved_requests.first().map(|req| req.frame.clone());
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(items.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
@@ -5419,6 +5536,60 @@ impl Reducer<'_> {
                 .is_some_and(|cancel| cancel.load(Ordering::Acquire))
         };
         let parent_cancelled = || host_cancelled() || parent_batch_cancelled();
+        if worker_count == 1 {
+            let call_cancellation = parent_journal
+                .call_cancellation()
+                .unwrap_or_else(|| exec.host.cancellation());
+            let mut best: Option<Error> = None;
+            let mut first_unstarted_frame: Option<&FrameKey> = None;
+            for req in requests {
+                if parent_cancelled() {
+                    if first_unstarted_frame.is_none() {
+                        first_unstarted_frame = Some(&req.frame);
+                    }
+                    break;
+                }
+                if let Err(err) = effects::reconcile_unresolved_remote_launch(
+                    ops,
+                    req,
+                    store,
+                    exec,
+                    call_cancellation,
+                ) {
+                    let is_parked = matches!(err, Error::Suspended(_));
+                    if best
+                        .as_ref()
+                        .is_none_or(|cur| error_stop_priority(&err) > error_stop_priority(cur))
+                    {
+                        best = Some(err);
+                    }
+                    if !is_parked {
+                        break;
+                    }
+                }
+            }
+            if let Some(unstarted_frame) = first_unstarted_frame
+                && (parent_cancelled() || best.is_none())
+            {
+                let cancel_err = Error::UncertainDispatch {
+                    frame: unstarted_frame.as_str().into(),
+                    source: Box::new(Error::Deadline),
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|cur| error_stop_priority(&cancel_err) > error_stop_priority(cur))
+                {
+                    best = Some(cancel_err);
+                }
+            }
+            if let Some(err) = best {
+                if !matches!(err, Error::Suspended(_)) {
+                    parent_journal.uncertain_remote_mutation = true;
+                }
+                return Err(err);
+            }
+            return Ok(());
+        }
         let run_deadline_expired =
             || matches!(store.with(|store| exec.time(store)), Err(Error::Deadline));
         let batch_cancel = Arc::new(AtomicBool::new(parent_cancelled()));
@@ -5697,6 +5868,60 @@ impl Reducer<'_> {
             && self.replay.is_none()
             && !contains_local_subrun;
 
+        // Run unresolved-launch preflight and reconciliation-only Phase 1 BEFORE
+        // selecting sequential vs concurrent lane execution (including `max_concurrency: 1`
+        // and local subruns), so an unresolved or suspended remote launch is never bypassed
+        // by sequential sibling dispatch even under `fail_fast: false`.
+        if self.replay.is_none()
+            && journal
+                .as_ref()
+                .is_some_and(|entry| entry.execution.is_some())
+            && !arms.is_empty()
+        {
+            let barrier_frame = state.frame(path)?;
+            if let Some(entry) = journal.as_mut()
+                && !entry.in_teardown
+                && let Some(saved) = entry.saved_body_failure
+                && saved.frame == barrier_frame
+            {
+                if let Some(bytes) = saved.registrations.as_deref() {
+                    entry.restore_registrations(bytes)?;
+                }
+                entry.replay_body_failure(&barrier_frame)?;
+            }
+            let reconcile_first = match journal.as_ref().map(|entry| {
+                self.preflight_parallel_arms(
+                    ops,
+                    &barrier_frame,
+                    &arms,
+                    state,
+                    entry,
+                    run_concurrent,
+                )
+            }) {
+                Some(Err(failure)) => {
+                    return self.finish_preflight_failure(
+                        ops,
+                        barrier_frame,
+                        failure,
+                        state,
+                        journal,
+                    );
+                }
+                Some(Ok(requests)) => requests,
+                None => Vec::new(),
+            };
+            if !reconcile_first.is_empty() {
+                let parent_journal = journal.as_mut().expect("verified journal");
+                self.reconcile_unresolved_remote_launches(
+                    ops,
+                    &reconcile_first,
+                    if run_concurrent { max_concurrency } else { 1 },
+                    parent_journal,
+                )?;
+            }
+        }
+
         if !run_concurrent {
             let pushed_barrier =
                 if let (Some(epoch), Some(entry)) = (barrier_epoch, journal.as_mut()) {
@@ -5782,8 +6007,12 @@ impl Reducer<'_> {
                     }
                     Err(err) => {
                         let stop = LaneStop::Err(err);
-                        let stop_now =
-                            self.replay.is_some() || should_abort_parallel_queue(&stop, fail_fast);
+                        let stop_now = self.replay.is_some()
+                            || journal
+                                .as_ref()
+                                .is_some_and(|j| j.uncertain_remote_mutation)
+                            || matches!(&stop, LaneStop::Err(Error::Suspended(_)))
+                            || should_abort_parallel_queue(&stop, fail_fast);
                         if pick_higher_priority_stop(&mut best_stop, stop) {
                             best_stop_from_hook = from_hook;
                         }
@@ -5839,44 +6068,7 @@ impl Reducer<'_> {
             return Ok(Control::Bind(Value::Object(results)));
         }
 
-        // Preflight adapter/provider availability before spawning concurrent workers
-        // so missing/mismatched adapters fail immediately without executing preceding
-        // calls in the failing lane, launching siblings, or polluting the Store.
-        let barrier_frame = state.frame(path)?;
-        if let Some(entry) = journal.as_mut()
-            && !entry.in_teardown
-            && let Some(saved) = entry.saved_body_failure
-            && saved.frame == barrier_frame
-        {
-            if let Some(bytes) = saved.registrations.as_deref() {
-                entry.restore_registrations(bytes)?;
-            }
-            entry.replay_body_failure(&barrier_frame)?;
-        }
-        let reconcile_first = match journal
-            .as_ref()
-            .map(|entry| self.preflight_parallel_arms(ops, &barrier_frame, &arms, state, entry))
-        {
-            Some(Err(failure)) => {
-                return self.finish_preflight_failure(ops, barrier_frame, failure, state, journal);
-            }
-            Some(Ok(requests)) => requests,
-            None => Vec::new(),
-        };
-
         let parent_journal = journal.as_mut().expect("verified journal");
-        // Phase 1 (reconciliation-only): when unresolved remote launches must be
-        // settled before any lane advances into unlaunched calls, watches, or hooks,
-        // reconcile ONLY the recorded launches first (including when every arm
-        // contains an unresolved launch).
-        if !reconcile_first.is_empty() {
-            self.reconcile_unresolved_remote_launches(
-                ops,
-                &reconcile_first,
-                max_concurrency,
-                parent_journal,
-            )?;
-        }
 
         // Bounded concurrent execution using scoped worker threads.
         let epoch = barrier_epoch.expect("concurrent parallel requires barrier epoch");
@@ -5954,9 +6146,12 @@ impl Reducer<'_> {
                             Ok(_) => false,
                             Err(stop) => {
                                 !consequential_cancel
-                                    && should_abort_parallel_queue(stop, fail_fast)
+                                    && (lj.uncertain_remote_mutation
+                                        || should_abort_parallel_queue(stop, fail_fast))
                             }
                         };
+                        let stop_queue_only =
+                            matches!(&mapped, Err(LaneStop::Err(Error::Suspended(_))));
                         let lane = match mapped {
                             Ok(value) => ParallelLaneOutcome {
                                 outcome: Ok(value),
@@ -5993,6 +6188,10 @@ impl Reducer<'_> {
                         if should_abort {
                             abort.store(true, Ordering::Release);
                             shared.cancel_batch();
+                            break;
+                        }
+                        if stop_queue_only {
+                            abort.store(true, Ordering::Release);
                             break;
                         }
                     }
@@ -6490,6 +6689,62 @@ impl Reducer<'_> {
             && self.replay.is_none()
             && !contains_local_subrun;
 
+        // Run unresolved-launch preflight and reconciliation-only Phase 1 BEFORE
+        // selecting sequential vs concurrent lane execution (including `parallel: 1`
+        // and local subruns), so an unresolved or suspended remote launch is never
+        // bypassed by sequential iteration dispatch.
+        if self.replay.is_none()
+            && journal
+                .as_ref()
+                .is_some_and(|entry| entry.execution.is_some())
+            && !items.is_empty()
+        {
+            let barrier_frame = state.frame(path)?;
+            if let Some(entry) = journal.as_mut()
+                && !entry.in_teardown
+                && let Some(saved) = entry.saved_body_failure
+                && saved.frame == barrier_frame
+            {
+                if let Some(bytes) = saved.registrations.as_deref() {
+                    entry.restore_registrations(bytes)?;
+                }
+                entry.replay_body_failure(&barrier_frame)?;
+            }
+            let reconcile_first = match journal.as_ref().map(|entry| {
+                self.preflight_for_each_items(
+                    ops,
+                    &barrier_frame,
+                    path,
+                    args,
+                    items,
+                    state,
+                    entry,
+                    run_concurrent,
+                )
+            }) {
+                Some(Err(failure)) => {
+                    return self.finish_preflight_failure(
+                        ops,
+                        barrier_frame,
+                        failure,
+                        state,
+                        journal,
+                    );
+                }
+                Some(Ok(requests)) => requests,
+                None => Vec::new(),
+            };
+            if !reconcile_first.is_empty() {
+                let parent_journal = journal.as_mut().expect("verified journal");
+                self.reconcile_unresolved_remote_launches(
+                    ops,
+                    &reconcile_first,
+                    if run_concurrent { max_concurrency } else { 1 },
+                    parent_journal,
+                )?;
+            }
+        }
+
         if !run_concurrent {
             let pushed_barrier =
                 if let (Some(epoch), Some(entry)) = (barrier_epoch, journal.as_mut()) {
@@ -6587,42 +6842,7 @@ impl Reducer<'_> {
             };
         }
 
-        // Preflight adapter/provider availability before spawning concurrent workers
-        // without executing any preceding calls in the failing iteration.
-        let barrier_frame = state.frame(path)?;
-        if let Some(entry) = journal.as_mut()
-            && !entry.in_teardown
-            && let Some(saved) = entry.saved_body_failure
-            && saved.frame == barrier_frame
-        {
-            if let Some(bytes) = saved.registrations.as_deref() {
-                entry.restore_registrations(bytes)?;
-            }
-            entry.replay_body_failure(&barrier_frame)?;
-        }
-        let reconcile_first = match journal.as_ref().map(|entry| {
-            self.preflight_for_each_items(ops, &barrier_frame, path, args, items, state, entry)
-        }) {
-            Some(Err(failure)) => {
-                return self.finish_preflight_failure(ops, barrier_frame, failure, state, journal);
-            }
-            Some(Ok(requests)) => requests,
-            None => Vec::new(),
-        };
-
         let parent_journal = journal.as_mut().expect("verified journal");
-        // Phase 1 (reconciliation-only): when unresolved remote launches must be
-        // settled before any iteration advances into unlaunched calls, watches, or
-        // hooks, reconcile ONLY the recorded launches first (including when every
-        // iteration contains an unresolved launch).
-        if !reconcile_first.is_empty() {
-            self.reconcile_unresolved_remote_launches(
-                ops,
-                &reconcile_first,
-                max_concurrency,
-                parent_journal,
-            )?;
-        }
 
         // Bounded concurrent execution using scoped worker threads.
         let epoch = barrier_epoch.expect("concurrent for_each requires barrier epoch");
@@ -6706,7 +6926,10 @@ impl Reducer<'_> {
                             && !shared.run_deadline_expired()
                             && !lj.uncertain_remote_mutation
                             && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));
-                        let should_abort = mapped.is_err() && !consequential_cancel;
+                        let stop_queue_only =
+                            matches!(&mapped, Err(LaneStop::Err(Error::Suspended(_))));
+                        let should_abort =
+                            mapped.is_err() && !consequential_cancel && !stop_queue_only;
                         let lane = ForEachLaneOutcome {
                             outcome: mapped,
                             cleanups: lj.cleanups,
@@ -6725,6 +6948,10 @@ impl Reducer<'_> {
                         if should_abort {
                             abort.store(true, Ordering::Release);
                             shared.cancel_batch();
+                            break;
+                        }
+                        if stop_queue_only {
+                            abort.store(true, Ordering::Release);
                             break;
                         }
                     }
@@ -9157,6 +9384,46 @@ workflow hook_and_revise {
             inspect_revise_states_with_ir(&[cp("fk1:refine@0", Control::Next)], Some(&compiled.ir))
                 .is_err()
         );
+
+        // Negative controls with pinned IR: mismatched hook kind, missing filter operand,
+        // non-hook declaration opcode, target mismatch, and non-drain hook under `$drain`
+        // MUST all be rejected fail-closed.
+        for mismatched in [
+            raw_cp(
+                &format!("fk1:refine@0/work/$on_step_start/$hook/{error_hook}/$filter"),
+                b"true",
+            ),
+            cp(
+                &format!("fk1:refine@0/work/$on_step_start/$hook/{error_hook}/handled"),
+                Control::Bind(json!(true)),
+            ),
+            raw_cp(
+                &format!("fk1:refine@0/work/$on_error/$hook/{start_hook}/$error"),
+                b"true",
+            ),
+            raw_cp(
+                &format!("fk1:refine@0/work/$on_error/$hook/{error_hook}/$filter"),
+                b"true",
+            ),
+            raw_cp(
+                &format!("fk1:refine@0/work/$on_step_start/$hook/{cleanup_path}/$filter"),
+                b"true",
+            ),
+            raw_cp(
+                &format!("fk1:refine/$on_error/$hook/{error_hook}/$error"),
+                b"true",
+            ),
+            cp(
+                &format!("fk1:$drain/$hook/{start_hook}/note"),
+                Control::Bind(json!(true)),
+            ),
+        ] {
+            assert!(
+                inspect_revise_states_with_ir(&[mismatched.clone()], Some(&compiled.ir)).is_err(),
+                "mismatched hook binding at {} must be rejected with pinned IR",
+                mismatched.frame.as_str()
+            );
+        }
 
         // Negative controls: malformed teardown/hook checkpoints must fail closed.
         let bad_reg_bytes = serde_json::to_vec(&(
