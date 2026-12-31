@@ -1,0 +1,16 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-2026-12-30-standing-autonomy-grants",
+  "title": "Standing Autonomy Grants, live revocation floor, and auto-merge on green CI",
+  "kind": "tooling",
+  "status": "draft",
+  "steward": "Self-Improving SDLC Phase 0 (draft author)",
+  "next_action": "Await Empirical Gaps workstream completion and owner confirmation of initial rolling caps and Ring-1 veto policy, then run design/astra-kimi challenges.",
+  "requires": [
+    "AFLIP-2026-12-09-aflip-process"
+  ],
+  "supersedes": [],
+  "review": null,
+  "decision": null,
+  "availability": []
+}

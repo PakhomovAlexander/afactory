@@ -1,0 +1,17 @@
+{
+  "schema": "aflip/1",
+  "id": "AFLIP-2026-12-30-cron-schedules-and-dedup",
+  "title": "Continuous cron and event schedules with per-mutation deduplication",
+  "kind": "language",
+  "status": "draft",
+  "steward": "Self-Improving SDLC Phase 0 (draft author)",
+  "next_action": "Await Empirical Gaps workstream completion, then run design/astra-kimi challenges for Phase 1 implementation.",
+  "requires": [
+    "AFLIP-2026-12-09-aflip-process",
+    "AFLIP-2026-12-30-standing-autonomy-grants"
+  ],
+  "supersedes": [],
+  "review": null,
+  "decision": null,
+  "availability": []
+}
