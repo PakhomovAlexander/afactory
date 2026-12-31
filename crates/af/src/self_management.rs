@@ -2782,23 +2782,479 @@ fn inspect_lazy_project_store_for_pin(repo: &Path, pinned_version: &str) -> Opti
     }
 }
 
-fn inspect_scenario_and_task_for_pin(
+fn resolve_scenario_store_path_for_pin(
     subcommand_argv: &[String],
+) -> Result<(PathBuf, bool), String> {
+    match flag_path_in_slice(subcommand_argv, "--state") {
+        Some(explicit) => crate::resolve_filesystem_path(&explicit)
+            .map(|dir| (dir, false))
+            .map_err(|error| format!("could not safely determine Scenario Store ({error})")),
+        None => crate::xdg_state_root()
+            .and_then(|xdg| crate::resolve_filesystem_path(&xdg.join("af/scenarios")))
+            .map(|dir| (dir, true))
+            .map_err(|error| format!("could not safely determine Scenario Store ({error})")),
+    }
+}
+
+fn inspect_absolute_task_store_for_pin(
+    state: &Path,
+    label: &str,
     pinned_version: &str,
 ) -> Option<String> {
-    let scenario_conflict = match flag_path_in_slice(subcommand_argv, "--state") {
-        Some(explicit) => match crate::resolve_filesystem_path(&explicit) {
-            Ok(dir) => active_work::inspect_scenario_store_for_pin(&dir, false),
+    if !state.is_absolute() {
+        return Some(format!(
+            "could not safely determine {label} Task Store (path {} is not absolute)",
+            state.display()
+        ));
+    }
+    match crate::resolve_filesystem_path(state) {
+        Ok(dir) => active_work::inspect_store_for_pin(&dir, pinned_version),
+        Err(error) => Some(format!(
+            "could not safely determine {label} Task Store ({error})"
+        )),
+    }
+}
+
+fn inspect_scenario_bundle_targets_for_pin(
+    bundle: &af_scenario::contract::Bundle,
+    pinned_version: &str,
+) -> Option<String> {
+    use af_scenario::contract::{Kind, Operation};
+
+    let projects_root = crate::xdg_state_root()
+        .ok()
+        .map(|xdg| af_project::projects_root(&xdg));
+    let canonical_projects_root = projects_root
+        .as_deref()
+        .and_then(|root| crate::resolve_filesystem_path(root).ok());
+    for (def_name, def) in &bundle.definitions {
+        for step in &def.steps {
+            match &step.operation {
+                Kind::Task { target } | Kind::CiDiagnosis { target } => {
+                    if let Some(reason) = inspect_absolute_task_store_for_pin(
+                        &target.state,
+                        &format!("Scenario `{def_name}` step `{}`", step.id),
+                        pinned_version,
+                    ) {
+                        return Some(reason);
+                    }
+                    if !target.repo.is_absolute() {
+                        return Some(format!(
+                            "could not safely determine Scenario `{def_name}` step `{}` repository (path {} is not absolute)",
+                            step.id,
+                            target.repo.display()
+                        ));
+                    }
+                    if let Some(reason) =
+                        inspect_lazy_project_store_for_pin(&target.repo, pinned_version)
+                    {
+                        return Some(reason);
+                    }
+                }
+                Kind::FreshTask { template, .. } => {
+                    if let Some(reason) = inspect_absolute_task_store_for_pin(
+                        &template.state,
+                        &format!("Scenario `{def_name}` template step `{}`", step.id),
+                        pinned_version,
+                    ) {
+                        return Some(reason);
+                    }
+                    if !template.repo.is_absolute() {
+                        return Some(format!(
+                            "could not safely determine Scenario `{def_name}` template step `{}` repository (path {} is not absolute)",
+                            step.id,
+                            template.repo.display()
+                        ));
+                    }
+                    if let Some(reason) =
+                        inspect_lazy_project_store_for_pin(&template.repo, pinned_version)
+                    {
+                        return Some(reason);
+                    }
+                }
+                Kind::Action { grant, .. }
+                    if grant.adapter == "builtin"
+                        && matches!(
+                            grant.operation,
+                            Operation::ReportCollectV1
+                                | Operation::BacklogSettleV1
+                                | Operation::BacklogDispatchV1
+                        ) =>
+                {
+                    let dest = Path::new(&grant.destination);
+                    let resolved_dest = crate::resolve_filesystem_path(dest).ok();
+                    let under_projects = grant.operation == Operation::ReportCollectV1
+                        || projects_root
+                            .as_deref()
+                            .is_some_and(|root| dest.starts_with(root))
+                        || canonical_projects_root
+                            .as_deref()
+                            .zip(resolved_dest.as_deref())
+                            .is_some_and(|(root, r)| r.starts_with(root));
+                    if dest.is_absolute()
+                        && under_projects
+                        && let Some(reason) =
+                            active_work::inspect_project_store_header(dest, pinned_version)
+                    {
+                        return Some(reason);
+                    }
+                }
+                Kind::Scenario { .. }
+                | Kind::Action { .. }
+                | Kind::Decision { .. }
+                | Kind::Wait { .. } => {}
+            }
+        }
+    }
+    None
+}
+
+fn inspect_scenario_policy_targets_for_pin(
+    policy: &af_scenario::contract::Policy,
+    pinned_version: &str,
+) -> Option<String> {
+    if let Some(scope) = &policy.implementation_startup {
+        if let Some(reason) = inspect_absolute_task_store_for_pin(
+            &scope.task_state,
+            "Scenario policy implementation_startup",
+            pinned_version,
+        ) {
+            return Some(reason);
+        }
+        if let Some(reason) = inspect_lazy_project_store_for_pin(&scope.repo, pinned_version) {
+            return Some(reason);
+        }
+    }
+    for (name, scope) in &policy.performance_publications {
+        if let Some(reason) = inspect_absolute_task_store_for_pin(
+            &scope.task_state,
+            &format!("Scenario policy performance_publications `{name}`"),
+            pinned_version,
+        ) {
+            return Some(reason);
+        }
+        if let Some(reason) = inspect_lazy_project_store_for_pin(&scope.repo, pinned_version) {
+            return Some(reason);
+        }
+    }
+    if let Ok(xdg) = crate::xdg_state_root() {
+        let projects_root = af_project::projects_root(&xdg);
+        let canonical_projects_root = crate::resolve_filesystem_path(&projects_root).ok();
+        for root in &policy.file_roots {
+            let resolved = crate::resolve_filesystem_path(root).ok();
+            let under_projects = root.starts_with(&projects_root)
+                || canonical_projects_root
+                    .as_deref()
+                    .zip(resolved.as_deref())
+                    .is_some_and(|(pr, r)| r.starts_with(pr));
+            if under_projects
+                && let Some(reason) =
+                    active_work::inspect_project_store_header(root, pinned_version)
+            {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+fn inspect_scenario_world_targets_for_pin(
+    world: &af_scenario::store::World,
+    pinned_version: &str,
+) -> Option<String> {
+    for (run_id, run) in &world.runs {
+        if let Some(reason) =
+            inspect_scenario_bundle_targets_for_pin(&run.pin.bundle, pinned_version)
+        {
+            return Some(reason);
+        }
+        if let Some(reason) =
+            inspect_scenario_policy_targets_for_pin(&run.pin.policy, pinned_version)
+        {
+            return Some(reason);
+        }
+        for target in run.fresh_tasks.values() {
+            if let Some(reason) = inspect_absolute_task_store_for_pin(
+                &target.state,
+                &format!("Scenario Run `{run_id}` fresh Task"),
+                pinned_version,
+            ) {
+                return Some(reason);
+            }
+            if let Some(reason) = inspect_lazy_project_store_for_pin(&target.repo, pinned_version) {
+                return Some(reason);
+            }
+        }
+    }
+    for ant in world.ants.values() {
+        if let Some(reason) =
+            inspect_scenario_bundle_targets_for_pin(&ant.pin.definition.scenario, pinned_version)
+        {
+            return Some(reason);
+        }
+        if let Some(reason) =
+            inspect_scenario_policy_targets_for_pin(&ant.pin.scenario.policy, pinned_version)
+        {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn inspect_scenario_definition_for_pin(
+    subcommand_argv: &[String],
+    is_ant: bool,
+    pinned_version: &str,
+) -> Option<String> {
+    let Some(file) = flag_path_in_slice(subcommand_argv, "--file") else {
+        return Some("could not safely determine Scenario --file definition path".to_string());
+    };
+    let Some(authority) = flag_path_in_slice(subcommand_argv, "--authority") else {
+        return Some("could not safely determine Scenario --authority policy path".to_string());
+    };
+    let bundle_conflict = if is_ant {
+        match af_scenario::store::definition::<af_scenario::schedule::Ant>(&file) {
+            Ok(ant) => inspect_scenario_bundle_targets_for_pin(&ant.scenario, pinned_version),
             Err(error) => Some(format!(
-                "could not safely determine Scenario Store ({error})"
+                "could not safely inspect Ant definition {} ({error})",
+                file.display()
             )),
-        },
-        None => match crate::xdg_state_root() {
-            Ok(xdg) => active_work::inspect_scenario_store_for_pin(&xdg.join("af/scenarios"), true),
+        }
+    } else {
+        match af_scenario::store::definition::<af_scenario::contract::Bundle>(&file) {
+            Ok(bundle) => inspect_scenario_bundle_targets_for_pin(&bundle, pinned_version),
             Err(error) => Some(format!(
-                "could not safely determine Scenario Store ({error})"
+                "could not safely inspect Scenario definition {} ({error})",
+                file.display()
             )),
-        },
+        }
+    };
+    bundle_conflict.or_else(|| match af_scenario::store::policy(&authority) {
+        Ok(policy) => inspect_scenario_policy_targets_for_pin(&policy, pinned_version),
+        Err(error) => Some(format!(
+            "could not safely inspect Scenario authority policy {} ({error})",
+            authority.display()
+        )),
+    })
+}
+
+/// Inspect EVERY Project Store under `$XDG_STATE_HOME/af/project/*` whose recurring backlog
+/// enrollment (`backlog-schedule.json`) shares `selected_scenario_store`, plus its enrolled
+/// `task_state` and `repo`, before `af ant tick` or `af ant scheduler run` can open them for
+/// writing. Fails closed on any directory, metadata, symlink, or enrollment parse error.
+fn inspect_enrolled_projects_for_scenario_store(
+    selected_scenario_store: &Path,
+    pinned_version: &str,
+) -> Option<String> {
+    let xdg = match crate::xdg_state_root() {
+        Ok(xdg) => xdg,
+        Err(error) => {
+            return Some(format!(
+                "could not safely determine XDG state directory ({error})"
+            ));
+        }
+    };
+    let selected_resolved = match crate::resolve_filesystem_path(selected_scenario_store) {
+        Ok(path) => path,
+        Err(error) => {
+            return Some(format!(
+                "could not safely resolve Scenario Store {} ({error})",
+                selected_scenario_store.display()
+            ));
+        }
+    };
+    let projects_root = af_project::projects_root(&xdg);
+    match std::fs::symlink_metadata(&projects_root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return Some(format!(
+                "could not safely inspect Project Stores root {} ({error})",
+                projects_root.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Some(format!(
+                "Project Stores root {} is a symlink or not a directory",
+                projects_root.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let entries = match std::fs::read_dir(&projects_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return Some(format!(
+                "could not safely list Project Stores under {} ({error})",
+                projects_root.display()
+            ));
+        }
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                return Some(format!(
+                    "could not safely read Project Store entry under {} ({error})",
+                    projects_root.display()
+                ));
+            }
+        };
+        let path = entry.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Some(format!(
+                    "Project Store directory {} is a symlink",
+                    path.display()
+                ));
+            }
+            Ok(meta) if meta.is_dir() => dirs.push(path),
+            Ok(_) => {}
+            Err(error) => {
+                return Some(format!(
+                    "could not safely inspect Project Store entry {} ({error})",
+                    path.display()
+                ));
+            }
+        }
+    }
+    dirs.sort();
+
+    for project_dir in dirs {
+        let enrollment_path = project_dir.join(af_project::backlog::batch::ENROLLMENT_FILE);
+        match std::fs::symlink_metadata(&enrollment_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Some(format!(
+                    "could not safely inspect backlog enrollment {} ({error})",
+                    enrollment_path.display()
+                ));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Some(format!(
+                    "backlog enrollment {} is a symlink or not a regular file",
+                    enrollment_path.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+        let bytes = match af_scenario::store::read(&enrollment_path, 16_384) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Some(format!(
+                    "could not safely read backlog enrollment {} ({error})",
+                    enrollment_path.display()
+                ));
+            }
+        };
+        let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                return Some(format!(
+                    "could not safely parse backlog enrollment {} ({error})",
+                    enrollment_path.display()
+                ));
+            }
+        };
+        let Some(scope) = value.get("scope").and_then(serde_json::Value::as_object) else {
+            return Some(format!(
+                "backlog enrollment {} is missing `scope`",
+                enrollment_path.display()
+            ));
+        };
+        let Some(enrolled_store_str) = scope
+            .get("scenario_state")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Some(format!(
+                "backlog enrollment {} is missing `scope.scenario_state`",
+                enrollment_path.display()
+            ));
+        };
+        let enrolled_store = PathBuf::from(enrolled_store_str);
+        let enrolled_resolved = match crate::resolve_filesystem_path(&enrolled_store) {
+            Ok(path) => path,
+            Err(error) => {
+                return Some(format!(
+                    "could not safely resolve backlog enrollment {} scenario_state ({error})",
+                    enrollment_path.display()
+                ));
+            }
+        };
+        let shares_store = enrolled_store == selected_scenario_store
+            || enrolled_store == selected_resolved
+            || enrolled_resolved == selected_scenario_store
+            || enrolled_resolved == selected_resolved;
+        if !shares_store {
+            continue;
+        }
+        if let Some(reason) =
+            active_work::inspect_project_store_header(&project_dir, pinned_version)
+        {
+            return Some(reason);
+        }
+        if let Some(project_id) = scope.get("project_id").and_then(serde_json::Value::as_str) {
+            let by_id = af_project::store_directory(&xdg, project_id);
+            if by_id != project_dir
+                && let Some(reason) =
+                    active_work::inspect_project_store_header(&by_id, pinned_version)
+            {
+                return Some(reason);
+            }
+        }
+        match scope.get("task_state").and_then(serde_json::Value::as_str) {
+            Some(task_state) => {
+                if let Some(reason) = inspect_absolute_task_store_for_pin(
+                    Path::new(task_state),
+                    &format!("enrolled Project {} backlog", project_dir.display()),
+                    pinned_version,
+                ) {
+                    return Some(reason);
+                }
+            }
+            None => {
+                return Some(format!(
+                    "backlog enrollment {} is missing `scope.task_state`",
+                    enrollment_path.display()
+                ));
+            }
+        }
+        match scope.get("repo").and_then(serde_json::Value::as_str) {
+            Some(repo) => {
+                if let Some(reason) =
+                    inspect_lazy_project_store_for_pin(Path::new(repo), pinned_version)
+                {
+                    return Some(reason);
+                }
+            }
+            None => {
+                return Some(format!(
+                    "backlog enrollment {} is missing `scope.repo`",
+                    enrollment_path.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn inspect_scenario_and_task_for_pin(
+    subcommand_argv: &[String],
+    inspect_world_targets: bool,
+    pinned_version: &str,
+) -> Option<String> {
+    let scenario_conflict = match resolve_scenario_store_path_for_pin(subcommand_argv) {
+        Ok((dir, is_default)) => {
+            match active_work::inspect_scenario_store_for_pin_world(&dir, is_default) {
+                Ok(Some(world)) if inspect_world_targets => {
+                    inspect_scenario_world_targets_for_pin(&world, pinned_version)
+                }
+                Ok(_) => None,
+                Err(reason) => Some(reason),
+            }
+        }
+        Err(reason) => Some(reason),
     };
     scenario_conflict.or_else(|| {
         let task_state = flag_path_in_slice(subcommand_argv, "--task-state")?;
@@ -3022,10 +3478,16 @@ fn refuse_if_pin_store_conflicts(
                         command: crate::report::CollectionCommand::Run { .. },
                         ..
                     } => match crate::xdg_state_root() {
-                        Ok(xdg) => active_work::inspect_scenario_store_for_pin(
+                        Ok(xdg) => match active_work::inspect_scenario_store_for_pin_world(
                             &xdg.join("af/scenarios"),
                             true,
-                        ),
+                        ) {
+                            Ok(Some(world)) => {
+                                inspect_scenario_world_targets_for_pin(&world, &request.version)
+                            }
+                            Ok(None) => None,
+                            Err(reason) => Some(reason),
+                        },
                         Err(error) => Some(format!(
                             "could not safely determine Scenario Store ({error})"
                         )),
@@ -3127,39 +3589,83 @@ fn refuse_if_pin_store_conflicts(
                 })
             }
             C::Scenario { command } => {
-                let base_conflict =
-                    inspect_scenario_and_task_for_pin(subcommand_argv, &request.version);
-                let project_conflict = match command {
-                    ScenarioCommand::Prepare { repo, .. }
-                    | ScenarioCommand::TemplatePin { repo, .. } => {
-                        inspect_lazy_project_store_for_pin(repo, &request.version)
-                    }
+                let inspect_world_targets = matches!(
+                    command,
                     ScenarioCommand::Start { .. }
-                    | ScenarioCommand::Resume { .. }
-                    | ScenarioCommand::Drive { .. } => {
+                        | ScenarioCommand::Resume { .. }
+                        | ScenarioCommand::Drive { .. }
+                        | ScenarioCommand::Cancel { .. }
+                        | ScenarioCommand::ImplementationProof { .. }
+                );
+                let base_conflict = inspect_scenario_and_task_for_pin(
+                    subcommand_argv,
+                    inspect_world_targets,
+                    &request.version,
+                );
+                let target_conflict = match command {
+                    ScenarioCommand::Start { .. } | ScenarioCommand::Validate { .. } => {
+                        inspect_scenario_definition_for_pin(subcommand_argv, false, &request.version)
+                            .or_else(|| {
+                                inspect_lazy_project_store_for_pin(Path::new("."), &request.version)
+                            })
+                    }
+                    ScenarioCommand::Prepare {
+                        repo, task_state, ..
+                    }
+                    | ScenarioCommand::TemplatePin {
+                        repo, task_state, ..
+                    }
+                    | ScenarioCommand::EvidenceSource {
+                        repo, task_state, ..
+                    }
+                    | ScenarioCommand::PerformanceProof {
+                        repo, task_state, ..
+                    }
+                    | ScenarioCommand::CandidateSource {
+                        repo, task_state, ..
+                    }
+                    | ScenarioCommand::ExperimentSource {
+                        repo, task_state, ..
+                    } => crate::resolve_filesystem_path(task_state)
+                        .map_or_else(
+                            |error| {
+                                Some(format!(
+                                    "could not safely determine referenced Task Store ({error})"
+                                ))
+                            },
+                            |dir| active_work::inspect_store_for_pin(&dir, &request.version),
+                        )
+                        .or_else(|| inspect_lazy_project_store_for_pin(repo, &request.version)),
+                    ScenarioCommand::Resume { .. }
+                    | ScenarioCommand::Drive { .. }
+                    | ScenarioCommand::Cancel { .. }
+                    | ScenarioCommand::ImplementationProof { .. } => {
                         inspect_lazy_project_store_for_pin(Path::new("."), &request.version)
                     }
                     ScenarioCommand::Output { .. }
-                    | ScenarioCommand::EvidenceSource { .. }
-                    | ScenarioCommand::ImplementationProof { .. }
-                    | ScenarioCommand::PerformanceProof { .. }
-                    | ScenarioCommand::CandidateSource { .. }
-                    | ScenarioCommand::ExperimentSource { .. }
                     | ScenarioCommand::Roadmap { .. }
-                    | ScenarioCommand::Validate { .. }
                     | ScenarioCommand::Show { .. }
                     | ScenarioCommand::List { .. }
                     | ScenarioCommand::DriverStatus { .. }
-                    | ScenarioCommand::Cancel { .. }
                     | ScenarioCommand::DecisionPayload { .. }
                     | ScenarioCommand::Decide { .. } => None,
                 };
-                base_conflict.or(project_conflict)
+                base_conflict.or(target_conflict)
             }
             C::Ant { command } => {
-                let base_conflict =
-                    inspect_scenario_and_task_for_pin(subcommand_argv, &request.version);
-                let project_conflict = match command {
+                let inspect_world_targets = matches!(
+                    command,
+                    AntCommand::Tick { .. }
+                        | AntCommand::Scheduler {
+                            command: SchedulerCommand::Run { .. },
+                        }
+                );
+                let base_conflict = inspect_scenario_and_task_for_pin(
+                    subcommand_argv,
+                    inspect_world_targets,
+                    &request.version,
+                );
+                let target_conflict = match command {
                     AntCommand::Backlog {
                         command: backlog_cmd,
                         ..
@@ -3176,13 +3682,31 @@ fn refuse_if_pin_store_conflicts(
                             inspect_required_project_store_for_pin(repo, &request.version)
                         }
                     },
+                    AntCommand::Add { .. } | AntCommand::Validate { .. } => {
+                        inspect_scenario_definition_for_pin(subcommand_argv, true, &request.version)
+                    }
                     AntCommand::Tick { .. }
                     | AntCommand::Scheduler {
                         command: SchedulerCommand::Run { .. },
-                    } => inspect_lazy_project_store_for_pin(Path::new("."), &request.version),
+                    } => {
+                        // `backlog::tick` scans EVERY enrolled Project Store sharing the selected
+                        // Scenario Store (not just the current checkout's Project Store) and opens
+                        // matching Project Stores for writing! Guard every one of them immutably.
+                        let enrolled_conflict =
+                            match resolve_scenario_store_path_for_pin(subcommand_argv) {
+                                Ok((scenario_store, _)) => {
+                                    inspect_enrolled_projects_for_scenario_store(
+                                        &scenario_store,
+                                        &request.version,
+                                    )
+                                }
+                                Err(reason) => Some(reason),
+                            };
+                        enrolled_conflict.or_else(|| {
+                            inspect_lazy_project_store_for_pin(Path::new("."), &request.version)
+                        })
+                    }
                     AntCommand::Output { .. }
-                    | AntCommand::Validate { .. }
-                    | AntCommand::Add { .. }
                     | AntCommand::Show { .. }
                     | AntCommand::List { .. }
                     | AntCommand::Enable { .. }
@@ -3193,7 +3717,7 @@ fn refuse_if_pin_store_conflicts(
                         command: SchedulerCommand::Stop { .. } | SchedulerCommand::Status { .. },
                     } => None,
                 };
-                base_conflict.or(project_conflict)
+                base_conflict.or(target_conflict)
             }
             C::Provider { command } => match command {
                 ProviderCommand::Doctor(args) => {

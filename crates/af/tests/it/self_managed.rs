@@ -4430,3 +4430,767 @@ fn pinned_fallback_guards_project_store_on_backlog_report_lazy_register_and_sqli
         .unwrap();
     assert!(ok_stat.status.success(), "{}", err(&ok_stat));
 }
+
+#[test]
+fn round6_unreadable_locks_scenario_target_state_and_enrolled_projects_fail_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+    let non_root = !nix::unistd::geteuid().is_root();
+
+    // Set up primary git repo (clean Project Store owned by VERSION initially).
+    let repo = sandbox.path("r6-pinned-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init-r6-repo1",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let init_proj = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["project", "show"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(init_proj.status.success(), "{}", err(&init_proj));
+    let checkout = af_project::require_checkout(&repo).unwrap();
+    let project_dir = af_project::store_directory(&sandbox.path("state"), &checkout.project_id);
+    // Pin `.af/af.lock` to uninstalled older release `0.8.1`.
+    write(&repo.join(".af/af.lock"), &Sandbox::lock("0.8.1", None));
+
+    // --- Case 1: Unreadable (`chmod 000`) & symlinked lock files fail closed across Project,
+    // Task, and AFL Stores (never treated as unlocked!). ---
+    if non_root {
+        let proj_lock = project_dir.join("project.lock");
+        std::fs::write(&proj_lock, b"").unwrap();
+        std::fs::set_permissions(&proj_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refused_proj_lock = sandbox
+            .command(&real)
+            .current_dir(&repo)
+            .args(["project", "show"])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        std::fs::set_permissions(&proj_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            refused_proj_lock.status.code(),
+            Some(1),
+            "{}",
+            out(&refused_proj_lock)
+        );
+        assert!(
+            err(&refused_proj_lock).contains("lock check failed")
+                && err(&refused_proj_lock).contains("cannot open lock file"),
+            "{}",
+            err(&refused_proj_lock)
+        );
+
+        // Unreadable Task Store lock blocks status --json, uninstall --purge, AND pinned fallback.
+        let locked_task_dir = sandbox.path("state/af/task/local/r6unreadablelock");
+        std::fs::create_dir_all(&locked_task_dir).unwrap();
+        drop(af_store::EventStore::open(locked_task_dir.join("events.sqlite")).unwrap());
+        let task_lock = locked_task_dir.join("af-running.lock");
+        std::fs::write(&task_lock, b"").unwrap();
+        std::fs::set_permissions(&task_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let status_lock = sandbox
+            .command(&real)
+            .current_dir(sandbox.path("home"))
+            .args(["self", "status", "--json"])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        let purge_lock = sandbox
+            .command(&real)
+            .current_dir(sandbox.path("home"))
+            .args(["self", "uninstall", "--purge"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let pin_task_lock = sandbox
+            .command(&real)
+            .current_dir(&repo)
+            .args(["task", "list", "--state"])
+            .arg(&locked_task_dir)
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        std::fs::set_permissions(&task_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_dir_all(&locked_task_dir).unwrap();
+
+        assert!(status_lock.status.success(), "{}", err(&status_lock));
+        let status_doc: serde_json::Value = serde_json::from_slice(&status_lock.stdout).unwrap();
+        assert!(
+            status_doc["active_work"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == "unreadable_store"
+                    && item["writer_release"].is_null()
+                    && item["state"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("cannot open lock file"))),
+            "{status_doc}"
+        );
+        assert_eq!(purge_lock.status.code(), Some(1), "{}", out(&purge_lock));
+        assert!(
+            err(&purge_lock).contains("purge refused:"),
+            "{}",
+            err(&purge_lock)
+        );
+        assert_eq!(
+            pin_task_lock.status.code(),
+            Some(1),
+            "{}",
+            out(&pin_task_lock)
+        );
+        assert!(
+            err(&pin_task_lock).contains("lock check failed"),
+            "{}",
+            err(&pin_task_lock)
+        );
+
+        // Unreadable AFL subrun lock blocks status --json and uninstall --purge.
+        let afl_dir = sandbox.path("state/afl");
+        std::fs::create_dir_all(&afl_dir).unwrap();
+        let afl_lock = afl_dir.join("runs.sqlite-afl-subrun");
+        std::fs::write(&afl_lock, b"").unwrap();
+        std::fs::set_permissions(&afl_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let purge_afl = sandbox
+            .command(&real)
+            .current_dir(sandbox.path("home"))
+            .args(["self", "uninstall", "--purge"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        std::fs::set_permissions(&afl_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_dir_all(&afl_dir).unwrap();
+        assert_eq!(purge_afl.status.code(), Some(1), "{}", out(&purge_afl));
+        assert!(
+            err(&purge_afl).contains("purge refused:"),
+            "{}",
+            err(&purge_afl)
+        );
+    }
+
+    // Remove repo1's Project Store so Cases 2 & 3 start with a completely absent Project Store
+    // for the current checkout!
+    std::fs::remove_dir_all(&project_dir).unwrap();
+
+    // --- Case 2: Scenario definition targeting an older-release Task Store via `target.state`
+    // (NO `--task-state` flag!) MUST fail closed on `af scenario start --execute`, `resume`, and
+    // `drive` (including malformed definitions and idle Scenario Stores holding matching runs). ---
+    let sc_defs = sandbox.path("r6-scenario-defs");
+    std::fs::create_dir_all(&sc_defs).unwrap();
+    std::fs::set_permissions(&sc_defs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let legacy_task_state = sandbox.path("r6-legacy-task-store");
+    let repo_abs = std::fs::canonicalize(&repo).unwrap();
+    let plan_id = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    let rev_id = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    let policy = sc_defs.join("policy.json");
+    let bundle = sc_defs.join("bundle.json");
+    let inputs = sc_defs.join("inputs.json");
+    write(
+        &policy,
+        &serde_json::json!({
+            "schema": "af/scenario-policy@8",
+            "adapters": {},
+            "task_plans": [plan_id],
+            "task_templates": [],
+            "file_roots": [],
+            "decision_keys": {}
+        })
+        .to_string(),
+    );
+    std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write(&inputs, "{}");
+    write(
+        &bundle,
+        &serde_json::json!({
+            "schema": "af/scenario-bundle@12",
+            "root": "main",
+            "definitions": {
+                "main": {
+                    "schema": "af/scenario@12",
+                    "inputs": {},
+                    "outputs": { "ok": "boolean" },
+                    "steps": [{
+                        "id": "run-legacy-task",
+                        "operation": {
+                            "kind": "task",
+                            "target": {
+                                "repo": repo_abs.to_string_lossy(),
+                                "state": legacy_task_state.to_string_lossy(),
+                                "task_id": "legacy-task-1",
+                                "plan_id": plan_id,
+                                "revision_id": rev_id,
+                                "max_tokens": 1000
+                            }
+                        },
+                        "inputs": {},
+                        "outputs": { "result": "task" },
+                        "when": null,
+                        "max_attempts": 1,
+                        "timeout_ms": 120000,
+                        "on_timeout": "fail"
+                    }],
+                    "result": {
+                        "ok": { "source": "literal", "value": { "type": "boolean", "value": true } }
+                    },
+                    "completion": [
+                        { "source": "literal", "value": { "type": "boolean", "value": true } }
+                    ],
+                    "authority": {
+                        "task_plans": [plan_id],
+                        "task_templates": [],
+                        "grants": [],
+                        "decision_owners": []
+                    },
+                    "limits": {
+                        "max_tokens": 2000,
+                        "max_wall_ms": 604800000,
+                        "max_dispatches": 64
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    // First, while `legacy_task_state` does NOT yet exist, create a genuine canonical Scenario
+    // Store at `idle_sc_state`, admit a run referencing `legacy_task_state`, and cancel it so
+    // `idle_sc_state` is IDLE (zero active runs) yet holds a run referencing `legacy_task_state`.
+    let idle_sc_state = sandbox.path("r6-idle-scenario-store");
+    let validated = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args([
+            "scenario",
+            "validate",
+            "--file",
+            bundle.to_str().unwrap(),
+            "--authority",
+            policy.to_str().unwrap(),
+            "--json",
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(validated.status.success(), "{}", err(&validated));
+    let validated_doc: serde_json::Value = serde_json::from_slice(&validated.stdout).unwrap();
+    let pin_rev = validated_doc["revision"].as_str().unwrap();
+
+    let admitted = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args([
+            "scenario",
+            "start",
+            "sc-idle-ref",
+            "--file",
+            bundle.to_str().unwrap(),
+            "--authority",
+            policy.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--confirm-pin",
+            pin_rev,
+            "--state",
+            idle_sc_state.to_str().unwrap(),
+            "--json",
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(admitted.status.success(), "{}", err(&admitted));
+    let cancelled = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args([
+            "scenario",
+            "cancel",
+            "sc-idle-ref",
+            "--reason",
+            "idle-fixture",
+            "--state",
+            idle_sc_state.to_str().unwrap(),
+            "--json",
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(cancelled.status.success(), "{}", err(&cancelled));
+
+    // Now populate `legacy_task_state` as an older-release `0.8.1` Task Store.
+    make_foreign_task_store(&legacy_task_state, Some("0.8.1"));
+    let legacy_db = legacy_task_state.join("events.sqlite");
+    let legacy_before = sha256_path(&legacy_db);
+
+    // 2a: `af scenario start --execute` with a FRESH Scenario Store and NO `--task-state` flag
+    // MUST refuse fail-closed by inspecting `target.state` in `--file`!
+    let fresh_sc_state = sandbox.path("r6-fresh-scenario-store");
+    let refused_sc_start = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args([
+            "scenario",
+            "start",
+            "sc-new-legacy",
+            "--file",
+            bundle.to_str().unwrap(),
+            "--authority",
+            policy.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--confirm-pin",
+            pin_rev,
+            "--execute",
+            "--state",
+            fresh_sc_state.to_str().unwrap(),
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_sc_start.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_sc_start)
+    );
+    assert!(
+        err(&refused_sc_start).contains("was written by af 0.8.1")
+            && err(&refused_sc_start).contains("No implicit Store migration"),
+        "{}",
+        err(&refused_sc_start)
+    );
+    assert!(
+        !fresh_sc_state.exists(),
+        "fresh Scenario Store must not be created on refused start"
+    );
+    assert_eq!(sha256_path(&legacy_db), legacy_before);
+    assert!(!legacy_task_state.join("events.sqlite-wal").exists());
+    assert!(!legacy_task_state.join("events.sqlite-shm").exists());
+
+    // 2b: Malformed Scenario definition MUST fail closed under pinned fallback.
+    let bad_bundle = sc_defs.join("bad-bundle.json");
+    write(&bad_bundle, "{ not valid json");
+    let refused_bad_def = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args([
+            "scenario",
+            "start",
+            "sc-bad",
+            "--file",
+            bad_bundle.to_str().unwrap(),
+            "--authority",
+            policy.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--confirm-pin",
+            pin_rev,
+            "--state",
+            fresh_sc_state.to_str().unwrap(),
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_bad_def.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_bad_def)
+    );
+    assert!(
+        err(&refused_bad_def).contains("could not safely inspect Scenario definition"),
+        "{}",
+        err(&refused_bad_def)
+    );
+
+    // 2c: `af scenario resume` and `af scenario drive` against the IDLE Scenario Store whose
+    // recorded run references `legacy_task_state` MUST refuse fail-closed!
+    for args in [
+        vec![
+            "scenario",
+            "resume",
+            "sc-idle-ref",
+            "--state",
+            idle_sc_state.to_str().unwrap(),
+        ],
+        vec![
+            "scenario",
+            "drive",
+            "sc-idle-ref",
+            "--once",
+            "--state",
+            idle_sc_state.to_str().unwrap(),
+        ],
+    ] {
+        let output = sandbox
+            .command(&real)
+            .current_dir(&repo)
+            .args(&args)
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", out(&output));
+        assert!(
+            err(&output).contains("was written by af 0.8.1"),
+            "{args:?}: {}",
+            err(&output)
+        );
+        assert_eq!(sha256_path(&legacy_db), legacy_before, "{args:?}");
+        assert!(
+            !legacy_task_state.join("events.sqlite-wal").exists(),
+            "{args:?}"
+        );
+        assert!(
+            !legacy_task_state.join("events.sqlite-shm").exists(),
+            "{args:?}"
+        );
+    }
+
+    // --- Case 3: `af ant tick` & `af ant scheduler run` with an IDLE Scenario Store, NO Project
+    // Store for the current checkout, and a SECOND enrolled Project Store written by `0.8.1`
+    // sharing that Scenario Store MUST BOTH refuse fail-closed! ---
+    // Create a clean empty/idle Scenario Store (`tick_sc_state`) with zero runs referencing
+    // `legacy_task_state`, so refusal MUST come purely from the second enrolled Project Store!
+    let tick_sc_state = sandbox.path("r6-tick-scenario-store");
+    let clean_bundle = sc_defs.join("clean-bundle.json");
+    let clean_policy = sc_defs.join("clean-policy.json");
+    let clean_key = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    write(
+        &clean_policy,
+        &serde_json::json!({
+            "schema": "af/scenario-policy@8",
+            "adapters": {},
+            "task_plans": [],
+            "task_templates": [],
+            "file_roots": [],
+            "decision_keys": { "owner": clean_key.pk.to_box().unwrap().into_string() }
+        })
+        .to_string(),
+    );
+    std::fs::set_permissions(&clean_policy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write(
+        &clean_bundle,
+        &serde_json::json!({
+            "schema": "af/scenario-bundle@12",
+            "root": "main",
+            "definitions": {
+                "main": {
+                    "schema": "af/scenario@12",
+                    "inputs": {},
+                    "outputs": { "ok": "boolean" },
+                    "steps": [{
+                        "id": "approve-clean",
+                        "operation": { "kind": "decision", "owner": "owner" },
+                        "inputs": {
+                            "subject": { "source": "literal", "value": { "type": "text", "value": "clean-1" } },
+                            "revision": { "source": "literal", "value": { "type": "text", "value": "rev-1" } }
+                        },
+                        "outputs": { "result": "decision" },
+                        "when": null,
+                        "max_attempts": 1,
+                        "timeout_ms": 120000,
+                        "on_timeout": "fail"
+                    }],
+                    "result": {
+                        "ok": { "source": "literal", "value": { "type": "boolean", "value": true } }
+                    },
+                    "completion": [
+                        { "source": "literal", "value": { "type": "boolean", "value": true } }
+                    ],
+                    "authority": {
+                        "task_plans": [],
+                        "task_templates": [],
+                        "grants": [],
+                        "decision_owners": ["owner"]
+                    },
+                    "limits": {
+                        "max_tokens": 1000,
+                        "max_wall_ms": 604800000,
+                        "max_dispatches": 16
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let clean_val = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args([
+            "scenario",
+            "validate",
+            "--file",
+            clean_bundle.to_str().unwrap(),
+            "--authority",
+            clean_policy.to_str().unwrap(),
+            "--json",
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(clean_val.status.success(), "{}", err(&clean_val));
+    let clean_rev =
+        serde_json::from_slice::<serde_json::Value>(&clean_val.stdout).unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let clean_start = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args([
+            "scenario",
+            "start",
+            "sc-clean-done",
+            "--file",
+            clean_bundle.to_str().unwrap(),
+            "--authority",
+            clean_policy.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--confirm-pin",
+            &clean_rev,
+            "--state",
+            tick_sc_state.to_str().unwrap(),
+            "--json",
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(clean_start.status.success(), "{}", err(&clean_start));
+    let clean_cancel = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args([
+            "scenario",
+            "cancel",
+            "sc-clean-done",
+            "--reason",
+            "idle-clean-store",
+            "--state",
+            tick_sc_state.to_str().unwrap(),
+            "--json",
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(clean_cancel.status.success(), "{}", err(&clean_cancel));
+    let tick_sc_canonical = std::fs::canonicalize(&tick_sc_state).unwrap();
+
+    // Create SECOND distinct git repository `repo_two` and initialize its Project Store as `0.8.1`.
+    let repo_two = sandbox.path("r6-second-enrolled-repo");
+    std::fs::create_dir_all(&repo_two).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_two)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init-r6-repo2-distinct-root",
+            ])
+            .current_dir(&repo_two)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let init_proj_two = sandbox
+        .command(&real)
+        .current_dir(&repo_two)
+        .args(["project", "show"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(init_proj_two.status.success(), "{}", err(&init_proj_two));
+    let checkout_two = af_project::require_checkout(&repo_two).unwrap();
+    assert_ne!(checkout_two.project_id, checkout.project_id);
+    let project_two_dir =
+        af_project::store_directory(&sandbox.path("state"), &checkout_two.project_id);
+    let project_two_db = project_two_dir.join("events.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&project_two_db).unwrap();
+        conn.execute("DELETE FROM store_writers", []).unwrap();
+        conn.execute(
+            "INSERT INTO store_writers (af_version, record) VALUES ('0.8.1', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(project_two_dir.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(project_two_dir.join("events.sqlite-shm"));
+    let project_two_before = sha256_path(&project_two_db);
+
+    // Enroll `repo_two` against `tick_sc_canonical` via `backlog-schedule.json`.
+    let enrollment_path = project_two_dir.join(af_project::backlog::batch::ENROLLMENT_FILE);
+    let fresh_enrolled_task_state = sandbox.path("r6-enrolled-task-state");
+    let repo_two_abs = std::fs::canonicalize(&repo_two).unwrap();
+    write(
+        &enrollment_path,
+        &serde_json::json!({
+            "schema": "af/backlog-schedule@3",
+            "revision": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "paused": false,
+            "scope": {
+                "owner": "maintainer",
+                "project_id": checkout_two.project_id,
+                "scenario_state": tick_sc_canonical.to_string_lossy(),
+                "repo": repo_two_abs.to_string_lossy(),
+                "commit": "0000000000000000000000000000000000000000",
+                "trusted_ref": null,
+                "file": ".af/backlog.toml",
+                "task_state": fresh_enrolled_task_state.to_string_lossy(),
+                "template_scope": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "bindings": null,
+                "providers": {
+                    "path": "/tmp/providers.toml",
+                    "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                },
+                "scenario_id": "backlog-daily",
+                "intake_authority": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "batch_policy": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                "intake_policy": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "destination": "local",
+                "github_observer": null,
+                "limits": {
+                    "max_tokens": 1000,
+                    "max_wall_ms": 60000,
+                    "max_dispatches": 4
+                }
+            }
+        })
+        .to_string(),
+    );
+    std::fs::set_permissions(&enrollment_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Confirm repo1 itself has NO Project Store on disk.
+    assert!(!project_dir.exists());
+
+    // BOTH `af ant tick` AND `af ant scheduler run` invoked from `repo` (pinned to unavailable
+    // `0.8.1`) MUST refuse fail-closed because second enrolled Project Store `project_two_dir`
+    // sharing `tick_sc_state` was written by `0.8.1`!
+    for args in [
+        vec!["ant", "tick", "--state", tick_sc_state.to_str().unwrap()],
+        vec![
+            "ant",
+            "scheduler",
+            "run",
+            "--for-seconds",
+            "1",
+            "--state",
+            tick_sc_state.to_str().unwrap(),
+        ],
+    ] {
+        let output = sandbox
+            .command(&real)
+            .current_dir(&repo)
+            .args(&args)
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {}", out(&output));
+        let stderr = err(&output);
+        assert!(
+            stderr.contains("Project Store")
+                && stderr.contains("was written by af 0.8.1")
+                && stderr.contains("No implicit Store migration"),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(sha256_path(&project_two_db), project_two_before, "{args:?}");
+        assert!(
+            !project_two_dir.join("events.sqlite-wal").exists(),
+            "{args:?}"
+        );
+        assert!(
+            !project_two_dir.join("events.sqlite-shm").exists(),
+            "{args:?}"
+        );
+    }
+
+    // Corrupt `backlog-schedule.json` MUST also fail closed on `af ant tick`!
+    write(&enrollment_path, "{ corrupt json");
+    let refused_corrupt_enroll = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["ant", "tick", "--state", tick_sc_state.to_str().unwrap()])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_corrupt_enroll.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_corrupt_enroll)
+    );
+    assert!(
+        err(&refused_corrupt_enroll).contains("could not safely parse backlog enrollment"),
+        "{}",
+        err(&refused_corrupt_enroll)
+    );
+
+    // Positive control: once `repo_two` is unenrolled (no `backlog-schedule.json`), `af ant tick`
+    // against the clean idle `tick_sc_state` succeeds cleanly and never writes to `project_two_db`!
+    std::fs::remove_file(&enrollment_path).unwrap();
+    let ok_tick = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["ant", "tick", "--state", tick_sc_state.to_str().unwrap()])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(ok_tick.status.success(), "{}", err(&ok_tick));
+    assert_eq!(sha256_path(&project_two_db), project_two_before);
+    assert!(
+        std::fs::symlink_metadata(project_two_dir.join("events.sqlite-wal"))
+            .map_or(true, |m| m.len() == 0),
+        "unenrolled 0.8.1 Project Store must never receive any WAL frames"
+    );
+}

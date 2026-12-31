@@ -394,11 +394,20 @@ fn inspect_task_store_header_for_pin_with_after_read(
         }
         Ok(_) => {}
     }
-    if let Some(lock_name) = held_lock_in(store_dir) {
-        return Err(format!(
-            "Store {} has an active lock ({lock_name})",
-            store_dir.display()
-        ));
+    match scan_standard_locks_in(store_dir) {
+        LockScan::None => {}
+        LockScan::Held(lock_name) => {
+            return Err(format!(
+                "Store {} has an active lock ({lock_name})",
+                store_dir.display()
+            ));
+        }
+        LockScan::Unreadable(reason) => {
+            return Err(format!(
+                "Store {} lock check failed ({reason})",
+                store_dir.display()
+            ));
+        }
     }
     let events_db = store_dir.join("events.sqlite");
     match std::fs::symlink_metadata(&events_db) {
@@ -602,11 +611,20 @@ fn inspect_project_store_header_with_after_read(
         }
         Ok(_) => {}
     }
-    if let Some(lock_name) = held_lock_in(project_dir) {
-        return Some(format!(
-            "Project Store {} has an active lock ({lock_name})",
-            project_dir.display()
-        ));
+    match scan_standard_locks_in(project_dir) {
+        LockScan::None => {}
+        LockScan::Held(lock_name) => {
+            return Some(format!(
+                "Project Store {} has an active lock ({lock_name})",
+                project_dir.display()
+            ));
+        }
+        LockScan::Unreadable(reason) => {
+            return Some(format!(
+                "Project Store {} lock check failed ({reason})",
+                project_dir.display()
+            ));
+        }
     }
     let events_db = project_dir.join("events.sqlite");
     let meta = match std::fs::symlink_metadata(&events_db) {
@@ -689,49 +707,64 @@ fn inspect_project_store_header_with_after_read(
     }
 }
 
-/// Inspect a single Scenario Store strictly immutably for pinned-version fallback checks.
-///
-/// Permits fallback ONLY when the Store does not yet exist or passes full canonical
-/// `af_scenario::store::World` validation with zero active runs, zero held locks, and empty WAL.
-pub(crate) fn inspect_scenario_store_for_pin(
+/// Inspect a single Scenario Store strictly immutably for pinned-version fallback checks,
+/// returning `Ok(None)` when the Store does not yet exist, `Ok(Some(world))` when it exists and
+/// passes full canonical `af_scenario::store::World` validation with zero active runs, zero
+/// held/unreadable locks, and an empty WAL, or `Err(reason)` when any check fails closed.
+pub(crate) fn inspect_scenario_store_for_pin_world(
     store_dir: &Path,
     is_default_scenarios: bool,
-) -> Option<String> {
+) -> Result<Option<af_scenario::store::World>, String> {
     match std::fs::symlink_metadata(store_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Some(format!(
+            return Err(format!(
                 "Scenario Store {} could not be inspected ({error})",
                 store_dir.display()
             ));
         }
         Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-            return Some(format!(
+            return Err(format!(
                 "Scenario Store {} is a symlink or not a directory",
                 store_dir.display()
             ));
         }
         Ok(_) => {}
     }
+    match scan_standard_locks_in(store_dir) {
+        LockScan::None => {}
+        LockScan::Held(lock_name) => {
+            return Err(format!(
+                "Scenario Store {} has an active lock ({lock_name})",
+                store_dir.display()
+            ));
+        }
+        LockScan::Unreadable(reason) => {
+            return Err(format!(
+                "Scenario Store {} lock check failed ({reason})",
+                store_dir.display()
+            ));
+        }
+    }
     let runs_path = store_dir.join("runs");
     match std::fs::symlink_metadata(&runs_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return match std::fs::symlink_metadata(store_dir.join("events.sqlite")) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                _ => Some(format!(
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(format!(
                     "Scenario Store {} is incomplete (runs directory is missing)",
                     store_dir.display()
                 )),
             };
         }
         Err(error) => {
-            return Some(format!(
+            return Err(format!(
                 "Scenario Store {} runs directory could not be inspected ({error})",
                 store_dir.display()
             ));
         }
         Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-            return Some(format!(
+            return Err(format!(
                 "Scenario Store {} runs path is a symlink or not a directory",
                 store_dir.display()
             ));
@@ -739,16 +772,17 @@ pub(crate) fn inspect_scenario_store_for_pin(
         Ok(_) => {}
     }
     let mut items = Vec::new();
-    inspect_scenario_store(store_dir, is_default_scenarios, &mut items);
-    items.first().map(|item| {
-        format!(
+    let world = inspect_scenario_store_returning_world(store_dir, is_default_scenarios, &mut items);
+    if let Some(item) = items.first() {
+        return Err(format!(
             "Scenario Store {} has {} `{}` ({})",
             store_dir.display(),
             item.kind.label(),
             item.id,
             item.state
-        )
-    })
+        ));
+    }
+    Ok(world)
 }
 
 /// Inspect a single AFL state directory strictly immutably for pinned-version fallback checks.
@@ -1400,43 +1434,127 @@ fn immutable_uri(path: &Path) -> String {
     uri
 }
 
-/// First held `*.lock` file directly inside `dir`, probed without creating any file.
-fn held_lock_in(dir: &Path) -> Option<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return None;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "lock")
-            && is_regular_file(&path)
-            && crate::storage::lock_held(&path)
-        {
-            return Some(entry.file_name().to_string_lossy().into_owned());
-        }
-    }
-    None
+/// Result of probing a single advisory lock file without creating files or following symlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockProbe {
+    Free,
+    Held,
+    Unreadable(String),
 }
 
-/// First held AFL lock file directly inside `dir` (`runs.sqlite-afl-subrun`, any `*-afl-subrun`,
-/// or `*.lock`), probed strictly read-only without creating any file.
-fn held_afl_lock_in(dir: &Path) -> Option<String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return None;
+/// Fallible probe of one lock file: only an absent file (`ENOENT`) or a regular file opened
+/// without following symlinks whose non-blocking exclusive `flock` succeeds counts as `Free`.
+/// Permission errors (`chmod 000`), symlinks, non-regular files, and unexpected `flock` errors
+/// fail closed as `Unreadable`.
+fn probe_lock_file(path: &Path) -> LockProbe {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LockProbe::Free,
+        Err(error) => {
+            return LockProbe::Unreadable(format!(
+                "cannot inspect lock file {}: {error}",
+                path.display()
+            ));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return LockProbe::Unreadable(format!(
+                "lock path {} is a symlink or not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let fd = match nix::fcntl::open(
+        path,
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(nix::errno::Errno::ENOENT) => return LockProbe::Free,
+        Err(errno) => {
+            return LockProbe::Unreadable(format!(
+                "cannot open lock file {} for probing ({errno})",
+                path.display()
+            ));
+        }
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let is_afl_lock = name.ends_with("-afl-subrun")
-            || path
-                .extension()
-                .is_some_and(|extension| extension == "lock");
-        if is_afl_lock && is_regular_file(&path) && crate::storage::lock_held(&path) {
-            return Some(name);
+    let file = std::fs::File::from(fd);
+    match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+        Ok(_guard) => LockProbe::Free,
+        Err((_, nix::errno::Errno::EWOULDBLOCK)) => LockProbe::Held,
+        Err((_, errno)) => {
+            LockProbe::Unreadable(format!("cannot probe flock on {}: {errno}", path.display()))
         }
     }
-    None
+}
+
+/// Result of scanning a Store directory for advisory lock files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockScan {
+    None,
+    Held(String),
+    Unreadable(String),
+}
+
+fn scan_locks_in(dir: &Path, is_lock_name: impl Fn(&str, &Path) -> bool) -> LockScan {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LockScan::None,
+        Err(error) => {
+            return LockScan::Unreadable(format!(
+                "cannot read directory {} for lock files: {error}",
+                dir.display()
+            ));
+        }
+    };
+    let mut unreadable: Option<String> = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                unreadable.get_or_insert_with(|| {
+                    format!(
+                        "cannot read directory entry in {} while checking locks: {error}",
+                        dir.display()
+                    )
+                });
+                continue;
+            }
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_lock_name(&name, &path) {
+            continue;
+        }
+        match probe_lock_file(&path) {
+            LockProbe::Free => {}
+            LockProbe::Held => return LockScan::Held(name),
+            LockProbe::Unreadable(reason) => {
+                unreadable.get_or_insert(reason);
+            }
+        }
+    }
+    match unreadable {
+        Some(reason) => LockScan::Unreadable(reason),
+        None => LockScan::None,
+    }
+}
+
+fn is_standard_lock(_name: &str, path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "lock")
+}
+
+/// Scan `*.lock` files directly inside `dir`, failing closed on directory/entry/probe errors.
+fn scan_standard_locks_in(dir: &Path) -> LockScan {
+    scan_locks_in(dir, is_standard_lock)
+}
+
+/// Scan AFL lock files directly inside `dir` (`runs.sqlite-afl-subrun`, any `*-afl-subrun`, or
+/// `*.lock`), failing closed on directory/entry/probe errors.
+fn scan_afl_locks_in(dir: &Path) -> LockScan {
+    scan_locks_in(dir, |name, path| {
+        name.ends_with("-afl-subrun") || is_standard_lock(name, path)
+    })
 }
 
 fn unix_now_ms() -> u64 {
@@ -1658,15 +1776,28 @@ fn inspect_task_store_with_after_read(
         Err(error) => Some(Err(format!("cannot inspect events.sqlite: {error}"))),
     };
 
-    if let Some(lock_name) = held_lock_in(store_dir) {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::StoreLock,
-            store: store_dir.to_path_buf(),
-            id: lock_name,
-            state: "live Store lock held by a running process".to_string(),
-            pending_approval: false,
-            writer_release: None,
-        });
+    match scan_standard_locks_in(store_dir) {
+        LockScan::None => {}
+        LockScan::Held(lock_name) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::StoreLock,
+                store: store_dir.to_path_buf(),
+                id: lock_name,
+                state: "live Store lock held by a running process".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
+        LockScan::Unreadable(reason) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "store-lock".to_string(),
+                state: format!("unreadable Store lock: {reason}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
     }
 
     let Some(header) = header else {
@@ -1963,15 +2094,28 @@ const AFL_TERMINAL_FRAME: &str = "fk1:$cli_terminal";
 const AFL_LOCAL_SUBRUN_AUTHORITY: &str = "afl.local.subrun";
 
 fn inspect_afl_dir(afl_dir: &Path, out: &mut Vec<ActiveWorkItem>) {
-    if let Some(lock_name) = held_afl_lock_in(afl_dir) {
-        out.push(ActiveWorkItem {
-            kind: ActiveWorkKind::StoreLock,
-            store: afl_dir.to_path_buf(),
-            id: lock_name,
-            state: "live AFL execution lock held by a running process".to_string(),
-            pending_approval: false,
-            writer_release: None,
-        });
+    match scan_afl_locks_in(afl_dir) {
+        LockScan::None => {}
+        LockScan::Held(lock_name) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::StoreLock,
+                store: afl_dir.to_path_buf(),
+                id: lock_name,
+                state: "live AFL execution lock held by a running process".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
+        LockScan::Unreadable(reason) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: afl_dir.to_path_buf(),
+                id: "afl-lock".to_string(),
+                state: format!("unreadable AFL Store lock: {reason}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
     }
     let db_path = afl_dir.join("runs.sqlite");
     match std::fs::symlink_metadata(&db_path) {
@@ -2349,6 +2493,37 @@ fn inspect_scenario_store(
     is_default_scenarios: bool,
     out: &mut Vec<ActiveWorkItem>,
 ) {
+    let _ = inspect_scenario_store_returning_world(store_dir, is_default_scenarios, out);
+}
+
+fn inspect_scenario_store_returning_world(
+    store_dir: &Path,
+    is_default_scenarios: bool,
+    out: &mut Vec<ActiveWorkItem>,
+) -> Option<af_scenario::store::World> {
+    match scan_standard_locks_in(store_dir) {
+        LockScan::None => {}
+        LockScan::Held(lock_name) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::StoreLock,
+                store: store_dir.to_path_buf(),
+                id: lock_name,
+                state: "live Scenario Store lock held by a running process".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
+        LockScan::Unreadable(reason) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: store_dir.to_path_buf(),
+                id: "scenario-lock".to_string(),
+                state: format!("unreadable Scenario Store lock: {reason}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
+    }
     let runs_dir = store_dir.join("runs");
     let entries = match std::fs::read_dir(&runs_dir) {
         Ok(entries) => entries,
@@ -2363,7 +2538,7 @@ fn inspect_scenario_store(
                     writer_release: None,
                 });
             }
-            return;
+            return None;
         }
         Err(error) => {
             out.push(ActiveWorkItem {
@@ -2374,7 +2549,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
     };
     let mut has_scenario_lock = false;
@@ -2390,7 +2565,7 @@ fn inspect_scenario_store(
                     pending_approval: false,
                     writer_release: None,
                 });
-                return;
+                return None;
             }
         };
         let path = entry.path();
@@ -2398,20 +2573,26 @@ fn inspect_scenario_store(
         if name.starts_with("scenario-") && name.ends_with(".lock") {
             has_scenario_lock = true;
         }
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "lock")
-            && is_regular_file(&path)
-            && crate::storage::lock_held(&path)
-        {
-            out.push(ActiveWorkItem {
-                kind: ActiveWorkKind::StoreLock,
-                store: store_dir.to_path_buf(),
-                id: format!("runs/{name}"),
-                state: "live Scenario lock held by a running process".to_string(),
-                pending_approval: false,
-                writer_release: None,
-            });
+        if is_standard_lock(&name, &path) {
+            match probe_lock_file(&path) {
+                LockProbe::Free => {}
+                LockProbe::Held => out.push(ActiveWorkItem {
+                    kind: ActiveWorkKind::StoreLock,
+                    store: store_dir.to_path_buf(),
+                    id: format!("runs/{name}"),
+                    state: "live Scenario lock held by a running process".to_string(),
+                    pending_approval: false,
+                    writer_release: None,
+                }),
+                LockProbe::Unreadable(reason) => out.push(ActiveWorkItem {
+                    kind: ActiveWorkKind::UnreadableStore,
+                    store: store_dir.to_path_buf(),
+                    id: format!("runs/{name}"),
+                    state: format!("unreadable Scenario lock: {reason}"),
+                    pending_approval: false,
+                    writer_release: None,
+                }),
+            }
         }
     }
 
@@ -2429,7 +2610,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
@@ -2441,7 +2622,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
     };
 
@@ -2462,7 +2643,7 @@ fn inspect_scenario_store(
                     pending_approval: false,
                     writer_release: None,
                 });
-                return;
+                return None;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -2474,7 +2655,7 @@ fn inspect_scenario_store(
                     pending_approval: false,
                     writer_release: None,
                 });
-                return;
+                return None;
             }
         }
     }
@@ -2491,7 +2672,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Distinguish a never-initialized Task Store `runs/` dir (holding only Task run
@@ -2507,7 +2688,7 @@ fn inspect_scenario_store(
                     writer_release: None,
                 });
             }
-            return;
+            return None;
         }
         Err(error) => {
             out.push(ActiveWorkItem {
@@ -2518,7 +2699,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
     }
 
@@ -2533,7 +2714,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
         WalState::Unreadable(error) => {
             out.push(ActiveWorkItem {
@@ -2544,7 +2725,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
     }
 
@@ -2560,7 +2741,7 @@ fn inspect_scenario_store(
             pending_approval: false,
             writer_release: None,
         });
-        return;
+        return None;
     }
     let expected_marker = format!("{SCENARIO_STORE_SCHEMA}\n");
     match af_scenario::store::read(&marker_path, 128) {
@@ -2578,7 +2759,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
         Err(error) => {
             out.push(ActiveWorkItem {
@@ -2589,7 +2770,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
     }
 
@@ -2607,7 +2788,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
     }
 
@@ -2622,7 +2803,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
     };
     match inspect_wal(&db) {
@@ -2636,7 +2817,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
         WalState::Unreadable(error) => {
             out.push(ActiveWorkItem {
@@ -2647,7 +2828,7 @@ fn inspect_scenario_store(
                 pending_approval: false,
                 writer_release: None,
             });
-            return;
+            return None;
         }
     }
 
@@ -2684,6 +2865,7 @@ fn inspect_scenario_store(
             writer_release: Some(world.writer_version.clone()),
         });
     }
+    Some(world)
 }
 
 #[cfg(test)]
@@ -3976,5 +4158,221 @@ mod tests {
             "genuine SQLite internal sqlite_stat1 must still be allowed: {stat_items:?}"
         );
         assert_eq!(inspect_store_for_pin(&stat_dir, "0.8.1"), None);
+    }
+
+    #[test]
+    fn unreadable_locks_and_lock_directories_fail_closed_across_all_store_types() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let non_root = !nix::unistd::geteuid().is_root();
+        let outgoing = BTreeSet::from([VERSION.to_string()]);
+
+        // 1. Task Store: symlink lock, directory lock, chmod 000 lock, and chmod 000 Store dir.
+        let task_dir = root.path().join("task-store");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        drop(EventStore::open(task_dir.join("events.sqlite")).unwrap());
+        let dummy = root.path().join("dummy-lock-target");
+        std::fs::write(&dummy, b"").unwrap();
+
+        let task_sym_lock = task_dir.join("af-running.lock");
+        std::os::unix::fs::symlink(&dummy, &task_sym_lock).unwrap();
+        let mut items = Vec::new();
+        inspect_task_store(&task_dir, &outgoing, false, unix_now_ms(), &mut items);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.kind == ActiveWorkKind::UnreadableStore
+                    && i.writer_release.is_none()
+                    && i.state.contains("symlink or not a regular file")),
+            "{items:?}"
+        );
+        assert!(
+            inspect_store_for_pin(&task_dir, "0.8.1")
+                .as_deref()
+                .is_some_and(|r| r.contains("lock check failed")),
+            "{:?}",
+            inspect_store_for_pin(&task_dir, "0.8.1")
+        );
+        std::fs::remove_file(&task_sym_lock).unwrap();
+
+        let task_dir_lock = task_dir.join("dir.lock");
+        std::fs::create_dir(&task_dir_lock).unwrap();
+        assert!(
+            inspect_store_for_pin(&task_dir, "0.8.1")
+                .as_deref()
+                .is_some_and(|r| r.contains("symlink or not a regular file"))
+        );
+        std::fs::remove_dir(&task_dir_lock).unwrap();
+
+        if non_root {
+            let task_unreadable_lock = task_dir.join("af-running.lock");
+            std::fs::write(&task_unreadable_lock, b"").unwrap();
+            std::fs::set_permissions(
+                &task_unreadable_lock,
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+            let mut items = Vec::new();
+            inspect_task_store(&task_dir, &outgoing, false, unix_now_ms(), &mut items);
+            let pin_err = inspect_store_for_pin(&task_dir, "0.8.1");
+            std::fs::set_permissions(
+                &task_unreadable_lock,
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+            std::fs::remove_file(&task_unreadable_lock).unwrap();
+            assert!(
+                items
+                    .iter()
+                    .any(|i| i.kind == ActiveWorkKind::UnreadableStore
+                        && i.writer_release.is_none()
+                        && i.state.contains("cannot open lock file")),
+                "{items:?}"
+            );
+            assert!(
+                pin_err
+                    .as_deref()
+                    .is_some_and(|r| r.contains("lock check failed")),
+                "{pin_err:?}"
+            );
+
+            // Unreadable Task Store parent dir (`read_dir` EACCES).
+            std::fs::set_permissions(&task_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let mut dir_items = Vec::new();
+            inspect_task_store(&task_dir, &outgoing, false, unix_now_ms(), &mut dir_items);
+            let dir_pin_err = inspect_store_for_pin(&task_dir, "0.8.1");
+            std::fs::set_permissions(&task_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                dir_items.iter().any(
+                    |i| i.kind == ActiveWorkKind::UnreadableStore && i.writer_release.is_none()
+                ),
+                "{dir_items:?}"
+            );
+            assert!(
+                dir_pin_err
+                    .as_deref()
+                    .is_some_and(|r| r.contains("lock check failed")),
+                "{dir_pin_err:?}"
+            );
+        }
+
+        // 2. Project Store: chmod 000 `project.lock` and symlinked `project.lock`.
+        let project_dir = root.path().join("project-store");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        drop(EventStore::open(project_dir.join("events.sqlite")).unwrap());
+        let proj_lock = project_dir.join("project.lock");
+        std::os::unix::fs::symlink(&dummy, &proj_lock).unwrap();
+        assert!(
+            inspect_project_store_header(&project_dir, "0.8.1")
+                .as_deref()
+                .is_some_and(|r| r.contains("lock check failed"))
+        );
+        std::fs::remove_file(&proj_lock).unwrap();
+        if non_root {
+            std::fs::write(&proj_lock, b"").unwrap();
+            std::fs::set_permissions(&proj_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = inspect_project_store_header(&project_dir, "0.8.1");
+            std::fs::set_permissions(&proj_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&proj_lock).unwrap();
+            assert!(
+                err.as_deref().is_some_and(
+                    |r| r.contains("lock check failed") && r.contains("cannot open lock file")
+                ),
+                "{err:?}"
+            );
+        }
+
+        // 3. Scenario Store: unreadable `scenario-init.lock` (in Store root) and `runs/scheduler.lock`.
+        let sc_dir = root.path().join("scenario-store");
+        std::fs::create_dir_all(sc_dir.join("runs")).unwrap();
+        drop(EventStore::open(sc_dir.join("events.sqlite")).unwrap());
+        std::fs::write(
+            sc_dir.join("runs/scenario-owner"),
+            format!("{SCENARIO_STORE_SCHEMA}\n"),
+        )
+        .unwrap();
+        let init_lock = sc_dir.join("scenario-init.lock");
+        std::os::unix::fs::symlink(&dummy, &init_lock).unwrap();
+        assert!(
+            inspect_scenario_store_for_pin_world(&sc_dir, true)
+                .is_err_and(|e| e.contains("lock check failed"))
+        );
+        std::fs::remove_file(&init_lock).unwrap();
+        if non_root {
+            std::fs::write(&init_lock, b"").unwrap();
+            std::fs::set_permissions(&init_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = inspect_scenario_store_for_pin_world(&sc_dir, true);
+            std::fs::set_permissions(&init_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&init_lock).unwrap();
+            assert!(res.is_err_and(
+                |e| e.contains("lock check failed") && e.contains("cannot open lock file")
+            ));
+
+            let sched_lock = sc_dir.join("runs/scheduler.lock");
+            std::fs::write(&sched_lock, b"").unwrap();
+            std::fs::set_permissions(&sched_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let mut sc_items = Vec::new();
+            inspect_scenario_store(&sc_dir, true, &mut sc_items);
+            std::fs::set_permissions(&sched_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&sched_lock).unwrap();
+            assert!(
+                sc_items
+                    .iter()
+                    .any(|i| i.kind == ActiveWorkKind::UnreadableStore
+                        && i.id == "runs/scheduler.lock"
+                        && i.writer_release.is_none()
+                        && i.state.contains("cannot open lock file")),
+                "{sc_items:?}"
+            );
+        }
+
+        // 4. AFL Store: unreadable `runs.sqlite-afl-subrun`, `launch.lock`, and unreadable AFL dir.
+        let afl_dir = root.path().join("afl-store");
+        std::fs::create_dir_all(&afl_dir).unwrap();
+        let subrun_lock = afl_dir.join("runs.sqlite-afl-subrun");
+        std::os::unix::fs::symlink(&dummy, &subrun_lock).unwrap();
+        assert!(
+            inspect_afl_store_for_pin(&afl_dir)
+                .as_deref()
+                .is_some_and(|r| r.contains("unreadable AFL Store lock"))
+        );
+        std::fs::remove_file(&subrun_lock).unwrap();
+        if non_root {
+            std::fs::write(&subrun_lock, b"").unwrap();
+            std::fs::set_permissions(&subrun_lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let mut afl_items = Vec::new();
+            inspect_afl_dir(&afl_dir, &mut afl_items);
+            let afl_pin_err = inspect_afl_store_for_pin(&afl_dir);
+            std::fs::set_permissions(&subrun_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&subrun_lock).unwrap();
+            assert!(
+                afl_items
+                    .iter()
+                    .any(|i| i.kind == ActiveWorkKind::UnreadableStore
+                        && i.writer_release.is_none()
+                        && i.state.contains("cannot open lock file")),
+                "{afl_items:?}"
+            );
+            assert!(
+                afl_pin_err
+                    .as_deref()
+                    .is_some_and(|r| r.contains("unreadable AFL Store lock")),
+                "{afl_pin_err:?}"
+            );
+
+            std::fs::set_permissions(&afl_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let mut afl_dir_items = Vec::new();
+            inspect_afl_dir(&afl_dir, &mut afl_dir_items);
+            std::fs::set_permissions(&afl_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                afl_dir_items
+                    .iter()
+                    .any(|i| i.kind == ActiveWorkKind::UnreadableStore
+                        && i.writer_release.is_none()
+                        && i.state.contains("cannot read directory")),
+                "{afl_dir_items:?}"
+            );
+        }
     }
 }
