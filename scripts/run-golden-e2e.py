@@ -447,25 +447,207 @@ def _strict_json_equal(actual: Any, expected: Any) -> bool:
     return actual == expected
 
 
+MAX_DIAGNOSTIC_SAMPLES = 5
+MAX_DIAG_VALUE_CHARS = 120
+MAX_DIAG_KEY_CHARS = 64
+MAX_DIAG_ITEMS = 5
+MAX_DIAG_DEPTH = 2
+
+
+def _format_bounded_value(
+    value: Any,
+    *,
+    max_chars: int = MAX_DIAG_VALUE_CHARS,
+    max_items: int = MAX_DIAG_ITEMS,
+    max_depth: int = MAX_DIAG_DEPTH,
+) -> str:
+    """Format an untrusted value within strictly bounded time and string size.
+
+    Never calls repr() or str() on an entire container or giant string/int before bounding it.
+    """
+    if value is None or isinstance(value, bool):
+        return repr(value)
+    if isinstance(value, int):
+        if value.bit_length() > 256:
+            sign = "-" if value < 0 else ""
+            return f"<{sign}int bits={value.bit_length()}>"
+        text = str(value)
+        if len(text) > max_chars:
+            return text[: max(1, max_chars - 3)] + "..."
+        return text
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, str):
+        if len(value) <= max_chars:
+            r = repr(value)
+            if len(r) <= max_chars:
+                return r
+        snippet_limit = max(8, max_chars - 24)
+        snippet = repr(value[:snippet_limit])
+        if len(snippet) > snippet_limit + 2:
+            snippet = snippet[:snippet_limit] + "..."
+        return f"{snippet} (len={len(value)})"
+    if isinstance(value, list):
+        if max_depth <= 0:
+            return f"<list len={len(value)}>"
+        shown = min(len(value), max_items)
+        item_budget = max(16, max_chars // max(1, shown))
+        parts = [
+            _format_bounded_value(
+                item,
+                max_chars=item_budget,
+                max_items=max(2, max_items // 2),
+                max_depth=max_depth - 1,
+            )
+            for item in value[:shown]
+        ]
+        if len(value) > shown:
+            parts.append(f"... (+{len(value) - shown} more, len={len(value)})")
+        out = "[" + ", ".join(parts) + "]"
+        if len(out) > max_chars + 32:
+            out = out[:max_chars] + f"... (len={len(value)})]"
+        return out
+    if isinstance(value, tuple):
+        if max_depth <= 0:
+            return f"<tuple len={len(value)}>"
+        shown = min(len(value), max_items)
+        item_budget = max(16, max_chars // max(1, shown))
+        parts = [
+            _format_bounded_value(
+                item,
+                max_chars=item_budget,
+                max_items=max(2, max_items // 2),
+                max_depth=max_depth - 1,
+            )
+            for item in value[:shown]
+        ]
+        if len(value) > shown:
+            parts.append(f"... (+{len(value) - shown} more, len={len(value)})")
+        out = "(" + ", ".join(parts) + ")"
+        if len(out) > max_chars + 32:
+            out = out[:max_chars] + f"... (len={len(value)}))"
+        return out
+    if isinstance(value, dict):
+        if max_depth <= 0:
+            return f"<dict len={len(value)}>"
+        shown = min(len(value), max_items)
+        item_budget = max(16, max_chars // max(1, shown))
+        parts = []
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= shown:
+                break
+            kf = _format_bounded_value(k, max_chars=MAX_DIAG_KEY_CHARS, max_items=2, max_depth=0)
+            vf = _format_bounded_value(
+                v,
+                max_chars=item_budget,
+                max_items=max(2, max_items // 2),
+                max_depth=max_depth - 1,
+            )
+            parts.append(f"{kf}: {vf}")
+        if len(value) > shown:
+            parts.append(f"... (+{len(value) - shown} more, len={len(value)})")
+        out = "{" + ", ".join(parts) + "}"
+        if len(out) > max_chars + 32:
+            out = out[:max_chars] + f"... (len={len(value)})}}"
+        return out
+    return f"<{type(value).__name__}>"
+
+
+def _format_bounded_keys(
+    keys: set[Any], max_items: int = MAX_DIAGNOSTIC_SAMPLES
+) -> str:
+    """Select and format up to max_items keys in O(|keys| log max_items) without sorting all keys."""
+    total = len(keys)
+    if total == 0:
+        return "[]"
+    sample = heapq.nsmallest(
+        max_items,
+        (_format_bounded_value(k, max_chars=MAX_DIAG_KEY_CHARS, max_depth=0) for k in keys),
+    )
+    if total > max_items:
+        return f"[{', '.join(sample)}, ... (+{total - max_items} more, total={total})]"
+    return f"[{', '.join(sample)}]"
+
+
+def _format_key_mismatch(
+    actual_keys: set[Any],
+    required_keys: set[str] | frozenset[str],
+    allowed_keys: set[str] | frozenset[str] | None = None,
+) -> str:
+    allowed = required_keys if allowed_keys is None else allowed_keys
+    missing = sorted(required_keys - actual_keys)
+    extra = actual_keys - allowed
+    return f"(missing={missing}, extra={_format_bounded_keys(extra)})"
+
+
+def _format_bounded_pair(pair: tuple[str, str, int]) -> str:
+    f, c, s = pair
+    f_s = f if len(f) <= MAX_DIAG_KEY_CHARS else f"{f[:MAX_DIAG_KEY_CHARS]}...(len={len(f)})"
+    c_s = c if len(c) <= MAX_DIAG_KEY_CHARS else f"{c[:MAX_DIAG_KEY_CHARS]}...(len={len(c)})"
+    s_s = _format_bounded_value(s, max_chars=32, max_depth=0)
+    return f"{f_s}:{c_s}@{s_s}"
+
+
+def _find_rust_int_range_violations(
+    root: Any, label: str, max_samples: int = MAX_DIAGNOSTIC_SAMPLES
+) -> tuple[int, list[str]]:
+    """Iteratively check all JSON integers (excluding bool) against Rust [i64::MIN, u64::MAX]."""
+    total = 0
+    samples: list[str] = []
+    stack: list[tuple[str, Any]] = [("$", root)]
+    while stack:
+        path, val = stack.pop()
+        if _is_strict_int(val):
+            if val < I64_MIN or val > U64_MAX:
+                total += 1
+                if len(samples) < max_samples:
+                    samples.append(
+                        f"{label}: integer at {path} out of Rust [i64::MIN, u64::MAX] range: "
+                        f"{_format_bounded_value(val, max_chars=48)}"
+                    )
+        elif isinstance(val, dict):
+            want_path = len(samples) < max_samples
+            items = list(val.items())
+            for k, v in reversed(items):
+                if want_path:
+                    if len(path) < 120:
+                        k_disp = _format_bounded_value(k, max_chars=32, max_depth=0)
+                        child_path = f"{path}[{k_disp}]"
+                    else:
+                        child_path = path + "[...]"
+                else:
+                    child_path = ""
+                stack.append((child_path, v))
+        elif isinstance(val, list):
+            want_path = len(samples) < max_samples
+            for idx in range(len(val) - 1, -1, -1):
+                if want_path:
+                    child_path = f"{path}[{idx}]" if len(path) < 120 else path + "[...]"
+                else:
+                    child_path = ""
+                stack.append((child_path, val[idx]))
+    return total, samples
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, val in pairs:
         if key in obj:
-            raise ValueError(f"duplicate JSON object key {key!r}")
+            raise ValueError(f"duplicate JSON object key {_format_bounded_value(key, max_chars=MAX_DIAG_KEY_CHARS)}")
         obj[key] = val
     return obj
 
 
 def _reject_nonfinite_constant(token: str) -> Any:
-    raise ValueError(f"non-finite JSON constant {token!r}")
+    raise ValueError(f"non-finite JSON constant {_format_bounded_value(token, max_chars=48)}")
 
 
 def _parse_finite_float(token: str) -> float:
     val = float(token)
     if not math.isfinite(val):
-        raise ValueError(f"non-finite JSON float literal {token!r}")
+        raise ValueError(f"non-finite JSON float literal {_format_bounded_value(token, max_chars=48)}")
     if val == 0.0 and math.copysign(1.0, val) < 0:
-        raise ValueError(f"negative-zero JSON float literal {token!r}")
+        raise ValueError(f"negative-zero JSON float literal {_format_bounded_value(token, max_chars=48)}")
     return val
 
 
@@ -744,6 +926,14 @@ def run_cmd(
             "stdout": out_raw.decode("utf-8", errors="replace"),
             "stderr": f"timeout after {timeout}s",
         }
+    except OSError as exc:
+        return {
+            "cmd": cmd,
+            "exit_code": 127 if isinstance(exc, FileNotFoundError) else 126,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "stdout": "",
+            "stderr": f"failed to launch subprocess: {exc}",
+        }
 
 
 def validate_version(cmd_res: dict[str, Any]) -> tuple[bool, str, str | None]:
@@ -822,16 +1012,15 @@ def _validate_monitor_operands(operands: Any, label: str) -> None:
     expected = MONITOR_OPERAND_REQ_KEYS | ({"grant"} if has_grant else set())
     if keys != expected:
         raise ValueError(
-            f"{label}: monitor operands keys mismatch "
-            f"(missing={sorted(expected - keys)}, extra={sorted(keys - expected)})"
+            f"{label}: monitor operands keys mismatch {_format_key_mismatch(keys, expected)}"
         )
     if not isinstance(operands["name"], str):
         raise ValueError(f"{label}: monitor name must be a string")
     if operands["mode"] not in ("on_diff", "on_tick"):
-        raise ValueError(f"{label}: invalid monitor mode {operands['mode']!r}")
+        raise ValueError(f"{label}: invalid monitor mode {_format_bounded_value(operands['mode'])}")
     if not _is_pos_u64(operands["every_ms"]):
         raise ValueError(
-            f"{label}: invalid monitor every_ms {operands['every_ms']!r} (must be 1..={U64_MAX})"
+            f"{label}: invalid monitor every_ms {_format_bounded_value(operands['every_ms'])} (must be 1..={U64_MAX})"
         )
     if has_grant:
         grant = operands["grant"]
@@ -846,11 +1035,11 @@ def _validate_monitor_operands(operands: Any, label: str) -> None:
             raise ValueError(f"{label}: invalid monitor grant targets")
         if not _is_pos_u64(grant["max_sends"]):
             raise ValueError(
-                f"{label}: invalid monitor grant max_sends {grant['max_sends']!r} (must be 1..={U64_MAX})"
+                f"{label}: invalid monitor grant max_sends {_format_bounded_value(grant['max_sends'])} (must be 1..={U64_MAX})"
             )
         if not _is_pos_u64(grant["expires_ms"]):
             raise ValueError(
-                f"{label}: invalid monitor grant expires_ms {grant['expires_ms']!r} (must be 1..={U64_MAX})"
+                f"{label}: invalid monitor grant expires_ms {_format_bounded_value(grant['expires_ms'])} (must be 1..={U64_MAX})"
             )
 
 
@@ -881,8 +1070,7 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
     ir_keys = set(ir.keys())
     if ir_keys != IR_TOP_KEYS:
         raise ValueError(
-            f"{label}: ir keys mismatch "
-            f"(missing={sorted(IR_TOP_KEYS - ir_keys)}, extra={sorted(ir_keys - IR_TOP_KEYS)})"
+            f"{label}: ir keys mismatch {_format_key_mismatch(ir_keys, IR_TOP_KEYS)}"
         )
     if (
         ir["schema"] != EXPECTED_IR_SCHEMA
@@ -892,14 +1080,16 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
     ):
         raise ValueError(
             f"{label}: expected {EXPECTED_IR_SCHEMA!r} (afl_version=1, opt_mode='none'), "
-            f"got schema={ir['schema']!r}, afl_version={ir['afl_version']!r}, opt_mode={ir['opt_mode']!r}"
+            f"got schema={_format_bounded_value(ir['schema'])}, "
+            f"afl_version={_format_bounded_value(ir['afl_version'])}, "
+            f"opt_mode={_format_bounded_value(ir['opt_mode'])}"
         )
     workflow_id = ir["workflow_id"]
     if not isinstance(workflow_id, str) or not IDENTIFIER_RE.fullmatch(workflow_id):
-        raise ValueError(f"{label}: invalid ir.workflow_id {workflow_id!r}")
+        raise ValueError(f"{label}: invalid ir.workflow_id {_format_bounded_value(workflow_id)}")
     claimed_digest = ir["ir_digest"]
     if not _is_sha256_digest(claimed_digest):
-        raise ValueError(f"{label}: invalid ir.ir_digest {claimed_digest!r}")
+        raise ValueError(f"{label}: invalid ir.ir_digest {_format_bounded_value(claimed_digest)}")
 
     inputs = ir["inputs"]
     if not isinstance(inputs, list):
@@ -1028,14 +1218,13 @@ def validate_compile_output(
         if top_keys != COMPILATION_TOP_KEYS:
             raise ValueError(
                 f"compile: top-level keys mismatch "
-                f"(missing={sorted(COMPILATION_TOP_KEYS - top_keys)}, "
-                f"extra={sorted(top_keys - COMPILATION_TOP_KEYS)})"
+                f"{_format_key_mismatch(top_keys, COMPILATION_TOP_KEYS)}"
             )
         schema = payload.get("schema")
-        entry["schema"] = schema
+        entry["schema"] = schema if isinstance(schema, str) and len(schema) <= 128 else None
         if schema != EXPECTED_COMPILATION_SCHEMA:
             raise ValueError(
-                f"compile: expected schema {EXPECTED_COMPILATION_SCHEMA!r}, got {schema!r}"
+                f"compile: expected schema {EXPECTED_COMPILATION_SCHEMA!r}, got {_format_bounded_value(schema)}"
             )
 
         ir_digest = validate_and_hash_identity_ir(payload.get("ir"), "compile")
@@ -1048,8 +1237,7 @@ def validate_compile_output(
         if sm_keys != SOURCEMAP_KEYS:
             raise ValueError(
                 f"compile: source_map keys mismatch "
-                f"(missing={sorted(SOURCEMAP_KEYS - sm_keys)}, "
-                f"extra={sorted(sm_keys - SOURCEMAP_KEYS)})"
+                f"{_format_key_mismatch(sm_keys, SOURCEMAP_KEYS)}"
             )
         spans = source_map.get("spans")
         if not isinstance(spans, dict):
@@ -1202,8 +1390,9 @@ def _validate_case_events(
         ev_keys = set(ev.keys())
         if ev_keys != EVENT_KEYS:
             errors.append(
-                f"{ctx}: events[{idx}] keys mismatch: missing={sorted(EVENT_KEYS - ev_keys)}, "
-                f"extra={sorted(ev_keys - EVENT_KEYS)}"
+                f"{ctx}: events[{idx}] keys mismatch: "
+                f"missing={sorted(EVENT_KEYS - ev_keys)}, "
+                f"extra={_format_bounded_keys(ev_keys - EVENT_KEYS)}"
             )
             return errors
         seq = ev["sequence"]
@@ -1211,10 +1400,10 @@ def _validate_case_events(
         step = ev["step"]
         kind = ev["kind"]
         if not _is_u64(seq):
-            errors.append(f"{ctx}: events[{idx}].sequence invalid: {seq!r}")
+            errors.append(f"{ctx}: events[{idx}].sequence invalid: {_format_bounded_value(seq)}")
             return errors
         if not _is_u64(boot):
-            errors.append(f"{ctx}: events[{idx}].boot_ms invalid: {boot!r}")
+            errors.append(f"{ctx}: events[{idx}].boot_ms invalid: {_format_bounded_value(boot)}")
             return errors
         if not isinstance(step, str) or not isinstance(kind, str):
             errors.append(f"{ctx}: events[{idx}] step/kind must be strings")
@@ -1268,7 +1457,10 @@ def _validate_case_events(
             ordered = [first_by_kind[k] for k in needed]
             steps = {e["step"] for e in ordered}
             if len(steps) != 1:
-                errors.append(f"{ctx}: reconciliation events span multiple steps {sorted(steps)}")
+                errors.append(
+                    f"{ctx}: reconciliation events span multiple steps "
+                    f"{_format_bounded_value(sorted(steps))}"
+                )
             seqs = [e["sequence"] for e in ordered]
             if seqs != sorted(seqs) or len(set(seqs)) != len(seqs):
                 errors.append(f"{ctx}: reconciliation events out of order: {seqs}")
@@ -1365,10 +1557,8 @@ def validate_simulation_report(
 
     top_keys = set(parsed.keys())
     if top_keys != REPORT_TOP_KEYS:
-        missing = sorted(REPORT_TOP_KEYS - top_keys)
-        extra = sorted(top_keys - REPORT_TOP_KEYS)
         errors.append(
-            f"simulation: top-level keys mismatch (missing={missing}, extra={extra})"
+            f"simulation: top-level keys mismatch {_format_key_mismatch(top_keys, REPORT_TOP_KEYS)}"
         )
 
     schema = parsed.get("schema")
@@ -1381,42 +1571,60 @@ def validate_simulation_report(
     reported_failed = parsed.get("failed")
     suites = parsed.get("suites")
 
-    summary["schema"] = schema
-    summary["cost_mode"] = cost_mode
-    summary["paid_budget_verified"] = paid_budget_verified
-    summary["faults"] = faults
-    summary["seed_start"] = seed_start
-    summary["seed_end"] = seed_end
-    summary["cases_passed"] = reported_passed
-    summary["cases_failed"] = reported_failed
+    summary["schema"] = (
+        schema if isinstance(schema, str) and len(schema) <= 128 else _format_bounded_value(schema)
+    )
+    summary["cost_mode"] = (
+        cost_mode
+        if isinstance(cost_mode, str) and len(cost_mode) <= 128
+        else _format_bounded_value(cost_mode)
+    )
+    summary["paid_budget_verified"] = (
+        paid_budget_verified
+        if type(paid_budget_verified) is bool
+        else _format_bounded_value(paid_budget_verified)
+    )
+    summary["faults"] = faults if type(faults) is bool else _format_bounded_value(faults)
+    summary["seed_start"] = (
+        seed_start if _is_strict_int(seed_start) and I64_MIN <= seed_start <= U64_MAX else _format_bounded_value(seed_start)
+    )
+    summary["seed_end"] = (
+        seed_end if _is_strict_int(seed_end) and I64_MIN <= seed_end <= U64_MAX else _format_bounded_value(seed_end)
+    )
+    summary["cases_passed"] = (
+        reported_passed if _is_strict_int(reported_passed) and I64_MIN <= reported_passed <= U64_MAX else _format_bounded_value(reported_passed)
+    )
+    summary["cases_failed"] = (
+        reported_failed if _is_strict_int(reported_failed) and I64_MIN <= reported_failed <= U64_MAX else _format_bounded_value(reported_failed)
+    )
 
     if schema != EXPECTED_SIM_REPORT_SCHEMA:
         errors.append(
-            f"simulation: expected schema {EXPECTED_SIM_REPORT_SCHEMA!r}, got {schema!r}"
+            f"simulation: expected schema {EXPECTED_SIM_REPORT_SCHEMA!r}, got {_format_bounded_value(schema)}"
         )
     if cost_mode != EXPECTED_COST_MODE:
         errors.append(
-            f"simulation: expected cost_mode {EXPECTED_COST_MODE!r}, got {cost_mode!r}"
+            f"simulation: expected cost_mode {EXPECTED_COST_MODE!r}, got {_format_bounded_value(cost_mode)}"
         )
     if type(paid_budget_verified) is not bool:
         errors.append(
-            f"simulation: paid_budget_verified must be boolean, got {paid_budget_verified!r}"
+            f"simulation: paid_budget_verified must be boolean, got {_format_bounded_value(paid_budget_verified)}"
         )
     if faults is not True:
-        errors.append(f"simulation: expected faults=true, got {faults!r}")
+        errors.append(f"simulation: expected faults=true, got {_format_bounded_value(faults)}")
     if not _is_strict_int(seed_start) or seed_start != expected_seed_start:
         errors.append(
-            f"simulation: expected seed_start={expected_seed_start}, got {seed_start!r}"
+            f"simulation: expected seed_start={expected_seed_start}, got {_format_bounded_value(seed_start)}"
         )
     if not _is_strict_int(seed_end) or seed_end != expected_seed_end:
         errors.append(
-            f"simulation: expected seed_end={expected_seed_end}, got {seed_end!r}"
+            f"simulation: expected seed_end={expected_seed_end}, got {_format_bounded_value(seed_end)}"
         )
     if not _is_strict_int(reported_failed) or reported_failed != 0:
-        errors.append(f"simulation: expected failed=0, got {reported_failed!r}")
+        errors.append(f"simulation: expected failed=0, got {_format_bounded_value(reported_failed)}")
     if not _is_strict_int(reported_passed) or reported_passed != expected_unique:
         errors.append(
-            f"simulation: expected passed={expected_unique}, got {reported_passed!r}"
+            f"simulation: expected passed={expected_unique}, got {_format_bounded_value(reported_passed)}"
         )
 
     if not isinstance(suites, list) or len(suites) != 1:
@@ -1424,6 +1632,12 @@ def validate_simulation_report(
             f"simulation: expected suites array of length 1, got "
             f"{len(suites) if isinstance(suites, list) else type(suites).__name__}"
         )
+        int_vio_count, int_vio_samples = _find_rust_int_range_violations(parsed, "simulation")
+        if int_vio_count > 0:
+            errors.append(
+                f"simulation: {int_vio_count} integer(s) outside Rust [i64::MIN, u64::MAX] range "
+                f"(e.g. {'; '.join(int_vio_samples)})"
+            )
         summary["errors"] = errors
         summary["error"] = "; ".join(errors[:5])
         return summary
@@ -1438,9 +1652,7 @@ def validate_simulation_report(
     suite_keys = set(suite.keys())
     if suite_keys != SUITE_REPORT_KEYS:
         errors.append(
-            f"simulation: suites[0] keys mismatch "
-            f"(missing={sorted(SUITE_REPORT_KEYS - suite_keys)}, "
-            f"extra={sorted(suite_keys - SUITE_REPORT_KEYS)})"
+            f"simulation: suites[0] keys mismatch {_format_key_mismatch(suite_keys, SUITE_REPORT_KEYS)}"
         )
 
     suite_file = suite.get("file")
@@ -1448,23 +1660,31 @@ def validate_simulation_report(
     suite_error = suite.get("error")
     cases = suite.get("cases")
 
-    summary["file"] = suite_file
-    summary["ir_digest"] = suite_ir_digest
+    summary["file"] = (
+        suite_file
+        if isinstance(suite_file, str) and len(suite_file) <= 256
+        else _format_bounded_value(suite_file)
+    )
+    summary["ir_digest"] = (
+        suite_ir_digest
+        if isinstance(suite_ir_digest, str) and len(suite_ir_digest) <= 128
+        else _format_bounded_value(suite_ir_digest)
+    )
 
     suite_file_is_str = isinstance(suite_file, str)
     if suite_error is not None:
-        errors.append(f"simulation: suite error: {suite_error}")
+        errors.append(f"simulation: suite error: {_format_bounded_value(suite_error)}")
     if not suite_file_is_str:
         errors.append(
             f"simulation: suite file identity must be string {sc.sim!r}, got "
-            f"{type(suite_file).__name__} ({suite_file!r})"
+            f"{type(suite_file).__name__} ({_format_bounded_value(suite_file)})"
         )
     elif suite_file != sc.sim:
         errors.append(
-            f"simulation: suite file identity mismatch: expected {sc.sim!r}, got {suite_file!r}"
+            f"simulation: suite file identity mismatch: expected {sc.sim!r}, got {_format_bounded_value(suite_file)}"
         )
     if not _is_sha256_digest(suite_ir_digest):
-        errors.append(f"simulation: invalid suite ir_digest {suite_ir_digest!r}")
+        errors.append(f"simulation: invalid suite ir_digest {_format_bounded_value(suite_ir_digest)}")
     elif expected_ir_digest is not None and suite_ir_digest != expected_ir_digest:
         errors.append(
             f"simulation: suite ir_digest {suite_ir_digest} != compiled ir_digest {expected_ir_digest}"
@@ -1482,7 +1702,7 @@ def validate_simulation_report(
         return summary
 
     expected_by_name = {c.name: c for c in expected_suite.cases}
-    max_diag_sample = 5
+    max_diag_sample = MAX_DIAGNOSTIC_SAMPLES
 
     seen_pairs: set[tuple[str, str, int]] = set()
     valid_expected_seen: set[tuple[str, str, int]] = set()
@@ -1510,115 +1730,147 @@ def validate_simulation_report(
         if not isinstance(case, dict):
             _record_case_error(f"simulation: cases[{idx}] must be an object")
             continue
+
         case_keys = set(case.keys())
-        if case_keys != CASE_REPORT_KEYS:
+        keys_match = case_keys == CASE_REPORT_KEYS
+        if not keys_match:
             if len(per_case_error_samples) < max_diag_sample:
-                missing_keys = sorted(CASE_REPORT_KEYS - case_keys)
-                extra_keys = heapq.nsmallest(max_diag_sample, case_keys - CASE_REPORT_KEYS)
                 _record_case_error(
                     f"simulation: cases[{idx}] keys mismatch "
-                    f"(missing={missing_keys}, extra={extra_keys})"
+                    f"{_format_key_mismatch(case_keys, CASE_REPORT_KEYS)}"
                 )
             else:
                 per_case_error_count += 1
-            continue
 
-        name = case["name"]
-        seed = case["seed"]
-        ctx = f"{sc.id}/{name}@seed={seed}"
+        has_name = "name" in case
+        has_seed = "seed" in case
+        name = case.get("name")
+        seed = case.get("seed")
+        ctx_name = (
+            name
+            if isinstance(name, str) and len(name) <= MAX_DIAG_KEY_CHARS
+            else _format_bounded_value(name, max_chars=MAX_DIAG_KEY_CHARS, max_depth=0)
+        )
+        ctx_seed = _format_bounded_value(seed, max_chars=32, max_depth=0)
+        ctx = f"{sc.id}/{ctx_name}@seed={ctx_seed}"
 
-        name_is_str = isinstance(name, str)
-        seed_is_int = _is_strict_int(seed)
+        name_is_str = has_name and isinstance(name, str)
+        seed_is_int = has_seed and _is_strict_int(seed)
         seed_in_range = seed_is_int and (expected_seed_start <= seed <= expected_seed_end)
 
+        # Always run expected/unexpected pair and duplicate tracking whenever the case dict
+        # carries a well-typed (name, seed), even if the case dict also has extra/missing keys
+        # or an unexpected case name / out-of-range integer seed.
+        pair: tuple[str, str, int] | None = None
+        is_expected_pair = False
+        if name_is_str and seed_is_int:
+            pair_file = suite_file if suite_file_is_str else "<invalid-file>"
+            pair = (pair_file, name, seed)
+            if pair in seen_pairs:
+                duplicate_count += 1
+                if pair not in duplicate_sample:
+                    if len(duplicate_sample) < max_diag_sample:
+                        duplicate_sample.append(pair)
+                        duplicate_sample.sort()
+                    elif pair < duplicate_sample[-1]:
+                        duplicate_sample[-1] = pair
+                        duplicate_sample.sort()
+                continue
+            seen_pairs.add(pair)
+
+            is_expected_pair = (
+                suite_file_is_str
+                and suite_file == expected_suite.sim_file
+                and name in expected_by_name
+                and seed_in_range
+            )
+            if is_expected_pair:
+                valid_expected_seen.add(pair)
+                seen_by_case[name] = seen_by_case.get(name, 0) + 1
+            else:
+                extra_count += 1
+
         if not name_is_str:
-            _record_case_error(f"simulation: cases[{idx}] unexpected case name {name!r}")
+            if has_name:
+                _record_case_error(
+                    f"simulation: cases[{idx}] unexpected case name {_format_bounded_value(name)}"
+                )
             continue
         if not seed_is_int:
             if name not in expected_by_name:
-                _record_case_error(f"simulation: cases[{idx}] unexpected case name {name!r}")
-            _record_case_error(
-                f"{ctx}: seed {seed!r} out of expected range {expected_seed_start}..={expected_seed_end}"
-            )
+                _record_case_error(
+                    f"simulation: cases[{idx}] unexpected case name {_format_bounded_value(name)}"
+                )
+            if has_seed:
+                _record_case_error(
+                    f"{ctx}: seed {_format_bounded_value(seed)} out of expected range "
+                    f"{expected_seed_start}..={expected_seed_end}"
+                )
             continue
-
-        # Record every well-typed (file, case, seed) pair BEFORE checking expected_by_name
-        # so unexpected case names and out-of-range integer seeds are reflected in unexpected-pair
-        # and duplicate accounting (bounded to <= max_diag_sample diagnostic samples).
-        pair_file = suite_file if suite_file_is_str else "<invalid-file>"
-        pair = (pair_file, name, seed)
-        if pair in seen_pairs:
-            duplicate_count += 1
-            if pair not in duplicate_sample:
-                if len(duplicate_sample) < max_diag_sample:
-                    duplicate_sample.append(pair)
-                    duplicate_sample.sort()
-                elif pair < duplicate_sample[-1]:
-                    duplicate_sample[-1] = pair
-                    duplicate_sample.sort()
-            continue
-        seen_pairs.add(pair)
-
-        is_expected_pair = (
-            suite_file_is_str
-            and suite_file == expected_suite.sim_file
-            and name in expected_by_name
-            and seed_in_range
-        )
-        if is_expected_pair:
-            valid_expected_seen.add(pair)
-            seen_by_case[name] = seen_by_case.get(name, 0) + 1
-        else:
-            extra_count += 1
-
         if name not in expected_by_name:
-            _record_case_error(f"simulation: cases[{idx}] unexpected case name {name!r}")
+            _record_case_error(
+                f"simulation: cases[{idx}] unexpected case name {_format_bounded_value(name)}"
+            )
             if not seed_in_range:
                 _record_case_error(
-                    f"{ctx}: seed {seed!r} out of expected range {expected_seed_start}..={expected_seed_end}"
+                    f"{ctx}: seed {_format_bounded_value(seed)} out of expected range "
+                    f"{expected_seed_start}..={expected_seed_end}"
                 )
             continue
         if not seed_in_range:
             _record_case_error(
-                f"{ctx}: seed {seed!r} out of expected range {expected_seed_start}..={expected_seed_end}"
+                f"{ctx}: seed {_format_bounded_value(seed)} out of expected range "
+                f"{expected_seed_start}..={expected_seed_end}"
             )
+            continue
+        if not keys_match:
+            # Pair & duplicate accounting already completed above; do not admit schema-invalid rows.
             continue
 
         case_errors: list[str] = []
         if case["passed"] is not True:
-            case_errors.append(f"{ctx}: passed is {case['passed']!r}, expected True")
+            case_errors.append(
+                f"{ctx}: passed is {_format_bounded_value(case['passed'])}, expected True"
+            )
 
         failures = case["failures"]
         if not isinstance(failures, list) or failures:
-            case_errors.append(f"{ctx}: expected empty failures list, got {failures!r}")
+            case_errors.append(
+                f"{ctx}: expected empty failures list, got {_format_bounded_value(failures)}"
+            )
 
         exp = expected_by_name[name]
         status = case["status"]
         if not isinstance(status, str) or status != exp.status:
             case_errors.append(
-                f"{ctx}: outcome status mismatch: expected {exp.status!r}, got {status!r}"
+                f"{ctx}: outcome status mismatch: expected {exp.status!r}, "
+                f"got {_format_bounded_value(status)}"
             )
 
         reason = case["reason"]
         if reason is not None and (not isinstance(reason, str) or reason not in VALID_REASONS):
-            case_errors.append(f"{ctx}: invalid reason {reason!r}")
+            case_errors.append(f"{ctx}: invalid reason {_format_bounded_value(reason)}")
         if exp.reason is not None and reason != exp.reason:
             case_errors.append(
-                f"{ctx}: outcome reason mismatch: expected {exp.reason!r}, got {reason!r}"
+                f"{ctx}: outcome reason mismatch: expected {exp.reason!r}, "
+                f"got {_format_bounded_value(reason)}"
             )
         if exp.reason is None and exp.status == "succeeded" and reason is not None:
-            case_errors.append(f"{ctx}: unexpected non-null reason {reason!r} on succeeded case")
+            case_errors.append(
+                f"{ctx}: unexpected non-null reason {_format_bounded_value(reason)} on succeeded case"
+            )
 
         error_code = case["error_code"]
         if error_code is not None and not isinstance(error_code, str):
-            case_errors.append(f"{ctx}: invalid error_code {error_code!r}")
+            case_errors.append(f"{ctx}: invalid error_code {_format_bounded_value(error_code)}")
         if exp.error_code is not None and error_code != exp.error_code:
             case_errors.append(
-                f"{ctx}: error_code mismatch: expected {exp.error_code!r}, got {error_code!r}"
+                f"{ctx}: error_code mismatch: expected {exp.error_code!r}, "
+                f"got {_format_bounded_value(error_code)}"
             )
         if exp.error_code is None and exp.status == "succeeded" and error_code is not None:
             case_errors.append(
-                f"{ctx}: unexpected non-null error_code {error_code!r} on succeeded case"
+                f"{ctx}: unexpected non-null error_code {_format_bounded_value(error_code)} on succeeded case"
             )
 
         if case["detail"] is not None and not isinstance(case["detail"], str):
@@ -1632,15 +1884,23 @@ def validate_simulation_report(
                 if out_k not in outputs or not _strict_json_equal(outputs[out_k], out_v):
                     actual_v = outputs.get(out_k)
                     case_errors.append(
-                        f"{ctx}: output {out_k!r} mismatch: expected {out_v!r} "
-                        f"({type(out_v).__name__}), got {actual_v!r} ({type(actual_v).__name__})"
+                        f"{ctx}: output {out_k!r} mismatch: expected {_format_bounded_value(out_v)} "
+                        f"({type(out_v).__name__}), got {_format_bounded_value(actual_v)} "
+                        f"({type(actual_v).__name__})"
                     )
+            out_int_vio_count, out_int_vio_samples = _find_rust_int_range_violations(
+                outputs, f"{ctx}: outputs"
+            )
+            if out_int_vio_count > 0:
+                case_errors.extend(out_int_vio_samples)
 
         for field_name in ("boot_ms", "active_ms", "valid_quorum_count"):
             if not _is_u64(case[field_name]):
-                case_errors.append(f"{ctx}: invalid {field_name}={case[field_name]!r}")
+                case_errors.append(
+                    f"{ctx}: invalid {field_name}={_format_bounded_value(case[field_name])}"
+                )
         if not _is_i64(case["utc_ms"]):
-            case_errors.append(f"{ctx}: invalid utc_ms={case['utc_ms']!r}")
+            case_errors.append(f"{ctx}: invalid utc_ms={_format_bounded_value(case['utc_ms'])}")
         if not isinstance(case["audited_dropped_signers"], dict) or not all(
             isinstance(k, str)
             and isinstance(v, list)
@@ -1662,7 +1922,9 @@ def validate_simulation_report(
             for usd_field in ("settled_ceiling_usd", "outstanding_ceiling_usd"):
                 usd_val = cost[usd_field]
                 if not isinstance(usd_val, str) or not DECIMAL_USD_RE.fullmatch(usd_val):
-                    case_errors.append(f"{ctx}: invalid cost.{usd_field}={usd_val!r}")
+                    case_errors.append(
+                        f"{ctx}: invalid cost.{usd_field}={_format_bounded_value(usd_val)}"
+                    )
 
         counts = case["counts"]
         valid_counts = (
@@ -1671,7 +1933,7 @@ def validate_simulation_report(
             and all(_is_u64(counts[k]) for k in COUNT_FIELDS)
         )
         if not valid_counts:
-            case_errors.append(f"{ctx}: invalid counts object {counts!r}")
+            case_errors.append(f"{ctx}: invalid counts object {_format_bounded_value(counts)}")
         else:
             rm = counts["remote_mutations"]
             rc = counts["receipts_consumed"]
@@ -1736,7 +1998,7 @@ def validate_simulation_report(
         if case_errors:
             for err_msg in case_errors:
                 _record_case_error(err_msg)
-        elif is_expected_pair:
+        elif is_expected_pair and pair is not None:
             passed_unique_pairs.add(pair)
 
     # Aggregate completeness diagnostics: always emitted (never truncated by per-case or duplicate spam)
@@ -1744,7 +2006,7 @@ def validate_simulation_report(
     aggregate_errors: list[str] = []
 
     if duplicate_count > 0:
-        sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in duplicate_sample)
+        sample = ", ".join(_format_bounded_pair(p) for p in duplicate_sample)
         pair_word = "pair" if duplicate_count == 1 else "pairs"
         aggregate_errors.append(
             f"simulation: {duplicate_count} duplicate (file, case, seed) {pair_word} "
@@ -1769,7 +2031,7 @@ def validate_simulation_report(
                 s += 1
             if len(missing_sample) >= max_diag_sample:
                 break
-        sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in missing_sample)
+        sample = ", ".join(_format_bounded_pair(p) for p in missing_sample)
         aggregate_errors.append(
             f"simulation: missing {missing_count} expected (file, case, seed) pairs "
             f"(e.g. {sample})"
@@ -1781,7 +2043,7 @@ def validate_simulation_report(
         extra_sample = heapq.nsmallest(
             max_diag_sample, (p for p in seen_pairs if p not in valid_expected_seen)
         )
-        sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in extra_sample)
+        sample = ", ".join(_format_bounded_pair(p) for p in extra_sample)
         aggregate_errors.append(
             f"simulation: unexpected {extra_count} (file, case, seed) pairs (e.g. {sample})"
         )
@@ -1809,6 +2071,15 @@ def validate_simulation_report(
         aggregate_errors.append(
             f"simulation: top-level paid_budget_verified={paid_budget_verified!r} disagrees with "
             f"per-case cost.paid_budget_verified"
+        )
+
+    # Full recursive (iterative) Rust integer range validation across the entire parsed report,
+    # catching any integer outside [i64::MIN, u64::MAX] even in extra/nested fields.
+    int_vio_count, int_vio_samples = _find_rust_int_range_violations(parsed, "simulation")
+    if int_vio_count > 0:
+        aggregate_errors.append(
+            f"simulation: {int_vio_count} integer(s) outside Rust [i64::MIN, u64::MAX] range "
+            f"(e.g. {'; '.join(int_vio_samples)})"
         )
 
     all_errors: list[str] = list(errors)
@@ -2173,11 +2444,12 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
     keys = set(target.keys())
     if kind == "python":
         opt = {"libc"}
-        missing = sorted(TARGET_PYTHON_REQ_KEYS - keys)
-        extra = sorted(keys - (TARGET_PYTHON_REQ_KEYS | opt))
-        if missing or extra:
+        if not TARGET_PYTHON_REQ_KEYS.issubset(keys) or not keys.issubset(
+            TARGET_PYTHON_REQ_KEYS | opt
+        ):
             raise ValueError(
-                f"{label}: python target keys mismatch (missing={missing}, extra={extra})"
+                f"{label}: python target keys mismatch "
+                f"{_format_key_mismatch(keys, TARGET_PYTHON_REQ_KEYS, TARGET_PYTHON_REQ_KEYS | opt)}"
             )
         os_name = target["os"]
         if os_name not in ("linux", "macos", "windows"):
@@ -2224,11 +2496,12 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
         return ordered
     if kind == "rust":
         opt = {"libc"}
-        missing = sorted(TARGET_RUST_REQ_KEYS - keys)
-        extra = sorted(keys - (TARGET_RUST_REQ_KEYS | opt))
-        if missing or extra:
+        if not TARGET_RUST_REQ_KEYS.issubset(keys) or not keys.issubset(
+            TARGET_RUST_REQ_KEYS | opt
+        ):
             raise ValueError(
-                f"{label}: rust target keys mismatch (missing={missing}, extra={extra})"
+                f"{label}: rust target keys mismatch "
+                f"{_format_key_mismatch(keys, TARGET_RUST_REQ_KEYS, TARGET_RUST_REQ_KEYS | opt)}"
             )
         os_name = target["os"]
         if os_name not in ("linux", "macos", "windows"):
@@ -2263,8 +2536,7 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
     if kind == "wasm":
         if keys != TARGET_WASM_KEYS:
             raise ValueError(
-                f"{label}: wasm target keys mismatch "
-                f"(missing={sorted(TARGET_WASM_KEYS - keys)}, extra={sorted(keys - TARGET_WASM_KEYS)})"
+                f"{label}: wasm target keys mismatch {_format_key_mismatch(keys, TARGET_WASM_KEYS)}"
             )
         if target["os"] != "wasi" or target["target"] != "wasm32-wasip2":
             raise ValueError(f"{label}: invalid wasm target os/target")
@@ -2295,9 +2567,7 @@ def validate_and_hash_lock_closure(
     closure_keys = set(closure.keys())
     if closure_keys != LOCK_CLOSURE_KEYS:
         raise ValueError(
-            f"{label}: closure keys mismatch "
-            f"(missing={sorted(LOCK_CLOSURE_KEYS - closure_keys)}, "
-            f"extra={sorted(closure_keys - LOCK_CLOSURE_KEYS)})"
+            f"{label}: closure keys mismatch {_format_key_mismatch(closure_keys, LOCK_CLOSURE_KEYS)}"
         )
     source_digest = closure["source_digest"]
     if not _is_sha256_digest(source_digest):
@@ -2337,9 +2607,7 @@ def validate_and_hash_lock_closure(
         pkg_keys = set(pkg.keys())
         if pkg_keys != LOCK_PACKAGE_KEYS:
             raise ValueError(
-                f"{pkg_ctx} keys mismatch "
-                f"(missing={sorted(LOCK_PACKAGE_KEYS - pkg_keys)}, "
-                f"extra={sorted(pkg_keys - LOCK_PACKAGE_KEYS)})"
+                f"{pkg_ctx} keys mismatch {_format_key_mismatch(pkg_keys, LOCK_PACKAGE_KEYS)}"
             )
         selector = pkg["selector"]
         if not isinstance(selector, str) or not PACKAGE_SELECTOR_RE.fullmatch(selector):
@@ -2645,8 +2913,7 @@ def _validate_key_quorum(quorum: Any, label: str) -> dict[str, Any]:
     keys = set(quorum.keys())
     if keys != KEY_QUORUM_KEYS:
         raise ValueError(
-            f"{label}: quorum keys mismatch "
-            f"(missing={sorted(KEY_QUORUM_KEYS - keys)}, extra={sorted(keys - KEY_QUORUM_KEYS)})"
+            f"{label}: quorum keys mismatch {_format_key_mismatch(keys, KEY_QUORUM_KEYS)}"
         )
     threshold = quorum["threshold"]
     if not _is_strict_int(threshold) or threshold < 1:
@@ -2715,9 +2982,7 @@ def validate_trust_dev_init_output(
         keys = set(parsed.keys())
         if keys != TRUST_INIT_OUT_KEYS:
             raise ValueError(
-                f"trust-dev-init: keys mismatch "
-                f"(missing={sorted(TRUST_INIT_OUT_KEYS - keys)}, "
-                f"extra={sorted(keys - TRUST_INIT_OUT_KEYS)})"
+                f"trust-dev-init: keys mismatch {_format_key_mismatch(keys, TRUST_INIT_OUT_KEYS)}"
             )
         trust_out = parsed["trust"]
         if not isinstance(trust_out, str) or not trust_out:
@@ -2738,8 +3003,7 @@ def validate_trust_dev_init_output(
         if doc_keys != DEV_TRUST_TOP_KEYS:
             raise ValueError(
                 f"trust-dev-init: DevTrust keys mismatch "
-                f"(missing={sorted(DEV_TRUST_TOP_KEYS - doc_keys)}, "
-                f"extra={sorted(doc_keys - DEV_TRUST_TOP_KEYS)})"
+                f"{_format_key_mismatch(doc_keys, DEV_TRUST_TOP_KEYS)}"
             )
         if doc["schema"] != EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA:
             raise ValueError(
@@ -2754,8 +3018,7 @@ def validate_trust_dev_init_output(
         if anchor_keys != TRUST_ANCHOR_KEYS:
             raise ValueError(
                 f"trust-dev-init: anchor keys mismatch "
-                f"(missing={sorted(TRUST_ANCHOR_KEYS - anchor_keys)}, "
-                f"extra={sorted(anchor_keys - TRUST_ANCHOR_KEYS)})"
+                f"{_format_key_mismatch(anchor_keys, TRUST_ANCHOR_KEYS)}"
             )
         min_serial = anchor["minimum_serial"]
         if not _is_strict_int(min_serial) or min_serial < 1 or min_serial > JCS_MAX_SAFE_INT:
@@ -2776,12 +3039,12 @@ def validate_trust_dev_init_output(
             raise ValueError(f"trust-dev-init: invalid embedded trust TOML: {exc}") from exc
 
         inner_keys = set(inner.keys())
-        missing_inner = sorted(TRUST_BODY_REQ_KEYS - inner_keys)
-        extra_inner = sorted(inner_keys - (TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS))
-        if missing_inner or extra_inner:
+        if not TRUST_BODY_REQ_KEYS.issubset(inner_keys) or not inner_keys.issubset(
+            TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS
+        ):
             raise ValueError(
                 f"trust-dev-init: embedded afl-trust/1 keys mismatch "
-                f"(missing={missing_inner}, extra={extra_inner})"
+                f"{_format_key_mismatch(inner_keys, TRUST_BODY_REQ_KEYS, TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS)}"
             )
         if inner["schema"] != EXPECTED_TRUST_SCHEMA:
             raise ValueError(
@@ -2850,12 +3113,12 @@ def validate_trust_dev_init_output(
             if not isinstance(wpol, dict):
                 raise ValueError(f"trust-dev-init: workflow {wname!r} must be a table")
             wkeys = set(wpol.keys())
-            wmissing = sorted(TRUST_WORKFLOW_REQ_KEYS - wkeys)
-            wextra = sorted(wkeys - (TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS))
-            if wmissing or wextra:
+            if not TRUST_WORKFLOW_REQ_KEYS.issubset(wkeys) or not wkeys.issubset(
+                TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS
+            ):
                 raise ValueError(
                     f"trust-dev-init: workflow {wname!r} keys mismatch "
-                    f"(missing={wmissing}, extra={wextra})"
+                    f"{_format_key_mismatch(wkeys, TRUST_WORKFLOW_REQ_KEYS, TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS)}"
                 )
             if not isinstance(wpol["repositories"], list) or not wpol["repositories"] or not all(
                 isinstance(r, str) and bool(r) for r in wpol["repositories"]
@@ -2921,12 +3184,12 @@ def validate_trust_dev_init_output(
             if not isinstance(pkg_name, str) or not pkg_name or not isinstance(pkg_pol, dict):
                 raise ValueError(f"trust-dev-init: invalid package policy entry {pkg_name!r}")
             pkeys = set(pkg_pol.keys())
-            pmissing = sorted(TRUST_PACKAGE_REQ_KEYS - pkeys)
-            pextra = sorted(pkeys - (TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS))
-            if pmissing or pextra:
+            if not TRUST_PACKAGE_REQ_KEYS.issubset(pkeys) or not pkeys.issubset(
+                TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS
+            ):
                 raise ValueError(
                     f"trust-dev-init: package {pkg_name!r} keys mismatch "
-                    f"(missing={pmissing}, extra={pextra})"
+                    f"{_format_key_mismatch(pkeys, TRUST_PACKAGE_REQ_KEYS, TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS)}"
                 )
             p_ops = pkg_pol["allowed_ops"]
             if not isinstance(p_ops, list) or not all(isinstance(op, str) and bool(op) for op in p_ops):
@@ -3043,12 +3306,12 @@ def validate_trust_dev_init_output(
                             f"trust-dev-init: embedded grants[{gw_name!r}][{g_name!r}] must be a table"
                         )
                     gkeys = set(g_entry.keys())
-                    gmissing = sorted(TRUST_GRANT_REQ_KEYS - gkeys)
-                    gextra = sorted(gkeys - (TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS))
-                    if gmissing or gextra:
+                    if not TRUST_GRANT_REQ_KEYS.issubset(gkeys) or not gkeys.issubset(
+                        TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS
+                    ):
                         raise ValueError(
                             f"trust-dev-init: grant {gw_name}.{g_name} keys mismatch "
-                            f"(missing={gmissing}, extra={gextra})"
+                            f"{_format_key_mismatch(gkeys, TRUST_GRANT_REQ_KEYS, TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS)}"
                         )
                     if not isinstance(g_entry["authority_group"], str) or not g_entry["authority_group"]:
                         raise ValueError(
@@ -3127,9 +3390,7 @@ def validate_pkg_lock_output(
         keys = set(parsed.keys())
         if keys != PKG_LOCK_OUT_KEYS:
             raise ValueError(
-                f"pkg lock: keys mismatch "
-                f"(missing={sorted(PKG_LOCK_OUT_KEYS - keys)}, "
-                f"extra={sorted(keys - PKG_LOCK_OUT_KEYS)})"
+                f"pkg lock: keys mismatch {_format_key_mismatch(keys, PKG_LOCK_OUT_KEYS)}"
             )
         lock_out = parsed["lock"]
         closure_digest = parsed["closure_digest"]
@@ -3150,9 +3411,7 @@ def validate_pkg_lock_output(
         lock_keys = set(lock_doc.keys())
         if lock_keys != LOCK_TOP_KEYS:
             raise ValueError(
-                f"pkg lock: afl.lock keys mismatch "
-                f"(missing={sorted(LOCK_TOP_KEYS - lock_keys)}, "
-                f"extra={sorted(lock_keys - LOCK_TOP_KEYS)})"
+                f"pkg lock: afl.lock keys mismatch {_format_key_mismatch(lock_keys, LOCK_TOP_KEYS)}"
             )
         if lock_doc["schema"] != EXPECTED_LOCK_SCHEMA:
             raise ValueError(
@@ -3206,12 +3465,12 @@ def validate_pin_output(
         keys = set(parsed.keys())
         if keys != PIN_OUT_KEYS:
             raise ValueError(
-                f"pin: unexpected top-level keys {sorted(keys)}; expected exact "
+                f"pin: unexpected top-level keys {_format_bounded_keys(keys)}; expected exact "
                 f"{sorted(PIN_OUT_KEYS)} (publication_pin is invalid for unsafe-local probe)"
             )
         pin_digest = parsed["pin_digest"]
         if not _is_sha256_digest(pin_digest):
-            raise ValueError(f"pin: invalid pin_digest {pin_digest!r}")
+            raise ValueError(f"pin: invalid pin_digest {_format_bounded_value(pin_digest)}")
 
         pin_obj = parsed["pin"]
         if not isinstance(pin_obj, dict):
@@ -3219,9 +3478,7 @@ def validate_pin_output(
         pin_keys = set(pin_obj.keys())
         if pin_keys != PIN_OBJECT_KEYS:
             raise ValueError(
-                f"pin: afl/pin@1 keys mismatch "
-                f"(missing={sorted(PIN_OBJECT_KEYS - pin_keys)}, "
-                f"extra={sorted(pin_keys - PIN_OBJECT_KEYS)})"
+                f"pin: afl/pin@1 keys mismatch {_format_key_mismatch(pin_keys, PIN_OBJECT_KEYS)}"
             )
         if pin_obj["schema"] != EXPECTED_PIN_SCHEMA:
             raise ValueError(
@@ -3295,7 +3552,28 @@ def run_live_admission_probe(
     with tempfile.TemporaryDirectory(prefix="af-golden-probe-") as tmp:
         tmp_path = Path(tmp)
         work_dir = tmp_path / "suite"
-        _copy_writable_tree(suite_dir, work_dir)
+        try:
+            _copy_writable_tree(suite_dir, work_dir)
+            env_digest = sha256_bytes(_read_regular_bytes(work_dir / "afl.env.toml"))
+            scenario_digests: list[tuple[GoldenScenario, str, str]] = []
+            for sc in SCENARIOS[:2]:
+                source_digest = sha256_bytes(_read_regular_bytes(work_dir / sc.afl))
+                policy_digest = sha256_bytes(_read_regular_bytes(work_dir / sc.policy))
+                scenario_digests.append((sc, source_digest, policy_digest))
+        except (OSError, ValueError) as exc:
+            report["errors"].append(f"suite setup failed: {exc}")
+            report["trust_dev_init"] = {
+                "exit_code": None,
+                "ok": False,
+                "trust_document_digest": None,
+                "trust_digest": None,
+                "error": f"suite setup failed: {exc}",
+            }
+            if redact:
+                report = redact_value(report)
+                report["host"] = "<redacted>"
+            return report
+
         state_dir = tmp_path / "state"
         state_dir.mkdir(mode=0o700)
         probe_env = dict(os.environ, XDG_STATE_HOME=str(state_dir))
@@ -3315,10 +3593,7 @@ def run_live_admission_probe(
             "trust_digest": trust_digest,
             "error": init_err,
         }
-        env_digest = sha256_bytes(_read_regular_bytes(work_dir / "afl.env.toml"))
-        for sc in SCENARIOS[:2]:
-            source_digest = sha256_bytes(_read_regular_bytes(work_dir / sc.afl))
-            policy_digest = sha256_bytes(_read_regular_bytes(work_dir / sc.policy))
+        for sc, source_digest, policy_digest in scenario_digests:
             lock_res = run_cmd(
                 [af_bin, "lang", "pkg", "lock", sc.afl, "--json"],
                 work_dir,
@@ -3384,6 +3659,54 @@ def run_live_admission_probe(
     return report
 
 
+class _CliError(Exception):
+    def __init__(self, message: str, exit_code: int = 2) -> None:
+        super().__init__(message)
+        self.message = message
+        self.exit_code = exit_code
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that routes parse/validation errors through JSON reporting."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise _CliError(message, exit_code=2)
+
+
+def _extract_cli_hints(raw_argv: list[str]) -> tuple[str | None, bool, str]:
+    """Best-effort extraction of --out, --redact, and --mode from raw argv before parsing."""
+    out_hint: str | None = None
+    redact_hint = False
+    mode_hint = "offline"
+    i = 0
+    while i < len(raw_argv):
+        tok = raw_argv[i]
+        if tok == "--":
+            break
+        if tok == "--redact":
+            redact_hint = True
+        elif tok == "--out" and i + 1 < len(raw_argv):
+            cand = raw_argv[i + 1]
+            if cand and not cand.startswith("-"):
+                out_hint = cand
+            i += 1
+        elif tok.startswith("--out="):
+            cand = tok[len("--out=") :]
+            if cand:
+                out_hint = cand
+        elif tok == "--mode" and i + 1 < len(raw_argv):
+            cand = raw_argv[i + 1]
+            if cand in ("offline", "live-admission-probe"):
+                mode_hint = cand
+            i += 1
+        elif tok.startswith("--mode="):
+            cand = tok[len("--mode=") :]
+            if cand in ("offline", "live-admission-probe"):
+                mode_hint = cand
+        i += 1
+    return out_hint, redact_hint, mode_hint
+
+
 def resolve_af_bin(explicit: str | None, redact: bool = False) -> str:
     """Resolve the af binary under test portably without machine-specific paths."""
     if explicit:
@@ -3394,7 +3717,7 @@ def resolve_af_bin(explicit: str | None, redact: bool = False) -> str:
         if found:
             return str(Path(found).resolve())
         shown = _redact_text(explicit) if redact else explicit
-        raise SystemExit(f"error: --af-bin not found or not executable: {shown}")
+        raise _CliError(f"--af-bin not found or not executable: {shown}", exit_code=1)
 
     repo_root = Path(__file__).resolve().parent.parent
     for rel in ("target/debug/af", "target/release/af"):
@@ -3404,72 +3727,41 @@ def resolve_af_bin(explicit: str | None, redact: bool = False) -> str:
     found = shutil.which("af")
     if found:
         return str(Path(found).resolve())
-    raise SystemExit(
-        "error: no af binary found (checked target/debug/af, target/release/af, and PATH); "
-        "build af or pass --af-bin <path>"
+    raise _CliError(
+        "no af binary found (checked target/debug/af, target/release/af, and PATH); "
+        "build af or pass --af-bin <path>",
+        exit_code=1,
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="AFL Golden E2E Test Harness")
-    parser.add_argument(
-        "--af-bin",
-        default=None,
-        help="Path to the af binary under test (defaults to target/debug/af, target/release/af, or af on PATH)",
-    )
-    parser.add_argument(
-        "--suite-dir",
-        default=str(Path(__file__).resolve().parent.parent / "examples" / "golden-e2e"),
-        help="Directory containing golden .afl and .afl.sim.json files",
-    )
-    parser.add_argument(
-        "--mode",
-        choices=["offline", "live-admission-probe"],
-        default="offline",
-    )
-    parser.add_argument("--seeds", type=int, default=100, help="Inclusive seed count for --faults")
-    parser.add_argument(
-        "--compile-schema",
-        default=EXPECTED_COMPILATION_SCHEMA,
-        help=f"Expected af lang compile --json schema (default: {EXPECTED_COMPILATION_SCHEMA})",
-    )
-    parser.add_argument(
-        "--redact",
-        action="store_true",
-        help="Redact local hostname and $HOME prefix in emitted JSON report",
-    )
-    parser.add_argument("--out", help="Optional path to write JSON report")
-    args = parser.parse_args(argv)
-
-    if args.seeds < 1:
-        parser.error("--seeds must be >= 1")
-    if args.seeds > U64_MAX:
-        parser.error(f"--seeds must be <= {U64_MAX}")
-    if args.compile_schema != EXPECTED_COMPILATION_SCHEMA:
-        parser.error(
-            f"--compile-schema must be {EXPECTED_COMPILATION_SCHEMA!r}; "
-            f"retired or non-current schemas ({args.compile_schema!r}) are refused"
-        )
-
-    af_bin = resolve_af_bin(args.af_bin, redact=args.redact)
-    suite_dir = Path(args.suite_dir).resolve()
-    if args.mode == "offline":
-        result = run_offline(
-            af_bin,
-            suite_dir,
-            args.seeds,
-            compile_schema=args.compile_schema,
-            redact=args.redact,
-        )
-    else:
-        result = run_live_admission_probe(af_bin, suite_dir, redact=args.redact)
+def _emit_report_and_stderr(
+    result: dict[str, Any],
+    *,
+    out_path_str: str | None,
+    redact: bool,
+    failure_exit_code: int = 1,
+) -> int:
+    """Emit pure-ASCII RFC 8259 JSON to --out (when writable), stdout, and (on failure) stderr."""
+    if out_path_str:
+        out_path = Path(out_path_str)
+        safe_pre = _sanitize_report_value(result)
+        encoded_pre = json.dumps(safe_pre, indent=2, ensure_ascii=True, allow_nan=False)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(encoded_pre + "\n", encoding="utf-8")
+        except OSError as exc:
+            write_err = f"failed to write --out report: {exc}"
+            if redact:
+                write_err = _redact_text(write_err)
+            result["passed"] = False
+            errs = result.get("errors")
+            if isinstance(errs, list):
+                errs.append(write_err)
+            else:
+                result["errors"] = [write_err]
 
     safe_result = _sanitize_report_value(result)
     encoded = json.dumps(safe_result, indent=2, ensure_ascii=True, allow_nan=False)
-    if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(encoded + "\n", encoding="utf-8")
     print(encoded)
 
     if not result.get("passed"):
@@ -3503,10 +3795,15 @@ def main(argv: list[str] | None = None) -> int:
                 failure_reasons.append(
                     f"{probe['id']}.pin: {probe.get('error') or 'failed'}"
                 )
-        bounded_reasons = [str(r) for r in failure_reasons[:6]] or [
-            "golden suite validation failed"
-        ]
-        if args.redact:
+        bounded_reasons = [
+            (
+                str(r)
+                if len(str(r)) <= 500
+                else str(r)[:480] + f"... (len={len(str(r))})"
+            )
+            for r in failure_reasons[:6]
+        ] or ["golden suite validation failed"]
+        if redact:
             bounded_reasons = [_redact_text(r) for r in bounded_reasons]
         stderr_payload = _sanitize_report_value(
             {
@@ -3517,8 +3814,104 @@ def main(argv: list[str] | None = None) -> int:
         _write_stderr_line(
             json.dumps(stderr_payload, ensure_ascii=True, allow_nan=False)
         )
-        return 1
+        return failure_exit_code
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    out_hint, redact_hint, mode_hint = _extract_cli_hints(raw_argv)
+
+    parser = _JsonArgumentParser(description="AFL Golden E2E Test Harness")
+    parser.add_argument(
+        "--af-bin",
+        default=None,
+        help="Path to the af binary under test (defaults to target/debug/af, target/release/af, or af on PATH)",
+    )
+    parser.add_argument(
+        "--suite-dir",
+        default=str(Path(__file__).resolve().parent.parent / "examples" / "golden-e2e"),
+        help="Directory containing golden .afl and .afl.sim.json files",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["offline", "live-admission-probe"],
+        default="offline",
+    )
+    parser.add_argument("--seeds", type=int, default=100, help="Inclusive seed count for --faults")
+    parser.add_argument(
+        "--compile-schema",
+        default=EXPECTED_COMPILATION_SCHEMA,
+        help=f"Expected af lang compile --json schema (default: {EXPECTED_COMPILATION_SCHEMA})",
+    )
+    parser.add_argument(
+        "--redact",
+        action="store_true",
+        help="Redact local hostname and $HOME prefix in emitted JSON report",
+    )
+    parser.add_argument("--out", help="Optional path to write JSON report")
+
+    try:
+        args = parser.parse_args(raw_argv)
+        out_hint = args.out or out_hint
+        redact_hint = bool(args.redact)
+        mode_hint = args.mode
+
+        if args.seeds < 1:
+            parser.error("--seeds must be >= 1")
+        if args.seeds > U64_MAX:
+            parser.error(f"--seeds must be <= {U64_MAX}")
+        if args.compile_schema != EXPECTED_COMPILATION_SCHEMA:
+            parser.error(
+                f"--compile-schema must be {EXPECTED_COMPILATION_SCHEMA!r}; "
+                f"retired or non-current schemas ({_format_bounded_value(args.compile_schema)}) are refused"
+            )
+
+        af_bin = resolve_af_bin(args.af_bin, redact=args.redact)
+    except _CliError as exc:
+        err_text = (
+            exc.message
+            if len(exc.message) <= 400
+            else exc.message[:380] + f"... (len={len(exc.message)})"
+        )
+        cli_result: dict[str, Any] = {
+            "mode": mode_hint,
+            "passed": False,
+            "host": "<redacted>" if redact_hint else platform.node(),
+            "os": platform.platform(),
+            "af_bin": None,
+            "af_version": "",
+            "af_version_ok": False,
+            "errors": [err_text],
+        }
+        if redact_hint:
+            cli_result = redact_value(cli_result)
+            cli_result["host"] = "<redacted>"
+        return _emit_report_and_stderr(
+            cli_result,
+            out_path_str=out_hint,
+            redact=redact_hint,
+            failure_exit_code=exc.exit_code,
+        )
+
+    suite_dir = Path(args.suite_dir).resolve()
+    if args.mode == "offline":
+        result = run_offline(
+            af_bin,
+            suite_dir,
+            args.seeds,
+            compile_schema=args.compile_schema,
+            redact=args.redact,
+        )
+    else:
+        result = run_live_admission_probe(af_bin, suite_dir, redact=args.redact)
+
+    return _emit_report_and_stderr(
+        result,
+        out_path_str=args.out,
+        redact=args.redact,
+        failure_exit_code=1,
+    )
 
 
 if __name__ == "__main__":

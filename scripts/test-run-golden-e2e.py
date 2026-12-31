@@ -1457,6 +1457,11 @@ class SubprocessCLITests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 2)
+        self.assertTrue(proc.stdout.isascii() and proc.stderr.isascii())
+        stdout_doc = HARNESS.parse_json_strict(proc.stdout, "stdout")
+        stderr_doc = HARNESS.parse_json_strict(proc.stderr, "stderr")
+        self.assertFalse(stdout_doc["passed"])
+        self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
         self.assertIn("--seeds must be >= 1", proc.stderr)
 
     def test_fake_af_single_step_nonzero_exit_fails_whole_run(self):
@@ -1667,6 +1672,11 @@ sys.exit(1)
             check=False,
         )
         self.assertEqual(proc.returncode, 2)
+        self.assertTrue(proc.stdout.isascii() and proc.stderr.isascii())
+        stdout_doc = HARNESS.parse_json_strict(proc.stdout, "stdout")
+        stderr_doc = HARNESS.parse_json_strict(proc.stderr, "stderr")
+        self.assertFalse(stdout_doc["passed"])
+        self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
         self.assertIn("afl/compilation@6", proc.stderr)
         self.assertIn("refused", proc.stderr)
 
@@ -4171,6 +4181,317 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
             any("unexpected case name 'invented_case'" in e for e in res["errors"]),
             res["errors"],
         )
+
+    def test_bounded_value_formatting_bounds_giant_failures_list_in_report_and_stderr(self):
+        # Round-11 Fix 1: _format_bounded_value must never repr/str huge values in full, and
+        # giant `failures` lists must produce compact bounded diagnostics in report & stderr.
+        giant_str = "x" * 100_000
+        giant_list = [giant_str[:2000] for _ in range(5000)]
+        giant_int = 10**5000
+        self.assertLess(len(HARNESS._format_bounded_value(giant_str)), 200)
+        self.assertLess(len(HARNESS._format_bounded_value(giant_list)), 250)
+        self.assertIn("len=5000", HARNESS._format_bounded_value(giant_list))
+        self.assertIn("bits=", HARNESS._format_bounded_value(giant_int))
+
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+
+        rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        rep["suites"][0]["cases"][0]["failures"] = ["failure-payload-" + ("z" * 2000) for _ in range(5000)]
+        raw_json = json.dumps(rep)
+
+        t0 = time.monotonic()
+        res = HARNESS.validate_simulation_report(
+            _make_cmd_result(raw_json), sc, exp_suite, 1, valid_ir_digest
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 2.0)
+        self.assertFalse(res["passed"])
+        self.assertLess(len(res["error"] or ""), 800)
+        self.assertTrue(all(len(e) < 600 for e in res["errors"]), [len(e) for e in res["errors"]])
+        self.assertIn("len=5000", res["error"] or "")
+        serialized_summary = json.dumps(res, ensure_ascii=True, allow_nan=False)
+        self.assertLess(len(serialized_summary), 10_000)
+
+    def test_recursive_rust_integer_bounds_reject_extra_and_nested_simulation_outputs(self):
+        # Round-11 Fix 2: ALL JSON integers across simulation outputs & reports (including extra
+        # outputs not named in the fixture and nested containers) must fit in [i64::MIN, u64::MAX].
+        u64_max = (1 << 64) - 1
+        u64_over = 1 << 64
+        i64_min = -(1 << 63)
+        i64_under = i64_min - 1
+
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+        base_rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+
+        # Boundary in-range extra outputs (u64::MAX, i64::MIN, bool) MUST PASS.
+        ok_rep = copy.deepcopy(base_rep)
+        ok_rep["suites"][0]["cases"][0]["outputs"]["extra_u64_max"] = u64_max
+        ok_rep["suites"][0]["cases"][0]["outputs"]["extra_i64_min"] = i64_min
+        ok_rep["suites"][0]["cases"][0]["outputs"]["extra_bool"] = True
+        ok_rep["suites"][0]["cases"][0]["outputs"]["nested_ok"] = [{"a": u64_max, "b": i64_min}]
+        ok_res = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(ok_rep)), sc, exp_suite, 1, valid_ir_digest
+        )
+        self.assertTrue(ok_res["passed"], ok_res)
+
+        # Out-of-range extra outputs and deeply nested values MUST FAIL.
+        for label, extra_key, extra_val in (
+            ("extra_u64_overflow", "extra", u64_over),
+            ("extra_i64_underflow", "extra", i64_under),
+            ("nested_u64_overflow", "nested", {"arr": [{"deep": u64_over}]}),
+            ("nested_i64_underflow", "nested", [[i64_under]]),
+        ):
+            with self.subTest(case=label):
+                bad_rep = copy.deepcopy(base_rep)
+                bad_rep["suites"][0]["cases"][0]["outputs"][extra_key] = extra_val
+                bad_res = HARNESS.validate_simulation_report(
+                    _make_cmd_result(json.dumps(bad_rep)), sc, exp_suite, 1, valid_ir_digest
+                )
+                self.assertFalse(bad_res["passed"], bad_res)
+                self.assertEqual(bad_res["unique_passes"], len(exp_suite.cases) - 1)
+                self.assertTrue(
+                    any("Rust [i64::MIN, u64::MAX] range" in e for e in bad_res["errors"]),
+                    bad_res["errors"],
+                )
+
+    def test_cli_argument_errors_emit_pure_ascii_json_and_write_out_under_ascii_stdio(self):
+        # Round-11 Fix 3: invalid CLI arguments, non-ASCII flags/values, missing values, and
+        # missing --af-bin must all emit pure-ASCII strict RFC 8259 JSON on stdout, --out, and stderr
+        # even when PYTHONIOENCODING=ascii is active (without -I).
+        ascii_env = self._make_verified_ascii_stdio_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = [
+                (
+                    "seeds_zero",
+                    ["--af-bin", "/usr/bin/true", "--seeds", "0", "--redact"],
+                    2,
+                    "--seeds must be >= 1",
+                ),
+                (
+                    "non_ascii_compile_schema",
+                    ["--af-bin", "/usr/bin/true", "--compile-schema", "afl/compilation@6-\u00e9", "--redact"],
+                    2,
+                    "refused",
+                ),
+                (
+                    "non_ascii_unknown_flag",
+                    ["--af-bin", "/usr/bin/true", "--unknown-\u0444\u043b\u0430\u0433", "--redact"],
+                    2,
+                    "unrecognized arguments",
+                ),
+                (
+                    "missing_seeds_value",
+                    ["--af-bin", "/usr/bin/true", "--redact", "--seeds"],
+                    2,
+                    "expected one argument",
+                ),
+                (
+                    "missing_af_bin_non_ascii",
+                    ["--af-bin", "/Users/alice/no-such-af-\u00e9", "--redact"],
+                    1,
+                    "--af-bin not found or not executable",
+                ),
+            ]
+            for label, base_args, expected_rc, needle in cases:
+                with self.subTest(case=label):
+                    out_file = Path(tmp) / f"{label}.json"
+                    # Put --out BEFORE --seeds for missing_seeds_value so --out has its value.
+                    argv = ["--out", str(out_file), *base_args]
+                    res = subprocess.run(
+                        [sys.executable, "-B", str(SCRIPT), *argv],
+                        capture_output=True,
+                        text=True,
+                        encoding="ascii",
+                        errors="strict",
+                        env=ascii_env,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, expected_rc, res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertNotIn("UnicodeEncodeError", res.stderr)
+                    self.assertTrue(out_file.is_file(), f"--out was not written for {label}")
+                    out_raw = out_file.read_text(encoding="ascii")
+                    for stream_name, raw in (
+                        ("stdout", res.stdout),
+                        ("--out", out_raw),
+                        ("stderr", res.stderr),
+                    ):
+                        self.assertTrue(raw.isascii(), f"{stream_name} must be pure ASCII")
+                        self.assertNotIn("/Users/alice", raw, f"leaked user path in {stream_name}")
+                    stdout_doc = HARNESS.parse_json_strict(res.stdout, "stdout")
+                    file_doc = HARNESS.parse_json_strict(out_raw, "--out")
+                    stderr_doc = HARNESS.parse_json_strict(res.stderr, "stderr")
+                    self.assertEqual(stdout_doc, file_doc)
+                    self.assertFalse(file_doc["passed"])
+                    self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+                    self.assertTrue(any(needle in e for e in stderr_doc["errors"]), stderr_doc)
+
+    def test_run_cmd_and_cli_handle_launch_oserror_and_missing_suite_dir_cleanly(self):
+        # Round-11 Fix 4: run_cmd must catch subprocess launch OSError (FileNotFoundError,
+        # PermissionError), and missing --suite-dir must emit pure-ASCII JSON without tracebacks.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            missing_dir = tmp_path / "does-not-exist"
+            non_exec = tmp_path / "not-executable"
+            non_exec.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            non_exec.chmod(0o644)
+
+            r_bin = HARNESS.run_cmd([str(tmp_path / "missing-bin"), "--version"], tmp_path)
+            self.assertEqual(r_bin["exit_code"], 127)
+            self.assertIn("failed to launch subprocess", r_bin["stderr"])
+
+            r_cwd = HARNESS.run_cmd(["/usr/bin/true"], missing_dir)
+            self.assertEqual(r_cwd["exit_code"], 127)
+            self.assertIn("failed to launch subprocess", r_cwd["stderr"])
+
+            r_perm = HARNESS.run_cmd([str(non_exec)], tmp_path)
+            self.assertEqual(r_perm["exit_code"], 126)
+            self.assertIn("failed to launch subprocess", r_perm["stderr"])
+
+            ascii_env = self._make_verified_ascii_stdio_env()
+            for mode in ("offline", "live-admission-probe"):
+                with self.subTest(mode=mode):
+                    out_file = tmp_path / f"missing-suite-{mode}.json"
+                    res = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            str(SCRIPT),
+                            "--mode",
+                            mode,
+                            "--af-bin",
+                            "/usr/bin/true",
+                            "--suite-dir",
+                            str(missing_dir),
+                            "--seeds",
+                            "1",
+                            "--redact",
+                            "--out",
+                            str(out_file),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="ascii",
+                        errors="strict",
+                        env=ascii_env,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertTrue(out_file.is_file())
+                    out_raw = out_file.read_text(encoding="ascii")
+                    stdout_doc = HARNESS.parse_json_strict(res.stdout, "stdout")
+                    file_doc = HARNESS.parse_json_strict(out_raw, "--out")
+                    stderr_doc = HARNESS.parse_json_strict(res.stderr, "stderr")
+                    self.assertEqual(stdout_doc, file_doc)
+                    self.assertFalse(file_doc["passed"])
+                    self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+
+    def test_malformed_event_and_objects_with_many_long_unexpected_keys_stay_bounded_without_full_sort(self):
+        # Round-11 Fix 5 (Astra Point A): unexpected keys on malformed events and reports must be
+        # bounded via heapq.nsmallest + total count + bounded key formatting without sorting all keys.
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+
+        many_long_keys = {f"z_extra_{i:04d}_" + ("k" * 300): i for i in range(499, -1, -1)}
+
+        real_sorted = sorted
+        max_sorted_len = 0
+
+        def _spy_sorted(iterable: Any, /, *args: Any, **kwargs: Any) -> list[Any]:
+            nonlocal max_sorted_len
+            materialized = list(iterable)
+            if len(materialized) > max_sorted_len:
+                max_sorted_len = len(materialized)
+            return real_sorted(materialized, *args, **kwargs)
+
+        # (a) Malformed event with 500 long unexpected keys
+        rep_ev = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        rep_ev["suites"][0]["cases"][0]["events"][0].update(many_long_keys)
+        raw_ev = json.dumps(rep_ev)
+        max_sorted_len = 0
+        with mock.patch("builtins.sorted", side_effect=_spy_sorted):
+            res_ev = HARNESS.validate_simulation_report(
+                _make_cmd_result(raw_ev), sc, exp_suite, 1, valid_ir_digest
+            )
+        self.assertLessEqual(max_sorted_len, 20, f"unexpected full sort of {max_sorted_len} keys")
+        self.assertFalse(res_ev["passed"])
+        ev_errs = [e for e in res_ev["errors"] if "events[0] keys mismatch" in e]
+        self.assertEqual(len(ev_errs), 1, res_ev["errors"])
+        self.assertIn("total=500", ev_errs[0])
+        self.assertIn("z_extra_0000_", ev_errs[0])
+        self.assertLess(len(ev_errs[0]), 900)
+
+        # (b) Top-level simulation object with 500 long unexpected keys
+        rep_top = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        rep_top.update(many_long_keys)
+        raw_top = json.dumps(rep_top)
+        max_sorted_len = 0
+        with mock.patch("builtins.sorted", side_effect=_spy_sorted):
+            res_top = HARNESS.validate_simulation_report(
+                _make_cmd_result(raw_top), sc, exp_suite, 1, valid_ir_digest
+            )
+        self.assertLessEqual(max_sorted_len, 20, f"unexpected full sort of {max_sorted_len} keys")
+        self.assertFalse(res_top["passed"])
+        top_errs = [e for e in res_top["errors"] if "top-level keys mismatch" in e]
+        self.assertEqual(len(top_errs), 1, res_top["errors"])
+        self.assertIn("total=500", top_errs[0])
+        self.assertLess(len(top_errs[0]), 900)
+
+    def test_duplicate_unexpected_case_rows_with_extra_fields_still_tracked_in_completeness_diagnostics(self):
+        # Round-11 Fix 6 (Astra Point B): case rows carrying extra fields must STILL have their
+        # well-typed (file, name, seed) pair tracked for unexpected-pair and duplicate diagnostics.
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+
+        # (a) Two rows with same unexpected case name + valid seed + extra field
+        rep = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        bad_row = copy.deepcopy(rep["suites"][0]["cases"][0])
+        bad_row["name"] = "invented_with_extra"
+        bad_row["seed"] = 1
+        bad_row["bogus_extra_field"] = 999
+        rep["suites"][0]["cases"].extend([bad_row, copy.deepcopy(bad_row)])
+        rep["passed"] = len(rep["suites"][0]["cases"])
+
+        res = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(rep)), sc, exp_suite, 1, valid_ir_digest
+        )
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["duplicate_pairs"], 1)
+        self.assertTrue(any("keys mismatch" in e for e in res["errors"]), res["errors"])
+        self.assertTrue(any("unexpected case name 'invented_with_extra'" in e for e in res["errors"]), res["errors"])
+        dup_errs = [e for e in res["errors"] if "1 duplicate (file, case, seed) pair" in e]
+        self.assertEqual(len(dup_errs), 1, res["errors"])
+        self.assertIn(f"{sc.sim}:invented_with_extra@1", dup_errs[0])
+        unexp_errs = [e for e in res["errors"] if "unexpected 1 (file, case, seed) pairs" in e]
+        self.assertEqual(len(unexp_errs), 1, res["errors"])
+        self.assertIn(f"{sc.sim}:invented_with_extra@1", unexp_errs[0])
+
+        # (b) Valid expected (name, seed) with extra field repeated twice: tracked as duplicate, NOT passed!
+        rep2 = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        rep2["suites"][0]["cases"][0]["bogus_extra_field"] = 1
+        rep2["suites"][0]["cases"].append(copy.deepcopy(rep2["suites"][0]["cases"][0]))
+        rep2["passed"] = len(rep2["suites"][0]["cases"])
+        res2 = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(rep2)), sc, exp_suite, 1, valid_ir_digest
+        )
+        self.assertFalse(res2["passed"])
+        self.assertEqual(res2["duplicate_pairs"], 1)
+        self.assertEqual(res2["unique_passes"], len(exp_suite.cases) - 1)
+        self.assertTrue(any("keys mismatch" in e for e in res2["errors"]), res2["errors"])
+        self.assertTrue(any("1 duplicate (file, case, seed) pair" in e for e in res2["errors"]), res2["errors"])
 
 
 if __name__ == "__main__":
