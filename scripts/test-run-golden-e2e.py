@@ -3958,6 +3958,220 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                 self.assertEqual(len(unexpected_errs), 1, res["errors"])
                 self.assertIn(f"(e.g. {expected_top5})", unexpected_errs[0])
 
+    def test_duplicate_heavy_and_per_case_errors_stay_bounded_and_preserve_completeness_diagnostics(self):
+        # Round-10 regression (Item 1): duplicate-heavy and per-case-error-heavy reports must
+        # never emit unbounded diagnostics during scan or truncate aggregate completeness errors.
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 100)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+
+        # (a) 200 copies of one valid pair (199 duplicates) alongside missing pairs.
+        rep_one = _make_sim_report(sc, exp_suite, seeds=1, ir_digest=valid_ir_digest)
+        first_case_entry = rep_one["suites"][0]["cases"][0]
+        rep_dup_heavy = copy.deepcopy(rep_one)
+        rep_dup_heavy["seed_end"] = 100
+        rep_dup_heavy["passed"] = len(exp_suite.cases) * 100
+        rep_dup_heavy["suites"][0]["cases"] = [copy.deepcopy(first_case_entry) for _ in range(200)]
+
+        res_dup = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(rep_dup_heavy)), sc, exp_suite, 100, valid_ir_digest
+        )
+        self.assertFalse(res_dup["passed"])
+        self.assertEqual(res_dup["duplicate_pairs"], 199)
+        self.assertEqual(res_dup["unique_passes"], 1)
+        expected_missing = len(exp_suite.cases) * 100 - 1
+        self.assertEqual(res_dup["missing_pairs"], expected_missing)
+        self.assertLessEqual(len(res_dup["errors"]), 25)
+        dup_msgs = [e for e in res_dup["errors"] if "199 duplicate (file, case, seed) pairs" in e]
+        self.assertEqual(len(dup_msgs), 1, res_dup["errors"])
+        self.assertIn(f"{sc.sim}:{first_case_entry['name']}@1", dup_msgs[0])
+        miss_msgs = [
+            e for e in res_dup["errors"] if f"missing {expected_missing} expected (file, case, seed) pairs" in e
+        ]
+        self.assertEqual(len(miss_msgs), 1, res_dup["errors"])
+
+        # (b) 200 distinct duplicate pairs + 200 per-case status errors + missing pairs:
+        # duplicate sample <= 5 deterministic smallest, per-case samples capped at 5 + omitted note,
+        # and ALL aggregate errors remain visible in summary["errors"].
+        rep_100 = _make_sim_report(sc, exp_suite, seeds=100, ir_digest=valid_ir_digest)
+        # Keep only first 200 unique cases (drop 100 so missing_pairs == 100), corrupt status on all 200,
+        # and duplicate all 200 in reverse order -> 200 per-case errors + 200 distinct duplicates + 100 missing!
+        kept = rep_100["suites"][0]["cases"][:200]
+        for entry in kept:
+            entry["status"] = "failed"
+        dups_reversed = list(reversed([copy.deepcopy(e) for e in kept]))
+        rep_flood = copy.deepcopy(rep_100)
+        rep_flood["suites"][0]["cases"] = kept + dups_reversed
+
+        res_flood = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(rep_flood)), sc, exp_suite, 100, valid_ir_digest
+        )
+        self.assertFalse(res_flood["passed"])
+        self.assertEqual(res_flood["duplicate_pairs"], 200)
+        self.assertEqual(res_flood["missing_pairs"], 100)
+        self.assertLessEqual(len(res_flood["errors"]), 25)
+        omitted_msgs = [e for e in res_flood["errors"] if "additional per-case errors omitted" in e]
+        self.assertEqual(len(omitted_msgs), 1, res_flood["errors"])
+        dup_flood_msgs = [e for e in res_flood["errors"] if "200 duplicate (file, case, seed) pairs" in e]
+        self.assertEqual(len(dup_flood_msgs), 1, res_flood["errors"])
+        # Verify at most 5 comma-separated sample entries inside `(e.g. ...)`
+        eg_part = dup_flood_msgs[0].split("(e.g. ", 1)[1].rstrip(")")
+        self.assertEqual(len(eg_part.split(", ")), 5, dup_flood_msgs[0])
+        miss_flood_msgs = [
+            e for e in res_flood["errors"] if "missing 100 expected (file, case, seed) pairs" in e
+        ]
+        self.assertEqual(len(miss_flood_msgs), 1, res_flood["errors"])
+
+    def test_large_expected_suite_missing_sampling_avoids_full_sort(self):
+        # Round-10 regression (Item 2): sampling missing pairs across a large ExpectedSuite (500 cases)
+        # must NEVER call sorted(expected_by_name); it selects at most 5 non-full case names via
+        # heapq.nsmallest in O(|expected_cases| log 5) time.
+        u64_max = (1 << 64) - 1
+        sc = HARNESS.SCENARIOS[0]
+        base_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+        self.assertIsNotNone(base_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+
+        # Build 500 synthetic expected cases in reverse order so unsorted iteration != lexicographic order.
+        synth_cases = tuple(
+            HARNESS.ExpectedCase(
+                name=f"case_{i:03d}",
+                status="succeeded",
+                reason=None,
+                error_code=None,
+                outputs={},
+            )
+            for i in range(499, -1, -1)
+        )
+        large_suite = HARNESS.ExpectedSuite(
+            scenario_id=base_suite.scenario_id,
+            afl_file=base_suite.afl_file,
+            sim_file=base_suite.sim_file,
+            schema=base_suite.schema,
+            mocks_mode=base_suite.mocks_mode,
+            fixture_sha256=base_suite.fixture_sha256,
+            workflow_sha256=base_suite.workflow_sha256,
+            workflow_source=base_suite.workflow_source,
+            cases=synth_cases,
+        )
+
+        real_sorted = sorted
+        max_sorted_len = 0
+
+        def _spy_sorted(iterable: Any, /, *args: Any, **kwargs: Any) -> list[Any]:
+            nonlocal max_sorted_len
+            materialized = list(iterable)
+            if len(materialized) > max_sorted_len:
+                max_sorted_len = len(materialized)
+            return real_sorted(materialized, *args, **kwargs)
+
+        template = _make_sim_report(sc, base_suite, seeds=1, ir_digest=valid_ir_digest)
+        sample_case_entry = template["suites"][0]["cases"][0]
+
+        # (a) Empty cases=[] at seeds=1 and seeds=u64::MAX -> 0 sorted() calls, exact top-5 lexicographic sample.
+        for label, seeds_arg, expected_sample in (
+            (
+                "empty_seeds_1",
+                1,
+                ", ".join(f"{sc.sim}:case_{i:03d}@1" for i in range(5)),
+            ),
+            (
+                "empty_seeds_u64_max",
+                u64_max,
+                ", ".join(f"{sc.sim}:case_000@{s}" for s in range(1, 6)),
+            ),
+        ):
+            with self.subTest(case=label):
+                empty_rep = copy.deepcopy(template)
+                empty_rep["seed_end"] = seeds_arg
+                empty_rep["passed"] = 500 * seeds_arg
+                empty_rep["suites"][0]["cases"] = []
+                raw = json.dumps(empty_rep)
+                max_sorted_len = 0
+                with mock.patch("builtins.sorted", side_effect=_spy_sorted):
+                    res = HARNESS.validate_simulation_report(
+                        _make_cmd_result(raw), sc, large_suite, seeds_arg, valid_ir_digest
+                    )
+                self.assertEqual(
+                    max_sorted_len,
+                    0,
+                    f"expected zero sorted() calls when sampling missing pairs, got max_len={max_sorted_len}",
+                )
+                self.assertFalse(res["passed"])
+                self.assertEqual(res["missing_pairs"], 500 * seeds_arg)
+                miss_errs = [e for e in res["errors"] if f"missing {500 * seeds_arg} expected" in e]
+                self.assertEqual(len(miss_errs), 1, res["errors"])
+                self.assertIn(f"(e.g. {expected_sample})", miss_errs[0])
+
+        # (b) 495 of 500 cases present at seeds=1 (case_495..case_499 missing) -> 0 sorted() calls!
+        partial_cases = []
+        for i in range(495):
+            entry = copy.deepcopy(sample_case_entry)
+            entry["name"] = f"case_{i:03d}"
+            entry["seed"] = 1
+            entry["status"] = "succeeded"
+            entry["reason"] = None
+            entry["error_code"] = None
+            entry["outputs"] = {}
+            partial_cases.append(entry)
+        partial_rep = copy.deepcopy(template)
+        partial_rep["passed"] = 500
+        partial_rep["suites"][0]["cases"] = partial_cases
+        raw_partial = json.dumps(partial_rep)
+        max_sorted_len = 0
+        with mock.patch("builtins.sorted", side_effect=_spy_sorted):
+            res_partial = HARNESS.validate_simulation_report(
+                _make_cmd_result(raw_partial), sc, large_suite, 1, valid_ir_digest
+            )
+        self.assertEqual(max_sorted_len, 0)
+        self.assertFalse(res_partial["passed"])
+        self.assertEqual(res_partial["unique_passes"], 495)
+        self.assertEqual(res_partial["missing_pairs"], 5)
+        expected_tail = ", ".join(f"{sc.sim}:case_{i:03d}@1" for i in range(495, 500))
+        miss_tail = [e for e in res_partial["errors"] if "missing 5 expected" in e]
+        self.assertEqual(len(miss_tail), 1, res_partial["errors"])
+        self.assertIn(f"(e.g. {expected_tail})", miss_tail[0])
+
+    def test_unexpected_case_name_repeated_counted_in_unexpected_and_duplicate_pairs(self):
+        # Round-10 regression (Item 3): well-typed unexpected case names with valid seeds must be
+        # recorded in seen_pairs / duplicate accounting BEFORE expected_by_name rejection.
+        sc = HARNESS.SCENARIOS[0]
+        exp_suite, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 2)
+        self.assertIsNotNone(exp_suite)
+        _, valid_ir_digest = _make_valid_identity_ir(sc.afl)
+
+        rep = _make_sim_report(sc, exp_suite, seeds=2, ir_digest=valid_ir_digest)
+        extra_one = copy.deepcopy(rep["suites"][0]["cases"][0])
+        extra_one["name"] = "invented_case"
+        extra_one["seed"] = 1
+        extra_two = copy.deepcopy(rep["suites"][0]["cases"][0])
+        extra_two["name"] = "other_invented"
+        extra_two["seed"] = 2
+        # Append invented_case@1 twice + other_invented@2 once alongside the valid cases.
+        rep["suites"][0]["cases"].extend([extra_one, copy.deepcopy(extra_one), extra_two])
+        rep["passed"] = len(rep["suites"][0]["cases"])
+
+        res = HARNESS.validate_simulation_report(
+            _make_cmd_result(json.dumps(rep)), sc, exp_suite, 2, valid_ir_digest
+        )
+        self.assertFalse(res["passed"])
+        self.assertEqual(res["duplicate_pairs"], 1)
+        self.assertEqual(res["missing_pairs"], 0)
+        dup_errs = [e for e in res["errors"] if "1 duplicate (file, case, seed) pair" in e]
+        self.assertEqual(len(dup_errs), 1, res["errors"])
+        self.assertIn(f"{sc.sim}:invented_case@1", dup_errs[0])
+        unexp_pair_errs = [
+            e for e in res["errors"] if "unexpected 2 (file, case, seed) pairs" in e
+        ]
+        self.assertEqual(len(unexp_pair_errs), 1, res["errors"])
+        self.assertIn(f"{sc.sim}:invented_case@1", unexp_pair_errs[0])
+        self.assertIn(f"{sc.sim}:other_invented@2", unexp_pair_errs[0])
+        self.assertTrue(
+            any("unexpected case name 'invented_case'" in e for e in res["errors"]),
+            res["errors"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

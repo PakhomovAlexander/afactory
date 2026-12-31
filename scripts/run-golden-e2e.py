@@ -1482,55 +1482,107 @@ def validate_simulation_report(
         return summary
 
     expected_by_name = {c.name: c for c in expected_suite.cases}
+    max_diag_sample = 5
 
     seen_pairs: set[tuple[str, str, int]] = set()
     valid_expected_seen: set[tuple[str, str, int]] = set()
+    seen_by_case: dict[str, int] = {}
     passed_unique_pairs: set[tuple[str, str, int]] = set()
     duplicate_count = 0
+    duplicate_sample: list[tuple[str, str, int]] = []
     extra_count = 0
+    per_case_error_count = 0
+    per_case_error_samples: list[str] = []
     denial_checked = 0
     denial_writes = 0
     reconciliations_total = 0
     recovery_seed_8: dict[str, int] | None = None
-    observed_cost_verified: list[bool] = []
+    observed_cost_count = 0
+    observed_cost_all_true = True
+
+    def _record_case_error(msg: str) -> None:
+        nonlocal per_case_error_count
+        per_case_error_count += 1
+        if len(per_case_error_samples) < max_diag_sample:
+            per_case_error_samples.append(msg)
 
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
-            errors.append(f"simulation: cases[{idx}] must be an object")
+            _record_case_error(f"simulation: cases[{idx}] must be an object")
             continue
         case_keys = set(case.keys())
         if case_keys != CASE_REPORT_KEYS:
-            errors.append(
-                f"simulation: cases[{idx}] keys mismatch "
-                f"(missing={sorted(CASE_REPORT_KEYS - case_keys)}, "
-                f"extra={sorted(case_keys - CASE_REPORT_KEYS)})"
-            )
+            if len(per_case_error_samples) < max_diag_sample:
+                missing_keys = sorted(CASE_REPORT_KEYS - case_keys)
+                extra_keys = heapq.nsmallest(max_diag_sample, case_keys - CASE_REPORT_KEYS)
+                _record_case_error(
+                    f"simulation: cases[{idx}] keys mismatch "
+                    f"(missing={missing_keys}, extra={extra_keys})"
+                )
+            else:
+                per_case_error_count += 1
             continue
 
         name = case["name"]
         seed = case["seed"]
         ctx = f"{sc.id}/{name}@seed={seed}"
 
-        if not isinstance(name, str) or name not in expected_by_name:
-            errors.append(f"simulation: cases[{idx}] unexpected case name {name!r}")
+        name_is_str = isinstance(name, str)
+        seed_is_int = _is_strict_int(seed)
+        seed_in_range = seed_is_int and (expected_seed_start <= seed <= expected_seed_end)
+
+        if not name_is_str:
+            _record_case_error(f"simulation: cases[{idx}] unexpected case name {name!r}")
             continue
-        if not _is_strict_int(seed) or not (expected_seed_start <= seed <= expected_seed_end):
-            errors.append(
+        if not seed_is_int:
+            if name not in expected_by_name:
+                _record_case_error(f"simulation: cases[{idx}] unexpected case name {name!r}")
+            _record_case_error(
                 f"{ctx}: seed {seed!r} out of expected range {expected_seed_start}..={expected_seed_end}"
             )
             continue
 
+        # Record every well-typed (file, case, seed) pair BEFORE checking expected_by_name
+        # so unexpected case names and out-of-range integer seeds are reflected in unexpected-pair
+        # and duplicate accounting (bounded to <= max_diag_sample diagnostic samples).
         pair_file = suite_file if suite_file_is_str else "<invalid-file>"
         pair = (pair_file, name, seed)
         if pair in seen_pairs:
             duplicate_count += 1
-            errors.append(f"{ctx}: duplicate (file, case, seed) pair {pair}")
+            if pair not in duplicate_sample:
+                if len(duplicate_sample) < max_diag_sample:
+                    duplicate_sample.append(pair)
+                    duplicate_sample.sort()
+                elif pair < duplicate_sample[-1]:
+                    duplicate_sample[-1] = pair
+                    duplicate_sample.sort()
             continue
         seen_pairs.add(pair)
-        if suite_file_is_str and suite_file == expected_suite.sim_file:
+
+        is_expected_pair = (
+            suite_file_is_str
+            and suite_file == expected_suite.sim_file
+            and name in expected_by_name
+            and seed_in_range
+        )
+        if is_expected_pair:
             valid_expected_seen.add(pair)
+            seen_by_case[name] = seen_by_case.get(name, 0) + 1
         else:
             extra_count += 1
+
+        if name not in expected_by_name:
+            _record_case_error(f"simulation: cases[{idx}] unexpected case name {name!r}")
+            if not seed_in_range:
+                _record_case_error(
+                    f"{ctx}: seed {seed!r} out of expected range {expected_seed_start}..={expected_seed_end}"
+                )
+            continue
+        if not seed_in_range:
+            _record_case_error(
+                f"{ctx}: seed {seed!r} out of expected range {expected_seed_start}..={expected_seed_end}"
+            )
+            continue
 
         case_errors: list[str] = []
         if case["passed"] is not True:
@@ -1604,7 +1656,9 @@ def validate_simulation_report(
             if type(cost["paid_budget_verified"]) is not bool:
                 case_errors.append(f"{ctx}: cost.paid_budget_verified must be boolean")
             else:
-                observed_cost_verified.append(cost["paid_budget_verified"])
+                observed_cost_count += 1
+                if not cost["paid_budget_verified"]:
+                    observed_cost_all_true = False
             for usd_field in ("settled_ceiling_usd", "outstanding_ceiling_usd"):
                 usd_val = cost[usd_field]
                 if not isinstance(usd_val, str) or not DECIMAL_USD_RE.fullmatch(usd_val):
@@ -1680,27 +1734,43 @@ def validate_simulation_report(
                     )
 
         if case_errors:
-            errors.extend(case_errors)
-        elif suite_file_is_str and suite_file == expected_suite.sim_file:
+            for err_msg in case_errors:
+                _record_case_error(err_msg)
+        elif is_expected_pair:
             passed_unique_pairs.add(pair)
 
-    # Validate completeness and sample missing/extra pairs in O(|observed_cases|) time and memory
-    # (never materialize range(expected_seed_start, expected_seed_end + 1), which OOMs at u64::MAX).
+    # Aggregate completeness diagnostics: always emitted (never truncated by per-case or duplicate spam)
+    # and computed in strictly O(|expected_cases| + |observed_cases|) time without full-set sorting.
+    aggregate_errors: list[str] = []
+
+    if duplicate_count > 0:
+        sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in duplicate_sample)
+        pair_word = "pair" if duplicate_count == 1 else "pairs"
+        aggregate_errors.append(
+            f"simulation: {duplicate_count} duplicate (file, case, seed) {pair_word} "
+            f"(e.g. {sample})"
+        )
+
     missing_count = expected_unique - len(valid_expected_seen)
     if missing_count > 0:
-        max_missing_sample = 5
         missing_sample: list[tuple[str, str, int]] = []
-        for cname in sorted(expected_by_name):
+        # Select at most max_diag_sample lexicographically smallest expected case names that still
+        # have missing seeds, in O(|expected_by_name| log 5) without sorting all expected names.
+        candidate_names = heapq.nsmallest(
+            max_diag_sample,
+            (cname for cname in expected_by_name if seen_by_case.get(cname, 0) < seed_count),
+        )
+        for cname in candidate_names:
             s = expected_seed_start
-            while len(missing_sample) < max_missing_sample and s <= expected_seed_end:
+            while len(missing_sample) < max_diag_sample and s <= expected_seed_end:
                 cand = (expected_suite.sim_file, cname, s)
                 if cand not in valid_expected_seen:
                     missing_sample.append(cand)
                 s += 1
-            if len(missing_sample) >= max_missing_sample:
+            if len(missing_sample) >= max_diag_sample:
                 break
         sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in missing_sample)
-        errors.append(
+        aggregate_errors.append(
             f"simulation: missing {missing_count} expected (file, case, seed) pairs "
             f"(e.g. {sample})"
         )
@@ -1709,15 +1779,15 @@ def validate_simulation_report(
         # Linear-time O(|observed_cases| log 5) selection of the 5 smallest unexpected pairs
         # (never sort all N unexpected pairs).
         extra_sample = heapq.nsmallest(
-            5, (p for p in seen_pairs if p not in valid_expected_seen)
+            max_diag_sample, (p for p in seen_pairs if p not in valid_expected_seen)
         )
         sample = ", ".join(f"{f}:{c}@{s}" for f, c, s in extra_sample)
-        errors.append(
+        aggregate_errors.append(
             f"simulation: unexpected {extra_count} (file, case, seed) pairs (e.g. {sample})"
         )
 
     if len(passed_unique_pairs) != expected_unique:
-        errors.append(
+        aggregate_errors.append(
             f"simulation: expected {expected_unique} unique passing pairs, got {len(passed_unique_pairs)}"
         )
 
@@ -1726,20 +1796,28 @@ def validate_simulation_report(
         and expected_seed_start <= RECOVERY_SEED <= expected_seed_end
         and recovery_seed_8 is None
     ):
-        errors.append(
+        aggregate_errors.append(
             f"simulation: missing seed {RECOVERY_SEED} recovery case {RECOVERY_CASE_NAME!r}"
         )
 
     if (
         type(paid_budget_verified) is bool
-        and observed_cost_verified
-        and len(observed_cost_verified) == len(cases)
-        and all(observed_cost_verified) != paid_budget_verified
+        and observed_cost_count > 0
+        and observed_cost_count == len(cases)
+        and observed_cost_all_true != paid_budget_verified
     ):
-        errors.append(
+        aggregate_errors.append(
             f"simulation: top-level paid_budget_verified={paid_budget_verified!r} disagrees with "
             f"per-case cost.paid_budget_verified"
         )
+
+    all_errors: list[str] = list(errors)
+    all_errors.extend(per_case_error_samples)
+    if per_case_error_count > len(per_case_error_samples):
+        omitted = per_case_error_count - len(per_case_error_samples)
+        err_word = "error" if omitted == 1 else "errors"
+        all_errors.append(f"simulation: {omitted} additional per-case {err_word} omitted")
+    all_errors.extend(aggregate_errors)
 
     summary["unique_passes"] = len(passed_unique_pairs)
     summary["duplicate_pairs"] = duplicate_count
@@ -1748,11 +1826,11 @@ def validate_simulation_report(
     summary["denial_escalation_writes"] = denial_writes
     summary["reconciliations_total"] = reconciliations_total
     summary["recovery_seed_8"] = recovery_seed_8
-    summary["errors"] = errors[:25]
-    if errors:
-        summary["error"] = "; ".join(errors[:5])
-        if len(errors) > 5:
-            summary["error"] += f" (+{len(errors) - 5} more)"
+    summary["errors"] = all_errors
+    if all_errors:
+        summary["error"] = "; ".join(all_errors[:5])
+        if len(all_errors) > 5:
+            summary["error"] += f" (+{len(all_errors) - 5} more)"
     else:
         summary["passed"] = True
 
