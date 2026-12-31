@@ -4676,16 +4676,33 @@ class B7JobNameConsumerTests(unittest.TestCase):
             sharded_zero_indexed - {'validation / class e2e shard 0/6 (ubuntu-latest)'}, selected, hosted))
         self.assertTrue(self.mod._is_afl_native_reference_job('classify AFL native reference scope'))
         self.assertTrue(self.mod._is_afl_native_reference_job('AFL native reference gate'))
-        self.assertTrue(self.mod._is_conditional_skipped_validation_job({
+        self.assertTrue(self.mod._is_mutually_exclusive_skipped_validation_job({
             'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
             'status': 'completed',
             'conclusion': 'skipped',
-        }))
-        self.assertFalse(self.mod._is_conditional_skipped_validation_job({
+        }, has_split_base=True))
+        self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
             'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
             'status': 'completed',
             'conclusion': 'failure',
-        }))
+        }, has_split_base=True))
+        # validation / base is mutually exclusive only when split-base is active;
+        # active placeholders like validation / classes-sharded are NEVER filtered out.
+        self.assertTrue(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / base',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=True))
+        self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / base',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=False))
+        self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / classes-sharded',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=True))
 
     def test_required_verdict_mode_distinguishes_legacy_shadow_and_cutover(self):
         self.assertEqual(self.mod._required_verdict_mode([

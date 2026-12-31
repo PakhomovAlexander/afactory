@@ -81,8 +81,10 @@ _VALIDATION_PLACEHOLDER_NAMES = frozenset({
     'validation / build-test-archive',
     'validation / classes',
     'validation / classes-sharded',
-    'validation / class ${{ matrix.class }} (${{ matrix.os }})',
     'validation / check',
+})
+_UNEXPANDED_SKIPPED_VALIDATION_JOBS = frozenset({
+    'validation / class ${{ matrix.class }} (${{ matrix.os }})',
     'validation / build-release-bin ${{ matrix.target }}',
 })
 
@@ -93,13 +95,13 @@ def _is_afl_native_reference_job(name):
     )
 
 
-def _is_conditional_skipped_validation_job(job):
-    return (
-        isinstance(job, dict)
-        and job.get('status') == 'completed'
-        and job.get('conclusion') == 'skipped'
-        and job.get('name') in _VALIDATION_PLACEHOLDER_NAMES
-    )
+def _is_mutually_exclusive_skipped_validation_job(job, *, has_split_base):
+    if not (isinstance(job, dict) and job.get('status') == 'completed' and job.get('conclusion') == 'skipped'):
+        return False
+    name = job.get('name')
+    if name in _UNEXPANDED_SKIPPED_VALIDATION_JOBS:
+        return True
+    return has_split_base and name == 'validation / base'
 
 
 def _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted):
@@ -1293,11 +1295,14 @@ class Controller:
                 if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
                         or job.get('run_attempt', attempt) != attempt):
                     raise Refusal('checks_rejected: foreign CI job identity/attempt')
+            has_split_base = any(
+                j.get('name') == 'validation / base-lint-policy (ubuntu-latest)' for j in raw_jobs
+            )
             advisory = [j for j in raw_jobs if _is_afl_native_reference_job(j.get('name'))]
             jobs = [
                 j for j in raw_jobs
                 if not _is_afl_native_reference_job(j.get('name'))
-                and not _is_conditional_skipped_validation_job(j)
+                and not _is_mutually_exclusive_skipped_validation_job(j, has_split_base=has_split_base)
             ]
             if not completed and (not any(j['status'] != 'completed' for j in advisory)
                                   or any(j['status'] != 'completed' for j in jobs)):
@@ -1319,6 +1324,11 @@ class Controller:
                 a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
                 for a in range(1, attempt + 1)
             }
+            has_split_base = any(
+                isinstance(job, dict) and job.get('name') == 'validation / base-lint-policy (ubuntu-latest)'
+                for items in raw_jobs_by_attempt.values()
+                for job in items
+            )
             jobs_by_attempt = {}
             advisory_by_name = {}
             for job_att in range(1, attempt + 1):
@@ -1333,7 +1343,12 @@ class Controller:
                         prev = advisory_by_name.get(name)
                         if prev is None or raw_att >= prev[0]:
                             advisory_by_name[name] = (raw_att, job)
-                    elif not _is_conditional_skipped_validation_job(job):
+                    elif _is_mutually_exclusive_skipped_validation_job(job, has_split_base=has_split_base):
+                        raw_att = job.get('run_attempt', job_att)
+                        if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                                or type(raw_att) is not int or not (1 <= raw_att <= job_att)):
+                            raise Refusal('checks_rejected: foreign CI job identity/attempt')
+                    else:
                         val_batch.append(job)
                 jobs_by_attempt[job_att] = val_batch
             advisory = [job for _, job in advisory_by_name.values()]
