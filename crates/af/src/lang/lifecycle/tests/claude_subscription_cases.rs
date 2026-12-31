@@ -307,11 +307,14 @@ fn claude_interrupted_turn_reconciles_without_second_launch() {
     assert_eq!(dispatches(&f), "critic\n");
 }
 
-/// Rewrites one key of the host's Claude route.
+/// Rewrites or inserts one key of the host's Claude route.
 fn redeclare(f: &Fixture, key: &str, value: toml::Value) {
     let mut host: toml::Value =
         toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
-    host["execution"]["claude_subscriptions"]["claude_reviewer"][key] = value;
+    host["execution"]["claude_subscriptions"]["claude_reviewer"]
+        .as_table_mut()
+        .unwrap()
+        .insert(key.into(), value);
     f.write("host.toml", &toml::to_string(&host).unwrap());
 }
 
@@ -402,6 +405,334 @@ fn refused_turn_keeps_its_usage(mode: &str, reported: i64) {
         "{mode}"
     );
     assert_eq!(tokens, reserved.max(reported), "{mode}");
+}
+
+#[test]
+fn claude_omitted_result_schema_derives_custom_top_level_schema() {
+    let custom_workflow = r#"afl 1
+schema CustomTriage {
+  severity: Text
+  score: Int
+  notes: Optional<Text>
+}
+workflow claude_review {
+  inputs { excerpt: Text }
+  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  agent reviewer {
+    provider: env.claude_reviewer
+    timeout: 5s
+    read_only: true
+    result_schema: CustomTriage
+  }
+  context candidate {
+    include: [in.excerpt]
+    max_tokens: 2048
+    on_overflow: fail
+  }
+  step triage = agent.run(agent: reviewer, context: candidate, role: "triage")
+  outputs { triage: triage }
+}
+"#;
+    let custom_claude = r#"#!/bin/sh
+set -eu
+home="$CLAUDE_CONFIG_DIR"
+if [ "$*" = 'auth status --json' ]; then
+    echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+    exit 0
+fi
+case " $* " in
+    *'"severity"'*'"score"'*) ;;
+    *) echo "missing derived CustomTriage schema in argv: $*" >&2; exit 48 ;;
+esac
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","model":"claude-opus-5-6","apiKeySource":"none","mcp_servers":[],"tools":["StructuredOutput"]}'
+reply='{"severity":"high","score":9,"notes":null}'
+printf '{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"call-1","name":"StructuredOutput","input":%s}],"usage":{"input_tokens":4,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":7}}}\n' "$reply"
+printf '{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":4,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":7},"modelUsage":{"claude-opus-5-6":{"inputTokens":4,"cacheCreationInputTokens":0,"cacheReadInputTokens":0,"outputTokens":7}},"result":"{}","structured_output":%s}\n' "$reply"
+"#;
+    let f = Fixture::new();
+    f.write("claude-fixture", custom_claude);
+    let executable = f.dir.path().join("claude-fixture").canonicalize().unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("claude-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin = enroll(
+        &f,
+        &Route {
+            executable,
+            executable_digest: digest(custom_claude.as_bytes()),
+            config_dir: home.canonicalize().unwrap(),
+            model: "claude-opus-5-6".into(),
+            workflow: custom_workflow.into(),
+            max_attempt_ms: 5000,
+            max_input_tokens: 2048,
+            max_output_tokens: 128,
+            max_stream_bytes: 8192,
+        },
+    );
+    // Remove static result_schema from host.toml so Claude subscription derives CustomTriage from IR.
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host["execution"]["claude_subscriptions"]["claude_reviewer"]
+        .as_table_mut()
+        .unwrap()
+        .remove("result_schema");
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+
+    let (_, status) = signed_start(&f, &pin, 0);
+    assert_eq!(status["outputs"]["triage"]["severity"], json!("high"));
+    assert_eq!(status["outputs"]["triage"]["score"], json!(9));
+    assert!(
+        status["outputs"]["triage"].get("notes").is_none()
+            || status["outputs"]["triage"]["notes"].is_null()
+    );
+}
+
+#[test]
+fn claude_handles_optional_some_field_record_and_rejects_extra_tuple_elements() {
+    // 1. Optional<Wrapper> where Wrapper's sole field is named `some`: derived schema accepts
+    //    bare {"some":"value"} and normalizer wraps it once so AFL binds it cleanly.
+    let some_workflow = r#"afl 1
+schema Wrapper {
+  some: Text
+}
+schema Out {
+  payload: Optional<Wrapper>
+}
+workflow claude_review {
+  inputs { excerpt: Text }
+  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  agent reviewer {
+    provider: env.claude_reviewer
+    timeout: 5s
+    read_only: true
+    result_schema: Out
+  }
+  context candidate {
+    include: [in.excerpt]
+    max_tokens: 2048
+    on_overflow: fail
+  }
+  step wrapped = agent.run(agent: reviewer, context: candidate, role: "wrap")
+  outputs { wrapped: wrapped }
+}
+"#;
+    let some_claude = r#"#!/bin/sh
+set -eu
+if [ "$*" = 'auth status --json' ]; then
+    echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+    exit 0
+fi
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","model":"claude-opus-5-6","apiKeySource":"none","mcp_servers":[],"tools":["StructuredOutput"]}'
+reply='{"payload":{"some":"value"}}'
+printf '{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"call-1","name":"StructuredOutput","input":%s}],"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":8}}}\n' "$reply"
+printf '{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":8},"modelUsage":{"claude-opus-5-6":{"inputTokens":5,"cacheCreationInputTokens":0,"cacheReadInputTokens":0,"outputTokens":8}},"result":"{}","structured_output":%s}\n' "$reply"
+"#;
+    let f = Fixture::new();
+    f.write("claude-fixture", some_claude);
+    let executable = f.dir.path().join("claude-fixture").canonicalize().unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("claude-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin = enroll(
+        &f,
+        &Route {
+            executable,
+            executable_digest: digest(some_claude.as_bytes()),
+            config_dir: home.canonicalize().unwrap(),
+            model: "claude-opus-5-6".into(),
+            workflow: some_workflow.into(),
+            max_attempt_ms: 5000,
+            max_input_tokens: 2048,
+            max_output_tokens: 128,
+            max_stream_bytes: 8192,
+        },
+    );
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    host["execution"]["claude_subscriptions"]["claude_reviewer"]
+        .as_table_mut()
+        .unwrap()
+        .remove("result_schema");
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+    let (_, status) = signed_start(&f, &pin, 0);
+    assert_eq!(
+        status["outputs"]["wrapped"]["payload"],
+        json!({"some": {"some": "value"}})
+    );
+
+    // 2. Permissive explicit schema allowing an array for a 2-element AFL tuple: a 3-element
+    //    reply must be rejected (NOT truncated) and preserve observed token usage.
+    let tuple_workflow = r#"afl 1
+schema PairOut {
+  pair: (Int, Text)
+}
+workflow claude_review {
+  inputs { excerpt: Text }
+  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  agent reviewer {
+    provider: env.claude_reviewer
+    timeout: 5s
+    read_only: true
+    result_schema: PairOut
+  }
+  context candidate {
+    include: [in.excerpt]
+    max_tokens: 2048
+    on_overflow: fail
+  }
+  step paired = agent.run(agent: reviewer, context: candidate, role: "pair")
+  outputs { paired: paired }
+}
+"#;
+    let tuple_claude = r#"#!/bin/sh
+set -eu
+if [ "$*" = 'auth status --json' ]; then
+    echo '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}'
+    exit 0
+fi
+cat >/dev/null
+printf '%s\n' '{"type":"system","subtype":"init","model":"claude-opus-5-6","apiKeySource":"none","mcp_servers":[],"tools":["StructuredOutput"]}'
+reply='{"pair":[1,"ok","extra"]}'
+printf '{"type":"assistant","message":{"id":"msg-1","model":"claude-opus-5-6","content":[{"type":"tool_use","id":"call-1","name":"StructuredOutput","input":%s}],"usage":{"input_tokens":6,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9}}}\n' "$reply"
+printf '{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":6,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":9},"modelUsage":{"claude-opus-5-6":{"inputTokens":6,"cacheCreationInputTokens":0,"cacheReadInputTokens":0,"outputTokens":9}},"result":"{}","structured_output":%s}\n' "$reply"
+"#;
+    let f = Fixture::new();
+    f.write("claude-fixture", tuple_claude);
+    let executable = f.dir.path().join("claude-fixture").canonicalize().unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("claude-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    let pin = enroll(
+        &f,
+        &Route {
+            executable,
+            executable_digest: digest(tuple_claude.as_bytes()),
+            config_dir: home.canonicalize().unwrap(),
+            model: "claude-opus-5-6".into(),
+            workflow: tuple_workflow.into(),
+            max_attempt_ms: 5000,
+            max_input_tokens: 2048,
+            max_output_tokens: 128,
+            max_stream_bytes: 8192,
+        },
+    );
+    redeclare(
+        &f,
+        "result_schema",
+        toml::Value::try_from(json!({
+            "type": "object",
+            "required": ["pair"],
+            "properties": {"pair": {"type": "array"}}
+        }))
+        .unwrap(),
+    );
+    let (run, err) = signed_start(&f, &pin, 3);
+    assert!(
+        err["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("InvalidResult")),
+        "extra tuple element must fail closed: {err}"
+    );
+    let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let failure_usage: Option<String> = db
+        .query_row(
+            "SELECT provider_failure_usage FROM operation_attempts WHERE run_id = ?1",
+            [&run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        failure_usage
+            .as_deref()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap()),
+        Some(json!({"cost_microusd": 0, "tokens": 15}))
+    );
+}
+
+#[test]
+fn claude_admission_rejects_unverified_readonly_workspace_and_invalid_max_readonly_turns() {
+    let f = Fixture::new();
+    let pin = configure(&f, "observed");
+    let baseline = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+
+    // Relative, symlink, group-writable, and mutable-parent readonly_workspace are all refused
+    // at admission (requester-challenge / planning) before signing any execution binding.
+    let good_ws = f.dir.path().join("good-ws");
+    fs::create_dir(&good_ws).unwrap();
+    fs::set_permissions(&good_ws, fs::Permissions::from_mode(0o755)).unwrap();
+    let symlink_ws = f.dir.path().join("link-ws");
+    std::os::unix::fs::symlink(good_ws.canonicalize().unwrap(), &symlink_ws).unwrap();
+    let writable_ws = f.dir.path().join("writable-ws");
+    fs::create_dir(&writable_ws).unwrap();
+    fs::set_permissions(&writable_ws, fs::Permissions::from_mode(0o775)).unwrap();
+    let mutable_parent = f.dir.path().join("mutable-parent");
+    fs::create_dir(&mutable_parent).unwrap();
+    fs::set_permissions(&mutable_parent, fs::Permissions::from_mode(0o777)).unwrap();
+    let child_ws = mutable_parent.join("ws");
+    fs::create_dir(&child_ws).unwrap();
+    fs::set_permissions(&child_ws, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (label, bad_ws) in [
+        ("relative", PathBuf::from("relative/ws")),
+        ("symlink", symlink_ws),
+        ("writable", writable_ws.canonicalize().unwrap()),
+        ("mutable_parent", child_ws.canonicalize().unwrap()),
+    ] {
+        f.write("host.toml", &baseline);
+        redeclare(
+            &f,
+            "readonly_workspace",
+            toml::Value::String(bad_ws.to_string_lossy().into_owned()),
+        );
+        let res = f.json(
+            &[
+                "auth-challenge",
+                &pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            3,
+            None,
+        );
+        assert!(
+            res["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("readonly_workspace")),
+            "{label}: {res}"
+        );
+    }
+
+    // Out-of-range max_readonly_turns (0 and 33) is refused eagerly at admission even though
+    // WORKFLOW does not use workspace_access: readonly.
+    for bad_turns in [0i64, 33i64] {
+        f.write("host.toml", &baseline);
+        redeclare(&f, "max_readonly_turns", toml::Value::Integer(bad_turns));
+        let res = f.json(
+            &[
+                "auth-challenge",
+                &pin,
+                "--inputs",
+                "inputs.json",
+                "--on-behalf-of",
+                STARTER,
+            ],
+            3,
+            None,
+        );
+        assert!(
+            res["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("max_readonly_turns")),
+            "bad_turns={bad_turns}: {res}"
+        );
+    }
 }
 
 /// Two short calls on a real claude.ai login, through the same signed lifecycle.

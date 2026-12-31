@@ -31,10 +31,22 @@ use rustix::{
 };
 use serde_json::{Value, json};
 
-use super::{normalize_optional_fields, with_observed_usage};
+use super::{OptionalWireFormat, normalize_optional_fields, with_observed_usage};
 
 const MAX_TURNS: usize = 8;
-pub(super) const TURNS: u64 = MAX_TURNS as u64;
+pub(super) const HARD_MAX_TURNS: usize = 32;
+
+pub(in crate::lang::lifecycle) fn effective_turns(
+    configured: Option<usize>,
+) -> super::Result<usize> {
+    let turns = configured.unwrap_or(MAX_TURNS);
+    if !(1..=HARD_MAX_TURNS).contains(&turns) {
+        return Err(super::refused(format!(
+            "max_readonly_turns ({turns}) must be between 1 and {HARD_MAX_TURNS}"
+        )));
+    }
+    Ok(turns)
+}
 pub(in crate::lang::lifecycle) const LIST_FILES_TOOL: &str = "@af/workspace@1.list_files@1";
 pub(in crate::lang::lifecycle) const READ_FILE_TOOL: &str = "@af/workspace@1.read_file@1";
 pub(in crate::lang::lifecycle) const SEARCH_TOOL: &str = "@af/workspace@1.search@1";
@@ -130,15 +142,49 @@ const FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn dispatch_turns<G, F>(
+fn dispatch_turns<G, F>(
     admitted_workspace: &Path,
     call: &Call<'_>,
-    mut arguments: Value,
+    arguments: Value,
     result_schema: &Value,
     deadline: Instant,
     request_limit: usize,
     per_turn_ceiling: u64,
+    verify_turn: G,
+    run_turn: F,
+) -> reducer::Result<(Value, Option<Allowance>)>
+where
+    G: FnMut() -> reducer::Result<()>,
+    F: FnMut(Value, Option<&Value>) -> reducer::Result<(Value, Option<Allowance>)>,
+{
+    dispatch_turns_with_limit(
+        admitted_workspace,
+        call,
+        arguments,
+        result_schema,
+        OptionalWireFormat::BareNullable,
+        deadline,
+        request_limit,
+        per_turn_ceiling,
+        MAX_TURNS,
+        verify_turn,
+        run_turn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_turns_with_limit<G, F>(
+    admitted_workspace: &Path,
+    call: &Call<'_>,
+    mut arguments: Value,
+    result_schema: &Value,
+    optional_wire_format: OptionalWireFormat,
+    deadline: Instant,
+    request_limit: usize,
+    per_turn_ceiling: u64,
+    max_turns: usize,
     mut verify_turn: G,
     mut run_turn: F,
 ) -> reducer::Result<(Value, Option<Allowance>)>
@@ -146,6 +192,7 @@ where
     G: FnMut() -> reducer::Result<()>,
     F: FnMut(Value, Option<&Value>) -> reducer::Result<(Value, Option<Allowance>)>,
 {
+    let turn_limit = max_turns.clamp(1, HARD_MAX_TURNS);
     let allowed_tools = allowed_action_names(call.tools)?;
     let root_fd = open_workspace_root(admitted_workspace)?;
     let result_validator =
@@ -156,7 +203,7 @@ where
 
     let mut tracker = TurnUsageTracker::new(per_turn_ceiling);
     let outcome: reducer::Result<Value> = (|| {
-        for turn_index in 0..MAX_TURNS {
+        for turn_index in 0..turn_limit {
             if Instant::now() >= deadline {
                 return Err(reducer::Error::Deadline);
             }
@@ -191,12 +238,22 @@ where
                         ))
                         .into());
                     }
-                    return Ok(normalize_optional_fields(call.result_type, result));
+                    return normalize_optional_fields(
+                        call.result_type,
+                        result,
+                        optional_wire_format,
+                    )
+                    .map_err(|detail| {
+                        Error::AgentDiagnostic(format!(
+                            "[E_SCHEMA_MISMATCH] readonly workspace finish result violated schema: {detail}"
+                        ))
+                        .into()
+                    });
                 }
                 "inspect" => {
-                    if turn_index + 1 == MAX_TURNS {
+                    if turn_index + 1 == turn_limit {
                         return Err(Error::AgentDiagnostic(format!(
-                            "[E_READONLY_TURNS_EXHAUSTED] agent did not finish within {MAX_TURNS} readonly inspection turns"
+                            "[E_READONLY_TURNS_EXHAUSTED] agent did not finish within {turn_limit} readonly inspection turns"
                         ))
                         .into());
                     }
@@ -223,7 +280,7 @@ where
                     let schema_len = serde_json::to_vec(&turn_schema)
                         .map(|v| v.len())
                         .unwrap_or(0);
-                    let remaining_turns = MAX_TURNS - (turn_index + 1);
+                    let remaining_turns = turn_limit - (turn_index + 1);
                     let header = format!(
                         "[AF INSPECT RESULT ({tool}, {remaining_turns} turn(s) remaining)]\n"
                     );
@@ -256,7 +313,7 @@ where
             }
         }
         Err(Error::AgentDiagnostic(format!(
-            "[E_READONLY_TURNS_EXHAUSTED] agent did not finish within {MAX_TURNS} readonly inspection turns"
+            "[E_READONLY_TURNS_EXHAUSTED] agent did not finish within {turn_limit} readonly inspection turns"
         ))
         .into())
     })();
@@ -1751,5 +1808,381 @@ mod tests {
         .unwrap();
         assert_eq!(val, json!({"summary": "clamped cleanly"}));
         assert_eq!(usage.unwrap().tokens, 60);
+    }
+
+    #[test]
+    fn effective_turns_validates_bounds() {
+        assert_eq!(effective_turns(None).unwrap(), MAX_TURNS);
+        assert_eq!(effective_turns(Some(1)).unwrap(), 1);
+        assert_eq!(effective_turns(Some(16)).unwrap(), 16);
+        assert_eq!(
+            effective_turns(Some(HARD_MAX_TURNS)).unwrap(),
+            HARD_MAX_TURNS
+        );
+        assert!(effective_turns(Some(0)).is_err());
+        assert!(effective_turns(Some(HARD_MAX_TURNS + 1)).is_err());
+    }
+
+    #[test]
+    fn dispatch_turns_with_limit_enforces_configured_limit_above_and_below_default() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        let frame = FrameKey::new("fk1:turn-limit").unwrap();
+        let args = json!({"context": {"include": []}});
+        let result_type =
+            json!({"kind": "record", "value": {"summary": {"kind": "scalar", "value": "Text"}}});
+        let result_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["summary"],
+            "properties": {"summary": {"type": "string"}}
+        });
+        let pin = test_pin(2000);
+        let cancel = AtomicBool::new(false);
+        let tools = all_readonly_tools();
+        let call = test_call(&frame, &args, &result_type, &pin, &cancel, &tools);
+
+        // 1. max_turns = 10 (> default 8): 9 inspections + 10th-turn finish succeeds and
+        //    reports accurate remaining-turn countdown (9 down to 1).
+        let turn = AtomicUsize::new(0);
+        let seen_remaining = std::sync::Mutex::new(Vec::<String>::new());
+        let (val, usage) = dispatch_turns_with_limit(
+            dir.path(),
+            &call,
+            args.clone(),
+            &result_schema,
+            OptionalWireFormat::BareNullable,
+            Instant::now() + Duration::from_secs(30),
+            65_536,
+            100,
+            10,
+            || Ok(()),
+            |turn_args, _| {
+                let idx = turn.fetch_add(1, Ordering::SeqCst);
+                if idx > 0 {
+                    let last = turn_args["context"]["include"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    seen_remaining.lock().unwrap().push(last);
+                }
+                if idx < 9 {
+                    Ok((
+                        json!({
+                            "action": "inspect",
+                            "tool": "list_files",
+                            "path": null,
+                            "pattern": null,
+                            "result": null
+                        }),
+                        Some(Allowance {
+                            cost_microusd: 0,
+                            tokens: 15,
+                        }),
+                    ))
+                } else {
+                    Ok((
+                        json!({
+                            "action": "finish",
+                            "tool": null,
+                            "path": null,
+                            "pattern": null,
+                            "result": {"summary": "finished on turn 10"}
+                        }),
+                        Some(Allowance {
+                            cost_microusd: 0,
+                            tokens: 15,
+                        }),
+                    ))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(val, json!({"summary": "finished on turn 10"}));
+        assert_eq!(usage.unwrap().tokens, 150);
+        assert_eq!(turn.load(Ordering::SeqCst), 10);
+        let msgs = seen_remaining.lock().unwrap();
+        assert_eq!(msgs.len(), 9);
+        assert!(
+            msgs[0].contains("9 turn(s) remaining"),
+            "first observation must report 9 remaining turns, got: {}",
+            msgs[0]
+        );
+        assert!(
+            msgs[8].contains("1 turn(s) remaining"),
+            "ninth observation must report 1 remaining turn, got: {}",
+            msgs[8]
+        );
+
+        // 2. max_turns = 10: inspecting on the 10th turn fails with E_READONLY_TURNS_EXHAUSTED
+        //    reporting 10 turns (not 8) and without executing workspace inspection on turn 10.
+        let turn = AtomicUsize::new(0);
+        let err = dispatch_turns_with_limit(
+            dir.path(),
+            &call,
+            args.clone(),
+            &result_schema,
+            OptionalWireFormat::BareNullable,
+            Instant::now() + Duration::from_secs(30),
+            65_536,
+            100,
+            10,
+            || Ok(()),
+            |_, _| {
+                let idx = turn.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    json!({
+                        "action": "inspect",
+                        "tool": "read_file",
+                        // On turn 10, pass an invalid absolute path: if execute_inspect ran it
+                        // would return PermitDenied instead of E_READONLY_TURNS_EXHAUSTED.
+                        "path": if idx == 9 { "/etc/passwd" } else { "a.txt" },
+                        "pattern": null,
+                        "result": null
+                    }),
+                    Some(Allowance {
+                        cost_microusd: 0,
+                        tokens: 10,
+                    }),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(turn.load(Ordering::SeqCst), 10);
+        match err {
+            reducer::Error::ObservedProviderUsage { source, usage } => {
+                let msg = source.to_string();
+                assert!(
+                    msg.contains("E_READONLY_TURNS_EXHAUSTED") && msg.contains("10 readonly"),
+                    "{msg}"
+                );
+                assert_eq!(usage.tokens, 100);
+            }
+            other => {
+                panic!("expected ObservedProviderUsage(E_READONLY_TURNS_EXHAUSTED), got {other:?}")
+            }
+        }
+
+        // 3. max_turns = 1 (< default 8): inspecting on turn 1 immediately returns
+        //    E_READONLY_TURNS_EXHAUSTED reporting 1 turn WITHOUT calling execute_inspect.
+        let err_one = dispatch_turns_with_limit(
+            dir.path(),
+            &call,
+            args.clone(),
+            &result_schema,
+            OptionalWireFormat::BareNullable,
+            Instant::now() + Duration::from_secs(30),
+            65_536,
+            100,
+            1,
+            || Ok(()),
+            |_, _| {
+                Ok((
+                    json!({
+                        "action": "inspect",
+                        "tool": "read_file",
+                        "path": "/etc/passwd",
+                        "pattern": null,
+                        "result": null
+                    }),
+                    Some(Allowance {
+                        cost_microusd: 0,
+                        tokens: 12,
+                    }),
+                ))
+            },
+        )
+        .unwrap_err();
+        match err_one {
+            reducer::Error::ObservedProviderUsage { source, usage } => {
+                let msg = source.to_string();
+                assert!(
+                    msg.contains("E_READONLY_TURNS_EXHAUSTED") && msg.contains("1 readonly"),
+                    "{msg}"
+                );
+                assert_eq!(usage.tokens, 12);
+            }
+            other => {
+                panic!("expected ObservedProviderUsage(E_READONLY_TURNS_EXHAUSTED), got {other:?}")
+            }
+        }
+
+        // 4. max_turns = 2: first observation reports 1 turn remaining (not 7), and turn 2
+        //    inspect refuses with 2 turns without running execute_inspect.
+        let turn = AtomicUsize::new(0);
+        let turn2_obs = std::sync::Mutex::new(String::new());
+        let err_two = dispatch_turns_with_limit(
+            dir.path(),
+            &call,
+            args.clone(),
+            &result_schema,
+            OptionalWireFormat::BareNullable,
+            Instant::now() + Duration::from_secs(30),
+            65_536,
+            100,
+            2,
+            || Ok(()),
+            |turn_args, _| {
+                let idx = turn.fetch_add(1, Ordering::SeqCst);
+                if idx == 1 {
+                    *turn2_obs.lock().unwrap() = turn_args["context"]["include"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                }
+                Ok((
+                    json!({
+                        "action": "inspect",
+                        "tool": "read_file",
+                        "path": if idx == 1 { "/etc/passwd" } else { "a.txt" },
+                        "pattern": null,
+                        "result": null
+                    }),
+                    Some(Allowance {
+                        cost_microusd: 0,
+                        tokens: 10,
+                    }),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(
+            turn2_obs.lock().unwrap().contains("1 turn(s) remaining"),
+            "got: {}",
+            turn2_obs.lock().unwrap()
+        );
+        match err_two {
+            reducer::Error::ObservedProviderUsage { source, usage } => {
+                let msg = source.to_string();
+                assert!(
+                    msg.contains("E_READONLY_TURNS_EXHAUSTED") && msg.contains("2 readonly"),
+                    "{msg}"
+                );
+                assert_eq!(usage.tokens, 20);
+            }
+            other => {
+                panic!("expected ObservedProviderUsage(E_READONLY_TURNS_EXHAUSTED), got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_turns_normalizes_optional_some_record_and_rejects_extra_tuple_elements() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = FrameKey::new("fk1:norm").unwrap();
+        let args = json!({"context": {"include": []}});
+        let pin = test_pin(800);
+        let cancel = AtomicBool::new(false);
+        let tools = all_readonly_tools();
+
+        // 1. Optional<Record { some: Text }> under BareNullable wraps once.
+        let some_rec_ty = json!({
+            "kind": "record",
+            "value": {
+                "payload": {
+                    "kind": "optional",
+                    "value": {
+                        "kind": "record",
+                        "value": {"some": {"kind": "scalar", "value": "Text"}}
+                    }
+                }
+            }
+        });
+        let some_rec_schema = super::super::json_schema_from_ir_type(&some_rec_ty).unwrap();
+        let call = test_call(&frame, &args, &some_rec_ty, &pin, &cancel, &tools);
+        let (val, usage) = dispatch_turns_with_limit(
+            dir.path(),
+            &call,
+            args.clone(),
+            &some_rec_schema,
+            OptionalWireFormat::BareNullable,
+            Instant::now() + Duration::from_secs(30),
+            65_536,
+            100,
+            4,
+            || Ok(()),
+            |_, _| {
+                Ok((
+                    json!({
+                        "action": "finish",
+                        "tool": null,
+                        "path": null,
+                        "pattern": null,
+                        "result": {"payload": {"some": "value"}}
+                    }),
+                    Some(Allowance {
+                        cost_microusd: 0,
+                        tokens: 18,
+                    }),
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(val, json!({"payload": {"some": {"some": "value"}}}));
+        assert_eq!(usage.unwrap().tokens, 18);
+
+        // 2. Permissive configured schema allowing a 3-element array for a 2-element AFL tuple
+        //    must fail with E_SCHEMA_MISMATCH and preserve observed usage.
+        let tuple_rec_ty = json!({
+            "kind": "record",
+            "value": {
+                "pair": {
+                    "kind": "tuple",
+                    "value": [
+                        {"kind": "scalar", "value": "Int"},
+                        {"kind": "scalar", "value": "Text"}
+                    ]
+                }
+            }
+        });
+        let permissive_schema = json!({
+            "type": "object",
+            "required": ["pair"],
+            "properties": {"pair": {"type": "array"}}
+        });
+        let tuple_call = test_call(&frame, &args, &tuple_rec_ty, &pin, &cancel, &tools);
+        let err = dispatch_turns_with_limit(
+            dir.path(),
+            &tuple_call,
+            args.clone(),
+            &permissive_schema,
+            OptionalWireFormat::Configured,
+            Instant::now() + Duration::from_secs(30),
+            65_536,
+            100,
+            4,
+            || Ok(()),
+            |_, _| {
+                Ok((
+                    json!({
+                        "action": "finish",
+                        "tool": null,
+                        "path": null,
+                        "pattern": null,
+                        "result": {"pair": [1, "ok", "extra"]}
+                    }),
+                    Some(Allowance {
+                        cost_microusd: 0,
+                        tokens: 27,
+                    }),
+                ))
+            },
+        )
+        .unwrap_err();
+        match err {
+            reducer::Error::ObservedProviderUsage { source, usage } => {
+                assert!(source.to_string().contains("E_SCHEMA_MISMATCH"), "{source}");
+                assert_eq!(usage.tokens, 27);
+            }
+            other => panic!("expected ObservedProviderUsage(E_SCHEMA_MISMATCH), got {other:?}"),
+        }
     }
 }

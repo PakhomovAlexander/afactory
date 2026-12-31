@@ -755,3 +755,109 @@ workflow unavailable {
     assert_eq!(review["outputs"]["value"], 0);
     service.join().unwrap();
 }
+
+#[test]
+fn signed_kimi_cli_omitted_result_schema_derives_and_normalizes_optionals() {
+    let Some(node_bin) = node() else {
+        assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+        return;
+    };
+    let f = Fixture::new();
+    let node = stage_node(&node_bin, f.dir.path());
+    if !confined_node(&node) {
+        assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+        return;
+    }
+    let (listener, _denied_network_target) = configure_kimi(&f, &node, None);
+
+    // Replace the fake Kimi entrypoint so it returns populated, null, single-`some`-field,
+    // and nested Optional<T> values matching the IR-derived schema.
+    let custom_fixture = FIXTURE.replace(
+        "{ blockers: 0, summary: 'fake Kimi review' }",
+        "{ confidence: 42, notes: null, wrapper: { some: 'nested-val' }, nested: { label: 'inner' } }",
+    );
+    let port = _denied_network_target.local_addr().unwrap().port();
+    let entry = f.dir.path().join("fake-kimi.mjs");
+    f.write(
+        "fake-kimi.mjs",
+        &custom_fixture
+            .replace(
+                "OUTSIDE_SECRET",
+                &json!(f.dir.path().join("outside-secret")).to_string(),
+            )
+            .replace("TEST_PORT", &port.to_string()),
+    );
+    let new_entry_digest = digest(&fs::read(&entry).unwrap());
+
+    // Omit harness.result_schema completely from host.toml and update entrypoint_digest.
+    let mut host: Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let kimi_provider = &mut host["execution"]["providers"]["kimi_cli"];
+    kimi_provider["harness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("result_schema");
+    kimi_provider["kimi_cli"]["entrypoint_digest"] = json!(new_entry_digest);
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+
+    let custom_workflow = r#"afl 1
+schema SomeFieldRecord {
+  some: Text
+}
+schema NestedOpt {
+  label: Optional<Text>
+}
+schema KimiOptionalResult {
+  confidence: Optional<Int>
+  notes: Optional<Text>
+  wrapper: Optional<SomeFieldRecord>
+  nested: Optional<NestedOpt>
+}
+workflow unavailable {
+  limits { max_wall: 5m, max_active_wall: 4m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.kimi_cli
+    timeout: 30s
+    read_only: true
+    result_schema: KimiOptionalResult
+  }
+  context ctx { include: ["fixture prompt"], max_tokens: 16000, on_overflow: fail }
+  step response = agent.run(agent: worker, context: ctx)
+  outputs { result: response }
+}
+"#;
+    f.write("inputs.json", "{}");
+    let pin = f.pin(custom_workflow, true);
+    let service = std::thread::spawn(move || {
+        fixture_reply(&listener, || Some("data: [DONE]\n\n".into()))
+            .expect("expected a Kimi relay request");
+    });
+    let challenge = f.requester_challenge(&pin);
+    let proof = sign(
+        &f.starter,
+        challenge["canonical_preimage_jcs"]
+            .as_str()
+            .unwrap()
+            .as_bytes(),
+    );
+    let run_id =
+        serde_json::from_str::<Value>(challenge["canonical_preimage_jcs"].as_str().unwrap())
+            .unwrap()["run"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let result = f.json(&Fixture::signed_args(&pin, &challenge, &proof), 0, None);
+    service.join().unwrap();
+
+    assert_eq!(
+        result["outputs"]["result"],
+        json!({
+            "confidence": {"some": 42},
+            "notes": null,
+            "wrapper": {"some": {"some": "nested-val"}},
+            "nested": {"some": {"label": {"some": "inner"}}}
+        })
+    );
+    let (count, cost, tokens, _) = attempt(&f, &run_id);
+    assert_eq!((count, cost, tokens), (1, 62, 20));
+}

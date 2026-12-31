@@ -64,9 +64,14 @@ pub(in crate::lang::lifecycle) struct Configuration {
     max_output_tokens: u64,
     max_stream_bytes: usize,
     max_result_bytes: usize,
-    result_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     artifact_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    readonly_workspace: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_readonly_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_request_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +108,22 @@ impl Configuration {
         if let Some(directory) = &self.artifact_directory {
             context::check_artifact_directory(directory)?;
         }
+        if let Some(workspace) = &self.readonly_workspace {
+            super::antigravity::verify_readonly_workspace(workspace, false)?;
+        }
+        if let Some(turns) = self.max_readonly_turns {
+            super::readonly_workspace::effective_turns(Some(turns))?;
+        }
+        let requires_readonly_workspace = pin.program.ir().opcodes.iter().any(|op| {
+            op.operands["harness"] == "afl-harness@1"
+                && super::alias(&op.operands["args"]["provider"]) == Some(id)
+                && op.operands.get("workspace_access").and_then(Value::as_str) == Some("readonly")
+        });
+        if requires_readonly_workspace && self.readonly_workspace.is_none() {
+            return Err(refused(format!(
+                "AFL Claude subscription provider `{id}` declares `workspace_access: readonly`, but no readonly_workspace is configured"
+            )));
+        }
         if let Some(limit) = self.max_request_bytes
             && !(1..=af_connector::protocol::MAX_FRAME_BYTES - 1024).contains(&limit)
         {
@@ -126,6 +147,8 @@ impl Configuration {
             .ok_or_else(|| refused("invalid AFL Claude subscription token ceiling"))?;
         let turns = if self.implementer.is_some() {
             implementer::TURNS
+        } else if requires_readonly_workspace {
+            super::readonly_workspace::effective_turns(self.max_readonly_turns)? as u64
         } else {
             1
         };
@@ -141,10 +164,8 @@ impl Configuration {
         {
             return Err(refused("invalid AFL Claude subscription limits"));
         }
-        if serde_json::to_vec(&self.result_schema)
-            .map_err(refused)?
-            .len()
-            > MAX_SCHEMA_ARGUMENT_BYTES
+        if let Some(result_schema) = &self.result_schema
+            && serde_json::to_vec(result_schema).map_err(refused)?.len() > MAX_SCHEMA_ARGUMENT_BYTES
         {
             return Err(refused(
                 "AFL Claude subscription result schema exceeds the inline argument bound",
@@ -191,13 +212,19 @@ impl Configuration {
     ) -> Result<ClaudeSubscription<'a>> {
         settings(id, pin)?;
         self.verify_installation()?;
-        let schema = jsonschema::validator_for(&self.result_schema)
-            .map_err(|_| refused("invalid AFL Claude subscription result schema"))?;
+        let schema = match &self.result_schema {
+            Some(raw) => Some(
+                jsonschema::validator_for(raw)
+                    .map_err(|_| refused("invalid AFL Claude subscription result schema"))?,
+            ),
+            None => None,
+        };
         Ok(ClaudeSubscription {
             id,
             config: self,
             local_git,
             schema,
+            live_grant: None,
         })
     }
 
@@ -207,6 +234,12 @@ impl Configuration {
             &self.claude_config_dir,
             "AFL Claude config directory",
         )?;
+        if let Some(workspace) = &self.readonly_workspace {
+            super::antigravity::verify_readonly_workspace(workspace, false)?;
+        }
+        if let Some(turns) = self.max_readonly_turns {
+            super::readonly_workspace::effective_turns(Some(turns))?;
+        }
         Ok(())
     }
 }
@@ -224,10 +257,35 @@ pub(in crate::lang::lifecycle) struct ClaudeSubscription<'a> {
     id: &'a str,
     config: &'a Configuration,
     local_git: Option<LocalGit<'a>>,
-    schema: jsonschema::Validator,
+    schema: Option<jsonschema::Validator>,
+    live_grant: Option<super::LiveGrantBinding>,
 }
 
 impl ClaudeSubscription<'_> {
+    pub(in crate::lang::lifecycle) fn with_live_grant(
+        mut self,
+        live_grant: Option<super::LiveGrantBinding>,
+    ) -> Self {
+        self.live_grant = live_grant;
+        self
+    }
+
+    fn verify_live_grant(&self, call: &Call<'_>) -> reducer::Result<()> {
+        if let Some(grant) = &self.live_grant {
+            if grant.strict_token_ceiling {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_HARD_TOKEN_CEILING_UNSUPPORTED] provider `{}` (`claude` CLI) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
+                    self.id, grant.grant_id
+                ))
+                .into());
+            }
+            if call.pin.ceiling.tokens == 0 {
+                return Err(afl_engine::storage::Error::Budget.into());
+            }
+            grant.verify_active(call)?;
+        }
+        Ok(())
+    }
     pub(in crate::lang::lifecycle) fn authorize(
         &self,
         trust: &VerifiedTrust,
@@ -257,8 +315,18 @@ impl ClaudeSubscription<'_> {
                 call,
                 &self.config.model,
             )?;
-        } else if !call.read_only || !call.tools.is_empty() {
-            return Err(Error::PermitDenied.into());
+        } else {
+            let tools_ok = if call.workspace_access == Some("readonly") {
+                call.tools.iter().all(|tool| {
+                    tool.as_str()
+                        .is_some_and(super::readonly_workspace::is_supported_tool)
+                })
+            } else {
+                call.tools.is_empty()
+            };
+            if !call.read_only || !tools_ok {
+                return Err(Error::PermitDenied.into());
+            }
         }
         self.input_limit(call)?;
         Ok(())
@@ -290,12 +358,28 @@ impl ClaudeSubscription<'_> {
         schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = self.config;
+        self.verify_live_grant(call)?;
         let prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
             .collect::<Vec<_>>()
             .join("\n\n");
-        let schema = serde_json::to_string(schema_override.unwrap_or(&config.result_schema))?;
+        let derived_schema = match (schema_override, &config.result_schema) {
+            (Some(_), _) | (None, Some(_)) => None,
+            (None, None) => Some(super::json_schema_from_ir_type(call.result_type).map_err(
+                |msg| {
+                    Error::AgentDiagnostic(format!(
+                        "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
+                        self.id
+                    ))
+                },
+            )?),
+        };
+        let active_schema = schema_override
+            .or(config.result_schema.as_ref())
+            .or(derived_schema.as_ref())
+            .ok_or(Error::InvalidDeclaration)?;
+        let schema = serde_json::to_string(active_schema)?;
         if prompt.len().saturating_add(schema.len()) > request_limit
             || schema.len() > MAX_SCHEMA_ARGUMENT_BYTES
             || af_telemetry::redact::prompt_carries_auth_material(&prompt)
@@ -326,6 +410,19 @@ impl ClaudeSubscription<'_> {
                 "Claude requires claude.ai sign-in in the admitted profile".into(),
             )
             .into());
+        }
+
+        // Revalidate the exact bound grant after the login probe completes and immediately
+        // before launching `-p` inference with the private prompt. Return zero observed usage
+        // for this unlaunched turn so multi-turn callers preserve usage from earlier turns.
+        if let Err(err) = self.verify_live_grant(call) {
+            return Err(reducer::Error::ObservedProviderUsage {
+                source: Box::new(err),
+                usage: Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                },
+            });
         }
 
         let mut command = self.command(scratch.path())?;
@@ -391,16 +488,39 @@ impl ClaudeSubscription<'_> {
             {
                 return Err(Error::InvalidResult.into());
             }
-            let valid = match schema_override {
-                Some(override_schema) => jsonschema::validator_for(override_schema)
+            let valid = match (schema_override, &self.schema) {
+                (Some(override_schema), _) => jsonschema::validator_for(override_schema)
                     .map_err(|_| Error::InvalidDeclaration)?
                     .is_valid(&value),
-                None => self.schema.is_valid(&value),
+                (None, Some(validator)) => validator.is_valid(&value),
+                (None, None) => jsonschema::validator_for(active_schema)
+                    .map_err(|_| Error::InvalidDeclaration)?
+                    .is_valid(&value),
             };
             if !valid {
                 return Err(Error::InvalidResult.into());
             }
-            Ok(value)
+            let normalized = if schema_override.is_none() {
+                let wire_format = if derived_schema.is_some() {
+                    super::OptionalWireFormat::BareNullable
+                } else {
+                    super::OptionalWireFormat::Configured
+                };
+                let normalized =
+                    super::normalize_optional_fields(call.result_type, value, wire_format)
+                        .map_err(|_| Error::InvalidResult)?;
+                if serde_json::to_vec(&normalized)
+                    .map_err(|_| Error::InvalidResult)?
+                    .len()
+                    > config.max_result_bytes
+                {
+                    return Err(Error::InvalidResult.into());
+                }
+                normalized
+            } else {
+                value
+            };
+            Ok(normalized)
         })();
         super::with_observed_usage(result, usage)
     }
@@ -474,7 +594,73 @@ impl Adapter for ClaudeSubscription<'_> {
             request_limit,
             self.local_git.as_ref(),
         )?;
-        self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+        match call.workspace_access {
+            Some("readonly") => {
+                if arguments
+                    .get("context")
+                    .and_then(|ctx| ctx.get("filesystem"))
+                    .is_some()
+                {
+                    return Err(Error::InvalidDeclaration.into());
+                }
+                let readonly_ws = self
+                    .config
+                    .readonly_workspace
+                    .as_deref()
+                    .ok_or(Error::InvalidDeclaration)?;
+                super::antigravity::verify_readonly_workspace(readonly_ws, false)
+                    .map_err(|err| reducer::Error::Reference(err.message))?;
+                let derived_schema = match &self.config.result_schema {
+                    Some(_) => None,
+                    None => Some(super::json_schema_from_ir_type(call.result_type).map_err(
+                        |msg| {
+                            Error::AgentDiagnostic(format!(
+                                "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
+                                self.id
+                            ))
+                        },
+                    )?),
+                };
+                let result_schema = self
+                    .config
+                    .result_schema
+                    .as_ref()
+                    .or(derived_schema.as_ref())
+                    .ok_or(Error::InvalidDeclaration)?;
+                let optional_wire_format = if derived_schema.is_some() {
+                    super::OptionalWireFormat::BareNullable
+                } else {
+                    super::OptionalWireFormat::Configured
+                };
+                let per_turn_ceiling = self
+                    .config
+                    .max_input_tokens
+                    .checked_add(self.config.max_output_tokens)
+                    .ok_or(afl_engine::storage::Error::Budget)?;
+                let max_turns =
+                    super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
+                        .map_err(|_| Error::InvalidDeclaration)?;
+                super::readonly_workspace::dispatch_turns_with_limit(
+                    readonly_ws,
+                    call,
+                    arguments,
+                    result_schema,
+                    optional_wire_format,
+                    deadline,
+                    request_limit,
+                    per_turn_ceiling,
+                    max_turns,
+                    || self.verify_live_grant(call),
+                    |turn_args, schema| {
+                        self.run_cli_turn(call, &turn_args, deadline, request_limit, schema)
+                    },
+                )
+            }
+            None | Some("none") => {
+                self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+            }
+            Some(_) => Err(Error::InvalidDeclaration.into()),
+        }
     }
 }
 
@@ -1150,5 +1336,404 @@ mod tests {
             assert!(!subscription_login(refused.to_string().as_bytes()));
         }
         assert!(!subscription_login(b"Logged in"));
+    }
+
+    #[test]
+    fn claude_verify_installation_rejects_unverified_readonly_workspace_and_invalid_turns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("fake-claude");
+        std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let canon_exe = exe.canonicalize().unwrap();
+        let exe_digest = digest(&std::fs::read(&canon_exe).unwrap());
+
+        let config_dir = dir.path().join("claude-home");
+        std::fs::create_dir(&config_dir).unwrap();
+        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let canon_cfg = config_dir.canonicalize().unwrap();
+
+        let make_cfg = |readonly_workspace: Option<PathBuf>, max_readonly_turns: Option<usize>| {
+            Configuration {
+                pin_digest: "sha256:pin".into(),
+                repository: "local/example".into(),
+                authority_instance_id: "claude-test".into(),
+                executable: canon_exe.clone(),
+                executable_digest: exe_digest.clone(),
+                claude_config_dir: canon_cfg.clone(),
+                credential_ref: "claude-profile:fixture".into(),
+                model: MODEL.into(),
+                effort: "low".into(),
+                max_attempts: 2,
+                max_attempt_ms: 5000,
+                max_input_tokens: 2048,
+                max_output_tokens: 128,
+                max_stream_bytes: 8192,
+                max_result_bytes: 1024,
+                result_schema: None,
+                artifact_directory: None,
+                readonly_workspace,
+                max_readonly_turns,
+                max_request_bytes: Some(8192),
+                implementer: None,
+            }
+        };
+
+        // 1. Valid canonical directory with safe mode 0755 passes.
+        let good_ws = dir.path().join("good-ws");
+        std::fs::create_dir(&good_ws).unwrap();
+        std::fs::set_permissions(&good_ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canon_ws = good_ws.canonicalize().unwrap();
+        assert!(
+            make_cfg(Some(canon_ws.clone()), Some(12))
+                .verify_installation()
+                .is_ok()
+        );
+
+        // 2. Relative path is refused.
+        let rel_err = make_cfg(Some(PathBuf::from("relative/ws")), None)
+            .verify_installation()
+            .unwrap_err();
+        assert!(
+            rel_err.message.contains("must be an absolute path"),
+            "{}",
+            rel_err.message
+        );
+
+        // 3. Symlink path is refused.
+        let link_ws = dir.path().join("link-ws");
+        std::os::unix::fs::symlink(&canon_ws, &link_ws).unwrap();
+        let link_err = make_cfg(Some(link_ws), None)
+            .verify_installation()
+            .unwrap_err();
+        assert!(
+            link_err.message.contains("must be canonical"),
+            "{}",
+            link_err.message
+        );
+
+        // 4. Group/world-writable workspace directory is refused.
+        let writable_ws = dir.path().join("writable-ws");
+        std::fs::create_dir(&writable_ws).unwrap();
+        std::fs::set_permissions(&writable_ws, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let writable_err = make_cfg(Some(writable_ws.canonicalize().unwrap()), None)
+            .verify_installation()
+            .unwrap_err();
+        assert!(
+            writable_err
+                .message
+                .contains("must not be group/world-writable"),
+            "{}",
+            writable_err.message
+        );
+
+        // 5. Mutable (group/world-writable) parent directory is refused.
+        let mutable_parent = dir.path().join("mutable-parent");
+        std::fs::create_dir(&mutable_parent).unwrap();
+        std::fs::set_permissions(&mutable_parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let child_ws = mutable_parent.join("ws");
+        std::fs::create_dir(&child_ws).unwrap();
+        std::fs::set_permissions(&child_ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent_err = make_cfg(Some(child_ws.canonicalize().unwrap()), None)
+            .verify_installation()
+            .unwrap_err();
+        assert!(
+            parent_err
+                .message
+                .contains("must not be group/world-writable"),
+            "{}",
+            parent_err.message
+        );
+
+        // 6. Out-of-range max_readonly_turns fails eagerly even without workspace.
+        assert!(make_cfg(None, Some(0)).verify_installation().is_err());
+        assert!(make_cfg(None, Some(33)).verify_installation().is_err());
+    }
+
+    #[test]
+    fn claude_live_grant_refuses_finite_budget_and_revocation_mid_inspection() {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, EffectRequest, FrameKey};
+        use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_root = dir.path().join("auth");
+        std::fs::create_dir(&auth_root).unwrap();
+        std::fs::set_permissions(&auth_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let claude_home = dir.path().join("claude-home");
+        std::fs::create_dir(&claude_home).unwrap();
+        std::fs::set_permissions(&claude_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let canon_home = claude_home.canonicalize().unwrap();
+
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(ws.join("note.txt"), "hello-claude").unwrap();
+        let canon_ws = ws.canonicalize().unwrap();
+
+        let launch_log = dir.path().join("launches.log");
+        let ledger_path = auth_root.join("grants.json");
+        let fake_claude = dir.path().join("fake-claude");
+        // On turn 1, return an `inspect` action with 25 total tokens AND flip `"revoked": true`
+        // in the test auth ledger before exiting so the next turn must fail live grant recheck.
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "$*" = 'auth status --json' ]; then
+    echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}}'
+    exit 0
+fi
+echo launched >> '{}'
+cat >/dev/null
+if [ -f '{}' ]; then
+    python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); d["grants"][0]["revoked"] = True; json.dump(d, open(p, "w"))' '{}'
+fi
+printf '%s\n' '{{"type":"system","subtype":"init","model":"claude-opus-5-6","apiKeySource":"none","mcp_servers":[],"tools":["StructuredOutput"]}}'
+reply='{{"action":"inspect","tool":"read_file","path":"note.txt","pattern":null,"result":null}}'
+printf '{{"type":"assistant","message":{{"id":"msg-1","model":"claude-opus-5-6","content":[{{"type":"tool_use","id":"call-1","name":"StructuredOutput","input":%s}}],"usage":{{"input_tokens":15,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10}}}}}}\n' "$reply"
+printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_tokens":15,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10}},"modelUsage":{{"claude-opus-5-6":{{"inputTokens":15,"cacheCreationInputTokens":0,"cacheReadInputTokens":0,"outputTokens":10}}}},"result":"{{}}","structured_output":%s}}\n' "$reply"
+"#,
+            launch_log.display(),
+            ledger_path.display(),
+            ledger_path.display(),
+        );
+        std::fs::write(&fake_claude, &script).unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let canon_exe = fake_claude.canonicalize().unwrap();
+        let exe_digest = digest(&std::fs::read(&canon_exe).unwrap());
+
+        let config = Configuration {
+            pin_digest: "sha256:pin".into(),
+            repository: "local/example".into(),
+            authority_instance_id: "claude-test".into(),
+            executable: canon_exe,
+            executable_digest: exe_digest,
+            claude_config_dir: canon_home,
+            credential_ref: "claude-profile:fixture".into(),
+            model: MODEL.into(),
+            effort: "low".into(),
+            max_attempts: 4,
+            max_attempt_ms: 30_000,
+            max_input_tokens: 2000,
+            max_output_tokens: 100,
+            max_stream_bytes: 65_536,
+            max_result_bytes: 16_384,
+            result_schema: None,
+            artifact_directory: None,
+            readonly_workspace: Some(canon_ws),
+            max_readonly_turns: Some(4),
+            max_request_bytes: Some(65_536),
+            implementer: None,
+        };
+
+        let frame = FrameKey::new("fk1:claude-ws").unwrap();
+        let args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
+        let result_type =
+            json!({"kind": "record", "value": {"summary": {"kind": "scalar", "value": "Text"}}});
+        let pin = OperationPin {
+            adapter_digest: "sha256:test".into(),
+            authority_instance_id: "claude-test".into(),
+            kind: DispatchKind::Provider,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 20_000,
+            },
+        };
+        let cancel = AtomicBool::new(false);
+        let tools = vec![Value::String(
+            super::super::readonly_workspace::READ_FILE_TOOL.to_owned(),
+        )];
+        let ws_call = Call {
+            frame: &frame,
+            operation: AGENT,
+            provider: Some("claude"),
+            arguments: &args,
+            result_type: &result_type,
+            read_only: true,
+            tools: &tools,
+            workspace_access: Some("readonly"),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+            timeout: Duration::from_secs(10),
+            pin: &pin,
+            cancellation: &cancel,
+        };
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: "a1".into(),
+                effect_id: "e1".into(),
+            },
+            run_id: "run-claude-1".into(),
+            frame: frame.clone(),
+            idempotency_key: "k1".into(),
+            consumer: ConsumerBinding {
+                op_id: AGENT.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+
+        // 1. Finite token-budgeted grant is refused BEFORE launching the Claude CLI.
+        let finite_adapter = ClaudeSubscription {
+            id: "claude",
+            config: &config,
+            local_git: None,
+            schema: None,
+            live_grant: Some(super::super::LiveGrantBinding {
+                grant_id: "grant-finite".into(),
+                run_id: "run-claude-1".into(),
+                repository: "local/example".into(),
+                provider_backend: CLAUDE_SUBSCRIPTION_BACKEND.into(),
+                strict_token_ceiling: true,
+            }),
+        };
+        let finite_err = finite_adapter
+            .dispatch_with_usage(&ws_call, &effect)
+            .unwrap_err();
+        assert!(
+            finite_err
+                .to_string()
+                .contains("E_HARD_TOKEN_CEILING_UNSUPPORTED"),
+            "{finite_err}"
+        );
+        assert!(
+            !launch_log.exists(),
+            "Claude CLI must not launch under a finite-budget grant"
+        );
+
+        // 2. Active unlimited grant revoked between turn 1 inspection and turn 2 launch:
+        //    turn 2 must be blocked and turn 1's observed token usage (25) must be preserved.
+        crate::auth::test_issue_and_reserve_unlimited_grant(
+            &auth_root,
+            "grant-claude-live",
+            "run-claude-1",
+            CLAUDE_SUBSCRIPTION_BACKEND,
+            "local/example",
+        );
+        let live_adapter = ClaudeSubscription {
+            id: "claude",
+            config: &config,
+            local_git: None,
+            schema: None,
+            live_grant: Some(super::super::LiveGrantBinding {
+                grant_id: "grant-claude-live".into(),
+                run_id: "run-claude-1".into(),
+                repository: "local/example".into(),
+                provider_backend: CLAUDE_SUBSCRIPTION_BACKEND.into(),
+                strict_token_ceiling: false,
+            }),
+        };
+        let err = crate::auth::with_test_auth_dir(&auth_root, || {
+            live_adapter.dispatch_with_usage(&ws_call, &effect)
+        })
+        .unwrap_err();
+
+        let launches = std::fs::read_to_string(&launch_log).unwrap();
+        assert_eq!(
+            launches.lines().count(),
+            1,
+            "turn 2 must not launch after grant revocation"
+        );
+        match err {
+            reducer::Error::ObservedProviderUsage { source, usage } => {
+                assert!(
+                    source.to_string().contains("has been revoked"),
+                    "expected revoked grant refusal, got: {source}"
+                );
+                assert_eq!(usage.tokens, 25);
+            }
+            other => panic!("expected ObservedProviderUsage(revoked), got {other:?}"),
+        }
+
+        // 3. Grant revoked *during* `claude auth status --json` on turn 2:
+        //    the login probe returns loggedIn:true after revoking the grant, yet `-p` inference
+        //    must NOT start on turn 2 and turn 1's 25 observed tokens must still be preserved.
+        let probe_launch_log = dir.path().join("probe-launches.log");
+        let probe_counter = dir.path().join("probe-count");
+        let auth_root_probe = dir.path().join("auth-probe");
+        std::fs::create_dir(&auth_root_probe).unwrap();
+        std::fs::set_permissions(&auth_root_probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let probe_ledger_path = auth_root_probe.join("grants.json");
+        let fake_claude_probe = dir.path().join("fake-claude-probe-revoke");
+        let probe_script = format!(
+            r#"#!/bin/sh
+set -eu
+if [ "$*" = 'auth status --json' ]; then
+    count=0
+    if [ -f '{counter}' ]; then
+        count=$(cat '{counter}')
+    fi
+    count=$((count + 1))
+    echo "$count" > '{counter}'
+    if [ "$count" -ge 2 ] && [ -f '{ledger}' ]; then
+        python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); d["grants"][0]["revoked"] = True; json.dump(d, open(p, "w"))' '{ledger}'
+    fi
+    echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty"}}'
+    exit 0
+fi
+echo launched >> '{launches}'
+cat >/dev/null
+printf '%s\n' '{{"type":"system","subtype":"init","model":"claude-opus-5-6","apiKeySource":"none","mcp_servers":[],"tools":["StructuredOutput"]}}'
+reply='{{"action":"inspect","tool":"read_file","path":"note.txt","pattern":null,"result":null}}'
+printf '{{"type":"assistant","message":{{"id":"msg-1","model":"claude-opus-5-6","content":[{{"type":"tool_use","id":"call-1","name":"StructuredOutput","input":%s}}],"usage":{{"input_tokens":15,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10}}}}}}\n' "$reply"
+printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_tokens":15,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":10}},"modelUsage":{{"claude-opus-5-6":{{"inputTokens":15,"cacheCreationInputTokens":0,"cacheReadInputTokens":0,"outputTokens":10}}}},"result":"{{}}","structured_output":%s}}\n' "$reply"
+"#,
+            counter = probe_counter.display(),
+            ledger = probe_ledger_path.display(),
+            launches = probe_launch_log.display(),
+        );
+        std::fs::write(&fake_claude_probe, &probe_script).unwrap();
+        std::fs::set_permissions(&fake_claude_probe, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let canon_probe_exe = fake_claude_probe.canonicalize().unwrap();
+        let probe_exe_digest = digest(&std::fs::read(&canon_probe_exe).unwrap());
+        let probe_config = Configuration {
+            executable: canon_probe_exe,
+            executable_digest: probe_exe_digest,
+            ..config
+        };
+        crate::auth::test_issue_and_reserve_unlimited_grant(
+            &auth_root_probe,
+            "grant-claude-probe",
+            "run-claude-1",
+            CLAUDE_SUBSCRIPTION_BACKEND,
+            "local/example",
+        );
+        let probe_adapter = ClaudeSubscription {
+            id: "claude",
+            config: &probe_config,
+            local_git: None,
+            schema: None,
+            live_grant: Some(super::super::LiveGrantBinding {
+                grant_id: "grant-claude-probe".into(),
+                run_id: "run-claude-1".into(),
+                repository: "local/example".into(),
+                provider_backend: CLAUDE_SUBSCRIPTION_BACKEND.into(),
+                strict_token_ceiling: false,
+            }),
+        };
+        let probe_err = crate::auth::with_test_auth_dir(&auth_root_probe, || {
+            probe_adapter.dispatch_with_usage(&ws_call, &effect)
+        })
+        .unwrap_err();
+        let probe_launches = std::fs::read_to_string(&probe_launch_log).unwrap();
+        assert_eq!(
+            probe_launches.lines().count(),
+            1,
+            "turn 2 `-p` inference must not launch when grant is revoked during `auth status --json`"
+        );
+        match probe_err {
+            reducer::Error::ObservedProviderUsage { source, usage } => {
+                assert!(
+                    source.to_string().contains("has been revoked"),
+                    "expected revoked grant refusal after login probe, got: {source}"
+                );
+                assert_eq!(usage.tokens, 25);
+            }
+            other => panic!("expected ObservedProviderUsage(revoked), got {other:?}"),
+        }
     }
 }
