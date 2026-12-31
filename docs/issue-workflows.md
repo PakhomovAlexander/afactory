@@ -1,14 +1,14 @@
 # Issue-oriented operator execution
 
-Use the nine concrete Pipeline selections and staged replacement authority documented in the
-[operator catalog and pilot runbook](../fixtures/issue-workflows/README.md). It includes native
-accepted diagnosis/design stages, measured performance acceptance, local gates, shared read-only
-verification, hard-migration inventory and cumulative issue/PR/Task pilot reconciliation.
+Afactory's workflows use locked AFL programs under [`.af/afl/`](../.af/afl/). Implementation
+and bugfix workflows live in [`impl/`](../.af/afl/impl/) and [`bugfix/`](../.af/afl/bugfix/).
+Backlog triage lives in [`backlog/`](../.af/afl/backlog/) and the
+[anomaly guardian](../.af/afl/system/af-anomaly-guardian/README.md) lives in `system/`.
+Use `af lang check` and `af lang test` with the compiler build matching each package lock.
 
-The catalog is consuming configuration for Afactory's own work. Installation follows candidate
-verification and review; no Task Worker changes `.af/`, machine credentials, captured historical
-Tasks or remote references. The
-[decision](adr/2026-11-12-refresh-issue-workflow-model-families.md) records the constraints and limits.
+The [native Task fixture runbook](../fixtures/issue-workflows/README.md) documents the retired
+TOML workflow selections and their staged replacement authority for legacy verification.
+Historical native plans and receipts retain their captured authority.
 
 Pilot reconciliation binds the manifest issue URL to `requirements.issue_url` in the original
 implementation's native structured requirements; research/design preserves it inside the complete
@@ -21,17 +21,16 @@ an explicit separate composition. New launcher plans/compositions check latest a
 per family through token-free native catalogs. Historical inspection and lower-level native
 planning retain their documented scope; no discovered model silently replaces a captured pin.
 
-## Phase 2 AFL design workflow
+## AFL design workflow
 
-The [AFL V1 design workflow](../examples/design/astra-kimi/design.afl) has its own
-[package lock](../examples/design/astra-kimi/afl.lock). Check it with the repository's pinned
-AF 0.16.0 release from the root of the checkout. The lock binds that release's built-in catalog.
-The source-built CLI regression generates a lock for its own catalog in a temporary directory.
+The [AFL V1 design workflow](../.af/afl/design/astra-kimi/design.afl) has its own
+[package lock](../.af/afl/design/astra-kimi/afl.lock). From the checkout root, use an `af`
+build whose bundled packages match the lock.
 
 ```sh
-af lang check examples/design/astra-kimi/design.afl
-af lang compile examples/design/astra-kimi/design.afl
-af lang test examples/design/astra-kimi/design.afl.sim.json
+af lang check .af/afl/design/astra-kimi/design.afl
+af lang compile .af/afl/design/astra-kimi/design.afl
+af lang test .af/afl/design/astra-kimi/design.afl.sim.json
 ```
 
 Astra writes a design against the original requirements. Terra and Kimi challenge the same draft
@@ -51,20 +50,19 @@ the excerpt with the mounted tree before returning its verdict. A live pin
 requires a host-admitted `kimi_cli` profile whose selector resolves to Kimi K3.1 Pro, the three
 declared Codex provider bindings, and maintainer authority.
 
-The strict [simulation suite](../examples/design/astra-kimi/design.afl.sim.json) covers clean
+The strict [simulation suite](../.af/afl/design/astra-kimi/design.afl.sim.json) covers clean
 acceptance, repair followed by acceptance, and opposite challenge outcomes on consecutive
-drafts ending in `changes_requested`. These cases use local mocks. The native catalog still
-selects the [legacy pipeline](../.af/task-packages/design/astra-kimi/pipeline.toml) for native
-Report Tasks. Native citation validation, sealed Documents and `af/ReportVerification@1`
-receipts continue to come from that route.
+drafts ending in `changes_requested`. These cases use local mocks. The
+[legacy design fixture](../fixtures/issue-workflows/task-packages/design/astra-kimi/pipeline.toml)
+exercises native citation validation, sealed Documents and `af/ReportVerification@1` receipts.
 
 ## AFL performance research workflows
 
-Phase 2 provides two locked AFL V1 workflows alongside the native Task selections.
+Two locked AFL workflows cover performance research.
 
-- [`perf/research-experiment-codex`](design/afl-v1/scenarios/perf/research-experiment-codex/research-experiment-codex.afl)
+- [`perf/research-experiment-codex`](../.af/afl/perf/research-experiment-codex/research-experiment-codex.afl)
   takes accepted Codex research for a broad or uncertain release-build bottleneck.
-- [`perf/research-kimi-codex`](design/afl-v1/scenarios/perf/research-kimi-codex/research-kimi-codex.afl)
+- [`perf/research-kimi-codex`](../.af/afl/perf/research-kimi-codex/research-kimi-codex.afl)
   takes accepted Kimi research with a measured reproduction of a known bottleneck.
 
 The caller binds the accepted research Document and requirements as artifact references and
@@ -92,7 +90,7 @@ From the repository root, run the offline checks for both workflows with `af` bu
 checkout. Each neighboring `afl.lock` binds the source and the compiler's bundled packages.
 
 ```sh
-for workflow in docs/design/afl-v1/scenarios/perf/*/*.afl; do
+for workflow in .af/afl/perf/*/*.afl; do
   af lang check "$workflow"
   af lang compile "$workflow"
   af lang test "$workflow" --seed 1..2
@@ -102,4 +100,4 @@ done
 Each neighboring strict simulation suite covers direct acceptance, two regressions that exhaust
 the revision budget, missing measurement, revision to an improvement, an improvement below the
 threshold, independent evaluator refusal, and source movement after baseline measurement. The
-suite scores are synthetic. The native TOML selections remain available during Phase 2.
+suite scores are synthetic.

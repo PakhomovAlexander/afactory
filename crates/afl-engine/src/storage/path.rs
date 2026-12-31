@@ -59,24 +59,35 @@ impl Location {
         }
         let parent = absolute.parent().ok_or(Error::Invalid("Store path"))?;
         let mut directory = open("/", DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
+        let mut current = PathBuf::from("/");
         #[cfg(target_os = "macos")]
         let mut at_root = true;
         for component in parent.components().skip(1) {
-            check_directory(&fstat(&directory).map_err(io::Error::from)?, false)?;
+            check_directory(
+                &current,
+                &fstat(&directory).map_err(io::Error::from)?,
+                false,
+            )?;
             #[cfg(target_os = "macos")]
             {
                 if at_root && macos_system_alias(&directory, component.as_os_str())? {
                     directory = openat(&directory, "private", DIRECTORY, Mode::empty())
                         .map_err(io::Error::from)?;
-                    check_directory(&fstat(&directory).map_err(io::Error::from)?, false)?;
+                    current.push("private");
+                    check_directory(
+                        &current,
+                        &fstat(&directory).map_err(io::Error::from)?,
+                        false,
+                    )?;
                 }
                 at_root = false;
             }
             directory = openat(&directory, component.as_os_str(), DIRECTORY, Mode::empty())
                 .map_err(io::Error::from)?;
+            current.push(component.as_os_str());
         }
         let stat = fstat(&directory).map_err(io::Error::from)?;
-        check_directory(&stat, true)?;
+        check_directory(&current, &stat, true)?;
         #[cfg(not(target_os = "linux"))]
         let _ = require_writable_fs;
         #[cfg(target_os = "linux")]
@@ -139,7 +150,7 @@ impl Location {
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn fixture_parent(path: &Path, name: &str) -> Result<Self> {
         let directory = open(path, DIRECTORY, Mode::empty()).map_err(io::Error::from)?;
-        check_directory(&fstat(&directory).map_err(io::Error::from)?, true)?;
+        check_directory(path, &fstat(&directory).map_err(io::Error::from)?, true)?;
         Ok(Self {
             directory: Arc::new(File::from(directory)),
             name: name.into(),
@@ -176,12 +187,19 @@ impl Location {
             .map_err(io::Error::from)?,
         );
         let stat = fstat(&file).map_err(io::Error::from)?;
+        let euid = nix::unistd::geteuid().as_raw();
         if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG
             || stat.st_nlink != 1
-            || stat.st_uid != nix::unistd::geteuid().as_raw()
+            || stat.st_uid != euid
             || stat.st_mode & 0o077 != 0
         {
-            return Err(Error::NotPrivate);
+            let lease_path = self.entry_path("-afl-subrun");
+            return Err(Error::NotPrivate(format!(
+                "subrun lease '{}' is owned by uid {} (expected {euid}) with mode {:04o} (expected 0600 regular file)",
+                lease_path.display(),
+                stat.st_uid,
+                stat.st_mode & 0o7777
+            )));
         }
         match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
             Ok(lease) => Ok(Some(lease)),
@@ -446,6 +464,14 @@ impl Location {
         name
     }
 
+    pub(super) fn entry_path(&self, suffix: &str) -> PathBuf {
+        let name = self.entry_name(suffix);
+        match self.physical_directory().or_else(|_| self.directory_path()) {
+            Ok(dir) => dir.join(&name),
+            Err(_) => PathBuf::from(name),
+        }
+    }
+
     pub(super) fn name(&self) -> &std::ffi::OsStr {
         &self.name
     }
@@ -507,12 +533,31 @@ fn check_length(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_directory(stat: &FileStat, store_parent: bool) -> Result<()> {
-    let trusted_owner = stat.st_uid == 0 || stat.st_uid == nix::unistd::geteuid().as_raw();
+fn check_directory(path: &Path, stat: &FileStat, store_parent: bool) -> Result<()> {
+    let euid = nix::unistd::geteuid().as_raw();
+    let trusted_owner = stat.st_uid == 0 || stat.st_uid == euid;
     let shared_writes = stat.st_mode & 0o022 != 0;
     let sticky = stat.st_mode & Mode::S_ISVTX.bits() != 0;
-    if !trusted_owner || (shared_writes && (store_parent || !sticky)) {
-        return Err(Error::NotPrivate);
+    let kind = if store_parent {
+        "Store parent directory"
+    } else {
+        "ancestor directory"
+    };
+    let mode = stat.st_mode & 0o7777;
+    if !trusted_owner {
+        return Err(Error::NotPrivate(format!(
+            "{kind} '{}' is owned by uid {} (expected uid 0 or {euid}) with mode {mode:04o}",
+            path.display(),
+            stat.st_uid
+        )));
+    }
+    if shared_writes && (store_parent || !sticky) {
+        return Err(Error::NotPrivate(format!(
+            "{kind} '{}' is owned by uid {} with mode {mode:04o} (group/world writable; tighten with `chmod 0700 '{}'` or place the Store under a private 0700 directory)",
+            path.display(),
+            stat.st_uid,
+            path.display()
+        )));
     }
     Ok(())
 }

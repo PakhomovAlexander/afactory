@@ -190,6 +190,16 @@ pub(crate) struct StatusArgs {
 }
 
 #[derive(Debug, Args)]
+pub(crate) struct DoctorArgs {
+    /// Inspect an explicit AFL state directory instead of XDG_STATE_HOME/af/afl
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct Resume {
     #[command(flatten)]
     run: RunId,
@@ -331,6 +341,46 @@ fn read_text(path: &Path) -> Result<String> {
     text(open_regular(path)?)
 }
 
+fn check_afl_state_dir_metadata(
+    path: &Path,
+    metadata: &fs::Metadata,
+    euid: u32,
+) -> std::result::Result<(), (String, String)> {
+    if metadata.file_type().is_symlink() {
+        return Err((
+            format!(
+                "AFL state directory '{}' is a symlink; AFL Store refuses symlinked paths",
+                path.display()
+            ),
+            format!(
+                "use the canonical physical directory path instead of '{}'",
+                path.display()
+            ),
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err((
+            format!("AFL state path '{}' is not a directory", path.display()),
+            format!(
+                "remove the non-directory at '{}' or point --state-dir / XDG_STATE_HOME at a private 0700 directory",
+                path.display()
+            ),
+        ));
+    }
+    let uid = metadata.uid();
+    let mode = metadata.mode() & 0o7777;
+    if uid != euid || mode & 0o077 != 0 {
+        return Err((
+            format!(
+                "AFL state directory '{}' has uid {uid} and mode {mode:04o} (expected uid {euid}, mode 0700)",
+                path.display()
+            ),
+            format!("run `chmod 0700 '{}'`", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn admit_afl_state_dir(
     state_root: &Path,
     create: bool,
@@ -347,12 +397,8 @@ pub(crate) fn admit_afl_state_dir(
         }
     }
     let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-    if !metadata.is_dir()
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != nix::unistd::geteuid().as_raw()
-    {
-        return Err("AFL state must be a private user-owned directory".to_string());
-    }
+    check_afl_state_dir_metadata(&path, &metadata, nix::unistd::geteuid().as_raw())
+        .map_err(|_| "AFL state must be a private user-owned directory".to_string())?;
     Ok(path)
 }
 
@@ -2137,4 +2183,412 @@ fn artifact_export(args: &ArtifactExportArgs) -> Result<()> {
             crate::terminal_text(&destination.to_string_lossy())
         ),
     )
+}
+
+#[derive(Serialize)]
+struct DoctorCheck {
+    name: String,
+    status: &'static str,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+fn check_store_ancestor_dir(
+    path: &Path,
+    meta: &fs::Metadata,
+    euid: u32,
+) -> std::result::Result<(), (String, String)> {
+    if meta.file_type().is_symlink() {
+        return Err((
+            format!(
+                "ancestor '{}' is a symlink; AFL Store refuses symlinked ancestors",
+                path.display()
+            ),
+            format!(
+                "use the canonical physical path instead of '{}'",
+                path.display()
+            ),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err((
+            format!("ancestor '{}' is not a directory", path.display()),
+            format!(
+                "remove the non-directory at '{}' or point --state-dir / XDG_STATE_HOME at a private 0700 directory",
+                path.display()
+            ),
+        ));
+    }
+    let uid = meta.uid();
+    let mode = meta.mode() & 0o7777;
+    let trusted_owner = uid == 0 || uid == euid;
+    let shared_writes = mode & 0o022 != 0;
+    let sticky = mode & 0o1000 != 0;
+    if !trusted_owner {
+        return Err((
+            format!(
+                "ancestor '{}' is owned by uid {uid} (expected uid 0 or {euid}) with mode {mode:04o}",
+                path.display()
+            ),
+            format!("move XDG_STATE_HOME under a directory owned by uid {euid}"),
+        ));
+    }
+    if shared_writes && !sticky {
+        return Err((
+            format!(
+                "ancestor directory '{}' is owned by uid {uid} with mode {mode:04o} (group/world writable; causes Store Error::NotPrivate)",
+                path.display()
+            ),
+            format!(
+                "run `chmod 0700 '{}'` or place XDG_STATE_HOME under a 0700 directory",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_store_alias(name: &std::ffi::OsStr) -> std::result::Result<bool, (String, String)> {
+    let expected = match name.as_encoded_bytes() {
+        b"tmp" => "/private/tmp",
+        b"var" => "/private/var",
+        _ => return Ok(false),
+    };
+    let alias_path = Path::new("/").join(name);
+    let meta = fs::symlink_metadata(&alias_path).map_err(|err| {
+        (
+            format!("cannot inspect '{}': {err}", alias_path.display()),
+            format!("use the canonical physical path under '{expected}'"),
+        )
+    })?;
+    if !meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let target = fs::read_link(&alias_path).map_err(|err| {
+        (
+            format!("cannot read macOS alias '{}': {err}", alias_path.display()),
+            format!("use the canonical physical path under '{expected}'"),
+        )
+    })?;
+    let target_ok = target == Path::new(expected) || target == Path::new(&expected[1..]);
+    if meta.uid() != 0 || !target_ok {
+        return Err((
+            format!(
+                "macOS Store path alias '{}' has uid {} and target '{}' (expected uid 0 -> '{}')",
+                alias_path.display(),
+                meta.uid(),
+                target.display(),
+                expected
+            ),
+            format!("use the canonical physical path under '{expected}'"),
+        ));
+    }
+    Ok(true)
+}
+
+fn check_store_ancestors(store_dir: &Path) -> std::result::Result<String, (String, String)> {
+    let absolute = std::path::absolute(store_dir).map_err(|err| {
+        (
+            format!("cannot resolve '{}': {err}", store_dir.display()),
+            "provide an accessible absolute state directory".to_owned(),
+        )
+    })?;
+    let euid = nix::unistd::geteuid().as_raw();
+    let mut current = PathBuf::from("/");
+    let root_meta = fs::symlink_metadata(&current).map_err(|err| {
+        (
+            format!("cannot inspect '{}': {err}", current.display()),
+            "verify filesystem root permissions".to_owned(),
+        )
+    })?;
+    let components: Vec<std::path::Component<'_>> = absolute.components().skip(1).collect();
+    if components.is_empty() {
+        check_afl_state_dir_metadata(&current, &root_meta, euid)?;
+        return Ok(format!(
+            "Store path '{}' satisfies private ownership and permissions",
+            absolute.display()
+        ));
+    }
+    check_store_ancestor_dir(&current, &root_meta, euid)?;
+
+    #[cfg(target_os = "macos")]
+    let mut at_root = true;
+
+    for (index, component) in components.iter().enumerate() {
+        let is_final = index + 1 == components.len();
+        #[cfg(target_os = "macos")]
+        {
+            if at_root {
+                if let std::path::Component::Normal(name) = component
+                    && verify_macos_store_alias(name)?
+                {
+                    current.push("private");
+                    let private_meta = fs::symlink_metadata(&current).map_err(|err| {
+                        (
+                            format!("cannot inspect '{}': {err}", current.display()),
+                            format!(
+                                "create a private 0700 directory at '{}'",
+                                absolute.display()
+                            ),
+                        )
+                    })?;
+                    check_store_ancestor_dir(&current, &private_meta, euid)?;
+                }
+                at_root = false;
+            }
+        }
+        current.push(component.as_os_str());
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let remaining_normal = components[index + 1..]
+                    .iter()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)));
+                if !remaining_normal {
+                    return Err((
+                        format!(
+                            "Store path '{}' contains a non-normal component after absent ancestor '{}'",
+                            absolute.display(),
+                            current.display()
+                        ),
+                        "use a clean canonical state directory path without '..'".to_owned(),
+                    ));
+                }
+                return Ok(format!(
+                    "Store path '{}' does not exist yet (first absent component '{}'); all existing ancestors satisfy private ownership and permissions",
+                    absolute.display(),
+                    current.display()
+                ));
+            }
+            Err(err) => {
+                return Err((
+                    format!("cannot inspect '{}': {err}", current.display()),
+                    format!(
+                        "create a private 0700 directory at '{}'",
+                        absolute.display()
+                    ),
+                ));
+            }
+        };
+        if is_final {
+            check_afl_state_dir_metadata(&current, &meta, euid)?;
+        } else {
+            check_store_ancestor_dir(&current, &meta, euid)?;
+        }
+    }
+    Ok(format!(
+        "Store path '{}' and all ancestors satisfy private ownership and permissions",
+        absolute.display()
+    ))
+}
+
+pub(super) fn doctor(args: &DoctorArgs) -> i32 {
+    let run = || -> Result<(bool, bool)> {
+        let mut checks = Vec::new();
+        let mut has_error = false;
+        let mut has_warn = false;
+        let euid = nix::unistd::geteuid().as_raw();
+
+        // 1. Private Store & ancestor permissions.
+        let state_dir = match &args.state_dir {
+            Some(dir) => Ok(dir.clone()),
+            None => crate::xdg_state_root().map(|root| root.join("afl")),
+        };
+        match state_dir {
+            Ok(dir) => match check_store_ancestors(&dir) {
+                Ok(detail) => checks.push(DoctorCheck {
+                    name: "store.permissions".into(),
+                    status: "ok",
+                    detail,
+                    hint: None,
+                }),
+                Err((detail, hint)) => {
+                    has_error = true;
+                    checks.push(DoctorCheck {
+                        name: "store.permissions".into(),
+                        status: "error",
+                        detail,
+                        hint: Some(hint),
+                    });
+                }
+            },
+            Err(err) => {
+                has_error = true;
+                checks.push(DoctorCheck {
+                    name: "store.permissions".into(),
+                    status: "error",
+                    detail: format!("cannot resolve AFL state directory: {err}"),
+                    hint: Some("set XDG_STATE_HOME or HOME to a private 0700 directory".into()),
+                });
+            }
+        }
+
+        // 2. Host admission & system profiles.
+        match host::Host::load() {
+            Ok(host) => {
+                let profile_count = host.system_profiles.len();
+                if host.admission_loaded() {
+                    let mut missing = Vec::new();
+                    if !host.has_trust_anchor() {
+                        missing.push("trust anchor ([anchor])".to_owned());
+                    }
+                    if !host.has_actor_for_euid(euid) {
+                        missing.push(format!("principal mapping for uid {euid} ([actors])"));
+                    }
+                    if missing.is_empty() {
+                        checks.push(DoctorCheck {
+                            name: "host.admission".into(),
+                            status: "ok",
+                            detail: format!(
+                                "loaded host admission (configured signed admission: trust anchor and principal for uid {euid} present; {profile_count} system provider profile(s))"
+                            ),
+                            hint: None,
+                        });
+                    } else {
+                        has_warn = true;
+                        checks.push(DoctorCheck {
+                            name: "host.admission".into(),
+                            status: "warn",
+                            detail: format!(
+                                "loaded host admission, but signed runs are not ready (missing: {}; {profile_count} system provider profile(s))",
+                                missing.join(", ")
+                            ),
+                            hint: Some(
+                                "add the missing signed-run prerequisite(s) to /etc/af/host-admission.toml, or use grant-bound local `af lang run`"
+                                    .into(),
+                            ),
+                        });
+                    }
+                } else if profile_count > 0 {
+                    has_warn = true;
+                    checks.push(DoctorCheck {
+                        name: "host.admission".into(),
+                        status: "warn",
+                        detail: format!(
+                            "host admission file is absent (profile-only operation with {profile_count} system provider profile(s); signed runs unavailable without trust anchor and principal for uid {euid})"
+                        ),
+                        hint: Some(
+                            "create root-owned /etc/af/host-admission.toml with [anchor] and [actors] for signed runs, or continue with grant-bound local `af lang run`"
+                                .into(),
+                        ),
+                    });
+                } else {
+                    has_warn = true;
+                    checks.push(DoctorCheck {
+                        name: "host.admission".into(),
+                        status: "warn",
+                        detail: format!(
+                            "host admission file is absent (0 system provider profile(s); signed runs unavailable without trust anchor and principal for uid {euid}; grant-only local runs require enrolled user provider profiles and an active grant)"
+                        ),
+                        hint: Some(
+                            "create root-owned /etc/af/host-admission.toml for signed runs, or enroll a local provider profile (`af worker enroll-provider`) and authorize a grant (`af auth grant`)"
+                                .into(),
+                        ),
+                    });
+                }
+
+                // 3. Admitted local_repositories canonicality & ownership vs isolated Git (`GIT_CONFIG_GLOBAL=/dev/null`).
+                if let Some(exec) = &host.execution {
+                    for (slug, repo_cfg) in exec.local_repositories() {
+                        let check_name = format!("local_repository.{slug}");
+                        match local_git::check_repository_preflight(
+                            repo_cfg.repository(),
+                            repo_cfg.git(),
+                            euid,
+                        ) {
+                            Ok(detail) => checks.push(DoctorCheck {
+                                name: check_name,
+                                status: "ok",
+                                detail,
+                                hint: None,
+                            }),
+                            Err((detail, hint)) => {
+                                has_error = true;
+                                checks.push(DoctorCheck {
+                                    name: check_name,
+                                    status: "error",
+                                    detail,
+                                    hint: Some(hint),
+                                });
+                            }
+                        }
+
+                        if let Some(patch_dir) = repo_cfg.patch_directory() {
+                            let patch_check = format!("local_repository.{slug}.patch_directory");
+                            match local_git::check_patch_directory(patch_dir, true) {
+                                Ok(()) => checks.push(DoctorCheck {
+                                    name: patch_check,
+                                    status: "ok",
+                                    detail: format!(
+                                        "patch directory '{}' is canonical and satisfies root-controlled directory checks",
+                                        patch_dir.display()
+                                    ),
+                                    hint: None,
+                                }),
+                                Err(err) => {
+                                    has_error = true;
+                                    checks.push(DoctorCheck {
+                                        name: patch_check,
+                                        status: "error",
+                                        detail: err.message,
+                                        hint: Some(format!(
+                                            "ensure '{}' is canonical and that it and all ancestors are root-owned and not group/world writable",
+                                            patch_dir.display()
+                                        )),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                has_error = true;
+                checks.push(DoctorCheck {
+                    name: "host.admission".into(),
+                    status: "error",
+                    detail: err.message,
+                    hint: Some(
+                        "verify /etc/af/host-admission.toml and /etc/af/providers.d/*.toml ownership (root:root, non-group-writable) and TOML syntax"
+                            .into(),
+                    ),
+                });
+            }
+        }
+
+        let doc = json!({
+            "schema": "afl/doctor@1",
+            "ok": !has_error,
+            "checks": checks,
+        });
+        let mut lines = Vec::with_capacity(checks.len() + 1);
+        let summary = if has_error {
+            "issues found"
+        } else if has_warn {
+            "ok (with warnings)"
+        } else {
+            "ok"
+        };
+        lines.push(format!("AFL doctor: {summary}"));
+        for check in &checks {
+            lines.push(format!(
+                "  [{}] {}: {}",
+                check.status,
+                check.name,
+                crate::terminal_text(&check.detail)
+            ));
+            if let Some(hint) = &check.hint {
+                lines.push(format!("       hint: {}", crate::terminal_text(hint)));
+            }
+        }
+        emit(args.json, &doc, &lines.join("\n"))?;
+        Ok((has_error, has_warn))
+    };
+    match run() {
+        Ok((false, _)) => 0,
+        Ok((true, _)) => 1,
+        Err(error) => finish("doctor", "host", args.json, Err(error)),
+    }
 }

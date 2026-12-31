@@ -774,7 +774,7 @@ fn change_note_package_admits_its_document_directives() {
         format!(
             "{}\n\nPlease revise both the Opening Hours within {FIRST} and {SECOND}.",
             include_str!(
-                "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+                "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
             )
         ),
     ] {
@@ -830,7 +830,7 @@ fn change_note_package_admits_its_document_directives() {
 #[test]
 fn ordinary_notice_and_assigned_note_work_with_both_package_versions() {
     const BUNDLED: &str = include_str!(
-        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+        "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const CAPTURED: &str = include_str!("fixtures/captured-test-package.txt");
     const PATH: &str = "notices/timetable.md";
@@ -897,7 +897,7 @@ fn ordinary_notice_and_assigned_note_work_with_both_package_versions() {
 #[test]
 fn ordinary_notice_and_register_are_accounted_for() {
     const PACKAGE: &str = include_str!(
-        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+        "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const NOTICE: &str = "notices/timetable.md";
     const REGISTER: &str = "registers/changes.md";
@@ -968,7 +968,7 @@ fn ordinary_notice_and_register_are_accounted_for() {
 fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
     const CAPTURED: &str = include_str!("fixtures/captured-test-package.txt");
     const BUNDLED: &str = include_str!(
-        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+        "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const NOTICE: &str = "notices/timetable.md";
     const REGISTER: &str = "register";
@@ -1132,7 +1132,7 @@ fn ordinary_test_class_qualifiers_distinguish_prose_from_document_edits() {
 fn labeled_directives_project_the_same_preimages_in_both_scan_modes() {
     const CAPTURED: &str = include_str!("fixtures/captured-test-package.txt");
     const BUNDLED: &str = include_str!(
-        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+        "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const NOTICE: &str = "notices/timetable.md";
     const NOTICE_OLD: &str = "The reading room opens at nine.\n";
@@ -1347,7 +1347,7 @@ fn labeled_directives_project_the_same_preimages_in_both_scan_modes() {
 #[test]
 fn captured_test_procedure_preserves_requested_register_writes() {
     const PACKAGE: &str = include_str!(
-        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+        "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const NOTICE: &str = "notices/timetable.md";
     const REGISTER: &str = "notices/register.md";
@@ -1462,7 +1462,7 @@ fn captured_test_procedure_preserves_requested_register_writes() {
 #[test]
 fn captured_test_procedure_keeps_quoted_edit_operands() {
     const PACKAGE: &str = include_str!(
-        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+        "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const PATH: &str = "bulletins/welcome.md";
     const SECOND: &str = "bulletins/directions.md";
@@ -1780,7 +1780,7 @@ fn captured_kimi_request_applies_existing_edit_and_bound_note_in_one_reply() {
     use af_source_git::task::source_tree;
 
     const INSTRUCTIONS: &str = include_str!(
-        "../../../../.af/task-packages/issue-internal/kimi-implementer/instructions.md"
+        "../../../../fixtures/issue-workflows/task-packages/issue-internal/kimi-implementer/instructions.md"
     );
     const PATH: &str = "crates/af/src/cli.rs";
     const SOURCE: &str = include_str!("../../../af/src/cli.rs");

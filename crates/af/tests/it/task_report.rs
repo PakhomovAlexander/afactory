@@ -964,12 +964,13 @@ fn install_kernel_report(repo: &Path) {
     std::fs::write(&catalog_path, toml::to_string(&catalog).unwrap()).unwrap();
 }
 
-/// A copy of this repository's `.af/` and staged fixture, installed and committed.
+/// Install and commit the staged kernel report in a copy of the native catalog fixture.
 fn kernel_repository(root: &Path) -> PathBuf {
     let repo = root.join("kernel");
-    task_cli::copy_tree(&workspace().join(".af"), &repo.join(".af"));
-    // The release pin would dispatch to (and install) another `af`; this test runs this one.
-    std::fs::remove_file(repo.join(".af/af.lock")).unwrap();
+    task_cli::copy_tree(
+        &workspace().join("fixtures/native-catalog-contracts/.af"),
+        &repo.join(".af"),
+    );
     task_cli::copy_tree(
         &workspace().join("fixtures/kernel-report"),
         &repo.join("fixtures/kernel-report"),

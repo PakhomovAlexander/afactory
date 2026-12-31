@@ -92,10 +92,39 @@ case "$mode" in
     stdout_flood) output=9000 ;;
     safety_stop) status="$status,\"safety_stops\":1" ;;
     failed_with_usage) status='"subtype":"error_during_execution","is_error":true'; code=1 ;;
+    stderr_api_key)
+        printf 'API_KEY=fixture-secret-999\n' >&2
+        status='"subtype":"error_during_execution","is_error":true'
+        code=1
+        ;;
+    stderr_multiline_challenge)
+        printf 'Enter one-time code ABCD-1234\nVisit https://claude.ai/login to continue\n' >&2
+        status='"subtype":"error_during_execution","is_error":true'
+        code=1
+        ;;
+    stderr_osc_escape)
+        printf '\033]52;c;ZXZpbC1wYXlsb2Fk\007\033[31mupstream overloaded\033[0m\n' >&2
+        status='"subtype":"error_during_execution","is_error":true'
+        code=1
+        ;;
+    nested_secret_invalid)
+        reply='{"blockers":{"password":"hunter2-fixture-secret"},"summary":"wrong type"}'
+        ;;
+    custom_invalid_value)
+        reply='{"blockers":{"nested":"custom-value-must-never-echo"},"summary":"wrong type"}'
+        ;;
+    missing_structured_output) ;;
 esac
 usage="\"usage\":{\"input_tokens\":$input,\"cache_creation_input_tokens\":5,\"cache_read_input_tokens\":2,\"output_tokens\":$output},"
 [ "$mode" != unknown ] || usage=''
 [ "$mode" = missing_init ] || printf '{"type":"system","subtype":"init","model":"%s","apiKeySource":"none","mcp_servers":[],"tools":["StructuredOutput"]}\n' "$model"
+if [ "$mode" = missing_structured_output ]; then
+    printf '{"type":"assistant","message":{"id":"msg-1","model":"%s","content":[{"type":"text","text":"Plain prose with no structured output"}],"usage":{"input_tokens":%s,"cache_creation_input_tokens":5,"cache_read_input_tokens":2,"output_tokens":%s}}}\n' "$model" "$input" "$message_output"
+    echo '{"type":"rate_limit_event"}'
+    printf '{"type":"result",%s,%s"modelUsage":{"%s":{"inputTokens":%s,"cacheCreationInputTokens":5,"cacheReadInputTokens":2,"outputTokens":%s}},"result":"Plain prose with no structured output"}\n' \
+        "$status" "$usage" "$model" "$input" "$output"
+    exit "$code"
+fi
 printf '{"type":"assistant","message":{"id":"msg-1","model":"%s","content":[{"type":"tool_use","id":"call-1","name":"%s","input":%s}],"usage":{"input_tokens":%s,"cache_creation_input_tokens":5,"cache_read_input_tokens":2,"output_tokens":%s}}}\n' "$model" "$tool" "$reply" "$input" "$message_output"
 [ "$mode" != cut_off ] || { kill -TERM "$$"; exit 143; }
 echo '{"type":"rate_limit_event"}'
@@ -250,17 +279,17 @@ fn claude_runs_critic_then_verifier_and_settles_cached_input() {
 
 #[test]
 fn claude_rejects_unisolated_overrun_untyped_and_leaking_turns() {
-    for mode in [
-        "substituted",
-        "tool",
-        "missing_init",
-        "unknown",
-        "overrun",
-        "input_overrun",
-        "invalid",
-        "prose",
-        "auth_leak",
-        "fallback",
+    for (mode, expected_code) in [
+        ("substituted", "E_PROVIDER_CLI_EXIT"),
+        ("tool", "E_PROVIDER_CLI_EXIT"),
+        ("missing_init", "E_PROVIDER_CLI_EXIT"),
+        ("unknown", "E_PROVIDER_CLI_EXIT"),
+        ("overrun", "E_TOKEN_CEILING_EXCEEDED"),
+        ("input_overrun", "E_TOKEN_CEILING_EXCEEDED"),
+        ("invalid", "E_SCHEMA_MISMATCH"),
+        ("prose", "E_SCHEMA_MISMATCH"),
+        ("auth_leak", "E_REDACT_AUTH_MATERIAL"),
+        ("fallback", "E_PROVIDER_CLI_EXIT"),
     ] {
         let f = Fixture::new();
         let pin = configure(&f, mode);
@@ -268,8 +297,8 @@ fn claude_rejects_unisolated_overrun_untyped_and_leaking_turns() {
         assert!(
             error["error"]
                 .as_str()
-                .is_some_and(|msg| msg.contains("InvalidResult")),
-            "mode={mode} error={error}"
+                .is_some_and(|msg| msg.contains(expected_code)),
+            "mode={mode} expected={expected_code} error={error}"
         );
         assert_eq!(dispatches(&f), "critic\n", "mode={mode}");
     }
@@ -383,10 +412,12 @@ fn refused_turn_keeps_its_usage(mode: &str, reported: i64) {
     let pin = configure(&f, mode);
     let (run, error) = signed_start(&f, &pin, 3);
     assert!(
-        error["error"]
-            .as_str()
-            .is_some_and(|msg| msg.contains("InvalidResult")),
-        "error={error}"
+        error["error"].as_str().is_some_and(|msg| {
+            msg.contains("E_PROVIDER_CLI_EXIT")
+                || msg.contains("E_PROVIDER_TRUNCATED")
+                || msg.contains("E_TOKEN_CEILING_EXCEEDED")
+        }),
+        "mode={mode} error={error}"
     );
     let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
     let (failure_usage, tokens, reserved): (Option<String>, i64, i64) = db
@@ -733,6 +764,348 @@ fn claude_admission_rejects_unverified_readonly_workspace_and_invalid_max_readon
             "bad_turns={bad_turns}: {res}"
         );
     }
+}
+
+#[test]
+fn claude_stderr_sanitizes_credentials_challenges_and_escapes_while_retaining_usage() {
+    for (mode, forbidden, expected_present) in [
+        (
+            "stderr_api_key",
+            &["API_KEY", "fixture-secret-999"][..],
+            Some("<stderr omitted: matched auth-material filter>"),
+        ),
+        (
+            "stderr_multiline_challenge",
+            &["ABCD-1234", "claude.ai"][..],
+            Some("<stderr omitted: matched auth-material filter>"),
+        ),
+        (
+            "stderr_osc_escape",
+            &["\x1b", "\x07", "ZXZpbC1wYXlsb2Fk"][..],
+            Some("upstream overloaded"),
+        ),
+    ] {
+        // 1. Verify JSON error output + observed usage retention.
+        let f = Fixture::new();
+        let pin = configure(&f, mode);
+        let (run, error) = signed_start(&f, &pin, 3);
+        let msg = error["error"].as_str().unwrap_or("");
+        assert!(msg.contains("E_PROVIDER_CLI_EXIT"), "mode={mode} msg={msg}");
+        if let Some(needle) = expected_present {
+            assert!(
+                msg.contains(needle),
+                "mode={mode} expected {needle:?} in {msg}"
+            );
+        }
+        for bad in forbidden {
+            assert!(
+                !msg.contains(bad),
+                "mode={mode} leaked forbidden {bad:?} in JSON error: {msg}"
+            );
+        }
+        let db = rusqlite::Connection::open(f.dir.path().join("state/afl/runs.sqlite")).unwrap();
+        let failure_usage: Option<String> = db
+            .query_row(
+                "SELECT provider_failure_usage FROM operation_attempts WHERE run_id = ?1",
+                [&run],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            failure_usage
+                .as_deref()
+                .map(|raw| serde_json::from_str::<Value>(raw).unwrap()),
+            Some(json!({"cost_microusd": 0, "tokens": 18})),
+            "mode={mode} must retain observed usage"
+        );
+
+        // 2. Verify human stderr output also never leaks credentials or raw escapes.
+        let f_human = Fixture::new();
+        let pin_human = configure(&f_human, mode);
+        let challenge = f_human.requester_challenge(&pin_human);
+        let canonical = challenge["canonical_preimage_jcs"].as_str().unwrap();
+        let proof = sign(&f_human.starter, canonical.as_bytes());
+        let human_args = vec![
+            "lang".to_owned(),
+            "start".to_owned(),
+            pin_human,
+            "--inputs".to_owned(),
+            "inputs.json".to_owned(),
+            "--on-behalf-of".to_owned(),
+            STARTER.to_owned(),
+            "--requester-nonce".to_owned(),
+            challenge["nonce"].as_str().unwrap().to_owned(),
+            "--requester-signature".to_owned(),
+            proof,
+        ];
+        let out = f_human
+            .command(&[])
+            .env(
+                "AF_TEST_AFL_ARGS",
+                serde_json::to_string(&human_args).unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "mode={mode}");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("E_PROVIDER_CLI_EXIT"),
+            "mode={mode} human={combined}"
+        );
+        for bad in forbidden {
+            assert!(
+                !combined.contains(bad),
+                "mode={mode} leaked forbidden {bad:?} in human output: {combined}"
+            );
+        }
+    }
+}
+
+#[test]
+fn claude_schema_mismatch_redacts_rejected_and_schema_values_and_surfaces_missing_reply() {
+    // 1. Nested credential assignment inside a schema-violating reply is refused without echoing
+    // secret text and retains observed usage.
+    let f_secret = Fixture::new();
+    let pin_secret = configure(&f_secret, "nested_secret_invalid");
+    let (run_secret, err_secret) = signed_start(&f_secret, &pin_secret, 3);
+    let msg_secret = err_secret["error"].as_str().unwrap_or("");
+    assert!(
+        msg_secret.contains("E_REDACT_AUTH_MATERIAL"),
+        "expected E_REDACT_AUTH_MATERIAL, got: {msg_secret}"
+    );
+    assert!(
+        !msg_secret.contains("hunter2-fixture-secret") && !msg_secret.contains("password"),
+        "leaked nested secret in diagnostic: {msg_secret}"
+    );
+    let db_secret =
+        rusqlite::Connection::open(f_secret.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let usage_secret: Option<String> = db_secret
+        .query_row(
+            "SELECT provider_failure_usage FROM operation_attempts WHERE run_id = ?1",
+            [&run_secret],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        usage_secret
+            .as_deref()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap()),
+        Some(json!({"cost_microusd": 0, "tokens": 18}))
+    );
+
+    // 2. Non-credential rejected value is never echoed in E_SCHEMA_MISMATCH; reports path + kind.
+    let f_custom = Fixture::new();
+    let pin_custom = configure(&f_custom, "custom_invalid_value");
+    let (_, err_custom) = signed_start(&f_custom, &pin_custom, 3);
+    let msg_custom = err_custom["error"].as_str().unwrap_or("");
+    assert!(
+        msg_custom.contains("E_SCHEMA_MISMATCH")
+            && msg_custom.contains("/blockers")
+            && msg_custom.contains("expected type `integer`"),
+        "expected structured schema mismatch diagnostic: {msg_custom}"
+    );
+    assert!(
+        !msg_custom.contains("custom-value-must-never-echo"),
+        "echoed rejected model value in E_SCHEMA_MISMATCH: {msg_custom}"
+    );
+
+    // 3. Admitted schema const carrying credential-like text is never disclosed on mismatch.
+    let f_const = Fixture::new();
+    let pin_const = configure(&f_const, "observed");
+    redeclare(
+        &f_const,
+        "result_schema",
+        toml::Value::try_from(json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["blockers", "summary"],
+            "properties": {
+                "blockers": {"type": "integer"},
+                "summary": {"type": "string", "const": "API_KEY=schema-const-secret-888"}
+            }
+        }))
+        .unwrap(),
+    );
+    let (_, err_const) = signed_start(&f_const, &pin_const, 3);
+    let msg_const = err_const["error"].as_str().unwrap_or("");
+    assert!(
+        msg_const.contains("E_SCHEMA_MISMATCH")
+            && msg_const.contains("/summary")
+            && msg_const.contains("`const`"),
+        "expected safe const schema violation diagnostic: {msg_const}"
+    );
+    assert!(
+        !msg_const.contains("schema-const-secret-888") && !msg_const.contains("API_KEY"),
+        "disclosed schema const literal in E_SCHEMA_MISMATCH: {msg_const}"
+    );
+
+    // 4. Absent structured_output on an otherwise valid turn surfaces E_SCHEMA_MISMATCH (not
+    // E_PROVIDER_CLI_EXIT) while retaining observed usage.
+    let f_missing = Fixture::new();
+    let pin_missing = configure(&f_missing, "missing_structured_output");
+    let (run_missing, err_missing) = signed_start(&f_missing, &pin_missing, 3);
+    let msg_missing = err_missing["error"].as_str().unwrap_or("");
+    assert!(
+        msg_missing.contains("E_SCHEMA_MISMATCH") && !msg_missing.contains("E_PROVIDER_CLI_EXIT"),
+        "expected E_SCHEMA_MISMATCH for missing structured_output, got: {msg_missing}"
+    );
+    let db_missing =
+        rusqlite::Connection::open(f_missing.dir.path().join("state/afl/runs.sqlite")).unwrap();
+    let usage_missing: Option<String> = db_missing
+        .query_row(
+            "SELECT provider_failure_usage FROM operation_attempts WHERE run_id = ?1",
+            [&run_missing],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        usage_missing
+            .as_deref()
+            .map(|raw| serde_json::from_str::<Value>(raw).unwrap()),
+        Some(json!({"cost_microusd": 0, "tokens": 18}))
+    );
+}
+
+#[test]
+fn claude_oversized_mounted_prompt_returns_e_prompt_too_large_while_missing_stays_mount_unavailable()
+ {
+    let workflow = r#"afl 1
+workflow claude_mount_review {
+  inputs { requirements: ArtifactRef }
+  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  agent reviewer {
+    provider: env.claude_reviewer
+    timeout: 5s
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context candidate {
+    include: ["Check mounted requirements"]
+    mounts: { requirements: in.requirements }
+    max_tokens: 1024
+    on_overflow: fail
+  }
+  step critique = agent.run(agent: reviewer, context: candidate, role: "critic")
+  outputs { verdict: critique }
+}
+"#;
+    let f = Fixture::new();
+    let mut trust: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("trust.toml")).unwrap()).unwrap();
+    let scope = toml::from_str(
+        r#"repositories = ["local/example"]
+allowed_ops = ["@std/agent@1.run@1"]
+allow_self_approval = false
+quorum_group = "reviewers"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+"#,
+    )
+    .unwrap();
+    trust["workflows"]
+        .as_table_mut()
+        .unwrap()
+        .insert("claude_mount_review".into(), scope);
+    for key in ["root_signatures", "policy_admin_signatures"] {
+        trust.as_table_mut().unwrap().remove(key);
+    }
+    f.sign_trust(&toml::to_string(&trust).unwrap());
+    f.write("env.toml", ENV);
+    f.write("claude-fixture", CLAUDE);
+    let executable = f.dir.path().join("claude-fixture").canonicalize().unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let home = f.dir.path().join("claude-home");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(home.join("mode"), "observed").unwrap();
+    let artifacts = f.dir.path().join("artifacts");
+    fs::create_dir(&artifacts).unwrap();
+    let pin = f.pin(workflow, false);
+    let mut host: toml::Value =
+        toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
+    let execution = toml::Value::try_from(json!({
+        "clock": {"max_slew_ppm": 100, "utc_error_ms": 20},
+        "run_ceiling": {"cost_microusd": 0, "tokens": 4096},
+        "claude_subscriptions": {"claude_reviewer": {
+            "pin_digest": pin,
+            "repository": "local/example",
+            "authority_instance_id": "fixture-claude",
+            "executable": executable,
+            "executable_digest": digest(CLAUDE.as_bytes()),
+            "claude_config_dir": home.canonicalize().unwrap(),
+            "credential_ref": "claude-profile:fixture",
+            "model": "claude-opus-5-6",
+            "effort": "low",
+            "max_attempts": 1,
+            "max_attempt_ms": 5000,
+            "max_input_tokens": 1024,
+            "max_output_tokens": 128,
+            "max_stream_bytes": 8192,
+            "max_result_bytes": 1024,
+            "max_request_bytes": 8192,
+            "artifact_directory": artifacts.canonicalize().unwrap(),
+            "result_schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["blockers", "summary"],
+                "properties": {
+                    "blockers": {"type": "integer"},
+                    "summary": {"type": "string"}
+                }
+            }
+        }}
+    }))
+    .unwrap();
+    host.as_table_mut()
+        .unwrap()
+        .insert("execution".into(), execution);
+    f.write("host.toml", &toml::to_string(&host).unwrap());
+
+    // 1. Oversized valid mount (> 1024 * 4 = 4096 bytes) returns typed E_PROMPT_TOO_LARGE.
+    let oversized = vec![b'x'; 4200];
+    let oversized_digest = digest(&oversized);
+    fs::write(
+        artifacts.join(oversized_digest.strip_prefix("sha256:").unwrap()),
+        &oversized,
+    )
+    .unwrap();
+    f.write(
+        "inputs.json",
+        &json!({
+            "requirements": format!("artifact:{oversized_digest}@text/plain:{}", oversized.len())
+        })
+        .to_string(),
+    );
+    let (_, over_err) = signed_start(&f, &pin, 3);
+    assert!(
+        over_err["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("E_PROMPT_TOO_LARGE")),
+        "expected E_PROMPT_TOO_LARGE for oversized Claude mount: {over_err}"
+    );
+    assert_eq!(dispatches(&f), "");
+
+    // 2. Missing mount within budget still returns MountUnavailable.
+    let missing_digest = digest(b"never-written");
+    f.write(
+        "inputs.json",
+        &json!({
+            "requirements": format!("artifact:{missing_digest}@text/plain:13")
+        })
+        .to_string(),
+    );
+    let (_, miss_err) = signed_start(&f, &pin, 3);
+    assert!(
+        miss_err["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("MountUnavailable")),
+        "expected MountUnavailable for missing Claude mount: {miss_err}"
+    );
 }
 
 /// Two short calls on a real claude.ai login, through the same signed lifecycle.

@@ -174,6 +174,7 @@ impl Configuration {
         let count = bounded_subscription_attempts(
             &pin.program.ir().opcodes,
             id,
+            "AFL Claude subscription",
             self.max_attempt_ms,
             self.implementer.is_some(),
         )?;
@@ -380,11 +381,28 @@ impl ClaudeSubscription<'_> {
             .or(derived_schema.as_ref())
             .ok_or(Error::InvalidDeclaration)?;
         let schema = serde_json::to_string(active_schema)?;
-        if prompt.len().saturating_add(schema.len()) > request_limit
-            || schema.len() > MAX_SCHEMA_ARGUMENT_BYTES
-            || af_telemetry::redact::prompt_carries_auth_material(&prompt)
-        {
-            return Err(Error::InvalidArguments.into());
+        let total_request_bytes = prompt.len().saturating_add(schema.len());
+        if total_request_bytes > request_limit {
+            return Err(Error::AgentDiagnostic(format!(
+                "[E_PROMPT_TOO_LARGE] provider `{}` prompt+schema ({total_request_bytes} bytes) exceeded request_limit ({request_limit} bytes)",
+                self.id
+            ))
+            .into());
+        }
+        if schema.len() > MAX_SCHEMA_ARGUMENT_BYTES {
+            return Err(Error::AgentDiagnostic(format!(
+                "[E_PROMPT_TOO_LARGE] provider `{}` result_schema ({} bytes) exceeded CLI argument limit ({MAX_SCHEMA_ARGUMENT_BYTES} bytes)",
+                self.id,
+                schema.len()
+            ))
+            .into());
+        }
+        if af_telemetry::redact::prompt_carries_auth_material(&prompt) {
+            return Err(Error::AgentDiagnostic(format!(
+                "[E_REDACT_AUTH_MATERIAL] provider `{}` prompt matched auth-material redaction filter (content redacted)",
+                self.id
+            ))
+            .into());
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
@@ -465,40 +483,112 @@ impl ClaudeSubscription<'_> {
             cost_microusd: 0,
             tokens: total(&counts),
         });
-        let clean_turn = capture.status.is_ok_and(|exit| exit.success())
+        let clean_protocol = capture.status.as_ref().is_ok_and(|exit| exit.success())
             && within_limit
-            && !transcript.invalid
+            && !transcript.protocol_invalid
             && transcript.init_seen
             && transcript.completed;
         let result = (|| {
-            if !clean_turn
-                || transcript.usage.map(split).is_some_and(|(input, output)| {
-                    input > config.max_input_tokens || output > config.max_output_tokens
-                })
-            {
-                return Err(Error::InvalidResult.into());
+            if !within_limit {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_PROVIDER_TRUNCATED] provider `{}` stream output exceeded max_stream_bytes ({})",
+                    self.id, config.max_stream_bytes
+                ))
+                .into());
             }
-            let value = transcript.reply.ok_or(Error::InvalidResult)?;
+            if !capture.status.as_ref().is_ok_and(|exit| exit.success()) {
+                let code_desc = match &capture.status {
+                    Ok(status) => format!("exit status {status}"),
+                    Err(err) => format!("spawn/wait error: {err:?}"),
+                };
+                let stderr_line = super::sanitize_cli_stderr(&capture.stderr)
+                    .unwrap_or_else(|| "no stderr output".into());
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_PROVIDER_CLI_EXIT] provider `{}` (`claude`) failed ({code_desc}): {stderr_line}",
+                    self.id
+                ))
+                .into());
+            }
+            if !clean_protocol {
+                let reason = if !transcript.init_seen {
+                    "missing or mismatched model initialization event"
+                } else if transcript.protocol_invalid {
+                    "invalid or disallowed event in stream-json transcript"
+                } else {
+                    "incomplete stream-json transcript"
+                };
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_PROVIDER_CLI_EXIT] provider `{}` (`claude`) failed: {reason}",
+                    self.id
+                ))
+                .into());
+            }
+            if let Some((input, output)) = transcript.usage.map(split)
+                && (input > config.max_input_tokens || output > config.max_output_tokens)
+            {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_TOKEN_CEILING_EXCEEDED] provider `{}` observed usage (input={input}, output={output}) exceeded ceiling (max_input_tokens={}, max_output_tokens={})",
+                    self.id, config.max_input_tokens, config.max_output_tokens
+                ))
+                .into());
+            }
+            if transcript.invalid {
+                let reason = if transcript.reply.is_none() {
+                    "returned empty response (missing structured_output)"
+                } else {
+                    "returned unmatched structured_output"
+                };
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_SCHEMA_MISMATCH] provider `{}` {reason}",
+                    self.id
+                ))
+                .into());
+            }
+            let value = transcript.reply.ok_or_else(|| {
+                Error::AgentDiagnostic(format!(
+                    "[E_SCHEMA_MISMATCH] provider `{}` returned empty response",
+                    self.id
+                ))
+            })?;
             let reply = value.to_string();
             if reply.len() > config.max_result_bytes {
-                return Err(Error::InvalidResult.into());
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_RESULT_TOO_LARGE] provider `{}` result ({} bytes) exceeded max_result_bytes ({})",
+                    self.id,
+                    reply.len(),
+                    config.max_result_bytes
+                ))
+                .into());
             }
             if af_telemetry::redact::carries_auth_material(reply.as_bytes())
+                || af_telemetry::redact::looks_like_credential(&reply)
                 || value_carries_auth_material(&value)
             {
-                return Err(Error::InvalidResult.into());
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_REDACT_AUTH_MATERIAL] provider `{}` output matched auth-material redaction filter (content redacted)",
+                    self.id
+                ))
+                .into());
             }
-            let valid = match (schema_override, &self.schema) {
-                (Some(override_schema), _) => jsonschema::validator_for(override_schema)
-                    .map_err(|_| Error::InvalidDeclaration)?
-                    .is_valid(&value),
-                (None, Some(validator)) => validator.is_valid(&value),
-                (None, None) => jsonschema::validator_for(active_schema)
-                    .map_err(|_| Error::InvalidDeclaration)?
-                    .is_valid(&value),
+            let schema_err = match (schema_override, &self.schema) {
+                (Some(override_schema), _) => {
+                    let validator = jsonschema::validator_for(override_schema)
+                        .map_err(|_| Error::InvalidDeclaration)?;
+                    super::format_schema_violation(&validator, &value)
+                }
+                (None, Some(validator)) => super::format_schema_violation(validator, &value),
+                (None, None) => {
+                    let validator = jsonschema::validator_for(active_schema)
+                        .map_err(|_| Error::InvalidDeclaration)?;
+                    super::format_schema_violation(&validator, &value)
+                }
             };
-            if !valid {
-                return Err(Error::InvalidResult.into());
+            if let Some(detail) = schema_err {
+                return Err(Error::AgentDiagnostic(format!(
+                    "[E_SCHEMA_MISMATCH] provider `{}` output violated result_schema ({detail})",
+                    self.id
+                ))
+                .into());
             }
             let normalized = if schema_override.is_none() {
                 let wire_format = if derived_schema.is_some() {
@@ -588,7 +678,8 @@ impl Adapter for ClaudeSubscription<'_> {
             );
         }
         let mut arguments = call.arguments.clone();
-        context::prepare(
+        context::prepare_for_subscription(
+            self.id,
             self.config.artifact_directory.as_deref(),
             &mut arguments,
             request_limit,
@@ -678,6 +769,8 @@ struct Transcript {
     init_seen: bool,
     completed: bool,
     invalid: bool,
+    /// Transport, isolation, model-binding, or usage accounting violation (excludes missing/unmatched structured output).
+    protocol_invalid: bool,
     /// What the turn reported: its bill if the turn is valid, otherwise a known minimum.
     usage: Option<Counters>,
     /// The counters of each model message, by message ID.
@@ -699,24 +792,24 @@ impl Transcript {
             .filter(|line| !line.is_empty())
         {
             let Ok(event) = serde_json::from_slice::<Value>(line) else {
-                turn.invalid = true;
+                turn.protocol_invalid = true;
                 continue;
             };
             // The CLI names a model switch, and a refusal it could not switch for, in events of
             // their own (ADR-0147).
-            turn.invalid |= [&event["type"], &event["subtype"]].iter().any(|name| {
+            turn.protocol_invalid |= [&event["type"], &event["subtype"]].iter().any(|name| {
                 let name = name.as_str().unwrap_or_default();
                 name.contains("fallback") || name.contains("refusal")
             });
             match (event["type"].as_str(), event["subtype"].as_str()) {
                 (Some("system"), Some("init")) => {
-                    turn.invalid |=
+                    turn.protocol_invalid |=
                         turn.init_seen || turn.completed || !isolated_init(&event, model);
                     turn.init_seen = true;
                 }
                 (Some("assistant"), _) => {
                     let blocks = blocks(&event);
-                    turn.invalid |= !turn.init_seen
+                    turn.protocol_invalid |= !turn.init_seen
                         || turn.completed
                         || event["message"]["model"] != model
                         || event["message"]["stop_reason"] == "refusal"
@@ -730,7 +823,7 @@ impl Transcript {
                             (Some(id), Some(input)) => {
                                 turn.replies.push((id.to_owned(), input.clone()));
                             }
-                            _ => turn.invalid = true,
+                            _ => turn.protocol_invalid = true,
                         }
                     }
                 }
@@ -749,7 +842,7 @@ impl Transcript {
                 (Some("result"), subtype) => {
                     // A failed turn was still served, so its counters are read first.
                     let usage = parse_usage(&event);
-                    turn.invalid |= turn.completed
+                    turn.protocol_invalid |= turn.completed
                         || subtype != Some("success")
                         || event["is_error"] != false
                         || safety_refusal(&event)
@@ -762,21 +855,22 @@ impl Transcript {
                     turn.reply = event.get("structured_output").cloned();
                 }
                 (Some(_), _) => {}
-                (None, _) => turn.invalid = true,
+                (None, _) => turn.protocol_invalid = true,
             }
         }
         // Judged once the whole stream is read, whatever order its events came in.
         let rejected = std::mem::take(&mut turn.rejected);
         turn.replies
             .retain(|(id, _)| rejected.iter().all(|rejected| *rejected != **id));
-        turn.invalid |= !matches!(turn.replies.as_slice(),
+        let reply_matched = matches!(turn.replies.as_slice(),
             [(_, input)] if turn.reply.as_ref() == Some(input));
         // The messages stand in for a result that never came, and no result may bill less.
         if !turn.messages.is_empty() {
             let known = sum(turn.messages.iter().map(|(_, counts)| counts));
-            turn.invalid |= !turn.usage.is_some_and(|bill| within(&known, &bill));
+            turn.protocol_invalid |= !turn.usage.is_some_and(|bill| within(&known, &bill));
             turn.keep_larger(Some(known));
         }
+        turn.invalid = turn.protocol_invalid || !reply_matched;
         turn
     }
 
@@ -789,10 +883,10 @@ impl Transcript {
             return;
         }
         let id = &message["id"];
-        self.invalid |= !id.is_string();
+        self.protocol_invalid |= !id.is_string();
         match self.messages.iter_mut().find(|(known, _)| known == id) {
             Some((_, kept)) => {
-                self.invalid |= !within(kept, &counts);
+                self.protocol_invalid |= !within(kept, &counts);
                 *kept = larger(*kept, counts);
             }
             None => self.messages.push((id.clone(), counts)),

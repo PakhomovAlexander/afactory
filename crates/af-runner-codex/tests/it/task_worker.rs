@@ -707,9 +707,9 @@ fn shipped_contract_schema_files_and_deterministic_rejections_are_hermetic() {
     std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     for path in [
         "fixtures/custom-tasks/triage/worker/outputs/triage.schema.json",
-        ".af/task-packages/backlog/triage-author/outputs/draft.schema.json",
-        ".af/task-packages/issue-internal/report-verifier/outputs/result.schema.json",
-        ".af/task-packages/issue-internal/evaluator/outputs/result.schema.json",
+        "fixtures/issue-workflows/task-packages/backlog/triage-author/outputs/draft.schema.json",
+        "fixtures/issue-workflows/task-packages/issue-internal/report-verifier/outputs/result.schema.json",
+        "fixtures/issue-workflows/task-packages/issue-internal/evaluator/outputs/result.schema.json",
     ] {
         let schema: Value =
             serde_json::from_slice(&std::fs::read(root.join(path)).unwrap()).unwrap();

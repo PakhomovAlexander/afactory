@@ -1,6 +1,6 @@
 //! The issue-triage Task of `docs/design/issue-triage.md` §6.1, staged under
-//! `fixtures/issue-triage/` because a Task Worker may not edit `.af/` (ADR-0133). On a copy of
-//! this repository's `.af/` the test performs the install steps of that directory's README, runs
+//! `fixtures/issue-triage/`. On a copy of the native catalog fixture, the test performs
+//! the install steps of the triage fixture's README, runs
 //! the staged catalog's contract test and plans the example Task for issue #432 with zero
 //! Attempts: the business kind `triage` runs on the installed report profile with the two staged
 //! model Workers. Isolated fake Providers serve only catalog and identity probes. A second test
@@ -85,9 +85,10 @@ fn the_staged_triage_packages_install_pass_their_catalog_test_and_plan_the_examp
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let repo = root.join("triage");
-    task_cli::copy_tree(&workspace().join(".af"), &repo.join(".af"));
-    // The release pin would dispatch to (and install) another `af`; this test runs this one.
-    std::fs::remove_file(repo.join(".af/af.lock")).unwrap();
+    task_cli::copy_tree(
+        &workspace().join("fixtures/native-catalog-contracts/.af"),
+        &repo.join(".af"),
+    );
     task_cli::copy_tree(&workspace().join(STAGED), &repo.join(STAGED));
     std::fs::write(repo.join("README.md"), "# Triage\n\nA fixture copy.\n").unwrap();
     install_issue_triage(&repo);

@@ -605,6 +605,7 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ),
     ("af lang trace", READS),
     ("af lang provider-info", READS),
+    ("af lang doctor", READS),
     ("af auth grant", writes(&[(Machine, None)])),
     ("af auth yolo", writes(&[(Machine, None)])),
     ("af auth status", READS),

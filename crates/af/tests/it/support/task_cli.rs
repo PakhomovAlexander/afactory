@@ -2,14 +2,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Command stand-ins have package independence, but no native principal, kind or model.
-/// Change only copied fixture authority; the production catalog keeps model diversity.
+/// Change only the disposable copy of the native fixture authority.
 pub fn command_fixture_independence(repo: &Path) {
-    let workspace = std::env::var_os("AF_WORKSPACE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    let production_path = workspace.join(".af/task-catalog.toml");
-    let production = std::fs::read(&production_path).unwrap();
-    let trusted: toml::Value = toml::from_str(std::str::from_utf8(&production).unwrap()).unwrap();
+    let fixture = crate::common::workspace().join("fixtures/native-catalog-contracts");
+    let fixture_path = fixture.join(".af/task-catalog.toml");
+    let original = std::fs::read(&fixture_path).unwrap();
+    let trusted: toml::Value = toml::from_str(std::str::from_utf8(&original).unwrap()).unwrap();
     assert_eq!(
         trusted["independence"]["distinct_models"].as_bool(),
         Some(true)
@@ -21,7 +19,7 @@ pub fn command_fixture_independence(repo: &Path) {
     let path = repo.join(".af/task-catalog.toml");
     assert_ne!(
         path.canonicalize().unwrap(),
-        production_path.canonicalize().unwrap()
+        fixture_path.canonicalize().unwrap()
     );
     let mut catalog: toml::Value =
         toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -31,17 +29,15 @@ pub fn command_fixture_independence(repo: &Path) {
     )
     .unwrap();
     std::fs::write(path, toml::to_string(&catalog).unwrap()).unwrap();
-    assert_eq!(std::fs::read(production_path).unwrap(), production);
+    assert_eq!(std::fs::read(fixture_path).unwrap(), original);
 }
 
 #[test]
 fn command_fixture_policy_is_scoped_to_a_disposable_catalog() {
-    let workspace = std::env::var_os("AF_WORKSPACE_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    let fixture = crate::common::workspace().join("fixtures/native-catalog-contracts");
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("command-fixture");
-    copy_tree(&workspace.join(".af"), &repo.join(".af"));
+    copy_tree(&fixture.join(".af"), &repo.join(".af"));
     crate::planning_models::assert_repository_policy(&repo);
     let path = repo.join(".af/task-catalog.toml");
     let mut expected: toml::Value =
@@ -63,7 +59,7 @@ fn command_fixture_policy_is_scoped_to_a_disposable_catalog() {
     }
     expected["independence"] = actual["independence"].clone();
     assert_eq!(actual, expected, "all other catalog authority is preserved");
-    crate::planning_models::assert_repository_policy(&workspace);
+    crate::planning_models::assert_repository_policy(&fixture);
 }
 
 pub fn copy_tree(source: &Path, destination: &Path) {

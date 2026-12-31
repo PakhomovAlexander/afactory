@@ -311,6 +311,170 @@ pub(super) fn alias(arg: &Value) -> Option<&str> {
     arg["expression"]["ref"].as_str()?.strip_prefix("env.")
 }
 
+/// Strip ANSI CSI, OSC, DCS/SOS/PM/APC, C1, and other terminal escape sequences while
+/// preserving `\n` so multi-line captures can still be screened line-by-line.
+pub(super) fn strip_terminal_escapes_preserving_newlines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\u{07}' || ch == '\u{9c}' {
+                            break;
+                        }
+                        if ch == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\u{9b}' => {
+                for ch in chars.by_ref() {
+                    if ('@'..='~').contains(&ch) {
+                        break;
+                    }
+                }
+            }
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                while let Some(ch) = chars.next() {
+                    if ch == '\u{07}' || ch == '\u{9c}' {
+                        break;
+                    }
+                    if ch == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            '\n' => out.push('\n'),
+            ch if ch.is_control() => out.push(' '),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Screen a COMPLETE CLI stderr capture for auth/credential material before selecting any
+/// excerpt, stripping terminal escapes and bounding the first non-empty line via the shared
+/// credential-aware CLI sanitizer.
+pub(super) fn sanitize_cli_stderr(stderr: &[u8]) -> Option<String> {
+    if stderr.is_empty() {
+        return None;
+    }
+    if af_telemetry::redact::carries_auth_material(stderr) {
+        return Some("<stderr omitted: matched auth-material filter>".into());
+    }
+    let raw_text = String::from_utf8_lossy(stderr);
+    let stripped = strip_terminal_escapes_preserving_newlines(&raw_text);
+    if af_telemetry::redact::carries_auth_material(stripped.as_bytes()) {
+        return Some("<stderr omitted: matched auth-material filter>".into());
+    }
+    if raw_text
+        .lines()
+        .any(af_telemetry::redact::looks_like_credential)
+        || stripped.lines().any(|line| {
+            af_telemetry::redact::looks_like_credential(line)
+                || af_telemetry::redact::bounded_cli_line(line)
+                    == af_telemetry::redact::WITHHELD_LINE
+        })
+    {
+        return Some("<stderr omitted: matched auth-material filter>".into());
+    }
+    let first = stripped.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let bounded = af_telemetry::redact::bounded_cli_line(first);
+    if bounded.is_empty() {
+        return None;
+    }
+    if bounded == af_telemetry::redact::WITHHELD_LINE {
+        return Some("<stderr omitted: matched auth-material filter>".into());
+    }
+    Some(bounded)
+}
+
+/// Format a JSON Schema validation error using only a screened, bounded structural instance path
+/// and a safe validation category. Never interpolates `err.to_string()`, rejected instance
+/// values, unexpected property names, or schema `const`/`enum`/`pattern` literals.
+pub(super) fn format_schema_violation(
+    validator: &jsonschema::Validator,
+    value: &Value,
+) -> Option<String> {
+    let err = validator.iter_errors(value).next()?;
+    let raw_path = err.instance_path().to_string();
+    let label = if raw_path.is_empty() {
+        "<root>".to_owned()
+    } else if af_telemetry::redact::carries_auth_material(raw_path.as_bytes())
+        || af_telemetry::redact::looks_like_credential(&raw_path)
+    {
+        "<redacted-path>".to_owned()
+    } else {
+        let stripped = strip_terminal_escapes_preserving_newlines(&raw_path);
+        if af_telemetry::redact::carries_auth_material(stripped.as_bytes())
+            || af_telemetry::redact::looks_like_credential(&stripped)
+        {
+            "<redacted-path>".to_owned()
+        } else {
+            let safe = af_telemetry::redact::bounded_cli_line(&stripped);
+            if safe.is_empty() || safe == af_telemetry::redact::WITHHELD_LINE {
+                "<redacted-path>".to_owned()
+            } else {
+                safe
+            }
+        }
+    };
+    let category = match err.kind() {
+        jsonschema::error::ValidationErrorKind::Type { kind } => match kind {
+            jsonschema::error::TypeKind::Single(ty) => format!("expected type `{ty}`"),
+            jsonschema::error::TypeKind::Multiple(types) => {
+                let names: Vec<_> = types.iter().map(|t| t.to_string()).collect();
+                format!("expected one of types [{}]", names.join(", "))
+            }
+        },
+        jsonschema::error::ValidationErrorKind::Required { .. } => {
+            "missing required property".to_owned()
+        }
+        jsonschema::error::ValidationErrorKind::AdditionalProperties { .. }
+        | jsonschema::error::ValidationErrorKind::UnevaluatedProperties { .. } => {
+            "unexpected additional property".to_owned()
+        }
+        jsonschema::error::ValidationErrorKind::AdditionalItems { .. }
+        | jsonschema::error::ValidationErrorKind::UnevaluatedItems { .. } => {
+            "unexpected additional item".to_owned()
+        }
+        jsonschema::error::ValidationErrorKind::Constant { .. } => {
+            "did not match schema `const` constraint".to_owned()
+        }
+        jsonschema::error::ValidationErrorKind::Enum { .. } => {
+            "did not match schema `enum` constraint".to_owned()
+        }
+        other => {
+            let kw = strip_terminal_escapes_preserving_newlines(other.keyword());
+            let safe_kw = af_telemetry::redact::bounded_cli_line(&kw);
+            if safe_kw.is_empty() || safe_kw == af_telemetry::redact::WITHHELD_LINE {
+                "violated schema constraint".to_owned()
+            } else {
+                format!("violated `{safe_kw}` constraint")
+            }
+        }
+    };
+    Some(format!("at `{label}`: {category}"))
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Configuration {

@@ -512,7 +512,13 @@ fn configure_live_connection(
     check_path(location, path, identity)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     if conn.is_readonly(MAIN_DB)? {
-        return Err(Error::NotPrivate);
+        let entry_path = location.entry_path("");
+        return Err(Error::NotPrivate(format!(
+            "SQLite Store '{}' opened read-only (uid {}, mode {:04o})",
+            entry_path.display(),
+            identity.st_uid,
+            identity.st_mode & 0o7777
+        )));
     }
     let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
     if mode != "wal" {
@@ -594,6 +600,8 @@ fn prune_unlinked_shm_readers() {
 /// Obtain a retained `Arc<File>` for `expected_key`, releasing `RETAINED_FDS` BEFORE
 /// returning so callers never nest `RETAINED_FDS` with `LIVE_DATABASES` or `LocalOpeners`.
 fn retain_fd(
+    location: &Location,
+    suffix: &str,
     expected_key: DatabaseKey,
     open_fn: impl FnOnce() -> io::Result<File>,
     allow_unlinked_retry: bool,
@@ -631,7 +639,7 @@ fn retain_fd(
         if allow_unlinked_retry && stat.st_nlink == 0 {
             return Ok(None);
         }
-        check_private(&stat)?;
+        check_private(location, suffix, &stat)?;
         if actual_key != expected_key {
             return if allow_unlinked_retry {
                 Ok(None)
@@ -648,7 +656,7 @@ fn retain_fd(
     if allow_unlinked_retry && stat.st_nlink == 0 {
         return Ok(None);
     }
-    check_private(&stat)?;
+    check_private(location, suffix, &stat)?;
     Ok(Some((file, stat)))
 }
 
@@ -660,7 +668,14 @@ pub(super) fn read_shm_header_retained(
     expected_shm: &FileStat,
 ) -> Result<Option<[u8; wal::SHM_HEADER_BYTES]>> {
     let expected_key = (expected_shm.st_dev, expected_shm.st_ino);
-    let Some((file, _)) = retain_fd(expected_key, || location.read_shm(), true, &[expected_key])?
+    let Some((file, _)) = retain_fd(
+        location,
+        "-shm",
+        expected_key,
+        || location.read_shm(),
+        true,
+        &[expected_key],
+    )?
     else {
         return Ok(None);
     };
@@ -793,7 +808,9 @@ impl LiveLease {
         // Retain `store.sqlite` via `openat` on the admitted directory descriptor (zero
         // pathname traversal) and drop `RETAINED_FDS` BEFORE consulting `LocalOpeners` or
         // OS locks so lock-order deadlocks with `LiveLease::close`/`drop` are impossible.
-        let Some((main_file, _)) = retain_fd(db_key, || location.read_main(), false, keep)? else {
+        let Some((main_file, _)) =
+            retain_fd(location, "", db_key, || location.read_main(), false, keep)?
+        else {
             return Ok(ReadonlyProbe::Retry);
         };
 
@@ -808,7 +825,9 @@ impl LiveLease {
         };
 
         let sk = (expected_shm.st_dev, expected_shm.st_ino);
-        let Some((shm_file, _)) = retain_fd(sk, || location.read_shm(), true, keep)? else {
+        let Some((shm_file, _)) =
+            retain_fd(location, "-shm", sk, || location.read_shm(), true, keep)?
+        else {
             return Ok(ReadonlyProbe::Retry);
         };
 
@@ -1038,7 +1057,15 @@ fn read_validated_main_bytes_retained(
     run_before_readonly_checkpointed_hook();
 
     let db_key = (identity.st_dev, identity.st_ino);
-    let Some((file, stat)) = retain_fd(db_key, || location.read_main(), false, &[db_key])? else {
+    let Some((file, stat)) = retain_fd(
+        location,
+        "",
+        db_key,
+        || location.read_main(),
+        false,
+        &[db_key],
+    )?
+    else {
         return Ok(None);
     };
     if !same_contents(expected_db, &stat) {
@@ -1216,8 +1243,14 @@ fn open_validated_readonly_files(
                     return Err(Error::Unrecognized);
                 };
                 let wal_key = (wal_stat.st_dev, wal_stat.st_ino);
-                let Some((source_wal, stat)) =
-                    retain_fd(wal_key, || location.read_wal(), true, &[db_key, wal_key])?
+                let Some((source_wal, stat)) = retain_fd(
+                    location,
+                    "-wal",
+                    wal_key,
+                    || location.read_wal(),
+                    true,
+                    &[db_key, wal_key],
+                )?
                 else {
                     return Ok(None);
                 };
@@ -1237,8 +1270,14 @@ fn open_validated_readonly_files(
         ReadonlyProbe::NoShm | ReadonlyProbe::AbandonedShm => {
             if let Some(wal_stat) = wal_stat.filter(|stat| stat.st_size > 0) {
                 let wal_key = (wal_stat.st_dev, wal_stat.st_ino);
-                let Some((source_wal, stat)) =
-                    retain_fd(wal_key, || location.read_wal(), true, &[db_key, wal_key])?
+                let Some((source_wal, stat)) = retain_fd(
+                    location,
+                    "-wal",
+                    wal_key,
+                    || location.read_wal(),
+                    true,
+                    &[db_key, wal_key],
+                )?
                 else {
                     return Ok(None);
                 };
@@ -1311,7 +1350,7 @@ fn validate_files(
         Err(err) => return Err(err.into()),
     };
     let stat = fstat(&source_wal).map_err(io::Error::from)?;
-    check_private(&stat)?;
+    check_private(location, "-wal", &stat)?;
     if !same_contents(wal_stat, &stat) {
         return Ok(None);
     }
@@ -1472,13 +1511,13 @@ fn check_entries(location: &Location, identity: &FileStat) -> Result<()> {
     let stat = location
         .stat("")?
         .ok_or(Error::Invalid("missing Store file"))?;
-    check_private(&stat)?;
+    check_private(location, "", &stat)?;
     if stat.st_dev != identity.st_dev || stat.st_ino != identity.st_ino {
         return Err(Error::Invalid("changed Store file"));
     }
     for suffix in SIDECARS {
         if let Some(stat) = location.stat(suffix)? {
-            check_private(&stat)?;
+            check_private(location, suffix, &stat)?;
             if suffix == "-journal" {
                 return Err(Error::Unrecognized);
             }
@@ -1487,12 +1526,19 @@ fn check_entries(location: &Location, identity: &FileStat) -> Result<()> {
     Ok(())
 }
 
-fn check_private(stat: &FileStat) -> Result<()> {
+fn check_private(location: &Location, suffix: &str, stat: &FileStat) -> Result<()> {
     if !regular(stat) || stat.st_nlink != 1 {
         return Err(Error::Invalid("SQLite file identity"));
     }
-    if stat.st_uid != nix::unistd::geteuid().as_raw() || stat.st_mode & 0o7077 != 0 {
-        return Err(Error::NotPrivate);
+    let euid = nix::unistd::geteuid().as_raw();
+    if stat.st_uid != euid || stat.st_mode & 0o7077 != 0 {
+        let path = location.entry_path(suffix);
+        return Err(Error::NotPrivate(format!(
+            "SQLite file '{}' is owned by uid {} (expected {euid}) with mode {:04o} (expected 0600)",
+            path.display(),
+            stat.st_uid,
+            stat.st_mode & 0o7777
+        )));
     }
     Ok(())
 }

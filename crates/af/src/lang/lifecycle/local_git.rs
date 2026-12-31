@@ -682,9 +682,7 @@ impl LocalGit<'_> {
             .patch_directory
             .as_ref()
             .ok_or_else(|| refused("no AFL local patch directory is configured"))?;
-        canonical(directory)?;
-        #[cfg(not(test))]
-        host::check_root_directories(&directory.join("patch"))?;
+        check_patch_directory(directory, !cfg!(test))?;
         let bytes = read(&directory.join(digest_name(reference.digest)?), MAX_DIFF)?;
         if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
             return Err(refused(
@@ -1235,7 +1233,11 @@ impl LocalGit<'_> {
                 call.cancellation,
             )
             .map_err(|error| {
-                reducer::Error::Reference(format!("local Git snapshot_repo capture: {error}"))
+                reducer::Error::Reference(format_local_git_capture_error(
+                    "snapshot_repo",
+                    repository,
+                    &error,
+                ))
             })?;
         if commit_sha.len() != 40 || git_tree_sha.len() != 40 {
             return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
@@ -1280,7 +1282,9 @@ impl LocalGit<'_> {
                 call.cancellation,
             )
             .map_err(|error| {
-                reducer::Error::Reference(format!("local Git branch capture: {error}"))
+                reducer::Error::Reference(format_local_git_capture_error(
+                    "branch", repository, &error,
+                ))
             })?;
         if base.len() != 40 || git_tree_sha.len() != 40 {
             return Err(reducer::Error::Invalid("AFL local Git SHA-1 object format"));
@@ -2028,12 +2032,439 @@ fn compact_prior_diff(diff_text: &str, files: &BTreeMap<String, String>) -> Stri
     out
 }
 
+/// Read-only patch directory admission shared between `LocalGit::patch` and `af lang doctor`.
+pub(super) fn check_patch_directory(directory: &Path, enforce_root_ownership: bool) -> Result<()> {
+    host::require_canonical(directory, "AFL local patch directory")?;
+    let meta = fs::symlink_metadata(directory).map_err(|error| {
+        refused(format!(
+            "cannot inspect AFL local patch directory '{}': {error}",
+            directory.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(refused(format!(
+            "AFL local patch directory '{}' must be a real directory",
+            directory.display()
+        )));
+    }
+    if enforce_root_ownership {
+        host::check_root_directories(&directory.join("patch"))?;
+    } else if meta.mode() & 0o022 != 0 {
+        return Err(refused(format!(
+            "AFL local patch directory '{}' has mode {:04o} (group/world writable)",
+            directory.display(),
+            meta.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+fn check_git_component_uid(
+    component_path: &Path,
+    component_label: &str,
+    observed_uid: u32,
+    expected_uid: u32,
+    repo_path: &Path,
+) -> std::result::Result<(), (String, String)> {
+    if observed_uid != expected_uid {
+        let hint = if component_path == repo_path {
+            format!(
+                "run `chown -R {expected_uid} '{}'` while keeping artifact/patch directories root-owned",
+                repo_path.display()
+            )
+        } else {
+            format!(
+                "run `chown -R {expected_uid} '{}'` (or recursively on '{}') while keeping artifact/patch directories root-owned",
+                component_path.display(),
+                repo_path.display()
+            )
+        };
+        return Err((
+            format!(
+                "{component_label} '{}' is owned by uid {observed_uid} (invoking euid is {expected_uid}); isolated Git (GIT_CONFIG_GLOBAL=/dev/null) will fail with `dubious ownership`",
+                component_path.display()
+            ),
+            hint,
+        ));
+    }
+    Ok(())
+}
+
+fn read_small_git_pointer_file(path: &Path) -> std::result::Result<String, String> {
+    let mut bytes = Vec::new();
+    open_regular(path)
+        .map_err(|err| err.message)?
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() > 4096 {
+        return Err("file exceeds 4096-byte pointer limit".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "file is not valid UTF-8".into())
+}
+
+/// Read-only preflight for an admitted `local_repositories` entry: validates `git_program`
+/// host-control admission, canonical repository path, checkout directory ownership, `.git`
+/// directory / gitfile / `commondir` ownership, and runs a read-only isolated Git probe
+/// (`git rev-parse --git-dir`) preserving `GIT_CONFIG_GLOBAL=/dev/null`.
+pub(super) fn check_repository_preflight(
+    repo_path: &Path,
+    git_program: &Path,
+    expected_uid: u32,
+) -> std::result::Result<String, (String, String)> {
+    if let Err(err) = verify_program_with_ownership(git_program, true) {
+        return Err((
+            err.message,
+            format!(
+                "configure '{}' as a canonical, root-owned, non-group/world-writable executable",
+                git_program.display()
+            ),
+        ));
+    }
+    if let Err(err) = host::require_canonical(repo_path, "admitted repository") {
+        return Err((
+            err.message,
+            format!(
+                "configure the canonical physical path for '{}' in host admission",
+                repo_path.display()
+            ),
+        ));
+    }
+    let repo_meta = fs::symlink_metadata(repo_path).map_err(|err| {
+        (
+            format!(
+                "cannot inspect admitted repository '{}': {err}",
+                repo_path.display()
+            ),
+            format!(
+                "verify '{}' exists and is accessible by uid {expected_uid}",
+                repo_path.display()
+            ),
+        )
+    })?;
+    if repo_meta.file_type().is_symlink() || !repo_meta.is_dir() {
+        return Err((
+            format!(
+                "admitted repository '{}' is not a real directory",
+                repo_path.display()
+            ),
+            "point host admission at a canonical repository directory".to_owned(),
+        ));
+    }
+    check_git_component_uid(
+        repo_path,
+        "admitted repository checkout",
+        repo_meta.uid(),
+        expected_uid,
+        repo_path,
+    )?;
+
+    let dot_git = repo_path.join(".git");
+    match fs::symlink_metadata(&dot_git) {
+        Ok(dot_git_meta) => {
+            if dot_git_meta.file_type().is_symlink() {
+                check_git_component_uid(
+                    &dot_git,
+                    "Git administration symlink",
+                    dot_git_meta.uid(),
+                    expected_uid,
+                    repo_path,
+                )?;
+                let target = fs::canonicalize(&dot_git).map_err(|err| {
+                    (
+                        format!("cannot resolve Git symlink '{}': {err}", dot_git.display()),
+                        format!("fix or replace '{}' so it points to a valid Git directory owned by uid {expected_uid}", dot_git.display()),
+                    )
+                })?;
+                let target_meta = fs::symlink_metadata(&target).map_err(|err| {
+                    (
+                        format!(
+                            "cannot inspect Git administration directory '{}': {err}",
+                            target.display()
+                        ),
+                        format!(
+                            "ensure '{}' is a directory owned by uid {expected_uid}",
+                            target.display()
+                        ),
+                    )
+                })?;
+                if !target_meta.is_dir() {
+                    return Err((
+                        format!(
+                            "Git administration target '{}' is not a directory",
+                            target.display()
+                        ),
+                        format!(
+                            "ensure '{}' points to a Git directory owned by uid {expected_uid}",
+                            dot_git.display()
+                        ),
+                    ));
+                }
+                check_git_component_uid(
+                    &target,
+                    "Git administration directory",
+                    target_meta.uid(),
+                    expected_uid,
+                    repo_path,
+                )?;
+            } else if dot_git_meta.is_dir() {
+                check_git_component_uid(
+                    &dot_git,
+                    "Git administration directory",
+                    dot_git_meta.uid(),
+                    expected_uid,
+                    repo_path,
+                )?;
+            } else if dot_git_meta.is_file() {
+                check_git_component_uid(
+                    &dot_git,
+                    "Git gitfile",
+                    dot_git_meta.uid(),
+                    expected_uid,
+                    repo_path,
+                )?;
+                let content = read_small_git_pointer_file(&dot_git).map_err(|err| {
+                    (
+                        format!("cannot read Git gitfile '{}': {err}", dot_git.display()),
+                        format!(
+                            "verify '{}' is a readable `gitdir: <path>` file",
+                            dot_git.display()
+                        ),
+                    )
+                })?;
+                let raw_target = content
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("gitdir:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        (
+                            format!(
+                                "Git gitfile '{}' is missing a valid `gitdir:` target",
+                                dot_git.display()
+                            ),
+                            format!(
+                                "repair '{}' so its first line is `gitdir: <path>`",
+                                dot_git.display()
+                            ),
+                        )
+                    })?;
+                let resolved_gitdir = if Path::new(raw_target).is_absolute() {
+                    PathBuf::from(raw_target)
+                } else {
+                    repo_path.join(raw_target)
+                };
+                let canonical_gitdir = fs::canonicalize(&resolved_gitdir).map_err(|err| {
+                    (
+                        format!(
+                            "cannot resolve gitdir '{}' referenced by '{}': {err}",
+                            resolved_gitdir.display(),
+                            dot_git.display()
+                        ),
+                        format!(
+                            "ensure the gitdir referenced by '{}' exists and is owned by uid {expected_uid}",
+                            dot_git.display()
+                        ),
+                    )
+                })?;
+                let gitdir_meta = fs::symlink_metadata(&canonical_gitdir).map_err(|err| {
+                    (
+                        format!(
+                            "cannot inspect resolved gitdir '{}': {err}",
+                            canonical_gitdir.display()
+                        ),
+                        format!(
+                            "ensure '{}' is owned by uid {expected_uid}",
+                            canonical_gitdir.display()
+                        ),
+                    )
+                })?;
+                if !gitdir_meta.is_dir() {
+                    return Err((
+                        format!(
+                            "resolved gitdir '{}' referenced by '{}' is not a directory",
+                            canonical_gitdir.display(),
+                            dot_git.display()
+                        ),
+                        format!(
+                            "repair '{}' to point at a valid Git administration directory",
+                            dot_git.display()
+                        ),
+                    ));
+                }
+                check_git_component_uid(
+                    &canonical_gitdir,
+                    "Git administration directory (from gitfile)",
+                    gitdir_meta.uid(),
+                    expected_uid,
+                    repo_path,
+                )?;
+                let commondir_file = canonical_gitdir.join("commondir");
+                if let Ok(cd_meta) = fs::symlink_metadata(&commondir_file)
+                    && cd_meta.is_file()
+                    && let Ok(cd_text) = read_small_git_pointer_file(&commondir_file)
+                    && let Some(cd_rel) = cd_text
+                        .lines()
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let cd_path = if Path::new(cd_rel).is_absolute() {
+                        PathBuf::from(cd_rel)
+                    } else {
+                        canonical_gitdir.join(cd_rel)
+                    };
+                    if let Ok(canonical_cd) = fs::canonicalize(&cd_path)
+                        && let Ok(cd_dir_meta) = fs::symlink_metadata(&canonical_cd)
+                    {
+                        check_git_component_uid(
+                            &canonical_cd,
+                            "Git common directory (from gitfile commondir)",
+                            cd_dir_meta.uid(),
+                            expected_uid,
+                            repo_path,
+                        )?;
+                    }
+                }
+            } else {
+                return Err((
+                    format!(
+                        "Git administration entry '{}' is neither a directory nor a regular gitfile",
+                        dot_git.display()
+                    ),
+                    format!(
+                        "inspect '{}' and ensure it is a valid Git repository",
+                        repo_path.display()
+                    ),
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Bare repositories have HEAD/objects directly inside `repo_path`.
+            for bare_entry in ["HEAD", "objects"] {
+                let candidate = repo_path.join(bare_entry);
+                if let Ok(entry_meta) = fs::symlink_metadata(&candidate) {
+                    check_git_component_uid(
+                        &candidate,
+                        "bare Git administration entry",
+                        entry_meta.uid(),
+                        expected_uid,
+                        repo_path,
+                    )?;
+                }
+            }
+        }
+        Err(err) => {
+            return Err((
+                format!("cannot inspect '{}': {err}", dot_git.display()),
+                format!("check permissions on '{}'", repo_path.display()),
+            ));
+        }
+    }
+
+    // Read-only isolated Git probe preserving full capture isolation (`GIT_CONFIG_GLOBAL=/dev/null`,
+    // `CAPTURE_OVERRIDES`, `rev-parse` is in `af_source_git::git::SAFE_SUBCOMMANDS`).
+    let mut cmd = std::process::Command::new(git_program);
+    cmd.env_clear();
+    for (key, value) in af_source_git::git::isolated_environment(Path::new("/dev/null")) {
+        cmd.env(key, value);
+    }
+    cmd.current_dir(repo_path)
+        .args(af_source_git::git::CAPTURE_OVERRIDES)
+        .args(["rev-parse", "--git-dir"]);
+    let capture = af_process::run_supervised_captured_bounded_until(
+        &mut cmd,
+        None,
+        Instant::now() + std::time::Duration::from_secs(5),
+        af_process::ExitPolicy::KillProcessGroup,
+        None,
+        16 * 1024,
+    );
+    if !capture.status.as_ref().is_ok_and(|s| s.success()) || capture.truncation.is_truncated() {
+        let stderr_text = String::from_utf8_lossy(&capture.stderr);
+        if stderr_text.contains("dubious ownership") {
+            return Err((
+                format!(
+                    "isolated Git (GIT_CONFIG_GLOBAL=/dev/null) rejected '{}' with `dubious ownership`",
+                    repo_path.display()
+                ),
+                format!(
+                    "run `chown -R {expected_uid} '{}'` while keeping artifact/patch directories root-owned",
+                    repo_path.display()
+                ),
+            ));
+        }
+        let detail = super::provider::sanitize_cli_stderr(&capture.stderr)
+            .unwrap_or_else(|| "isolated git rev-parse --git-dir failed".into());
+        return Err((
+            format!(
+                "isolated Git rejected admitted repository '{}': {detail}",
+                repo_path.display()
+            ),
+            format!(
+                "verify '{}' is a valid Git repository owned by uid {expected_uid} and '{}' is executable",
+                repo_path.display(),
+                git_program.display()
+            ),
+        ));
+    }
+    if let Ok(resolved_out) = std::str::from_utf8(&capture.stdout) {
+        let trimmed = resolved_out.trim();
+        if !trimmed.is_empty() {
+            let discovered = if Path::new(trimmed).is_absolute() {
+                PathBuf::from(trimmed)
+            } else {
+                repo_path.join(trimmed)
+            };
+            if let Ok(canonical_discovered) = fs::canonicalize(&discovered)
+                && let Ok(meta) = fs::symlink_metadata(&canonical_discovered)
+            {
+                check_git_component_uid(
+                    &canonical_discovered,
+                    "resolved Git administration directory",
+                    meta.uid(),
+                    expected_uid,
+                    repo_path,
+                )?;
+            }
+        }
+    }
+
+    Ok(format!(
+        "admitted repository '{}' and its Git administration directory are canonical and match invoking uid {expected_uid}",
+        repo_path.display()
+    ))
+}
+
+fn format_local_git_capture_error(
+    operation: &str,
+    repository: &Path,
+    error: &impl std::fmt::Display,
+) -> String {
+    let message = error.to_string();
+    if message.contains("dubious ownership") {
+        let euid = nix::unistd::geteuid().as_raw();
+        format!(
+            "local Git {operation} capture: {message} (AFL runs Git with GIT_CONFIG_GLOBAL=/dev/null for isolation; ensure admitted repository '{}' and its Git administration directory are owned by uid {euid} (`chown -R`) while keeping artifact/patch directories root-owned; run `af lang doctor` to inspect)",
+            repository.display()
+        )
+    } else {
+        format!("local Git {operation} capture: {message}")
+    }
+}
+
 pub(super) fn verify_program(program: &Path) -> Result<()> {
+    verify_program_with_ownership(program, !cfg!(test))
+}
+
+fn verify_program_with_ownership(program: &Path, enforce_root_ownership: bool) -> Result<()> {
     canonical(program)?;
-    #[cfg(not(test))]
-    host::check_root_directories(program)?;
+    if enforce_root_ownership {
+        host::check_root_directories(program)?;
+    }
     let metadata = open_regular(program)?.metadata().map_err(refused)?;
-    if !cfg!(test) && metadata.uid() != 0 {
+    if enforce_root_ownership && metadata.uid() != 0 {
         return Err(refused(format!(
             "AFL local executable must be host-controlled: '{}' is owned by uid {}, expected uid 0",
             program.display(),
@@ -2913,6 +3344,33 @@ mod symlink_graph_tests {
             !err.message.contains(root_str),
             "leaked path: {}",
             err.message
+        );
+    }
+
+    #[test]
+    fn check_git_component_uid_reports_separate_guidance_for_dot_git_and_checkout() {
+        let repo = Path::new("/srv/repo");
+        let dot_git = Path::new("/srv/repo/.git");
+        let (checkout_detail, checkout_hint) =
+            check_git_component_uid(repo, "admitted repository checkout", 0, 1000, repo)
+                .unwrap_err();
+        assert!(
+            checkout_detail.contains("/srv/repo")
+                && checkout_detail.contains("uid 0")
+                && checkout_detail.contains("1000")
+                && checkout_hint.contains("chown -R 1000 '/srv/repo'"),
+            "{checkout_detail} / {checkout_hint}"
+        );
+
+        let (git_detail, git_hint) =
+            check_git_component_uid(dot_git, "Git administration directory", 0, 1000, repo)
+                .unwrap_err();
+        assert!(
+            git_detail.contains("/srv/repo/.git")
+                && git_detail.contains("dubious ownership")
+                && git_hint.contains("chown -R 1000 '/srv/repo/.git'")
+                && git_hint.contains("root-owned"),
+            "{git_detail} / {git_hint}"
         );
     }
 }

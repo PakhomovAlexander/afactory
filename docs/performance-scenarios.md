@@ -158,8 +158,8 @@ research report proving that branch with evidence and costs; it skips candidate/
 and returns that report. It fails acceptance when that claim cannot be established. Select the
 variant explicitly when reviewing the pin; no boolean supplied by a model grants completion.
 
-The committed `.af/task-packages/owner-default/` Workers supply the exact owner development
-team below. Each reuses the current kernel public contracts and Attempt bounds. The development
+The [native catalog fixture](../fixtures/native-catalog-contracts/) supplies the
+`owner-default/` Workers for the example team below. Each reuses the current kernel public contracts and Attempt bounds. The development
 instructions follow the actual performance Task goal and requirements, without assuming a
 campaign package plan or an unconditional ADR deliverable. The implementation Worker accepts
 the optional typed
@@ -167,10 +167,9 @@ the optional typed
 instructs the Worker to consume its recommendation. The generic Workers, defaults and Pipelines
 remain unchanged. These inert examples name explicit generic fixture Pipelines
 `kernel/implementation-reviewed`, `kernel/verification-reviewed` and `kernel/report`, with the
-slot/provider-only bindings below. Those identities are not installed operator selections. For
-current operator work use the [issue catalog](../fixtures/issue-workflows/README.md), whose
-performance route composes research, `perf/research-experiment-codex` and shared
-`issue-internal/verification`; the old fixture bindings are not substitutions for that route:
+slot/provider-only bindings below. The current operator workflows and their locks live under
+[`.af/afl/perf/`](../.af/afl/perf/). See the [AFL performance research workflows](issue-workflows.md#afl-performance-research-workflows)
+for the program inputs and checks.
 
 | Stage | Bindings file | Effective Workers |
 | --- | --- | --- |

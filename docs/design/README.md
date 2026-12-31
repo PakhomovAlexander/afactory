@@ -86,3 +86,14 @@ and an ADR disagree, the ADR wins. Shared vocabulary is defined in
 - [`pi-provider-validation.md`](pi-provider-validation.md) — retained original issue #494
   observation, both historical measurement runs, current validation checks and a reproducible
   source-content projection binding the fresh manual measurement without self-reference.
+- [`self-improving-sdlc/`](self-improving-sdlc/PLATFORM-DESIGN.md) — self-improving autonomous
+  SDLC platform architecture split into the generic multi-repo platform
+  ([`PLATFORM-DESIGN.md`](self-improving-sdlc/PLATFORM-DESIGN.md)), the AFactory self-hosting
+  dogfooding profile ([`AFACTORY-PROFILE.md`](self-improving-sdlc/AFACTORY-PROFILE.md)), the
+  12 `v0.16.0-rc.13` empirical gaps (11 runtime-observed plus 1 source-confirmed pre-execution
+  diagnosis, [`EMPIRICAL-GAPS-RC13.md`](self-improving-sdlc/EMPIRICAL-GAPS-RC13.md)), and the
+  consolidated formal reference specification ([`FORMAL-SPEC.md`](self-improving-sdlc/FORMAL-SPEC.md),
+  `B01`–`B43`). Accepted direction 2026-12-30; Phase 1 implementation starts after the separate
+  empirical-gaps workstream lands, while Phase 1 autonomous activation additionally requires
+  explicit owner confirmation of both (a) initial Tenant #1 rolling budget caps and (b) the
+  Ring-1 meta-optimizer self-edit policy (immediate auto-promotion vs. 24-hour veto window).
