@@ -19,6 +19,18 @@ pub(crate) fn valid_merge_claim(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(af_contracts::is_digest)
 }
 
+pub(crate) fn validate_dispatch_checkpoint(bytes: &[u8]) -> Result<()> {
+    let dispatch: Dispatch =
+        serde_json::from_slice(bytes).map_err(|_| Error::Invalid("dispatch checkpoint"))?;
+    if dispatch.schema != "afl/git-dispatch@1"
+        || !af_contracts::is_digest(&dispatch.decision_digest)
+        || canonical(&dispatch)? != bytes
+    {
+        return Err(Error::Invalid("dispatch checkpoint"));
+    }
+    Ok(())
+}
+
 pub(crate) fn completed_replay(
     store: &Store,
     pin: &str,

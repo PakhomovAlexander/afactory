@@ -157,6 +157,21 @@ impl Configuration {
         self.codex_subscriptions.get(alias)
     }
 
+    pub(super) fn merge_local_repositories(
+        &mut self,
+        drop_ins: BTreeMap<String, local_git::Configuration>,
+    ) -> Result<()> {
+        for (slug, config) in drop_ins {
+            if self.local_repositories.contains_key(&slug) {
+                return Err(refused(format!(
+                    "repository profile slug `{slug}` in repositories.d conflicts with existing [execution.local_repositories] entry in host admission"
+                )));
+            }
+            self.local_repositories.insert(slug, config);
+        }
+        Ok(())
+    }
+
     fn clock_contract_for(
         &self,
         operation: &str,

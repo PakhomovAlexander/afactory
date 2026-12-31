@@ -85,7 +85,7 @@ pub(crate) enum Command {
     /// Show machine-readable provider capabilities, grant verbs, tools, and enrolled profiles
     ProviderInfo(lifecycle::provider_profiles::ProviderInfoArgs),
     /// Report durable run state as afl/status@1 without advancing the run
-    Status(lifecycle::RunId),
+    Status(lifecycle::StatusArgs),
     /// Report afl/status@1 at the current completion or external wait boundary
     Wait(lifecycle::RunId),
     /// Watch an AFL run live (read-only) from the local store
@@ -218,7 +218,7 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Run(args) => lifecycle::run_oneshot(args),
         Command::Trace(args) => lifecycle::trace(args),
         Command::ProviderInfo(args) => lifecycle::provider_profiles::run_provider_info(args),
-        Command::Status(args) => lifecycle::observe(args, "status"),
+        Command::Status(args) => lifecycle::status(args),
         Command::Wait(args) => lifecycle::observe(args, "wait"),
         Command::Watch(args) => watch::run(args),
         Command::Decide(args) => lifecycle::decide(args),

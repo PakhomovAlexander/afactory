@@ -62,6 +62,75 @@
     },
     "outputs": {
       "type": "object"
+    },
+    "revise_states": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "loop_frame",
+          "committed_epochs",
+          "completed",
+          "epochs"
+        ],
+        "properties": {
+          "loop_frame": {
+            "type": "string",
+            "pattern": "^fk1:.+"
+          },
+          "committed_epochs": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last_epoch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "completed": {
+            "type": "boolean"
+          },
+          "last_committed_state": {},
+          "final_value": {},
+          "epochs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "epoch",
+                "outcome"
+              ],
+              "properties": {
+                "epoch": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "outcome": {
+                  "enum": [
+                    "in_progress",
+                    "continue",
+                    "break",
+                    "emit",
+                    "yield",
+                    "cancelled",
+                    "escalated"
+                  ]
+                },
+                "transition_frame": {
+                  "type": "string",
+                  "pattern": "^fk1:.+"
+                },
+                "state": {},
+                "step_outputs": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

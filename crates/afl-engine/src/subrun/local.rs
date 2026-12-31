@@ -148,6 +148,14 @@ fn wake_frame(child_id: &str) -> Result<FrameKey> {
     Ok(FrameKey::new(format!("fk1:~wake/{child_id}"))?)
 }
 
+pub(crate) fn validate_wake_checkpoint(bytes: &[u8]) -> Result<()> {
+    let wake: LocalWake = serde_json::from_slice(bytes)?;
+    if wake.schema != WAKE {
+        return Err(Error::Invalid("local subrun wake schema"));
+    }
+    Ok(())
+}
+
 fn read_wake(store: &Store, parent: &str, child: &str) -> Result<Option<i64>> {
     store
         .checkpoint(parent, &wake_frame(child)?)?
@@ -207,6 +215,20 @@ struct GatewayPark {
 
 fn gateway_frame(i: usize, edge: &str) -> Result<FrameKey> {
     Ok(FrameKey::new(format!("fk1:~child-park/{i}/{edge}"))?)
+}
+
+pub(crate) fn validate_child_park_checkpoint(edge: &str, bytes: &[u8]) -> Result<()> {
+    match edge {
+        "out" => {
+            let _: GatewayPark = serde_json::from_slice(bytes)?;
+            Ok(())
+        }
+        "in" => {
+            let _: i64 = serde_json::from_slice(bytes)?;
+            Ok(())
+        }
+        _ => Err(Error::Invalid("local child park frame")),
+    }
 }
 
 type Span = (i64, Option<i64>, String);

@@ -138,6 +138,10 @@ impl Program {
         &self.ir
     }
 
+    pub fn into_ir(self) -> Ir {
+        self.ir
+    }
+
     pub fn validate_bindings(&self, inputs: &Value, policy: &Value, env: &Value) -> Result<()> {
         self.bind_with_env(inputs, policy, env).map(drop)
     }
@@ -812,6 +816,556 @@ pub fn checkpoint_cancellation(bytes: &[u8]) -> Result<Option<String>> {
         Control::Cancelled(reason) => Some(reason),
         _ => None,
     })
+}
+
+/// Durable summary of one observed or committed epoch inside an AFL `revise` / `for` / `for_each` loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviseEpochState {
+    pub epoch: u64,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transition_frame: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub step_outputs: BTreeMap<String, Value>,
+}
+
+/// Durable inspection view of an epoch-bearing AFL loop extracted strictly from Store checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviseLoopState {
+    pub loop_frame: String,
+    pub committed_epochs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_epoch: Option<u64>,
+    pub completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_committed_state: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_value: Option<Value>,
+    pub epochs: Vec<ReviseEpochState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopKind {
+    Revise,
+    ForFold,
+    ForEach,
+    Unknown,
+}
+
+impl LoopKind {
+    fn from_opcode(op: &str) -> Option<Self> {
+        match op {
+            "revise" => Some(Self::Revise),
+            "for" => Some(Self::ForFold),
+            "for_each" => Some(Self::ForEach),
+            _ => None,
+        }
+    }
+
+    fn is_accumulator_loop(self) -> bool {
+        matches!(self, Self::Revise | Self::ForFold | Self::Unknown)
+    }
+}
+
+struct ParsedSegment<'a> {
+    name: &'a str,
+    epoch: Option<u64>,
+}
+
+enum ParsedStructuralFrame<'a> {
+    Hook,
+    Path(Vec<ParsedSegment<'a>>),
+}
+
+fn validate_auxiliary_checkpoint(frame: &str, bytes: &[u8]) -> Result<bool> {
+    if frame == "fk1:$cli_terminal" {
+        let value: Value = serde_json::from_slice(bytes)?;
+        if !value.is_object()
+            || value.get("schema").and_then(Value::as_str) != Some("afl/cli-terminal@1")
+        {
+            return Err(Error::Invalid("cli terminal checkpoint"));
+        }
+        return Ok(true);
+    }
+    if let Some(suffix) = frame.strip_prefix("fk1:review-publication/") {
+        if !af_contracts::is_digest(suffix) {
+            return Err(Error::Invalid("publication gate checkpoint frame"));
+        }
+        crate::publication::GateEvidence::validate_checkpoint(bytes)
+            .map_err(|_| Error::Invalid("publication gate checkpoint"))?;
+        return Ok(true);
+    }
+    if let Some(suffix) = frame.strip_prefix("fk1:git-publication/") {
+        if suffix.is_empty() || suffix.contains('/') {
+            return Err(Error::Invalid("git publication checkpoint frame"));
+        }
+        crate::publication::validate_dispatch_checkpoint(bytes)
+            .map_err(|_| Error::Invalid("git publication checkpoint"))?;
+        return Ok(true);
+    }
+    if let Some(suffix) = frame.strip_prefix("fk1:git-merge-claim/v1/") {
+        if suffix.is_empty() || suffix.contains('/') {
+            return Err(Error::Invalid("git merge claim checkpoint frame"));
+        }
+        if !crate::publication::valid_merge_claim(bytes) {
+            return Err(Error::Invalid("git merge claim checkpoint"));
+        }
+        return Ok(true);
+    }
+    if let Some(suffix) = frame.strip_prefix("fk1:~wake/") {
+        if suffix.is_empty() || suffix.contains('/') {
+            return Err(Error::Invalid("local subrun wake checkpoint frame"));
+        }
+        crate::subrun::local::validate_wake_checkpoint(bytes)
+            .map_err(|_| Error::Invalid("local subrun wake checkpoint"))?;
+        return Ok(true);
+    }
+    if let Some(suffix) = frame.strip_prefix("fk1:~child-park/") {
+        let Some((idx_str, edge)) = suffix.split_once('/') else {
+            return Err(Error::Invalid("local child park checkpoint frame"));
+        };
+        if idx_str.is_empty()
+            || !idx_str.bytes().all(|b| b.is_ascii_digit())
+            || idx_str
+                .parse::<usize>()
+                .ok()
+                .is_none_or(|idx| idx.to_string() != idx_str)
+            || !matches!(edge, "out" | "in")
+        {
+            return Err(Error::Invalid("local child park checkpoint frame"));
+        }
+        crate::subrun::local::validate_child_park_checkpoint(edge, bytes)
+            .map_err(|_| Error::Invalid("local child park checkpoint"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn parse_structural_segments<'a>(
+    raw: &'a str,
+    ir: Option<&Ir>,
+    allow_drain_root: bool,
+) -> Result<Vec<ParsedSegment<'a>>> {
+    let parts: Vec<&'a str> = raw.split('/').collect();
+    if parts.is_empty() {
+        return Err(Error::Invalid("checkpoint frame"));
+    }
+    let mut segments = Vec::with_capacity(parts.len());
+    for (idx, segment) in parts.iter().enumerate() {
+        if segment.is_empty() || segment.contains('#') {
+            return Err(Error::Invalid("checkpoint frame"));
+        }
+        let parsed = if let Some((name, epoch_str)) = segment.split_once('@') {
+            if name.is_empty()
+                || epoch_str.is_empty()
+                || epoch_str.contains('@')
+                || matches!(name, "$hook" | "$exit" | "$outputs" | "$drain")
+                || !epoch_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(Error::Invalid("checkpoint frame"));
+            }
+            let epoch = epoch_str
+                .parse::<u64>()
+                .map_err(|_| Error::Invalid("checkpoint frame"))?;
+            if epoch.to_string() != epoch_str || idx + 1 >= parts.len() {
+                return Err(Error::Invalid("checkpoint frame"));
+            }
+            ParsedSegment {
+                name,
+                epoch: Some(epoch),
+            }
+        } else {
+            if *segment == "$hook" {
+                return Err(Error::Invalid("checkpoint frame"));
+            }
+            ParsedSegment {
+                name: segment,
+                epoch: None,
+            }
+        };
+        segments.push(parsed);
+    }
+
+    if let Some(ir) = ir {
+        if allow_drain_root && parts == ["$drain"] {
+            return Ok(segments);
+        }
+        let mut prefix = String::new();
+        for (idx, segment) in segments.iter().enumerate() {
+            if idx > 0 {
+                prefix.push('/');
+            }
+            prefix.push_str(segment.name);
+            let has_children = idx + 1 < segments.len();
+            let owner = ir.opcodes.iter().find(|op| op.path == prefix);
+            if let Some(epoch) = segment.epoch {
+                let Some(owner) = owner else {
+                    return Err(Error::Invalid("checkpoint frame"));
+                };
+                match owner.op.as_str() {
+                    "revise" | "for" | "for_each" => {
+                        if owner.operands["upper_bound"]
+                            .as_u64()
+                            .is_none_or(|max| epoch >= max)
+                        {
+                            return Err(Error::Invalid("checkpoint frame"));
+                        }
+                    }
+                    "monitor" => {}
+                    _ => return Err(Error::Invalid("checkpoint frame")),
+                }
+            } else if has_children
+                && let Some(owner) = owner
+                && matches!(owner.op.as_str(), "revise" | "for" | "for_each")
+                && segments[idx + 1].name != "$exhaust"
+            {
+                return Err(Error::Invalid("checkpoint frame"));
+            }
+        }
+        if !ir.opcodes.iter().any(|op| op.path == prefix) {
+            return Err(Error::Invalid("checkpoint frame"));
+        }
+    }
+
+    Ok(segments)
+}
+
+fn parse_structural_frame<'a>(
+    frame: &'a str,
+    ir: Option<&Ir>,
+) -> Result<ParsedStructuralFrame<'a>> {
+    let body = frame
+        .strip_prefix("fk1:")
+        .ok_or(Error::Invalid("checkpoint frame"))?;
+    if body.is_empty() || body == "$hook" || body.starts_with("$hook/") || body.ends_with("/$hook")
+    {
+        return Err(Error::Invalid("checkpoint frame"));
+    }
+    if let Some((trigger, hook_body)) = body.split_once("/$hook/") {
+        if trigger.is_empty() || hook_body.is_empty() || hook_body.contains("/$hook/") {
+            return Err(Error::Invalid("checkpoint frame"));
+        }
+        parse_structural_segments(trigger, ir, true)?;
+        parse_structural_segments(hook_body, ir, false)?;
+        return Ok(ParsedStructuralFrame::Hook);
+    }
+    Ok(ParsedStructuralFrame::Path(parse_structural_segments(
+        body, ir, false,
+    )?))
+}
+
+fn format_loop_frame(segments: &[ParsedSegment<'_>], loop_idx: usize) -> String {
+    let mut frame = String::from("fk1:");
+    for (idx, seg) in segments[..=loop_idx].iter().enumerate() {
+        if idx > 0 {
+            frame.push('/');
+        }
+        frame.push_str(seg.name);
+        if idx < loop_idx
+            && let Some(epoch) = seg.epoch
+        {
+            frame.push('@');
+            frame.push_str(&epoch.to_string());
+        }
+    }
+    frame
+}
+
+fn canonical_path_through(segments: &[ParsedSegment<'_>], end_inclusive: usize) -> String {
+    let mut path = String::new();
+    for (idx, seg) in segments[..=end_inclusive].iter().enumerate() {
+        if idx > 0 {
+            path.push('/');
+        }
+        path.push_str(seg.name);
+    }
+    path
+}
+
+fn format_tail_after(segments: &[ParsedSegment<'_>], loop_idx: usize) -> String {
+    let mut tail = String::new();
+    for (offset, seg) in segments[loop_idx + 1..].iter().enumerate() {
+        if offset > 0 {
+            tail.push('/');
+        }
+        tail.push_str(seg.name);
+    }
+    tail
+}
+
+fn resolve_loop_kind(ir: Option<&Ir>, canonical_path: &str) -> Result<Option<LoopKind>> {
+    match ir {
+        Some(ir) => {
+            let Some(op) = ir.opcodes.iter().find(|op| op.path == canonical_path) else {
+                return Err(Error::Invalid("checkpoint frame"));
+            };
+            if op.op == "monitor" {
+                Ok(None)
+            } else {
+                Ok(LoopKind::from_opcode(&op.op))
+            }
+        }
+        None => Ok(Some(LoopKind::Unknown)),
+    }
+}
+
+/// Inspect durable `revise` / epoch-loop states directly from committed Store checkpoints
+/// without replaying the workflow or opening any write transaction.
+pub fn inspect_revise_states(
+    checkpoints: &[crate::storage::CheckpointRecord],
+) -> Result<Vec<ReviseLoopState>> {
+    inspect_revise_states_with_ir(checkpoints, None)
+}
+
+/// Inspect durable `revise` / `for` / `for_each` loop states from committed Store checkpoints,
+/// optionally using the pinned workflow IR to resolve exact loop kinds, validate structural frame
+/// placement, and surface completed zero-iteration loops.
+pub fn inspect_revise_states_with_ir(
+    checkpoints: &[crate::storage::CheckpointRecord],
+    ir: Option<&Ir>,
+) -> Result<Vec<ReviseLoopState>> {
+    struct EpochAcc {
+        exit_transition: Option<(String, String, Option<Value>)>,
+        early_termination: Option<(String, String, usize)>,
+        step_outputs: BTreeMap<String, Value>,
+    }
+
+    impl EpochAcc {
+        fn new() -> Self {
+            Self {
+                exit_transition: None,
+                early_termination: None,
+                step_outputs: BTreeMap::new(),
+            }
+        }
+    }
+
+    struct LoopAcc {
+        kind: LoopKind,
+        epochs: BTreeMap<u64, EpochAcc>,
+    }
+
+    impl LoopAcc {
+        fn new(kind: LoopKind) -> Self {
+            Self {
+                kind,
+                epochs: BTreeMap::new(),
+            }
+        }
+    }
+
+    let mut seen_frames: BTreeSet<String> = BTreeSet::new();
+    let mut decoded: BTreeMap<String, Control> = BTreeMap::new();
+    let mut loops: BTreeMap<String, LoopAcc> = BTreeMap::new();
+
+    for record in checkpoints {
+        let frame = record.frame.as_str();
+        if !seen_frames.insert(frame.to_owned()) {
+            return Err(Error::Invalid("duplicate checkpoint frame"));
+        }
+        if validate_auxiliary_checkpoint(frame, &record.bytes)? {
+            continue;
+        }
+        let checkpoint = Checkpoint::decode(&record.bytes)?;
+        let parsed = parse_structural_frame(frame, ir)?;
+        let ParsedStructuralFrame::Path(segments) = parsed else {
+            // Structural hook checkpoints are decoded and validated above, but excluded
+            // from loop-epoch projection so hook outputs do not pollute loop epochs.
+            continue;
+        };
+
+        let control = checkpoint.control;
+        let epoch_indices: Vec<usize> = segments
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, seg)| seg.epoch.map(|_| idx))
+            .collect();
+
+        // Ensure every enclosing loop epoch is visible as entered/in-progress even when
+        // only a nested inner loop step has checkpointed so far.
+        if epoch_indices.len() > 1 {
+            for &outer_idx in &epoch_indices[..epoch_indices.len() - 1] {
+                let canonical = canonical_path_through(&segments, outer_idx);
+                if let Some(kind) = resolve_loop_kind(ir, &canonical)? {
+                    let outer_frame = format_loop_frame(&segments, outer_idx);
+                    let outer_epoch = segments[outer_idx].epoch.expect("epoch index");
+                    loops
+                        .entry(outer_frame)
+                        .or_insert_with(|| LoopAcc::new(kind))
+                        .epochs
+                        .entry(outer_epoch)
+                        .or_insert_with(EpochAcc::new);
+                }
+            }
+        }
+
+        if let Some(&inner_idx) = epoch_indices.last() {
+            let canonical = canonical_path_through(&segments, inner_idx);
+            if let Some(kind) = resolve_loop_kind(ir, &canonical)? {
+                let loop_frame = format_loop_frame(&segments, inner_idx);
+                let epoch = segments[inner_idx].epoch.expect("epoch index");
+                let tail = format_tail_after(&segments, inner_idx);
+                let entry = loops
+                    .entry(loop_frame)
+                    .or_insert_with(|| LoopAcc::new(kind))
+                    .epochs
+                    .entry(epoch)
+                    .or_insert_with(EpochAcc::new);
+
+                if tail == "$exit" {
+                    let (outcome, state) = match &control {
+                        Control::Continue(val) => {
+                            if kind == LoopKind::ForEach {
+                                return Err(Error::Invalid("for_each exit checkpoint"));
+                            }
+                            ("continue".to_owned(), Some(val.clone()))
+                        }
+                        Control::Break(val) => {
+                            if kind == LoopKind::ForEach {
+                                return Err(Error::Invalid("for_each exit checkpoint"));
+                            }
+                            ("break".to_owned(), Some(val.clone()))
+                        }
+                        Control::Emit(val) => match kind {
+                            LoopKind::Revise => {
+                                return Err(Error::Invalid("revise exit checkpoint"));
+                            }
+                            LoopKind::ForFold | LoopKind::Unknown => {
+                                ("emit".to_owned(), Some(val.clone()))
+                            }
+                            LoopKind::ForEach => ("yield".to_owned(), None),
+                        },
+                        Control::Cancelled(_) => ("cancelled".to_owned(), None),
+                        Control::Escalated(_) => ("escalated".to_owned(), None),
+                        Control::Next | Control::Bind(_) => {
+                            return Err(Error::Invalid("loop exit checkpoint"));
+                        }
+                    };
+                    if let Some((prev_outcome, _, prev_state)) = &entry.exit_transition
+                        && (prev_outcome != &outcome || prev_state != &state)
+                    {
+                        return Err(Error::Invalid("conflicting epoch transition"));
+                    }
+                    if let Some((early_outcome, _, _)) = &entry.early_termination
+                        && early_outcome != &outcome
+                    {
+                        return Err(Error::Invalid("conflicting epoch transition"));
+                    }
+                    entry.exit_transition = Some((outcome, frame.to_owned(), state));
+                } else {
+                    match &control {
+                        Control::Bind(val) => {
+                            entry.step_outputs.insert(tail, val.clone());
+                        }
+                        Control::Cancelled(_) | Control::Escalated(_)
+                            if !tail.starts_with("$exit/") =>
+                        {
+                            let outcome = if matches!(&control, Control::Cancelled(_)) {
+                                "cancelled".to_owned()
+                            } else {
+                                "escalated".to_owned()
+                            };
+                            if let Some((exit_outcome, _, _)) = &entry.exit_transition
+                                && exit_outcome != &outcome
+                            {
+                                return Err(Error::Invalid("conflicting epoch transition"));
+                            }
+                            let depth = tail.split('/').count();
+                            match &entry.early_termination {
+                                Some((prev_outcome, _, _)) if prev_outcome != &outcome => {
+                                    return Err(Error::Invalid("conflicting epoch transition"));
+                                }
+                                Some((_, _, prev_depth)) if *prev_depth <= depth => {}
+                                _ => {
+                                    entry.early_termination =
+                                        Some((outcome, frame.to_owned(), depth));
+                                }
+                            }
+                        }
+                        Control::Continue(_)
+                        | Control::Break(_)
+                        | Control::Emit(_)
+                        | Control::Cancelled(_)
+                        | Control::Escalated(_)
+                        | Control::Next => {}
+                    }
+                }
+            }
+        }
+
+        // Recognize completed zero-iteration loops from the pinned workflow IR even when
+        // no `@epoch` child checkpoints were produced.
+        if let Some(ir) = ir {
+            let full_canonical = canonical_path_through(&segments, segments.len() - 1);
+            if let Some(op) = ir.opcodes.iter().find(|op| op.path == full_canonical)
+                && let Some(kind) = LoopKind::from_opcode(&op.op)
+            {
+                loops
+                    .entry(frame.to_owned())
+                    .or_insert_with(|| LoopAcc::new(kind));
+            }
+        }
+
+        decoded.insert(frame.to_owned(), control);
+    }
+
+    let mut out = Vec::with_capacity(loops.len());
+    for (loop_frame, loop_acc) in loops {
+        let mut epochs = Vec::with_capacity(loop_acc.epochs.len());
+        for (epoch, acc) in loop_acc.epochs {
+            let (outcome, transition_frame, state) =
+                if let Some((outcome, transition_frame, state)) = acc.exit_transition {
+                    (outcome, Some(transition_frame), state)
+                } else if let Some((outcome, transition_frame, _)) = acc.early_termination {
+                    (outcome, Some(transition_frame), None)
+                } else {
+                    ("in_progress".to_owned(), None, None)
+                };
+            epochs.push(ReviseEpochState {
+                epoch,
+                outcome,
+                transition_frame,
+                state,
+                step_outputs: acc.step_outputs,
+            });
+        }
+        let is_committed = |e: &ReviseEpochState| {
+            matches!(e.outcome.as_str(), "continue" | "break" | "emit" | "yield")
+        };
+        let committed_epochs = epochs.iter().filter(|e| is_committed(e)).count();
+        let last_epoch = epochs
+            .iter()
+            .rev()
+            .find(|e| is_committed(e))
+            .map(|e| e.epoch);
+        let (completed, final_value) = match decoded.get(&loop_frame) {
+            Some(Control::Bind(val)) => (true, Some(val.clone())),
+            Some(Control::Cancelled(_) | Control::Escalated(_)) => (true, None),
+            None => (false, None),
+            Some(_) => return Err(Error::Invalid("loop completion checkpoint")),
+        };
+        let last_committed_state = if loop_acc.kind.is_accumulator_loop() {
+            epochs
+                .iter()
+                .rev()
+                .find_map(|e| e.state.clone())
+                .or_else(|| final_value.clone())
+        } else {
+            None
+        };
+        out.push(ReviseLoopState {
+            loop_frame,
+            committed_epochs,
+            last_epoch,
+            completed,
+            last_committed_state,
+            final_value,
+            epochs,
+        });
+    }
+    Ok(out)
 }
 
 struct BarrierScope {
@@ -2474,6 +3028,480 @@ workflow fold_roots {
             !replay_state.bench_roots.contains_key("replaced"),
             "checkpoint replay of replacement fold must not inherit initial root, got {:?}",
             replay_state.bench_roots.get("replaced")
+        );
+    }
+}
+
+#[cfg(test)]
+mod revise_inspection_tests {
+    use super::*;
+    use crate::storage::{CheckpointRecord, FrameKey, RunHeader, Store};
+
+    fn cp(frame: &str, control: Control) -> CheckpointRecord {
+        let checkpoint = Checkpoint {
+            schema: CHECKPOINT_SCHEMA.into(),
+            control,
+            deferred_writes: None,
+            obligations: Vec::new(),
+            drain_hooks: Vec::new(),
+            exit_bench_roots: BTreeMap::new(),
+        };
+        CheckpointRecord {
+            frame: FrameKey::new(frame).unwrap(),
+            bytes: serde_json::to_vec(&checkpoint).unwrap(),
+        }
+    }
+
+    fn raw_cp(frame: &str, bytes: &[u8]) -> CheckpointRecord {
+        CheckpointRecord {
+            frame: FrameKey::new(frame).unwrap(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn compile_and_run_structural(
+        source: &str,
+        inputs: Value,
+    ) -> (Ir, Vec<CheckpointRecord>, Outcome) {
+        let compiled = afl_ir::compile("inspect.afl", source).expect("workflow compiles");
+        let program = Program {
+            ir: compiled.ir,
+            closure_digest: String::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        let outcome = program
+            .start(&mut store, "run-inspect", &inputs, &json!({}))
+            .expect("workflow runs");
+        let snapshot = store.inspect_run("run-inspect").unwrap().unwrap();
+        (program.into_ir(), snapshot.checkpoints, outcome)
+    }
+
+    #[test]
+    fn tolerates_valid_non_structural_checkpoints_and_rejects_corrupt_records() {
+        let review_frame =
+            crate::publication::GateEvidence::review_frame(&FrameKey::new("fk1:verify").unwrap())
+                .unwrap();
+        let gate = crate::publication::GateEvidence {
+            schema: "afl/publication-gate@1".into(),
+            commit_sha: "1111111111111111111111111111111111111111".into(),
+            diff_digest: format!("sha256:{}", "a".repeat(64)),
+            checks: BTreeMap::from([(
+                "cargo-test".into(),
+                crate::publication::Check {
+                    passed: true,
+                    receipt_digest: format!("sha256:{}", "b".repeat(64)),
+                },
+            )]),
+            review_digest: format!("sha256:{}", "c".repeat(64)),
+            evaluation_digest: format!("sha256:{}", "d".repeat(64)),
+        };
+        let gate_bytes = crate::approval::encoding::canonical(&gate).unwrap();
+        let dispatch_json = json!({
+            "decision_digest": format!("sha256:{}", "e".repeat(64)),
+            "mutation": {
+                "operation": "open",
+                "target": {
+                    "body": "PR body",
+                    "head_ref": "feat/test",
+                    "idempotency_key": "idem-1",
+                    "publisher_login": "bot",
+                    "subject": {
+                        "base_branch": "main",
+                        "base_sha": "1111111111111111111111111111111111111111",
+                        "head_sha": "2222222222222222222222222222222222222222",
+                        "repository": "org/repo"
+                    }
+                }
+            },
+            "schema": "afl/git-dispatch@1"
+        });
+        let dispatch_bytes = crate::approval::encoding::canonical(&dispatch_json).unwrap();
+        let merge_claim_digest = format!("sha256:{}", "f".repeat(64));
+        let wake_bytes = serde_json::to_vec(&json!({
+            "schema": "afl/local-subrun-wake@1",
+            "at_ms": 1_700_000_000_000i64
+        }))
+        .unwrap();
+        let park_out_bytes = serde_json::to_vec(&json!({
+            "authority": "auth-1",
+            "effect": "eff-1",
+            "frame": "fk1:wait",
+            "token": "tok-1",
+            "until_utc": 1_700_000_005_000i64,
+            "until_boot": 5_000u64,
+            "at": 1_700_000_000_000i64
+        }))
+        .unwrap();
+        let cli_terminal = serde_json::to_vec(&json!({
+            "schema": "afl/cli-terminal@1",
+            "run_id": "run-1",
+            "pin_digest": format!("sha256:{}", "0".repeat(64)),
+            "status": "succeeded",
+            "outputs": {}
+        }))
+        .unwrap();
+
+        let valid_records = vec![
+            raw_cp("fk1:$cli_terminal", &cli_terminal),
+            raw_cp(review_frame.as_str(), &gate_bytes),
+            raw_cp("fk1:git-publication/eff-1", &dispatch_bytes),
+            raw_cp(
+                "fk1:git-merge-claim/v1/eff-1",
+                merge_claim_digest.as_bytes(),
+            ),
+            raw_cp("fk1:~wake/subrun-abc", &wake_bytes),
+            raw_cp("fk1:~child-park/0/out", &park_out_bytes),
+            raw_cp("fk1:~child-park/0/in", b"1700000001000"),
+            cp("fk1:$outputs", Control::Bind(json!({"ok": true}))),
+            cp(
+                "fk1:refine/$hook/on_exhaust/notify",
+                Control::Bind(json!({"notified": true})),
+            ),
+            cp("fk1:refine@0/$exit", Control::Break(json!({"round": 1}))),
+            cp("fk1:refine", Control::Bind(json!({"round": 1}))),
+        ];
+
+        let loops = inspect_revise_states(&valid_records).expect("valid records must succeed");
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].loop_frame, "fk1:refine");
+        assert_eq!(loops[0].committed_epochs, 1);
+        assert_eq!(loops[0].last_epoch, Some(0));
+        assert!(loops[0].completed);
+        assert_eq!(loops[0].final_value, Some(json!({"round": 1})));
+
+        // Corrupt structural checkpoints at synthetic paths (`$outputs`, `$0/...`) and hook scopes
+        // MUST fail closed instead of being skipped.
+        for corrupt in [
+            raw_cp("fk1:$outputs", b"{not-json"),
+            raw_cp("fk1:$0/$arm0/refine@0/$exit", b"{not-json"),
+            raw_cp("fk1:refine/$hook/on_exhaust/notify", b"{not-json"),
+            raw_cp(review_frame.as_str(), b"{bad-gate}"),
+            raw_cp("fk1:~wake/subrun-abc", br#"{"schema":"wrong","at_ms":1}"#),
+            raw_cp("fk1:git-merge-claim/v1/eff-1", b"not-a-digest"),
+        ] {
+            assert!(
+                inspect_revise_states(&[corrupt.clone()]).is_err(),
+                "corrupt checkpoint at {} must fail closed",
+                corrupt.frame.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn projects_anonymous_branch_scoped_revise_and_rejects_malformed_epoch_keys() {
+        let source = r#"afl 1
+workflow scoped {
+  inputs { run_it: Bool }
+  branch (in.run_it) {
+    true => {
+      step refine = revise(
+        initial: { n: 0 },
+        max_iterations: 2,
+        on_exhaust: emit_state
+      ) state {
+        break { n: state.n + 1 }
+      }
+      let done = refine.n
+    }
+    else => {
+      let skipped = 0
+    }
+  }
+  outputs { ok: true }
+}
+"#;
+        let (ir, checkpoints, outcome) =
+            compile_and_run_structural(source, json!({"run_it": true}));
+        assert!(matches!(outcome, Outcome::Succeeded(_)));
+        let loops = inspect_revise_states_with_ir(&checkpoints, Some(&ir)).unwrap();
+        assert_eq!(loops.len(), 1, "{loops:?}");
+        assert_eq!(loops[0].loop_frame, "fk1:$0/$arm0/refine");
+        assert_eq!(loops[0].committed_epochs, 1);
+        assert_eq!(loops[0].last_epoch, Some(0));
+        assert!(loops[0].completed);
+        assert_eq!(loops[0].final_value, Some(json!({"n": 1})));
+
+        // Malformed epoch keys (leading zeros, non-numeric, trailing epoch, nested bad epoch)
+        // must fail closed rather than silently merging or falling through to an outer loop.
+        for bad_frame in [
+            "fk1:refine@01/$exit",
+            "fk1:refine@00/$exit",
+            "fk1:refine@+1/$exit",
+            "fk1:refine@abc/$exit",
+            "fk1:refine@0",
+            "fk1:refine@0@1/$exit",
+            "fk1:outer@0/inner@01/$exit",
+            "fk1:outer@0/inner@bad/$exit",
+            "fk1:refine@0/$exit@0/step",
+            "fk1:/refine@0/$exit",
+            "fk1:refine@0//$exit",
+        ] {
+            let err =
+                inspect_revise_states(&[cp(bad_frame, Control::Continue(json!({"n": 1})))]).err();
+            assert!(
+                err.is_some(),
+                "malformed frame `{bad_frame}` must be rejected"
+            );
+        }
+
+        // Conflicting transitions for the same epoch must fail closed.
+        let conflict = vec![
+            cp("fk1:refine@0/$0", Control::Cancelled("stop".into())),
+            cp("fk1:refine@0/$exit", Control::Continue(json!({"n": 1}))),
+        ];
+        assert!(inspect_revise_states(&conflict).is_err());
+    }
+
+    #[test]
+    fn includes_completed_zero_iteration_revise_and_empty_for_fold() {
+        let source = r#"afl 1
+workflow zero_loops {
+  inputs { items: List<Text> }
+  step refine = revise(
+    initial: { round: 0, score: 42 },
+    max_iterations: 0,
+    on_exhaust: emit_state
+  ) state {
+    break { round: state.round + 1, score: state.score }
+  }
+  step joined = for item in in.items acc acc_val: Text = "seed" with (max_items: 4) {
+    emit acc_val + item
+  }
+  outputs { refine: refine, joined: joined }
+}
+"#;
+        let (ir, checkpoints, outcome) = compile_and_run_structural(source, json!({"items": []}));
+        assert!(matches!(outcome, Outcome::Succeeded(_)));
+
+        let loops = inspect_revise_states_with_ir(&checkpoints, Some(&ir)).unwrap();
+        assert_eq!(loops.len(), 2, "{loops:?}");
+
+        let joined = loops.iter().find(|l| l.loop_frame == "fk1:joined").unwrap();
+        assert!(joined.completed);
+        assert_eq!(joined.committed_epochs, 0);
+        assert_eq!(joined.last_epoch, None);
+        assert_eq!(joined.final_value, Some(json!("seed")));
+        assert_eq!(joined.last_committed_state, Some(json!("seed")));
+        assert!(joined.epochs.is_empty());
+
+        let refine = loops.iter().find(|l| l.loop_frame == "fk1:refine").unwrap();
+        assert!(refine.completed);
+        assert_eq!(refine.committed_epochs, 0);
+        assert_eq!(refine.last_epoch, None);
+        assert_eq!(refine.final_value, Some(json!({"round": 0, "score": 42})));
+        assert_eq!(
+            refine.last_committed_state,
+            Some(json!({"round": 0, "score": 42}))
+        );
+        assert!(refine.epochs.is_empty());
+    }
+
+    #[test]
+    fn projects_sequential_for_fold_emits_separately_from_nested_emits_and_for_each_yields() {
+        let source = r#"afl 1
+workflow folds_and_yields {
+  inputs { items: List<Text> }
+  step joined = for item in in.items acc selected: Text = "" with (max_items: 4) {
+    step label = branch (item == "a") {
+      true => { emit "A" }
+      else => { emit item }
+    }
+    emit selected + label + ";"
+  }
+  step mapped = for_each item in in.items with (max_items: 4) {
+    yield item + "!"
+  }
+  outputs { joined: joined, mapped: mapped }
+}
+"#;
+        let (ir, checkpoints, outcome) =
+            compile_and_run_structural(source, json!({"items": ["a", "b", "c"]}));
+        assert!(matches!(outcome, Outcome::Succeeded(_)));
+
+        let loops = inspect_revise_states_with_ir(&checkpoints, Some(&ir)).unwrap();
+        assert_eq!(loops.len(), 2, "{loops:?}");
+
+        let joined = loops.iter().find(|l| l.loop_frame == "fk1:joined").unwrap();
+        assert!(joined.completed);
+        assert_eq!(joined.committed_epochs, 3);
+        assert_eq!(joined.last_epoch, Some(2));
+        assert_eq!(joined.final_value, Some(json!("A;b;c;")));
+        assert_eq!(joined.last_committed_state, Some(json!("A;b;c;")));
+        assert_eq!(joined.epochs.len(), 3);
+        assert_eq!(joined.epochs[0].outcome, "emit");
+        assert_eq!(joined.epochs[0].state, Some(json!("A;")));
+        assert_eq!(
+            joined.epochs[0].transition_frame.as_deref(),
+            Some("fk1:joined@0/$exit")
+        );
+        assert_eq!(
+            joined.epochs[0].step_outputs.get("label"),
+            Some(&json!("A"))
+        );
+        assert_eq!(joined.epochs[1].outcome, "emit");
+        assert_eq!(joined.epochs[1].state, Some(json!("A;b;")));
+        assert_eq!(joined.epochs[2].outcome, "emit");
+        assert_eq!(joined.epochs[2].state, Some(json!("A;b;c;")));
+
+        // `for_each` yields are distinguished from accumulator folds (`outcome = "yield"`,
+        // `state = None`, `last_committed_state = None`, `final_value = ["a!", "b!", "c!"]`).
+        let mapped = loops.iter().find(|l| l.loop_frame == "fk1:mapped").unwrap();
+        assert!(mapped.completed);
+        assert_eq!(mapped.committed_epochs, 3);
+        assert_eq!(mapped.last_epoch, Some(2));
+        assert_eq!(mapped.final_value, Some(json!(["a!", "b!", "c!"])));
+        assert_eq!(mapped.last_committed_state, None);
+        assert!(
+            mapped
+                .epochs
+                .iter()
+                .all(|e| e.outcome == "yield" && e.state.is_none())
+        );
+
+        // Interrupted fold after epoch 0 committed and epoch 1 computed `label` (before `$exit`):
+        let partial: Vec<CheckpointRecord> = checkpoints
+            .iter()
+            .filter(|rec| {
+                matches!(
+                    rec.frame.as_str(),
+                    "fk1:joined@0/label"
+                        | "fk1:joined@0/label/$arm0/$exit"
+                        | "fk1:joined@0/$exit"
+                        | "fk1:joined@1/label"
+                        | "fk1:joined@1/label/$arm1/$exit"
+                )
+            })
+            .cloned()
+            .collect();
+        let partial_loops = inspect_revise_states_with_ir(&partial, Some(&ir)).unwrap();
+        assert_eq!(partial_loops.len(), 1);
+        assert_eq!(partial_loops[0].committed_epochs, 1);
+        assert_eq!(partial_loops[0].last_epoch, Some(0));
+        assert!(!partial_loops[0].completed);
+        assert_eq!(partial_loops[0].last_committed_state, Some(json!("A;")));
+        assert_eq!(partial_loops[0].epochs.len(), 2);
+        assert_eq!(partial_loops[0].epochs[0].outcome, "emit");
+        assert_eq!(partial_loops[0].epochs[1].outcome, "in_progress");
+        assert_eq!(
+            partial_loops[0].epochs[1].step_outputs.get("label"),
+            Some(&json!("b"))
+        );
+    }
+
+    #[test]
+    fn unfinished_iteration_does_not_count_as_committed_and_nested_loop_preserves_enclosing_epoch()
+    {
+        // 1. Unfinished epoch 0 (only `let` checkpointed before `$exit`):
+        let partial_epoch0 = vec![cp("fk1:refine@0/next_round", Control::Bind(json!(1)))];
+        let loops0 = inspect_revise_states(&partial_epoch0).unwrap();
+        assert_eq!(loops0.len(), 1);
+        assert_eq!(loops0[0].committed_epochs, 0);
+        assert_eq!(loops0[0].last_epoch, None);
+        assert!(!loops0[0].completed);
+        assert_eq!(loops0[0].last_committed_state, None);
+        assert_eq!(loops0[0].epochs.len(), 1);
+        assert_eq!(loops0[0].epochs[0].epoch, 0);
+        assert_eq!(loops0[0].epochs[0].outcome, "in_progress");
+        assert_eq!(
+            loops0[0].epochs[0].step_outputs.get("next_round"),
+            Some(&json!(1))
+        );
+
+        // 2. One committed epoch + second in-progress iteration:
+        let partial_epoch1 = vec![
+            cp("fk1:refine@0/next_round", Control::Bind(json!(1))),
+            cp("fk1:refine@0/$exit", Control::Continue(json!({"round": 1}))),
+            cp("fk1:refine@1/next_round", Control::Bind(json!(2))),
+        ];
+        let loops1 = inspect_revise_states(&partial_epoch1).unwrap();
+        assert_eq!(loops1[0].committed_epochs, 1);
+        assert_eq!(loops1[0].last_epoch, Some(0));
+        assert_eq!(loops1[0].last_committed_state, Some(json!({"round": 1})));
+        assert_eq!(loops1[0].epochs.len(), 2);
+        assert_eq!(loops1[0].epochs[0].outcome, "continue");
+        assert_eq!(loops1[0].epochs[1].outcome, "in_progress");
+        assert_eq!(
+            loops1[0].epochs[1].step_outputs.get("next_round"),
+            Some(&json!(2))
+        );
+
+        // 3. Live nested loop before inner loop returns: ONLY `fk1:outer@0/inner@0/x` exists.
+        //    Both `fk1:outer` (epoch 0 in_progress, no leaked step_outputs) and
+        //    `fk1:outer@0/inner` (epoch 0 in_progress, step_outputs["x"] = 7) must appear.
+        let nested_wait = vec![cp("fk1:outer@0/inner@0/x", Control::Bind(json!(7)))];
+        let nested = inspect_revise_states(&nested_wait).unwrap();
+        assert_eq!(nested.len(), 2, "{nested:?}");
+
+        let outer = nested.iter().find(|l| l.loop_frame == "fk1:outer").unwrap();
+        assert_eq!(outer.committed_epochs, 0);
+        assert_eq!(outer.last_epoch, None);
+        assert!(!outer.completed);
+        assert_eq!(outer.epochs.len(), 1);
+        assert_eq!(outer.epochs[0].epoch, 0);
+        assert_eq!(outer.epochs[0].outcome, "in_progress");
+        assert!(outer.epochs[0].step_outputs.is_empty());
+
+        let inner = nested
+            .iter()
+            .find(|l| l.loop_frame == "fk1:outer@0/inner")
+            .unwrap();
+        assert_eq!(inner.committed_epochs, 0);
+        assert_eq!(inner.last_epoch, None);
+        assert!(!inner.completed);
+        assert_eq!(inner.epochs.len(), 1);
+        assert_eq!(inner.epochs[0].epoch, 0);
+        assert_eq!(inner.epochs[0].outcome, "in_progress");
+        assert_eq!(inner.epochs[0].step_outputs.get("x"), Some(&json!(7)));
+
+        // Also test via real compiled nested revise IR + Store.
+        let nested_src = r#"afl 1
+workflow nested_revise {
+  step outer = revise(
+    initial: { total: 0 },
+    max_iterations: 2,
+    on_exhaust: emit_state
+  ) state {
+    step inner = revise(
+      initial: { v: state.total },
+      max_iterations: 2,
+      on_exhaust: emit_state
+    ) state {
+      let bumped = state.v + 1
+      break { v: bumped }
+    }
+    break { total: inner.v + 10 }
+  }
+  outputs { result: outer }
+}
+"#;
+        let compiled = afl_ir::compile("nested.afl", nested_src).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+        store
+            .record_run(
+                "run-nested",
+                &RunHeader {
+                    pin_digest: format!("sha256:{}", "1".repeat(64)),
+                    bytes: br#"{"schema":"afl/run-header@1"}"#.to_vec(),
+                },
+            )
+            .unwrap();
+        let wait_rec = cp("fk1:outer@0/inner@0/bumped", Control::Bind(json!(1)));
+        store
+            .record_checkpoint("run-nested", &wait_rec.frame, &wait_rec.bytes)
+            .unwrap();
+        let snap = store.inspect_run("run-nested").unwrap().unwrap();
+        let inspected =
+            inspect_revise_states_with_ir(&snap.checkpoints, Some(&compiled.ir)).unwrap();
+        assert_eq!(inspected.len(), 2, "{inspected:?}");
+        assert_eq!(inspected[0].loop_frame, "fk1:outer");
+        assert_eq!(inspected[0].epochs[0].outcome, "in_progress");
+        assert!(inspected[0].epochs[0].step_outputs.is_empty());
+        assert_eq!(inspected[1].loop_frame, "fk1:outer@0/inner");
+        assert_eq!(
+            inspected[1].epochs[0].step_outputs.get("bumped"),
+            Some(&json!(1))
         );
     }
 }

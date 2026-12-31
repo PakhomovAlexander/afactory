@@ -56,8 +56,16 @@ impl Host {
     pub(super) fn load() -> Result<Self> {
         let mut host = Self::read()?.unwrap_or_default();
         host.system_profiles = super::provider_profiles::load_system_profiles()?;
-        if host.execution.is_none() && !host.system_profiles.is_empty() {
+        let drop_in_repos = super::repository_profiles::load_system_repositories()?;
+        if host.execution.is_none()
+            && (!host.system_profiles.is_empty() || !drop_in_repos.is_empty())
+        {
             host.execution = Some(super::execution::Configuration::default_for_profiles());
+        }
+        if !drop_in_repos.is_empty()
+            && let Some(execution) = host.execution.as_mut()
+        {
+            execution.merge_local_repositories(drop_in_repos)?;
         }
         Ok(host)
     }
