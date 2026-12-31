@@ -1,0 +1,967 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "triage.afl",
+  "mocks_mode": "strict",
+  "policy": {},
+  "trust": {
+    "owners": {}
+  },
+  "cases": [
+    {
+      "name": "clean_triage",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": false,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "status": {
+          "state": "open",
+          "revision": 7,
+          "expect_input": {
+            "external_id": "issue-key:AF-432"
+          }
+        },
+        "authored": {
+          "assessment": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The parser drops the last entry without a trailing newline.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "draft": {
+            "body": "The parser drops the last entry without a trailing newline. Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "expect_filesystem": {
+            "cwd": "source_tree",
+            "entries": {
+              "source_tree": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+                "access": "read_only",
+                "kind": "repo_tree"
+              },
+              "requirements": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "sources": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              }
+            }
+          }
+        },
+        "sealed": {
+          "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "draft": {
+              "body": "The parser drops the last entry without a trailing newline. Retain the last entry with and without a trailing newline.",
+              "citations": [
+                "src/parser.rs:27"
+              ]
+            }
+          }
+        },
+        "checked": {
+          "receipt": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@application/vnd.afl.report-check-v1+json:256",
+          "passed": true,
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256"
+          }
+        },
+        "evaluated": {
+          "assessment": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The last entry is omitted by the EOF branch.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "evaluation": {
+            "accepted": true,
+            "reason": "Independent review of the cited source."
+          },
+          "expect_filesystem": {
+            "cwd": "source_tree",
+            "entries": {
+              "source_tree": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+                "access": "read_only",
+                "kind": "repo_tree"
+              },
+              "requirements": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "sources": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "author_report": {
+                "source": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "check_receipt": {
+                "source": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@application/vnd.afl.report-check-v1+json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              }
+            }
+          }
+        },
+        "accepted": {
+          "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+          "verification": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.afl.report-verification-v1+json:256",
+          "accepted": true,
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+            "receipt": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@application/vnd.afl.report-check-v1+json:256",
+            "evaluation": {
+              "accepted": true,
+              "reason": "Independent review of the cited source."
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "agreed",
+          "revision": 7,
+          "proposal": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The parser drops the last entry without a trailing newline.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "independent": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The last entry is omitted by the EOF branch.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+          "verification": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.afl.report-verification-v1+json:256",
+          "accepted": true
+        }
+      }
+    },
+    {
+      "name": "classification_disputed",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": false,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "status": {
+          "state": "open",
+          "revision": 7,
+          "expect_input": {
+            "external_id": "issue-key:AF-432"
+          }
+        },
+        "authored": {
+          "assessment": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The parser drops the last entry without a trailing newline.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "draft": {
+            "body": "The parser drops the last entry without a trailing newline. Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "expect_filesystem": {
+            "cwd": "source_tree",
+            "entries": {
+              "source_tree": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+                "access": "read_only",
+                "kind": "repo_tree"
+              },
+              "requirements": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "sources": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              }
+            }
+          }
+        },
+        "sealed": {
+          "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "draft": {
+              "body": "The parser drops the last entry without a trailing newline. Retain the last entry with and without a trailing newline.",
+              "citations": [
+                "src/parser.rs:27"
+              ]
+            }
+          }
+        },
+        "checked": {
+          "receipt": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@application/vnd.afl.report-check-v1+json:256",
+          "passed": true,
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256"
+          }
+        },
+        "evaluated": {
+          "assessment": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "M",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The writer needs the same fix.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "evaluation": {
+            "accepted": false,
+            "reason": "Independent review of the cited source."
+          },
+          "expect_filesystem": {
+            "cwd": "source_tree",
+            "entries": {
+              "source_tree": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+                "access": "read_only",
+                "kind": "repo_tree"
+              },
+              "requirements": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "sources": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "author_report": {
+                "source": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "check_receipt": {
+                "source": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@application/vnd.afl.report-check-v1+json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              }
+            }
+          }
+        },
+        "accepted": {
+          "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+          "verification": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.afl.report-verification-v1+json:256",
+          "accepted": false,
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+            "receipt": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@application/vnd.afl.report-check-v1+json:256",
+            "evaluation": {
+              "accepted": false,
+              "reason": "Independent review of the cited source."
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "outcome": "disputed",
+          "revision": 7,
+          "proposal": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The parser drops the last entry without a trailing newline.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "independent": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "M",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The writer needs the same fix.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+          "verification": "artifact:sha256:6666666666666666666666666666666666666666666666666666666666666666@application/vnd.afl.report-verification-v1+json:256",
+          "accepted": false
+        }
+      }
+    },
+    {
+      "name": "revision_changed",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": false,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "status": {
+          "state": "open",
+          "revision": 8,
+          "expect_input": {
+            "external_id": "issue-key:AF-432"
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "outputs": {}
+      }
+    },
+    {
+      "name": "untracked_issue",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": false,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "status": {
+          "state": "unknown",
+          "revision": 0,
+          "expect_input": {
+            "external_id": "issue-key:AF-432"
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "outputs": {}
+      }
+    },
+    {
+      "name": "captured_issue_closed",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": false,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "status": {
+          "state": "closed",
+          "revision": 7,
+          "expect_input": {
+            "external_id": "issue-key:AF-432"
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "outputs": {}
+      }
+    },
+    {
+      "name": "owner_hold",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": true,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {},
+      "expect": {
+        "status": "cancelled",
+        "outputs": {}
+      }
+    },
+    {
+      "name": "author_escalates",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": false,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "status": {
+          "state": "open",
+          "revision": 7,
+          "expect_input": {
+            "external_id": "issue-key:AF-432"
+          }
+        },
+        "authored": {
+          "assessment": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "security",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "Owner triage required.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "draft": {
+            "body": "Owner triage required. Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          },
+          "expect_filesystem": {
+            "cwd": "source_tree",
+            "entries": {
+              "source_tree": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+                "access": "read_only",
+                "kind": "repo_tree"
+              },
+              "requirements": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "sources": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              }
+            }
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "outputs": {}
+      }
+    },
+    {
+      "name": "nonexistent_citation",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": false,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "status": {
+          "state": "open",
+          "revision": 7,
+          "expect_input": {
+            "external_id": "issue-key:AF-432"
+          }
+        },
+        "authored": {
+          "assessment": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The parser drops the last entry without a trailing newline.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/missing.rs:1"
+            ]
+          },
+          "draft": {
+            "body": "The parser drops the last entry without a trailing newline. Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/missing.rs:1"
+            ]
+          },
+          "expect_filesystem": {
+            "cwd": "source_tree",
+            "entries": {
+              "source_tree": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+                "access": "read_only",
+                "kind": "repo_tree"
+              },
+              "requirements": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "sources": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              }
+            }
+          }
+        },
+        "sealed": {
+          "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "draft": {
+              "body": "The parser drops the last entry without a trailing newline. Retain the last entry with and without a trailing newline.",
+              "citations": [
+                "src/missing.rs:1"
+              ]
+            }
+          }
+        },
+        "checked": {
+          "receipt": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@application/vnd.afl.report-check-v1+json:256",
+          "passed": false,
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256"
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "outputs": {}
+      }
+    },
+    {
+      "name": "invalid_citation",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "expected_revision": 7,
+        "held": false,
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "status": {
+          "state": "open",
+          "revision": 7,
+          "expect_input": {
+            "external_id": "issue-key:AF-432"
+          }
+        },
+        "authored": {
+          "assessment": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The parser drops the last entry without a trailing newline.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:0"
+            ]
+          },
+          "draft": {
+            "body": "The parser drops the last entry without a trailing newline. Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:0"
+            ]
+          },
+          "expect_filesystem": {
+            "cwd": "source_tree",
+            "entries": {
+              "source_tree": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+                "access": "read_only",
+                "kind": "repo_tree"
+              },
+              "requirements": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+                "access": "read_only",
+                "kind": "artifact_file"
+              },
+              "sources": {
+                "source": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+                "access": "read_only",
+                "kind": "artifact_file"
+              }
+            }
+          }
+        },
+        "sealed": {
+          "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256",
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "draft": {
+              "body": "The parser drops the last entry without a trailing newline. Retain the last entry with and without a trailing newline.",
+              "citations": [
+                "src/parser.rs:0"
+              ]
+            }
+          }
+        },
+        "checked": {
+          "receipt": "artifact:sha256:5555555555555555555555555555555555555555555555555555555555555555@application/vnd.afl.report-check-v1+json:256",
+          "passed": false,
+          "expect_input": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+            "report": "artifact:sha256:4444444444444444444444444444444444444444444444444444444444444444@application/vnd.afl.sealed-report-v1+json:256"
+          }
+        }
+      },
+      "expect": {
+        "status": "cancelled",
+        "outputs": {}
+      }
+    }
+  ]
+}

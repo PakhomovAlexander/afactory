@@ -5,7 +5,8 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use af_connector::domain_packs::{
-    ISSUE_SYNC_MUTATION, ISSUE_SYNC_STATUS, IssueSyncContext, IssueSyncEffect, IssueSyncState,
+    ISSUE_SYNC_MUTATION, ISSUE_SYNC_STATUS, IssueSyncContext, IssueSyncEffect, IssueSyncRecord,
+    IssueSyncState,
 };
 use af_extension::Operation;
 use af_extension::protocol::{MAX_FRAME_BYTES, read_frame, write_frame};
@@ -140,11 +141,11 @@ fn begin(store: &Store, writes: bool) -> Result<Transaction<'_>, Box<dyn Error>>
     let transaction =
         Transaction::new_unchecked(&store.connection, behavior).map_err(store_error)?;
     if store.unpublished.is_some() {
-        transaction.execute_batch(include_str!("issue-sync-v1.sql"))?;
+        transaction.execute_batch(include_str!("issue-sync-v2.sql"))?;
     } else if transaction
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .map_err(store_error)?
-        != 1
+        != 2
     {
         return Err("unsupported issue-sync state version".into());
     }
@@ -194,8 +195,8 @@ fn load_context(
             context.effects.insert(key, effect);
         }
     }
-    // A new write only needs the last revision. Any fetch may need the previous
-    // state text if a preceding mutation is refused.
+    // A new write needs the issue key and last revision. Any fetch may need the
+    // previous state text if a preceding mutation is refused.
     let mut issues = BTreeMap::new();
     for request in requests {
         let args = &request["params"];
@@ -220,31 +221,35 @@ fn load_context(
                 let id = args["external_id"]
                     .as_str()
                     .ok_or("missing admitted external ID")?;
-                issues.insert(id.to_owned(), true);
+                issues.insert(IssueSyncState::status_external_id(id).into_owned(), true);
             }
             _ => {}
         }
     }
 
     let mut status = transaction.prepare(
-        "SELECT CASE WHEN ?2 THEN state ELSE '' END, revision
+        "SELECT issue_key, CASE WHEN ?2 THEN state ELSE '' END, revision
          FROM effects WHERE external_id = ?1 ORDER BY revision DESC LIMIT 1",
     )?;
-    let mut state_bytes = 0;
+    let mut context_bytes = 0;
     for (id, need_state) in issues {
-        if let Some((state, revision)) = status
+        if let Some(record) = status
             .query_row((&id, need_state), |row| {
-                Ok((row.get::<_, String>(0)?, row.get(1)?))
+                Ok(IssueSyncRecord {
+                    issue_key: row.get(0)?,
+                    state: row.get(1)?,
+                    revision: row.get(2)?,
+                })
             })
             .optional()?
         {
-            // Bound the state text included in the context frame, even from a
+            // Bound the text included in the context frame, even from a
             // large store.
-            state_bytes += state.len();
-            if state_bytes > MAX_FRAME_BYTES {
+            context_bytes += record.issue_key.len() + record.state.len();
+            if context_bytes > MAX_FRAME_BYTES {
                 return Err("response batch too large".into());
             }
-            context.records.insert(id, (state, revision));
+            context.records.insert(id, record);
         }
     }
     Ok(context)
@@ -302,11 +307,11 @@ pub(super) fn stage<'a>(
         }
         if let Some(key) = new_key {
             let effect = &runtime.effects[&key];
-            let state = &runtime.records[&effect.external_id].0;
+            let record = &runtime.records[&effect.external_id];
             transaction.as_ref().ok_or("mutation requires issue-sync state")?.execute(
-                "INSERT INTO effects (key_digest, arguments_digest, external_id, revision, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                (&key, &effect.arguments_digest, &effect.external_id, effect.revision, state),
+                "INSERT INTO effects (key_digest, arguments_digest, external_id, revision, issue_key, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (&key, &effect.arguments_digest, &effect.external_id, effect.revision, &record.issue_key, &record.state),
             )?;
         }
     }
@@ -896,6 +901,31 @@ mod tests {
     }
 
     #[test]
+    fn canonical_status_reads_the_exact_issue_at_a_shared_revision() {
+        let scope = scope();
+        let mut other = sync("Other issue", "other", "open");
+        other["params"]["issue_key"] = json!("AF-24");
+        exchange(scope.path(), &[sync("Reference", "first", "closed"), other]);
+
+        let mut captured_issue = status();
+        captured_issue["params"]["external_id"] = json!("issue-key:AF-23");
+        let mut other_issue = status();
+        other_issue["id"] = json!(3);
+        other_issue["params"]["external_id"] = json!("issue-key:AF-24");
+        let mut unknown = status();
+        unknown["id"] = json!(4);
+        unknown["params"]["external_id"] = json!("issue-key:AF-25");
+        assert_eq!(
+            exchange(scope.path(), &[captured_issue, other_issue, unknown]),
+            [
+                json!({"state": "closed", "revision": 1}),
+                json!({"state": "open", "revision": 1}),
+                json!({"state": "unknown", "revision": 0}),
+            ]
+        );
+    }
+
+    #[test]
     fn status_reads_fresh_and_committed_state_without_writing() {
         let scope = scope();
         let requests = [status(), status()];
@@ -970,7 +1000,7 @@ mod tests {
 
     #[test]
     fn status_refuses_invalid_existing_state() {
-        for invalid in [Some(0), Some(1), Some(2), None] {
+        for invalid in [Some(0), Some(1), Some(3), None] {
             let scope = scope();
             let path = scope.path().join("issue-sync.sqlite3");
             if let Some(version) = invalid {

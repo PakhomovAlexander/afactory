@@ -230,7 +230,7 @@ fn set_journal_mode(database: &Path, mode: &str) {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     let actual: String = connection
         .pragma_update_and_check(None, "journal_mode", mode, |row| row.get(0))
         .unwrap();
@@ -259,7 +259,7 @@ fn host_refuses_approved_sync_to_wal_before_confinement() {
     let connection = rusqlite::Connection::open(database).unwrap();
     connection
         .execute_batch(include_str!(
-            "../src/bin/issue_sync_ref_host/issue-sync-v1.sql"
+            "../src/bin/issue_sync_ref_host/issue-sync-v2.sql"
         ))
         .unwrap();
     drop(connection);

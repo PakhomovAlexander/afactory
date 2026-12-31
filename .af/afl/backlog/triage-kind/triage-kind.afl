@@ -1,0 +1,102 @@
+afl 1
+
+schema TriageEvidence {
+  issue: Int
+  body_digest: Digest
+  open_neighbours: List<Int>
+  reachable_commits: List<Text>
+  merged_pulls: List<Int>
+}
+
+schema TriageResolution {
+  state: Text
+  commits: List<Text>
+  merged_pulls: List<Int>
+  addressed: List<Text>
+  remaining: List<Text>
+}
+
+schema TriageAssessmentV2 {
+  issue: Int
+  body_digest: Digest
+  class: Text
+  size: Text
+  boundary_change: Bool
+  adr_required: Bool
+  resolution: TriageResolution
+  duplicates: List<Int>
+  needs_info: List<Text>
+  sufficient_evidence: Bool
+  rationale: Text
+  acceptance: Text
+  citations: List<Text>
+}
+
+subflow valid_assessment(assessment: TriageAssessmentV2, evidence: TriageEvidence) -> Bool {
+  let classes: List<Text> = ["bug", "perf", "feature", "aix", "uix", "sdlc", "docs", "research", "decision"]
+  let sizes: List<Text> = ["S", "M", "L", "XL"]
+  let resolutions: List<Text> = ["open", "partial", "fixed_candidate"]
+  let resolution = assessment.resolution
+  // The native issue document allows at most 16 duplicate numbers. Count
+  // occurrences without imposing an order on the set.
+  step valid_duplicates = for number in assessment.duplicates acc valid: Bool = true with (max_items: 16) {
+    step occurrences = for other in assessment.duplicates acc count: Int = 0 with (max_items: 16) {
+      let next = branch other == number {
+        true => { emit count + 1 }
+        else => { emit count }
+      }
+      emit next
+    }
+    emit valid && number > 0 && number != evidence.issue && occurrences == 1 && (number within evidence.open_neighbours)
+  }
+  step valid_resolution = branch resolution.state == "open" {
+    true => { emit true }
+    else => {
+      step valid_pulls = for pull in resolution.merged_pulls acc valid: Bool = true with (max_items: 32) {
+        emit valid && pull > 0 && pull != evidence.issue && (pull within evidence.merged_pulls)
+      }
+      let cited = resolution.commits != [] || resolution.merged_pulls != []
+      let verified = (resolution.commits within evidence.reachable_commits) && valid_pulls
+      let fixed = resolution.state == "fixed_candidate" && resolution.remaining == []
+      let partial = resolution.state == "partial" && resolution.remaining != []
+      emit cited && verified && resolution.addressed != [] && (fixed || partial)
+    }
+  }
+  let same_issue = evidence.issue > 0 && assessment.issue == evidence.issue && assessment.body_digest == evidence.body_digest
+  let known_values = (assessment.class within classes) && (assessment.size within sizes) && (resolution.state within resolutions)
+  let boundary_size = !assessment.boundary_change || assessment.size == "L" || assessment.size == "XL"
+  let adr_size = !assessment.adr_required || assessment.size != "S"
+  emit same_issue && known_values && boundary_size && adr_size && assessment.citations != [] && valid_duplicates && valid_resolution
+}
+
+// Advisory disposition. Only the native Task can record report acceptance.
+subflow disposition(proposal: TriageAssessmentV2, independent: TriageAssessmentV2, evidence: TriageEvidence) -> Text {
+  step outcome = branch true {
+    when proposal.class == "security" || independent.class == "security" => { emit "held" }
+    when !proposal.sufficient_evidence || !independent.sufficient_evidence || proposal.needs_info != [] || independent.needs_info != [] => { emit "needs_info" }
+    else => {
+      step valid_proposal = call valid_assessment(assessment: proposal, evidence: evidence)
+      step valid_independent = call valid_assessment(assessment: independent, evidence: evidence)
+      let verdict = branch true {
+        when !valid_proposal || !valid_independent => { emit "needs_info" }
+        when proposal.class != independent.class || proposal.size != independent.size || proposal.resolution.state != independent.resolution.state => { emit "disputed" }
+        when !(proposal.duplicates within independent.duplicates) || !(independent.duplicates within proposal.duplicates) => { emit "disputed" }
+        when proposal.duplicates != [] => { emit "duplicate" }
+        else => { emit "agreed" }
+      }
+      emit verdict
+    }
+  }
+  emit outcome
+}
+
+workflow backlog_triage_kind {
+  inputs {
+    evidence: TriageEvidence
+    proposal: TriageAssessmentV2
+    independent: TriageAssessmentV2
+  }
+
+  step outcome = call disposition(proposal: in.proposal, independent: in.independent, evidence: in.evidence)
+  outputs { outcome: outcome }
+}

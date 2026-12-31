@@ -455,6 +455,12 @@ impl Repo {
         }
     }
 
+    /// Use the executable already admitted by the host.
+    pub fn with_program(mut self, program: impl AsRef<Path>) -> Self {
+        self.program = program.as_ref().to_path_buf();
+        self
+    }
+
     /// Override the bounded deadline applied independently to every Git subprocess.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;

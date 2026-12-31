@@ -12,7 +12,7 @@ It has no publication or merge step.
    workflow locks. Install the built observer as a root-controlled connector
    executable and pin its bytes in the [host configuration](../../../../docs/afl-approval.md).
 2. On Linux, register only `@ext/af_anomaly_obs@1.scan@1` as a read-only connector
-   using the schemas in [the package](ext/af_anomaly_obs/). Authorize it for the
+   using the schemas in [the package](packages/af_anomaly_obs/1/). Authorize it for the
    one repository served by the mirror. The host requires root-controlled mirror
    directories and a regular file. It mounts just that file read-only in the
    existing no-network sandbox. The package requests no credentials, egress or

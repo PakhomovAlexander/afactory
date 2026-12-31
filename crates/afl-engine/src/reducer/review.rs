@@ -91,17 +91,18 @@ fn gate(args: &Value) -> Result<Value> {
     }))
 }
 
-struct Receipt<'a> {
+pub(super) struct Receipt<'a> {
     step: Step<'a>,
-    identity: String,
+    pub(super) identity: String,
+    pub(super) authority: String,
     args: Value,
-    value: Value,
+    pub(super) value: Value,
 }
 
-struct Evidence<'a, 'host> {
-    ops: &'a [Step<'a>],
-    store: &'a Store,
-    exec: &'a Execution<'host>,
+pub(super) struct Evidence<'a, 'host> {
+    pub(super) ops: &'a [Step<'a>],
+    pub(super) store: &'a Store,
+    pub(super) exec: &'a Execution<'host>,
 }
 
 impl<'a> Evidence<'a, '_> {
@@ -151,12 +152,13 @@ impl<'a> Evidence<'a, '_> {
         Ok(Some(Receipt {
             step,
             identity,
+            authority: key.authority_instance_id,
             args: binding["business_args"].clone(),
             value: serde_json::from_slice(&bytes)?,
         }))
     }
 
-    fn unique(
+    pub(super) fn unique(
         &self,
         state: &State,
         operation: &str,
@@ -178,7 +180,7 @@ impl<'a> Evidence<'a, '_> {
         Ok(found)
     }
 
-    fn mounts(&self, state: &State, receipt: &Receipt<'_>) -> Result<Option<Value>> {
+    pub(super) fn context(&self, state: &State, receipt: &Receipt<'_>) -> Result<Option<Value>> {
         if receipt.step.operands["read_only"] != true {
             return Ok(None);
         }
@@ -202,7 +204,13 @@ impl<'a> Evidence<'a, '_> {
         if receipt.args["context"]["$digest"] != hash(&canonical(&context)?) {
             return Ok(None);
         }
-        Ok(Some(context["mounts"].clone()))
+        Ok(Some(context))
+    }
+
+    fn mounts(&self, state: &State, receipt: &Receipt<'_>) -> Result<Option<Value>> {
+        Ok(self
+            .context(state, receipt)?
+            .map(|context| context["mounts"].clone()))
     }
 
     fn review_matches(&self, state: &State, receipt: &Receipt<'_>, diff: &Value) -> Result<bool> {
@@ -452,6 +460,10 @@ pub(super) fn dispatch(
     let args = call.arguments;
     let evidence = Evidence { ops, store, exec };
     match call.operation {
+        op if super::report::registered(op) => Ok((
+            super::report::dispatch(&evidence, state, exec.host, call)?,
+            None,
+        )),
         SUMMARY => {
             let value = summary(args)?;
             evidence.panel(state, args)?;

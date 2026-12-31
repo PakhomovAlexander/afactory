@@ -6,6 +6,7 @@ pub(crate) const CONTROL: &str = "@std/control@1";
 pub(crate) const BENCH: &str = "@af/bench@1";
 pub(crate) const GIT: &str = "@af/git@1";
 pub(crate) const GITHUB: &str = "@af/github@2";
+pub(crate) const REPORT_PACKAGE: &str = "@af/report@1";
 pub(crate) const REVIEW: &str = "@af/review@1";
 pub(crate) const CALENDAR: &str = "@af/calendar@1";
 pub(crate) const MEDIA: &str = "@af/media@1";
@@ -34,6 +35,7 @@ pub(crate) const PACKAGES: &[&str] = &[
     GIT,
     GITHUB,
     REVIEW,
+    REPORT_PACKAGE,
     CALENDAR,
     MEDIA,
     LEDGER,
@@ -92,6 +94,7 @@ pub(crate) const SYNC_RECORD: &str = "@ext/issue_sync_ref@1/SyncRecord";
 
 pub(crate) fn schema(id: &str) -> Option<Type> {
     let fields = match id {
+        "@af/report@1/Draft" => &[("body", "Text"), ("citations", "[]Text")][..],
         REPORT => &[("blockers", "Int"), ("summary", "Text")][..],
         EVAL => &[("accepted", "Bool"), ("reason", "Text")],
         PATCH => &[("patch_ref", "ArtifactRef")],
@@ -414,6 +417,53 @@ pub(crate) fn operation(package: &str, name: &str, version: &str) -> Option<Oper
                 ("checks_digest", "Digest"),
             ],
         ),
+        (REPORT_PACKAGE, "seal", "1") => Op::new(
+            &[
+                ("source_tree", REPO_TREE),
+                ("sources", "ArtifactRef"),
+                ("draft", "@af/report@1/Draft"),
+            ],
+            &[("report", "ArtifactRef")],
+        )
+        .observer(&["report"]),
+        (REPORT_PACKAGE, "check", "1") => Op::new(
+            &[
+                ("source_tree", REPO_TREE),
+                ("sources", "ArtifactRef"),
+                ("report", "ArtifactRef"),
+            ],
+            &[("receipt", "ArtifactRef"), ("passed", "Bool")],
+        )
+        .observer(&["receipt", "passed"]),
+        (REPORT_PACKAGE, "validate", "1") => Op::new(
+            &[
+                ("source_tree", REPO_TREE),
+                ("sources", "ArtifactRef"),
+                ("report", "ArtifactRef"),
+                ("receipt", "ArtifactRef"),
+            ],
+            &[
+                ("report", "ArtifactRef"),
+                ("receipt", "ArtifactRef"),
+                ("passed", "Bool"),
+            ],
+        )
+        .observer(&["report", "receipt", "passed"]),
+        (REPORT_PACKAGE, "accept", "1") => Op::new(
+            &[
+                ("source_tree", REPO_TREE),
+                ("sources", "ArtifactRef"),
+                ("report", "ArtifactRef"),
+                ("receipt", "ArtifactRef"),
+                ("evaluation", EVAL),
+            ],
+            &[
+                ("report", "ArtifactRef"),
+                ("verification", "ArtifactRef"),
+                ("accepted", "Bool"),
+            ],
+        )
+        .observer(&["report", "verification", "accepted"]),
         (REVIEW, "summarize_reviews", "1") => Op::new(
             &[
                 ("findings", "[]@std/agent@1/ReviewReport"),

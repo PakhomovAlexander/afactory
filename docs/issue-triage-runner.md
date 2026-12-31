@@ -7,6 +7,52 @@ examples: this change installs nothing, runs no live triage or backfill, release
 issue and migrates no plugin. Hermetic tests establish coordinator behavior, not live GitHub,
 Provider, Docker, systemd or claw-3 coverage.
 
+## AFL triage workflows
+
+[The pinned AFL V1 workflows](../.af/afl/backlog/) stage the author, independent
+verifier, triage disposition and composed triage flow for offline validation. Run
+the four strict simulation suites from the repository root with the checkout's AFL compiler.
+
+```sh
+cargo build --locked --bin af
+for program in .af/afl/backlog/*/*.afl; do
+  target/debug/af lang check "$program" &&
+    target/debug/af lang compile "$program" >/dev/null &&
+    target/debug/af lang test "$program" || exit 1
+done
+```
+
+The composed workflow reads the status of an already indexed reference issue through
+`@ext/issue_sync_ref@1.fetch_status@1`. It derives the exact reference issue key
+`AF-<issue number>` from the capture and looks up that key. The caller supplies the expected
+tracker revision, hold flag and source artifacts from the same capture. An owner hold, missing
+or closed issue, or revision mismatch stops dispatch before either model runs.
+The capture also supplies the issue number and body digest, open neighbours, reachable
+commits and merged pull requests. Both triagers read the same evidence and pinned rubric.
+The workflow checks issue identity and claimed resolution references against the capture.
+Matching, nonempty sets of valid open duplicate numbers yield the advisory verdict `duplicate`.
+
+The composed AFL workflow uses `@af/report@1` to seal the author's draft against the
+captured repository tree and sources. The kernel checks cited paths and lines against
+the Manifest of that exact tree. It cancels before dispatching the verifier if a citation
+is malformed, absent, points to a directory, symlink or binary file, or names a line
+outside the file.
+
+The independent verifier receives the sealed report and passed receipt as read-only
+mounts. The standalone verifier validates these references against the admitted tree,
+sources, and each other before mounting them. Acceptance binds the completed independent
+evaluation to those exact mounts. The workflows return the sealed report reference, the
+verification reference, and an `accepted` flag alongside the advisory disposition. A
+rejected report cannot yield agreement or a duplicate disposition.
+
+For live runs, the admitted workflow policy authorizes the report operations and the two
+provider bindings. The bindings use different provider authorities and support read-only
+filesystem contexts. The Snapshot must be captured for the run or explicitly delegated to it.
+
+The composed program's lock binds the package descriptor, reference manifest and schemas.
+The CLI tests compare those bytes with the canonical reference and check the declared schemas
+against the connector catalog. The simulations use strict mocks and require zero remote mutations.
+
 ## Read-only open issue index
 
 The Project backlog Collect and duplicate-verification steps can use a private observation

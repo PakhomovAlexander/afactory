@@ -376,11 +376,6 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
         paths: BTreeMap::new(),
         visiting: BTreeSet::new(),
     };
-    // Identity lowering uses the embedded compiler catalog, including implicit agent
-    // calls and domain types in operation signatures, even without explicit imports.
-    for selector in catalog::PACKAGES {
-        resolver.builtin(selector);
-    }
     let mut imports = BTreeMap::new();
     let mut resolved_imports = BTreeMap::new();
     match afl_lang::parse(&source) {
@@ -431,6 +426,12 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
     if matches!(&resolver.files, Files::Embedded { files, .. } if !files.is_empty()) {
         return Err(package_error("unexpected file in embedded package closure"));
     }
+    // Identity lowering also uses the embedded compiler catalog for implicit
+    // operations. An imported external package takes its identity from its
+    // descriptor, even when its operation signatures are known to the compiler.
+    for selector in catalog::PACKAGES {
+        resolver.builtin(selector);
+    }
     let lock = Lock::new(Closure {
         source_digest: digest(source.as_bytes()),
         imports,
@@ -474,10 +475,14 @@ impl Resolver<'_> {
             });
     }
 
-    fn by_selector(&mut self, selector: &str) -> Result<String> {
+    fn selector_path(selector: &str) -> Result<Relative> {
         let (name, version) = local_selector(selector)
             .ok_or_else(|| package_error(format!("invalid package selector `{selector}`")))?;
-        let path = Relative::parse(&format!("packages/{name}/{version}/afl-package.toml"))?;
+        Relative::parse(&format!("packages/{name}/{version}/afl-package.toml"))
+    }
+
+    fn by_selector(&mut self, selector: &str) -> Result<String> {
+        let path = Self::selector_path(selector)?;
         let actual = self.local(&path)?;
         if actual != selector {
             return Err(package_error(format!(
@@ -517,6 +522,11 @@ impl Resolver<'_> {
         if manifest.schema != "afl-package/1" || local_selector(&selector).is_none() {
             return Err(package_error(format!(
                 "invalid schema or local selector in {path}"
+            )));
+        }
+        if catalog::known_package(&selector) && *path != Self::selector_path(&selector)? {
+            return Err(package_error(format!(
+                "package `{selector}` must use its canonical descriptor path"
             )));
         }
 

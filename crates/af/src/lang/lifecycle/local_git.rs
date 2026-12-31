@@ -375,6 +375,91 @@ impl LocalGit<'_> {
         Ok(())
     }
 
+    pub(super) fn report_source(&self, tree_ref: &str) -> reducer::Result<()> {
+        self.resolve_attested_origin(tree_ref).map(|_| ())
+    }
+
+    pub(super) fn report_citations(
+        &self,
+        deadline: Instant,
+        cancellation: &std::sync::atomic::AtomicBool,
+        tree_ref: &str,
+        citations: &[af_contracts::task::document::RepositoryCitationV1],
+    ) -> reducer::Result<(
+        String,
+        Vec<af_contracts::task::report_domain::ReportCitationFailureV1>,
+    )> {
+        use af_contracts::task::report_domain::ReportCitationFailureV1;
+        let scratch = tempfile::tempdir_in(&self.state.0).map_err(|e| binding_error(refused(e)))?;
+        let repo = scratch.path().join("source");
+        self.materialize_repo_tree(tree_ref, &repo, deadline, cancellation)?;
+        let cas = af_store::cas::Cas::open(scratch.path().join("cas"))
+            .map_err(|e| binding_error(refused(e)))?;
+        let repo = af_source_git::git::Repo::open(repo, scratch.path())
+            .with_program(&self.config.git)
+            .with_deadline(deadline);
+        let snapshot = af_source_git::capture::Capture::new(&repo, &cas)
+            .committed("HEAD")
+            .map_err(|e| binding_error(refused(e)))?;
+        let mut failures = Vec::new();
+        for citation in citations {
+            if Instant::now() >= deadline || cancellation.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(reducer::Error::Deadline);
+            }
+            if let Some(reason) = af_runtime::task::report_domain::resolve_citation(
+                &cas,
+                &snapshot.manifest,
+                citation,
+            )
+            .map_err(|e| binding_error(refused(e)))?
+            {
+                failures.push(ReportCitationFailureV1 {
+                    citation: citation.clone(),
+                    reason,
+                });
+            }
+        }
+        let manifest =
+            serde_json::to_value(&snapshot.manifest).map_err(|e| binding_error(refused(e)))?;
+        let manifest_id = cas
+            .put_json(&manifest)
+            .map_err(|e| binding_error(refused(e)))?;
+        Ok((manifest_id, failures))
+    }
+
+    // Use a distinct host-owned namespace for each report artifact type. A generic provider
+    // mount-directory blob cannot become a kernel report merely by claiming its media type.
+    fn report_artifacts(&self) -> LocalArtifacts<'_> {
+        LocalArtifacts {
+            state: self.state,
+            run: self.repository,
+        }
+    }
+
+    pub(super) fn put_report_artifact(&self, media: &str, bytes: &[u8]) -> reducer::Result<String> {
+        let kind =
+            report_artifact_kind(media).ok_or(reducer::Error::Invalid("report media type"))?;
+        if bytes.len() > MAX_TREE {
+            return Err(reducer::Error::Invalid("report artifact size"));
+        }
+        self.report_artifacts()
+            .reference(kind, media, bytes)
+            .map_err(binding_error)
+    }
+
+    pub(super) fn read_report_artifact(
+        &self,
+        media: &str,
+        reference: &str,
+    ) -> reducer::Result<Vec<u8>> {
+        let kind =
+            report_artifact_kind(media).ok_or(reducer::Error::Invalid("report media type"))?;
+        self.report_artifacts()
+            .read_reference(kind, media, reference)
+            .map_err(binding_error)
+    }
+
     pub(super) fn mount(
         &self,
         name: &str,
@@ -1352,6 +1437,16 @@ impl LocalArtifacts<'_> {
     }
 }
 
+pub(super) fn report_artifact_kind(media: &str) -> Option<&'static str> {
+    use afl_engine::reducer::report::{CHECK_MEDIA, REPORT_MEDIA, VERIFICATION_MEDIA};
+    match media {
+        REPORT_MEDIA => Some("sealed-report-v1"),
+        CHECK_MEDIA => Some("report-check-v1"),
+        VERIFICATION_MEDIA => Some("report-verification-v1"),
+        _ => None,
+    }
+}
+
 fn encode_tree(tree: &OverlayTree) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(tree).map_err(refused)?;
     if bytes.len() > MAX_TREE {
@@ -2083,6 +2178,37 @@ mod symlink_graph_tests {
             "after\n"
         );
         assert!(!target.join("del.txt").exists());
+        let citation = |path: &str, line| af_contracts::task::document::RepositoryCitationV1 {
+            path: path.into(),
+            line: Some(line),
+        };
+        let absent = citation("del.txt", 1);
+        let past_end = citation("mod.txt", 2);
+        let (manifest, failures) = lg
+            .report_citations(
+                Instant::now() + std::time::Duration::from_secs(30),
+                &std::sync::atomic::AtomicBool::new(false),
+                &tree_ref,
+                &[citation("mod.txt", 1), absent.clone(), past_end.clone()],
+            )
+            .unwrap();
+        assert!(afl_ir::value::is_sha256_digest(&manifest));
+        use af_contracts::task::report_domain::{
+            ReportCitationFailureReasonV1, ReportCitationFailureV1,
+        };
+        assert_eq!(
+            failures,
+            [
+                ReportCitationFailureV1 {
+                    citation: absent,
+                    reason: ReportCitationFailureReasonV1::Absent
+                },
+                ReportCitationFailureV1 {
+                    citation: past_end,
+                    reason: ReportCitationFailureReasonV1::LineOutOfRange
+                },
+            ]
+        );
         assert_eq!(
             fs::read_to_string(target.join(quoted_rel)).unwrap(),
             "quoted content\n"

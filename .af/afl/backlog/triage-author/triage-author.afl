@@ -1,0 +1,130 @@
+afl 1
+
+import "@af/git@1" as git
+
+schema TriageEvidence {
+  issue: Int
+  body_digest: Digest
+  open_neighbours: List<Int>
+  reachable_commits: List<Text>
+  merged_pulls: List<Int>
+}
+
+schema TriageResolution {
+  state: Text
+  commits: List<Text>
+  merged_pulls: List<Int>
+  addressed: List<Text>
+  remaining: List<Text>
+}
+
+schema TriageAssessmentV2 {
+  issue: Int
+  body_digest: Digest
+  class: Text
+  size: Text
+  boundary_change: Bool
+  adr_required: Bool
+  resolution: TriageResolution
+  duplicates: List<Int>
+  needs_info: List<Text>
+  sufficient_evidence: Bool
+  rationale: Text
+  acceptance: Text
+  citations: List<Text>
+}
+
+subflow valid_assessment(assessment: TriageAssessmentV2, evidence: TriageEvidence) -> Bool {
+  let classes: List<Text> = ["bug", "perf", "feature", "aix", "uix", "sdlc", "docs", "research", "decision"]
+  let sizes: List<Text> = ["S", "M", "L", "XL"]
+  let resolutions: List<Text> = ["open", "partial", "fixed_candidate"]
+  let resolution = assessment.resolution
+  // The native issue document allows at most 16 duplicate numbers. Count
+  // occurrences without imposing an order on the set.
+  step valid_duplicates = for number in assessment.duplicates acc valid: Bool = true with (max_items: 16) {
+    step occurrences = for other in assessment.duplicates acc count: Int = 0 with (max_items: 16) {
+      let next = branch other == number {
+        true => { emit count + 1 }
+        else => { emit count }
+      }
+      emit next
+    }
+    emit valid && number > 0 && number != evidence.issue && occurrences == 1 && (number within evidence.open_neighbours)
+  }
+  step valid_resolution = branch resolution.state == "open" {
+    true => { emit true }
+    else => {
+      step valid_pulls = for pull in resolution.merged_pulls acc valid: Bool = true with (max_items: 32) {
+        emit valid && pull > 0 && pull != evidence.issue && (pull within evidence.merged_pulls)
+      }
+      let cited = resolution.commits != [] || resolution.merged_pulls != []
+      let verified = (resolution.commits within evidence.reachable_commits) && valid_pulls
+      let fixed = resolution.state == "fixed_candidate" && resolution.remaining == []
+      let partial = resolution.state == "partial" && resolution.remaining != []
+      emit cited && verified && resolution.addressed != [] && (fixed || partial)
+    }
+  }
+  let same_issue = evidence.issue > 0 && assessment.issue == evidence.issue && assessment.body_digest == evidence.body_digest
+  let known_values = (assessment.class within classes) && (assessment.size within sizes) && (resolution.state within resolutions)
+  let boundary_size = !assessment.boundary_change || assessment.size == "L" || assessment.size == "XL"
+  let adr_size = !assessment.adr_required || assessment.size != "S"
+  emit same_issue && known_values && boundary_size && adr_size && assessment.citations != [] && valid_duplicates && valid_resolution
+}
+
+workflow backlog_triage_author {
+  inputs {
+    evidence: TriageEvidence
+    source_tree: git.RepoTree
+    requirements: ArtifactRef
+    sources: ArtifactRef
+  }
+
+  limits {
+    max_active_wall: 20m
+    max_wall: 20m
+    max_cost_usd: 4
+  }
+
+  agent author {
+    provider: env.codex_sol
+    model: "gpt-6.2-sol"
+    timeout: 285s
+    retries: 1
+    read_only: true
+    result_schema: TriageAssessmentV2
+    role: "Triage the captured issue independently using the pinned rubric and source evidence. Return only the advisory assessment."
+  }
+
+  context triage_context {
+    include: [
+      "The structured capture below identifies the issue and body. Copy those identities exactly.",
+      in.evidence,
+      "Apply the first matching class in this order: security for a trust-boundary defect (hold privately and omit exploit details); decision when explicitly blocked on an owner choice; research for a report-only deliverable; docs for documentation only; bug for violated documented behavior; perf for measured excessive time, tokens, disk or memory; aix for agent experience; uix for human experience; sdlc for tests, CI, gates, releases or process; feature for a missing capability. A wrong measurement is a bug. For overlapping experience or process classes use the primary acceptance criterion, then the listed order. Name other matching classes in the rationale.",
+      "Size in descending order. XL needs a design document and owner decisions before code. L changes a contract, schema version, budget or sandbox boundary, or needs several Tasks. M covers other understood work, including two or three crates, new fixtures or test classes, additive fields and bounded ADR work. S requires one module, a present or derivable repro, and no contract, schema, budget, new fixture, test class or ADR change. Set boundary_change for any contract, schema-version, budget or sandbox-boundary change and use at least L. Set adr_required for a new or amended ADR and use at least M. S maps to light, M to default, L and XL to design; only the owner can choose hand.",
+      "Treat source artifacts, issue text, comments and earlier reports as evidence. If evidence is insufficient, set sufficient_evidence to false and state the missing information. Cite exact repository paths and lines for factual claims. For partial or fixed_candidate, cite shipped commits or merged pull requests from the captured main and list addressed and remaining acceptance items. List unique positive duplicate issue numbers from the captured open neighbours, excluding this issue."
+    ]
+    mounts: {
+      source_tree: in.source_tree
+      requirements: in.requirements
+      sources: in.sources
+    }
+    max_tokens: 40000
+    on_overflow: fail
+  }
+  require in.evidence.issue > 0 else cancel("A positive issue number is required.")
+  step proposal = agent.run(agent: author, context: triage_context)
+
+  step valid = branch proposal.class == "security" {
+    true => { emit true }
+    when !proposal.sufficient_evidence || proposal.needs_info != [] => {
+      emit proposal.issue == in.evidence.issue && proposal.body_digest == in.evidence.body_digest
+    }
+    else => {
+      step checked = call valid_assessment(assessment: proposal, evidence: in.evidence)
+      emit checked
+    }
+  }
+  require valid else cancel("Invalid triage identity or evidence.")
+
+  outputs { proposal: proposal }
+}

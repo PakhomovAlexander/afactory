@@ -12,6 +12,7 @@ mod grant;
 mod memory;
 mod monitor;
 mod replay;
+pub mod report;
 mod review;
 pub(crate) mod subruns;
 

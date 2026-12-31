@@ -1,0 +1,183 @@
+{
+  "schema": "afl/sim-suite@2",
+  "scenario": "triage-author.afl",
+  "mocks_mode": "strict",
+  "policy": {},
+  "trust": {
+    "owners": {}
+  },
+  "cases": [
+    {
+      "name": "classification_proposed",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [],
+          "sufficient_evidence": true,
+          "rationale": "The parser drops the last entry without a trailing newline.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ],
+          "expect_mounts": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256"
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "proposal": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [],
+            "sufficient_evidence": true,
+            "rationale": "The parser drops the last entry without a trailing newline.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "more_evidence_needed",
+      "run_meta": {
+        "started_by": "principal:runner@afactory.example",
+        "start_time": "2026-12-29T00:00:00Z"
+      },
+      "inputs": {
+        "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+        "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+        "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256",
+        "evidence": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "open_neighbours": [
+            17,
+            19
+          ],
+          "reachable_commits": [
+            "1111111111111111111111111111111111111111"
+          ],
+          "merged_pulls": [
+            543
+          ]
+        }
+      },
+      "mocks": {
+        "proposal": {
+          "issue": 432,
+          "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "class": "bug",
+          "size": "S",
+          "boundary_change": false,
+          "adr_required": false,
+          "resolution": {
+            "state": "open",
+            "commits": [],
+            "merged_pulls": [],
+            "addressed": [],
+            "remaining": []
+          },
+          "duplicates": [],
+          "needs_info": [
+            "Which parser version was used?"
+          ],
+          "sufficient_evidence": false,
+          "rationale": "The report omits its source revision.",
+          "acceptance": "Retain the last entry with and without a trailing newline.",
+          "citations": [
+            "src/parser.rs:27"
+          ],
+          "expect_mounts": {
+            "source_tree": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000001@application/vnd.afl.local-tree+json:1024",
+            "requirements": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000002@text/markdown:128",
+            "sources": "artifact:sha256:0000000000000000000000000000000000000000000000000000000000000003@application/json:256"
+          }
+        }
+      },
+      "expect": {
+        "status": "succeeded",
+        "outputs": {
+          "proposal": {
+            "issue": 432,
+            "body_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "class": "bug",
+            "size": "S",
+            "boundary_change": false,
+            "adr_required": false,
+            "resolution": {
+              "state": "open",
+              "commits": [],
+              "merged_pulls": [],
+              "addressed": [],
+              "remaining": []
+            },
+            "duplicates": [],
+            "needs_info": [
+              "Which parser version was used?"
+            ],
+            "sufficient_evidence": false,
+            "rationale": "The report omits its source revision.",
+            "acceptance": "Retain the last entry with and without a trailing newline.",
+            "citations": [
+              "src/parser.rs:27"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

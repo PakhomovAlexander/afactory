@@ -57,7 +57,7 @@ class InventoryTests(unittest.TestCase):
 
     def test_anomaly_observer_family_owns_both_scan_schemas(self):
         families = {family['name']: family for family in INVENTORY.declaration()['families']}
-        extension = '.af/afl/system/af-anomaly-guardian/ext/af_anomaly_obs'
+        extension = '.af/afl/system/af-anomaly-guardian/packages/af_anomaly_obs/1'
         self.assertCountEqual(families['afl-anomaly-observer']['schemas'], [
             f'{extension}/scan-in.json',
             f'{extension}/scan-out.json',

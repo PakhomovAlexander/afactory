@@ -3,6 +3,7 @@
 //! Covers `@af/calendar@1`, `@af/media@1`, `@af/ledger@1`, `@af/podcast@1`,
 //! `@af/release@1`, and the non-SHM JSON-RPC reference extension `@ext/issue_sync_ref@1`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use af_extension::protocol::{EffectClass, RPC_VERSION, ToolDescriptor};
@@ -13,6 +14,7 @@ use sha2::{Digest, Sha256};
 pub const ISSUE_SYNC_MUTATION: &str = "@ext/issue_sync_ref@1.sync_issue@1";
 pub const ISSUE_SYNC_STATUS: &str = "@ext/issue_sync_ref@1.fetch_status@1";
 pub const ISSUE_SYNC_RECONCILE: &str = "@ext/issue_sync_ref@1.$/reconcile";
+const ISSUE_KEY_LOCATOR_PREFIX: &str = "issue-key:";
 
 /// Canonical Stage 5E package selectors.
 pub const PACKAGES: &[&str] = &[
@@ -615,8 +617,17 @@ impl DeterministicDomainPackRuntime {
 #[doc(hidden)]
 #[derive(Debug, Default)]
 pub struct IssueSyncState {
-    pub records: BTreeMap<String, (String, i64)>,
+    pub records: BTreeMap<String, IssueSyncRecord>,
     pub effects: BTreeMap<String, IssueSyncEffect>,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueSyncRecord {
+    pub issue_key: String,
+    pub state: String,
+    pub revision: i64,
 }
 
 #[doc(hidden)]
@@ -651,10 +662,22 @@ impl IssueSyncState {
         format!("ext-{}", short_hash(issue_key))
     }
 
-    pub fn status_result(&self, external_id: &str) -> Value {
-        match self.records.get(external_id) {
-            Some((state, revision)) => json!({"state": state, "revision": revision}),
-            None => json!({"state": "unknown", "revision": 0}),
+    pub fn status_result(&self, locator: &str) -> Value {
+        let issue_key = locator.strip_prefix(ISSUE_KEY_LOCATOR_PREFIX);
+        let external_id = Self::status_external_id(locator);
+        match self.records.get(external_id.as_ref()) {
+            Some(record) if issue_key.is_none_or(|key| key == record.issue_key) => {
+                json!({"state": record.state, "revision": record.revision})
+            }
+            _ => json!({"state": "unknown", "revision": 0}),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn status_external_id(locator: &str) -> Cow<'_, str> {
+        match locator.strip_prefix(ISSUE_KEY_LOCATOR_PREFIX) {
+            Some(issue_key) => Self::external_id(issue_key).into(),
+            None => locator.into(),
         }
     }
 
@@ -686,18 +709,26 @@ impl IssueSyncState {
             };
         }
 
-        let external_id = Self::external_id(req_str(args, "issue_key")?);
+        let issue_key = req_str(args, "issue_key")?;
+        let external_id = Self::external_id(issue_key);
         let _title = req_str(args, "title")?;
         let state = req_str(args, "state")?;
-        let previous_revision = self
-            .records
-            .get(&external_id)
-            .map_or(0, |(_, revision)| *revision);
+        let previous = self.records.get(&external_id);
+        if previous.is_some_and(|record| record.issue_key != issue_key) {
+            return Err(Error::InvalidArguments);
+        }
+        let previous_revision = previous.map_or(0, |record| record.revision);
         let revision = previous_revision
             .checked_add(1)
             .ok_or(Error::InvalidResult)?;
-        self.records
-            .insert(external_id.clone(), (state.to_owned(), revision));
+        self.records.insert(
+            external_id.clone(),
+            IssueSyncRecord {
+                issue_key: issue_key.to_owned(),
+                state: state.to_owned(),
+                revision,
+            },
+        );
         let effect = IssueSyncEffect {
             arguments_digest,
             external_id,

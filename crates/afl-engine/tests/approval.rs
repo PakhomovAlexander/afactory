@@ -14,6 +14,9 @@ use tempfile::tempdir;
 mod fixture;
 use fixture::*;
 
+#[path = "approval/report.rs"]
+mod report;
+
 #[path = "publication/mod.rs"]
 mod publication;
 

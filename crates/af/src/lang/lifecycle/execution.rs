@@ -3243,6 +3243,14 @@ impl<'a> Runtime<'a> {
     }
 }
 
+impl Runtime<'_> {
+    fn report_git(&self) -> reducer::Result<&local_git::LocalGit<'_>> {
+        self.local_git
+            .as_ref()
+            .ok_or_else(|| reducer::Error::AdapterUnavailable("@af/report@1".into()))
+    }
+}
+
 impl Host for Runtime<'_> {
     fn trust(&self) -> &VerifiedTrust {
         self.trust
@@ -3305,6 +3313,37 @@ impl Host for Runtime<'_> {
             repository,
             inputs,
         )
+    }
+
+    fn report_source(&self, source_tree: &str) -> reducer::Result<()> {
+        self.report_git()?.report_source(source_tree)
+    }
+
+    fn report_citations(
+        &self,
+        call: &Call<'_>,
+        source_tree: &str,
+        citations: &[af_contracts::task::document::RepositoryCitationV1],
+    ) -> reducer::Result<(
+        String,
+        Vec<af_contracts::task::report_domain::ReportCitationFailureV1>,
+    )> {
+        self.report_git()?.report_citations(
+            Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?,
+            call.cancellation,
+            source_tree,
+            citations,
+        )
+    }
+
+    fn put_report_artifact(&self, media: &str, bytes: &[u8]) -> reducer::Result<String> {
+        self.report_git()?.put_report_artifact(media, bytes)
+    }
+
+    fn read_report_artifact(&self, media: &str, reference: &str) -> reducer::Result<Vec<u8>> {
+        self.report_git()?.read_report_artifact(media, reference)
     }
 
     fn adapter(&self, call: &Call<'_>) -> reducer::Result<(&dyn Adapter, &OperationPin)> {
