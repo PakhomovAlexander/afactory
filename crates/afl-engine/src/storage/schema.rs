@@ -559,12 +559,12 @@ static LIVE_DATABASES: OnceLock<Mutex<HashMap<DatabaseKey, Weak<LocalOpeners>>>>
 
 #[derive(Default)]
 struct RetainedFds {
-    /// Read-only descriptors for `store.sqlite` and `-shm` keyed by `(st_dev, st_ino)`.
-    /// Retaining every opened descriptor until its inode is unlinked (`st_nlink == 0`)
-    /// guarantees that POSIX `close()` never strips SQLite record locks held by ANY
-    /// connection in this process — whether created through `Store::open`,
+    /// Read-only descriptors for `store.sqlite`, `-shm`, and `-wal` keyed by
+    /// `(st_dev, st_ino)`. Retaining every opened descriptor until its inode is unlinked
+    /// (`st_nlink == 0`) guarantees that POSIX `close()` never strips SQLite record locks
+    /// held by ANY connection in this process — whether created through `Store::open`,
     /// `JournalTarget::prepare`, or an unregistered `rusqlite::Connection` — including
-    /// across `fstat`/`check_private` failure paths.
+    /// across `fstat`/`check_private`, inode-swap, and malformed-WAL failure paths.
     by_inode: HashMap<DatabaseKey, Vec<Arc<File>>>,
     unidentified: Vec<Arc<File>>,
 }
@@ -1200,6 +1200,7 @@ fn open_validated_readonly_files(
         return Ok(None);
     };
 
+    let db_key = (identity.st_dev, identity.st_ino);
     match probe {
         ReadonlyProbe::Retry => return Ok(None),
         ReadonlyProbe::Shm(shm_header) => {
@@ -1214,17 +1215,13 @@ fn open_validated_readonly_files(
                 let Some(wal_stat) = wal_stat.filter(|stat| stat.st_size > 0) else {
                     return Err(Error::Unrecognized);
                 };
-                let source_wal = match location.read_wal() {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(err) => return Err(err.into()),
+                let wal_key = (wal_stat.st_dev, wal_stat.st_ino);
+                let Some((source_wal, stat)) =
+                    retain_fd(wal_key, || location.read_wal(), true, &[db_key, wal_key])?
+                else {
+                    return Ok(None);
                 };
-                let stat = fstat(&source_wal).map_err(io::Error::from)?;
-                check_private(&stat)?;
-                if stat.st_dev != wal_stat.st_dev
-                    || stat.st_ino != wal_stat.st_ino
-                    || stat.st_size < wal_stat.st_size
-                {
+                if stat.st_size < wal_stat.st_size {
                     return Ok(None);
                 }
                 wal::validate_and_apply_published(
@@ -1239,13 +1236,12 @@ fn open_validated_readonly_files(
         }
         ReadonlyProbe::NoShm | ReadonlyProbe::AbandonedShm => {
             if let Some(wal_stat) = wal_stat.filter(|stat| stat.st_size > 0) {
-                let source_wal = match location.read_wal() {
-                    Ok(file) => file,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(err) => return Err(err.into()),
+                let wal_key = (wal_stat.st_dev, wal_stat.st_ino);
+                let Some((source_wal, stat)) =
+                    retain_fd(wal_key, || location.read_wal(), true, &[db_key, wal_key])?
+                else {
+                    return Ok(None);
                 };
-                let stat = fstat(&source_wal).map_err(io::Error::from)?;
-                check_private(&stat)?;
                 if !same_contents(wal_stat, &stat) {
                     return Ok(None);
                 }

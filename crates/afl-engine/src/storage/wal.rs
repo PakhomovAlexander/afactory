@@ -4,7 +4,38 @@
 use super::{Error, Result};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
+use std::os::unix::fs::FileExt;
 use std::time::Instant;
+
+struct PositionalReader<'a> {
+    file: &'a File,
+    offset: u64,
+    remaining: u64,
+}
+
+impl<'a> PositionalReader<'a> {
+    fn new(file: &'a File, len: u64) -> Self {
+        Self {
+            file,
+            offset: 0,
+            remaining: len,
+        }
+    }
+}
+
+impl Read for PositionalReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let limit = usize::try_from(self.remaining).unwrap_or(usize::MAX);
+        let max_len = buf.len().min(limit);
+        let n = self.file.read_at(&mut buf[..max_len], self.offset)?;
+        self.offset = self.offset.saturating_add(n as u64);
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
 
 pub(super) const MAX_DATABASE_BYTES: i64 = 1024 * 1024 * 1024;
 pub(super) const SHM_HEADER_BYTES: usize = 96;
@@ -132,7 +163,7 @@ pub(super) fn validate_and_apply_published(
         return Err(Error::Unrecognized);
     }
 
-    let mut reader = BufReader::with_capacity(64 * 1024, wal.take(len as u64));
+    let mut reader = BufReader::with_capacity(64 * 1024, PositionalReader::new(wal, len as u64));
     let mut header = [0u8; HEADER_BYTES];
     reader.read_exact(&mut header)?;
     let expected_magic = WAL_MAGIC | u32::from(published.big_endian);
@@ -225,7 +256,7 @@ fn scan(
     {
         return Err(Error::Unrecognized);
     }
-    let mut wal = BufReader::with_capacity(64 * 1024, wal.take(len as u64));
+    let mut wal = BufReader::with_capacity(64 * 1024, PositionalReader::new(wal, len as u64));
     let mut header = [0; HEADER_BYTES];
     let header_len = (len as usize).min(HEADER_BYTES);
     wal.read_exact(&mut header[..header_len])?;

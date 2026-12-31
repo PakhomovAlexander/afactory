@@ -3129,3 +3129,78 @@ fn open_readonly_concurrent_with_last_local_writer_close_never_deadlocks() {
         reader.join().unwrap();
     }
 }
+
+#[test]
+fn open_readonly_rejected_wal_probe_preserves_other_connection_locks() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let wal_path = dir.path().join("store.sqlite-wal");
+
+    // Create and cleanly close a valid Store so `-wal` and `-shm` are absent.
+    {
+        let mut store = Store::create(&path).unwrap();
+        store.record_run("wal-lock-run", &header()).unwrap();
+    }
+    assert!(!wal_path.exists());
+
+    // Create a private SQLite database occupying the `-wal` pathname and hold an active
+    // transaction on it through an unregistered same-process `rusqlite::Connection`.
+    let other_conn = rusqlite::Connection::open(&wal_path).unwrap();
+    other_conn
+        .execute_batch("CREATE TABLE t (x INTEGER); BEGIN IMMEDIATE; INSERT INTO t VALUES (1);")
+        .unwrap();
+
+    let chmod_child = |mode: &str| {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import os, sys; os.chmod(sys.argv[1], int(sys.argv[2], 8))",
+            ])
+            .arg(&wal_path)
+            .arg(mode)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let assert_other_db_locked = || {
+        let lock_check = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import fcntl, sys
+with open(sys.argv[1], 'rb+') as f:
+    try:
+        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB, 512, 0x40000000)
+    except BlockingIOError:
+        sys.exit(0)
+    sys.exit('other SQLite connection POSIX lock was dropped on -wal path')",
+            ])
+            .arg(&wal_path)
+            .output()
+            .unwrap();
+        assert!(lock_check.status.success(), "{lock_check:?}");
+    };
+
+    chmod_child("0600");
+    assert_other_db_locked();
+
+    // 1. Rejected malformed WAL header must NOT close the descriptor or drop POSIX locks.
+    assert!(matches!(
+        Store::open_readonly(&path),
+        Err(Error::Unrecognized)
+    ));
+    assert_other_db_locked();
+
+    // 2. Rejected privacy probe (`0644`) must NOT close the descriptor or drop POSIX locks.
+    chmod_child("0644");
+    assert!(matches!(
+        Store::open_readonly(&path),
+        Err(Error::NotPrivate)
+    ));
+    assert_other_db_locked();
+
+    chmod_child("0600");
+    other_conn.execute_batch("COMMIT;").unwrap();
+    drop(other_conn);
+}
