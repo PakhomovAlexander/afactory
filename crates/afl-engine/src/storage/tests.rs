@@ -2852,3 +2852,280 @@ for p, start, length in [(sys.argv[1], 0x40000002, 510), (sys.argv[2], 128, 1)]:
     assert_locks_intact();
     drop(raw_conn);
 }
+
+#[test]
+fn open_readonly_same_process_unregistered_connection_torn_shm_retries_without_exposing_unpublished_wal()
+ {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let shm_file = dir.path().join("store.sqlite-shm");
+    let fk1 = FrameKey::new("fk1:unreg-torn@0/$exit").unwrap();
+    let fk2 = FrameKey::new("fk1:unreg-torn@1/$exit").unwrap();
+
+    // Create Store and drop it so LiveLease has zero registered local handles.
+    {
+        let mut store = Store::create(&path).unwrap();
+        store.record_run("unreg-torn", &header()).unwrap();
+    }
+
+    // Open an unregistered same-process SQLite connection (no LiveLease).
+    let raw_conn = rusqlite::Connection::open(&path).unwrap();
+    raw_conn
+        .pragma_update(None, "wal_autocheckpoint", 0)
+        .unwrap();
+    raw_conn.pragma_update(None, "foreign_keys", true).unwrap();
+    raw_conn
+        .execute(
+            "INSERT INTO checkpoints (run_id, frame_key, checkpoint) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["unreg-torn", fk1.as_str(), b"published-v1".as_slice()],
+        )
+        .unwrap();
+
+    let chmod_private = |target: &std::path::Path| {
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-c", "import os, sys; os.chmod(sys.argv[1], 0o600)"])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    chmod_private(&shm_file);
+    chmod_private(&dir.path().join("store.sqlite-wal"));
+
+    let read_child = |target: &std::path::Path| -> Vec<u8> {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+            ])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let write_shm_prefix_child = |target: &std::path::Path, bytes: &[u8]| {
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import os, sys
+with open(sys.argv[1], 'r+b') as f:
+    f.seek(0)
+    f.write(bytes.fromhex(sys.argv[2]))
+    f.flush()
+    os.fsync(f.fileno())",
+            ])
+            .arg(target)
+            .arg(&hex)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+
+    let shm_v1_hdr = read_child(&shm_file)[..96].to_vec();
+    raw_conn
+        .execute(
+            "INSERT INTO checkpoints (run_id, frame_key, checkpoint) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["unreg-torn", fk2.as_str(), b"unpublished-v2".as_slice()],
+        )
+        .unwrap();
+
+    // Simulate the unregistered writer pausing between writing header copy 1 and copy 2
+    // while `fk2` is already sitting in `-wal`: `open_readonly` must detect the same-process
+    // SQLite lock on BOTH Linux and macOS, retry instead of classifying `-shm` as abandoned,
+    // and never expose unpublished `fk2`.
+    let mut torn_hdr = shm_v1_hdr.clone();
+    torn_hdr[48] ^= 0xff;
+    write_shm_prefix_child(&shm_file, &torn_hdr);
+
+    let shm_restore_path = shm_file.clone();
+    let hdr_to_restore = shm_v1_hdr.clone();
+    let restorer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        write_shm_prefix_child(&shm_restore_path, &hdr_to_restore);
+    });
+
+    let ro = Store::open_readonly(&path).unwrap();
+    restorer.join().unwrap();
+    assert_eq!(
+        ro.checkpoint("unreg-torn", &fk1).unwrap().as_deref(),
+        Some(b"published-v1".as_slice())
+    );
+    assert_eq!(
+        ro.checkpoint("unreg-torn", &fk2).unwrap(),
+        None,
+        "unregistered same-process writer with transiently torn -shm must retry rather than exposing unpublished WAL frames"
+    );
+    drop(ro);
+
+    // Verify POSIX locks held by the unregistered connection survived intact.
+    let lock_check = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import fcntl, sys
+for p, start, length in [(sys.argv[1], 0x40000002, 510), (sys.argv[2], 128, 1)]:
+    with open(p, 'rb+') as f:
+        try:
+            fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB, length, start)
+        except BlockingIOError:
+            continue
+        sys.exit(f'missing SQLite POSIX lock on {p}')",
+        ])
+        .arg(&path)
+        .arg(&shm_file)
+        .output()
+        .unwrap();
+    assert!(lock_check.status.success(), "{lock_check:?}");
+    drop(raw_conn);
+}
+
+#[test]
+fn open_readonly_recovers_cold_wal_when_abandoned_shm_has_stale_valid_header() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let live_dir = tempdir().unwrap();
+    let live_path = live_dir.path().join("store.sqlite");
+    let fk1 = FrameKey::new("fk1:stale-shm@0/$exit").unwrap();
+    let fk2 = FrameKey::new("fk1:stale-shm@1/$exit").unwrap();
+
+    let read_child = |target: &std::path::Path| -> Vec<u8> {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())",
+            ])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+
+    let (main_bytes, wal_bytes, stale_shm_bytes) = {
+        let mut store = Store::create(&live_path).unwrap();
+        store.record_run("stale-shm-run", &header()).unwrap();
+        store
+            .conn
+            .as_ref()
+            .unwrap()
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        store
+            .record_checkpoint("stale-shm-run", &fk1, b"durable-v1")
+            .unwrap();
+        // Capture a valid, checksummed, matching `-shm` header at commit 1.
+        let shm_v1 = read_child(&live_dir.path().join("store.sqlite-shm"));
+        // Durably commit a second checkpoint to `-wal`.
+        store
+            .record_checkpoint("stale-shm-run", &fk2, b"durable-v2")
+            .unwrap();
+        let main = read_child(&live_path);
+        let wal = read_child(&live_dir.path().join("store.sqlite-wal"));
+        (main, wal, shm_v1)
+    };
+
+    // Place the main DB, durable WAL containing both commits, and the valid-but-stale
+    // commit-1 `-shm` into a cold directory with ZERO live connections (simulating a
+    // writer crash after `fsync(-wal)` and before `-shm` publication/flush).
+    let cold_dir = tempdir().unwrap();
+    let cold_path = cold_dir.path().join("store.sqlite");
+    let cold_wal = cold_dir.path().join("store.sqlite-wal");
+    let cold_shm = cold_dir.path().join("store.sqlite-shm");
+    fs::write(&cold_path, &main_bytes).unwrap();
+    fs::write(&cold_wal, &wal_bytes).unwrap();
+    fs::write(&cold_shm, &stale_shm_bytes).unwrap();
+    fs::set_permissions(&cold_path, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&cold_wal, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&cold_shm, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(cold_dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+
+    let ro = Store::open_readonly(&cold_path).unwrap();
+    assert_eq!(
+        ro.checkpoint("stale-shm-run", &fk1).unwrap().as_deref(),
+        Some(b"durable-v1".as_slice())
+    );
+    assert_eq!(
+        ro.checkpoint("stale-shm-run", &fk2).unwrap().as_deref(),
+        Some(b"durable-v2".as_slice()),
+        "cold Store with valid-but-stale abandoned -shm must recover all durable WAL commits like SQLite"
+    );
+    drop(ro);
+
+    fs::set_permissions(cold_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&cold_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&cold_wal, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&cold_shm, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read(&cold_path).unwrap(), main_bytes);
+    assert_eq!(fs::read(&cold_wal).unwrap(), wal_bytes);
+    assert_eq!(
+        fs::read(&cold_shm).unwrap(),
+        stale_shm_bytes,
+        "read-only cold recovery must leave stale abandoned -shm bytes untouched"
+    );
+}
+
+#[test]
+fn open_readonly_concurrent_with_last_local_writer_close_never_deadlocks() {
+    for round in 0..5 {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let fk = FrameKey::new(format!("fk1:close-race@{round}/$exit")).unwrap();
+
+        let mut writer = Store::create(&path).unwrap();
+        writer.record_run("close-race", &header()).unwrap();
+        writer
+            .record_checkpoint("close-race", &fk, b"committed-before-close")
+            .unwrap();
+
+        // Populate RETAINED_FDS for both `store.sqlite` and `-shm` while the writer is live.
+        let initial = Store::open_readonly(&path).unwrap();
+        assert_eq!(
+            initial.checkpoint("close-race", &fk).unwrap().as_deref(),
+            Some(b"committed-before-close".as_slice())
+        );
+        drop(initial);
+
+        // Synchronize the reader to start RIGHT AFTER the last local writer's SQLite
+        // cleanup has unlinked `-shm` while the writer is still holding `openers` before
+        // releasing it and calling `prune_unlinked_shm_readers()`.
+        let (unlinked_tx, unlinked_rx) = std::sync::mpsc::channel();
+        let (reader_done_tx, reader_done_rx) = std::sync::mpsc::channel();
+        let reader_path = path.clone();
+        let reader_fk = fk.clone();
+        let reader = std::thread::spawn(move || {
+            unlinked_rx.recv().unwrap();
+            let ro = Store::open_readonly(&reader_path).unwrap();
+            let cp = ro.checkpoint("close-race", &reader_fk).unwrap();
+            reader_done_tx.send(cp).unwrap();
+        });
+
+        let writer_thread = std::thread::spawn(move || {
+            let mut tx = Some(unlinked_tx);
+            super::schema::with_after_last_writer_cleanup_hook(
+                move || {
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(());
+                        // Hold `openers` briefly while the reader observes the newly
+                        // absent `-shm` and calls into `probe_readonly_state` / `local_opener_state`.
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                    }
+                },
+                || {
+                    drop(writer);
+                },
+            );
+        });
+
+        let cp = reader_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("read-only open deadlocked with last local writer close");
+        assert_eq!(cp.as_deref(), Some(b"committed-before-close".as_slice()));
+        writer_thread.join().unwrap();
+        reader.join().unwrap();
+    }
+}

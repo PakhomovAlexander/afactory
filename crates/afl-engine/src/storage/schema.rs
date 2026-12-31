@@ -1,5 +1,5 @@
 use super::journal_protocol::Request;
-use super::path::{Location, SIDECARS, regular};
+use super::path::{Location, OsLockState, SIDECARS, regular};
 use super::wal::{self, MAX_DATABASE_BYTES};
 use super::{Error, Result, STORE_ID, Store};
 use nix::sys::stat::{FileStat, fstat};
@@ -416,8 +416,9 @@ pub(super) fn open_admitted(location: &Location) -> Result<Store> {
 
     let _layout = validate_admission(location, &path, &identity)?;
 
-    let lease = LiveLease::acquire(&identity);
+    let mut lease = LiveLease::acquire(&identity);
     let conn = live_connection(location, &path, &identity)?;
+    lease.mark_ready();
     // Persist publication and SQLite's companion entries before returning.
     sync(&location.directory)?;
     Ok(Store {
@@ -536,7 +537,23 @@ fn check_path(location: &Location, path: &Path, identity: &FileStat) -> Result<(
 }
 
 type DatabaseKey = (nix::libc::dev_t, nix::libc::ino_t);
-type LocalOpeners = Mutex<usize>;
+
+#[derive(Default)]
+struct LocalOpenerCounts {
+    /// Handles in `[acquire .. close/drop]` (including startup and teardown).
+    active: usize,
+    /// Handles that have completed `live_connection()` and not yet entered `close()`.
+    ready: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalOpenerState {
+    None,
+    Transitioning,
+    Ready,
+}
+
+type LocalOpeners = Mutex<LocalOpenerCounts>;
 
 static LIVE_DATABASES: OnceLock<Mutex<HashMap<DatabaseKey, Weak<LocalOpeners>>>> = OnceLock::new();
 
@@ -548,8 +565,8 @@ struct RetainedFds {
     /// connection in this process — whether created through `Store::open`,
     /// `JournalTarget::prepare`, or an unregistered `rusqlite::Connection` — including
     /// across `fstat`/`check_private` failure paths.
-    by_inode: HashMap<DatabaseKey, Vec<File>>,
-    unidentified: Vec<File>,
+    by_inode: HashMap<DatabaseKey, Vec<Arc<File>>>,
+    unidentified: Vec<Arc<File>>,
 }
 
 static RETAINED_FDS: OnceLock<Mutex<RetainedFds>> = OnceLock::new();
@@ -562,7 +579,7 @@ fn prune_unlinked_fds_locked(retained: &mut RetainedFds, keep: &[DatabaseKey]) {
         // Only drop descriptors once the inode has been unlinked (`st_nlink == 0`).
         !files
             .iter()
-            .all(|file| fstat(file).is_ok_and(|stat| stat.st_nlink == 0))
+            .all(|file| fstat(file.as_ref()).is_ok_and(|stat| stat.st_nlink == 0))
     });
 }
 
@@ -574,21 +591,29 @@ fn prune_unlinked_shm_readers() {
     prune_unlinked_fds_locked(&mut retained, &[]);
 }
 
-fn ensure_retained_fd(
-    retained: &mut RetainedFds,
+/// Obtain a retained `Arc<File>` for `expected_key`, releasing `RETAINED_FDS` BEFORE
+/// returning so callers never nest `RETAINED_FDS` with `LIVE_DATABASES` or `LocalOpeners`.
+fn retain_fd(
     expected_key: DatabaseKey,
     open_fn: impl FnOnce() -> io::Result<File>,
     allow_unlinked_retry: bool,
-) -> Result<Option<(&File, FileStat)>> {
+    keep_keys: &[DatabaseKey],
+) -> Result<Option<(Arc<File>, FileStat)>> {
+    let mut retained = RETAINED_FDS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    prune_unlinked_fds_locked(&mut retained, keep_keys);
+
     if !retained.by_inode.contains_key(&expected_key) {
         let file = match open_fn() {
-            Ok(file) => file,
+            Ok(file) => Arc::new(file),
             Err(err) if allow_unlinked_retry && err.kind() == io::ErrorKind::NotFound => {
                 return Ok(None);
             }
             Err(err) => return Err(err.into()),
         };
-        let stat = match fstat(&file) {
+        let stat = match fstat(file.as_ref()) {
             Ok(stat) => stat,
             Err(err) => {
                 // Retain before returning so POSIX close cannot strip in-process locks.
@@ -598,7 +623,11 @@ fn ensure_retained_fd(
         };
         let actual_key = (stat.st_dev, stat.st_ino);
         // Retain BEFORE check_private so rejected probes never close a live fd.
-        retained.by_inode.entry(actual_key).or_default().push(file);
+        retained
+            .by_inode
+            .entry(actual_key)
+            .or_default()
+            .push(Arc::clone(&file));
         if allow_unlinked_retry && stat.st_nlink == 0 {
             return Ok(None);
         }
@@ -610,24 +639,17 @@ fn ensure_retained_fd(
                 Err(Error::Invalid("changed Store file"))
             };
         }
-        let file = &retained.by_inode[&expected_key][0];
         return Ok(Some((file, stat)));
     }
 
-    let file = &retained.by_inode[&expected_key][0];
-    let stat = fstat(file).map_err(io::Error::from)?;
+    let file = Arc::clone(&retained.by_inode[&expected_key][0]);
+    drop(retained);
+    let stat = fstat(file.as_ref()).map_err(io::Error::from)?;
     if allow_unlinked_retry && stat.st_nlink == 0 {
         return Ok(None);
     }
     check_private(&stat)?;
     Ok(Some((file, stat)))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShmHeaderRead {
-    Missing,
-    Incomplete,
-    Complete([u8; wal::SHM_HEADER_BYTES]),
 }
 
 /// Read up to the 96-byte WAL-index header from `-shm` strictly `O_RDONLY` without ever
@@ -638,121 +660,11 @@ pub(super) fn read_shm_header_retained(
     expected_shm: &FileStat,
 ) -> Result<Option<[u8; wal::SHM_HEADER_BYTES]>> {
     let expected_key = (expected_shm.st_dev, expected_shm.st_ino);
-    let mut retained = RETAINED_FDS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    prune_unlinked_fds_locked(&mut retained, &[expected_key]);
-    let Some((file, _)) =
-        ensure_retained_fd(&mut retained, expected_key, || location.read_shm(), true)?
+    let Some((file, _)) = retain_fd(expected_key, || location.read_shm(), true, &[expected_key])?
     else {
         return Ok(None);
     };
-    read_shm_header_bytes(file).map_err(Into::into)
-}
-
-#[cfg(target_os = "linux")]
-fn proc_locks_hold_sqlite_lock(identity: &FileStat, shm_stat: Option<&FileStat>) -> Result<bool> {
-    let text = match std::fs::read_to_string("/proc/locks") {
-        Ok(text) => text,
-        // Fail closed: if procfs lock inspection is unavailable, assume live rather
-        // than risking raw WAL overlay on an active writer.
-        Err(_) => return Ok(true),
-    };
-    let db_maj = rustix::fs::major(identity.st_dev);
-    let db_min = rustix::fs::minor(identity.st_dev);
-    let db_ino = identity.st_ino;
-    let shm_target = shm_stat.map(|s| {
-        (
-            rustix::fs::major(s.st_dev),
-            rustix::fs::minor(s.st_dev),
-            s.st_ino,
-        )
-    });
-
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        if fields.next().is_none() {
-            continue;
-        }
-        let Some(kind) = fields.next() else { continue };
-        // Skip blocked waiter lines (`N: -> ...`) and non-record lock kinds.
-        if kind != "POSIX" && kind != "OFD" {
-            continue;
-        }
-        let (Some(_mode), Some(_access), Some(_pid), Some(dev_ino), Some(start_s), Some(end_s)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
-            continue;
-        };
-        let mut parts = dev_ino.split(':');
-        let (Some(maj_s), Some(min_s), Some(ino_s)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let (Ok(maj), Ok(min), Ok(ino)) = (
-            u32::from_str_radix(maj_s, 16),
-            u32::from_str_radix(min_s, 16),
-            ino_s.parse::<nix::libc::ino_t>(),
-        ) else {
-            continue;
-        };
-        let Ok(start) = start_s.parse::<u64>() else {
-            continue;
-        };
-        let end = if end_s == "EOF" {
-            u64::MAX
-        } else if let Ok(v) = end_s.parse::<u64>() {
-            v
-        } else {
-            continue;
-        };
-
-        if (maj, min, ino) == (db_maj, db_min, db_ino) && start <= 0x4000_01ff && end >= 0x4000_0000
-        {
-            return Ok(true);
-        }
-        if let Some(target) = shm_target
-            && (maj, min, ino) == target
-            && start <= 128
-            && end >= 120
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn proc_locks_hold_sqlite_lock(_identity: &FileStat, _shm_stat: Option<&FileStat>) -> Result<bool> {
-    Ok(false)
-}
-
-fn store_has_active_lock(
-    identity: &FileStat,
-    main_file: &File,
-    shm: Option<(&FileStat, &File)>,
-) -> Result<bool> {
-    if LiveLease::has_local_openers(identity) {
-        return Ok(true);
-    }
-    if Location::has_external_record_lock(main_file, 0x4000_0000, 512)? {
-        return Ok(true);
-    }
-    if let Some((_, shm_file)) = shm
-        && Location::has_external_record_lock(shm_file, 120, 9)?
-    {
-        return Ok(true);
-    }
-    if proc_locks_hold_sqlite_lock(identity, shm.map(|(s, _)| s))? {
-        return Ok(true);
-    }
-    Ok(false)
+    read_shm_header_bytes(&file).map_err(Into::into)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -763,8 +675,40 @@ enum ReadonlyProbe {
     Retry,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_LAST_WRITER_CLEANUP_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(super) fn with_after_last_writer_cleanup_hook<T>(
+    hook: impl FnMut() + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AFTER_LAST_WRITER_CLEANUP_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    AFTER_LAST_WRITER_CLEANUP_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+fn run_after_last_writer_cleanup_hook() {
+    AFTER_LAST_WRITER_CLEANUP_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
 pub(super) struct LiveLease {
     openers: Arc<LocalOpeners>,
+    ready: bool,
     released: bool,
 }
 
@@ -779,7 +723,7 @@ impl LiveLease {
             .entry((identity.st_dev, identity.st_ino))
             .or_default();
         entry.upgrade().unwrap_or_else(|| {
-            let openers = Arc::new(Mutex::new(0));
+            let openers = Arc::new(Mutex::new(LocalOpenerCounts::default()));
             *entry = Arc::downgrade(&openers);
             openers
         })
@@ -787,16 +731,28 @@ impl LiveLease {
 
     fn acquire(identity: &FileStat) -> Self {
         let openers = Self::openers_for(identity);
-        *openers
+        openers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active += 1;
         Self {
             openers,
+            ready: false,
             released: false,
         }
     }
 
-    fn has_local_openers(identity: &FileStat) -> bool {
+    fn mark_ready(&mut self) {
+        if !self.ready && !self.released {
+            self.openers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .ready += 1;
+            self.ready = true;
+        }
+    }
+
+    fn local_opener_state(identity: &FileStat) -> LocalOpenerState {
         let databases = LIVE_DATABASES
             .get_or_init(Mutex::default)
             .lock()
@@ -805,13 +761,19 @@ impl LiveLease {
             .get(&(identity.st_dev, identity.st_ino))
             .and_then(Weak::upgrade)
         else {
-            return false;
+            return LocalOpenerState::None;
         };
         drop(databases);
-        *openers
+        let counts = openers
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            > 0
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if counts.ready > 0 {
+            LocalOpenerState::Ready
+        } else if counts.active > 0 {
+            LocalOpenerState::Transitioning
+        } else {
+            LocalOpenerState::None
+        }
     }
 
     fn probe_readonly_state(
@@ -821,81 +783,103 @@ impl LiveLease {
     ) -> Result<ReadonlyProbe> {
         let db_key = (identity.st_dev, identity.st_ino);
         let shm_key = shm_stat.map(|s| (s.st_dev, s.st_ino));
-        let mut retained = RETAINED_FDS
-            .get_or_init(Mutex::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match shm_key {
-            Some(sk) => prune_unlinked_fds_locked(&mut retained, &[db_key, sk]),
-            None => prune_unlinked_fds_locked(&mut retained, &[db_key]),
-        }
+        let keep_two = shm_key.map(|sk| [db_key, sk]);
+        let keep_one = [db_key];
+        let keep: &[DatabaseKey] = match &keep_two {
+            Some(keys) => keys,
+            None => &keep_one,
+        };
 
-        // Ensure `store.sqlite` is retained and bound to `identity` via `openat` on the
-        // admitted directory descriptor (zero pathname traversal).
-        ensure_retained_fd(&mut retained, db_key, || location.read_main(), false)?;
+        // Retain `store.sqlite` via `openat` on the admitted directory descriptor (zero
+        // pathname traversal) and drop `RETAINED_FDS` BEFORE consulting `LocalOpeners` or
+        // OS locks so lock-order deadlocks with `LiveLease::close`/`drop` are impossible.
+        let Some((main_file, _)) = retain_fd(db_key, || location.read_main(), false, keep)? else {
+            return Ok(ReadonlyProbe::Retry);
+        };
 
         let Some(expected_shm) = shm_stat else {
-            let main_file = &retained.by_inode[&db_key][0];
-            if store_has_active_lock(identity, main_file, None)? {
+            if Self::local_opener_state(identity) != LocalOpenerState::None {
                 return Ok(ReadonlyProbe::Retry);
             }
-            return Ok(ReadonlyProbe::NoShm);
+            return match location.probe_os_locks(identity, &main_file, None)? {
+                OsLockState::Unlocked => Ok(ReadonlyProbe::NoShm),
+                OsLockState::ShmOwned | OsLockState::Transitioning => Ok(ReadonlyProbe::Retry),
+            };
         };
+
         let sk = (expected_shm.st_dev, expected_shm.st_ino);
-        let shm_read = match ensure_retained_fd(&mut retained, sk, || location.read_shm(), true)? {
-            None => ShmHeaderRead::Missing,
-            Some((shm_file, _)) => match read_shm_header_bytes(shm_file)? {
-                Some(header) => ShmHeaderRead::Complete(header),
-                None => ShmHeaderRead::Incomplete,
-            },
+        let Some((shm_file, _)) = retain_fd(sk, || location.read_shm(), true, keep)? else {
+            return Ok(ReadonlyProbe::Retry);
         };
-        match shm_read {
-            ShmHeaderRead::Missing => Ok(ReadonlyProbe::Retry),
-            ShmHeaderRead::Complete(header) => match wal::parse_wal_index_header(&header)? {
-                wal::WalIndexHeader::Published(_) => Ok(ReadonlyProbe::Shm(header)),
-                wal::WalIndexHeader::Incomplete => {
-                    let main_file = &retained.by_inode[&db_key][0];
-                    let shm_file = &retained.by_inode[&sk][0];
-                    if store_has_active_lock(identity, main_file, Some((expected_shm, shm_file)))? {
-                        Ok(ReadonlyProbe::Retry)
-                    } else {
-                        Ok(ReadonlyProbe::AbandonedShm)
-                    }
-                }
-            },
-            ShmHeaderRead::Incomplete => {
-                let main_file = &retained.by_inode[&db_key][0];
-                let shm_file = &retained.by_inode[&sk][0];
-                if store_has_active_lock(identity, main_file, Some((expected_shm, shm_file)))? {
-                    Ok(ReadonlyProbe::Retry)
-                } else {
-                    Ok(ReadonlyProbe::AbandonedShm)
-                }
+
+        let lock_state = match Self::local_opener_state(identity) {
+            LocalOpenerState::Ready => OsLockState::ShmOwned,
+            LocalOpenerState::Transitioning => OsLockState::Transitioning,
+            LocalOpenerState::None => {
+                location.probe_os_locks(identity, &main_file, Some((expected_shm, &shm_file)))?
             }
+        };
+
+        match lock_state {
+            // Per SQLite's WAL specification, `-shm` is volatile un-fsynced shared memory:
+            // when zero live connections hold locks on the Store, any leftover `-shm`
+            // (including a valid-but-stale header, truncated file, zeroed header, or torn
+            // header left after a crash) is abandoned and SQLite recovers durable `-wal`.
+            OsLockState::Unlocked => Ok(ReadonlyProbe::AbandonedShm),
+            OsLockState::Transitioning => Ok(ReadonlyProbe::Retry),
+            OsLockState::ShmOwned => match read_shm_header_bytes(&shm_file)? {
+                None => Ok(ReadonlyProbe::Retry),
+                Some(header) => match wal::parse_wal_index_header(&header)? {
+                    wal::WalIndexHeader::Published(_) => Ok(ReadonlyProbe::Shm(header)),
+                    wal::WalIndexHeader::Incomplete => Ok(ReadonlyProbe::Retry),
+                },
+            },
         }
     }
 
     pub(super) fn close(&mut self, conn: Connection, location: &Location, identity: &FileStat) {
+        // Transition out of `Ready` before dropping the connection so concurrent read-only
+        // opens retry instead of trusting `-shm` during teardown.
+        if self.ready {
+            let mut counts = self
+                .openers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.ready -= 1;
+            self.ready = false;
+        }
         // A local peer can inherit the first connection's SHM pathname from
         // SQLite. Close every old connection before reopening for cleanup.
         // SQLite still arbitrates the final checkpoint across processes.
         drop(conn);
-        let mut count = self
-            .openers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *count -= 1;
-        self.released = true;
-        if *count == 0 {
-            if let Ok(path) = location.database_path()
-                && check_path(location, &path, identity).is_ok()
-                && let Ok(current) = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                && current.busy_timeout(Duration::ZERO).is_ok()
-                && current.pragma_update(None, "synchronous", "FULL").is_ok()
-                && check_path(location, &path, identity).is_ok()
-            {
-                let _ = current.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
+        let was_last = {
+            let mut counts = self
+                .openers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            counts.active -= 1;
+            self.released = true;
+            if counts.active == 0 {
+                if let Ok(path) = location.database_path()
+                    && check_path(location, &path, identity).is_ok()
+                    && let Ok(current) = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    && current.busy_timeout(Duration::ZERO).is_ok()
+                    && current.pragma_update(None, "synchronous", "FULL").is_ok()
+                    && check_path(location, &path, identity).is_ok()
+                {
+                    let _ =
+                        current.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0));
+                }
+                #[cfg(test)]
+                run_after_last_writer_cleanup_hook();
+                true
+            } else {
+                false
             }
+        };
+        // Release `self.openers` BEFORE taking `RETAINED_FDS` to prevent lock-order
+        // deadlocks with concurrent `Store::open_readonly`.
+        if was_last {
             prune_unlinked_shm_readers();
         }
     }
@@ -904,12 +888,20 @@ impl LiveLease {
 impl Drop for LiveLease {
     fn drop(&mut self) {
         if !self.released {
-            let mut count = self
-                .openers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *count -= 1;
-            if *count == 0 {
+            let was_last = {
+                let mut counts = self
+                    .openers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.ready {
+                    counts.ready -= 1;
+                    self.ready = false;
+                }
+                counts.active -= 1;
+                self.released = true;
+                counts.active == 0
+            };
+            if was_last {
                 prune_unlinked_shm_readers();
             }
         }
@@ -1046,13 +1038,7 @@ fn read_validated_main_bytes_retained(
     run_before_readonly_checkpointed_hook();
 
     let db_key = (identity.st_dev, identity.st_ino);
-    let mut retained = RETAINED_FDS
-        .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((file, stat)) =
-        ensure_retained_fd(&mut retained, db_key, || location.read_main(), false)?
-    else {
+    let Some((file, stat)) = retain_fd(db_key, || location.read_main(), false, &[db_key])? else {
         return Ok(None);
     };
     if !same_contents(expected_db, &stat) {
@@ -1065,7 +1051,7 @@ fn read_validated_main_bytes_retained(
     // Validate the 100-byte SQLite header on the exact verified fd BEFORE reading the
     // full database image into memory.
     let mut header = [0u8; 100];
-    if !read_exact_at_file(file, &mut header, 0)? {
+    if !read_exact_at_file(&file, &mut header, 0)? {
         return Ok(None);
     }
     if &header[0..16] != b"SQLite format 3\0" || &header[18..20] != b"\x02\x02" {
@@ -1091,10 +1077,10 @@ fn read_validated_main_bytes_retained(
     }
 
     let mut db_bytes = vec![0u8; db_len];
-    if !read_exact_at_file(file, &mut db_bytes, 0)? {
+    if !read_exact_at_file(&file, &mut db_bytes, 0)? {
         return Ok(None);
     }
-    let stat_after = fstat(file).map_err(io::Error::from)?;
+    let stat_after = fstat(file.as_ref()).map_err(io::Error::from)?;
     if !same_contents(expected_db, &stat_after) {
         return Ok(None);
     }
