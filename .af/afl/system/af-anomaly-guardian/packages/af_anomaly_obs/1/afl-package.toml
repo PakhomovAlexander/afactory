@@ -1,5 +1,6 @@
-schema = "afl-package/1"
+schema = "afl-package/2"
 package = "@ext/af_anomaly_obs@1"
+tool_contract = "afl.tools/1"
 
 [[artifacts]]
 path = "afl-ext.toml"

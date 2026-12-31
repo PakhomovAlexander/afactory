@@ -1,4 +1,5 @@
 afl 1
+tool_contract "afl.tools/1"
 
 import "@af/workspace@1" as workspace
 
@@ -45,7 +46,7 @@ workflow readonly_codebase_plan {
     timeout: 6m
     read_only: true
     workspace_access: readonly
-    tools: [workspace.list_files, workspace.read_file, workspace.search]
+    accepts: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]
     result_schema: ImplementationPlan
   }
 
@@ -54,7 +55,7 @@ workflow readonly_codebase_plan {
     timeout: 6m
     read_only: true
     workspace_access: readonly
-    tools: [workspace.list_files, workspace.read_file, workspace.search]
+    accepts: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]
     result_schema: PlanEvaluation
   }
 
@@ -66,12 +67,14 @@ workflow readonly_codebase_plan {
 
   step draft = agent.run(
     agent: planner
+    tools: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]
     context: goal_ctx
     role: "Inspect the codebase in the read-only workspace and produce a concrete, file-referenced ImplementationPlan for the stated goal."
   )
 
   step audit = agent.run(
     agent: evaluator
+    tools: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]
     context: goal_ctx
     role: "Independently inspect the same read-only workspace to verify every referenced file, symbol, and verification command in the proposed ImplementationPlan."
     input: draft

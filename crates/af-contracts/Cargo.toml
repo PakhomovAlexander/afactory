@@ -33,7 +33,10 @@ perf-trace = []
 perf-calibration = []
 
 [dev-dependencies]
+afl-ir = { path = "../afl-ir" }
 jsonschema = { version = "0.58.4", default-features = false }
+tempfile = "3.27.0"
+toml = "1.1.6"
 
 [lints]
 workspace = true

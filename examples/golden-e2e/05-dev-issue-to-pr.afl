@@ -1,4 +1,5 @@
 afl 1
+tool_contract "afl.tools/1"
 
 import "@std/exec@1" as exec
 import "@std/notify@1" as notify
@@ -27,6 +28,7 @@ defaults @std/exec@1 {
 }
 
 agent template dev_worker {
+  accepts: [exec.run@1, git.apply_patch@1]
   timeout: 20m
 }
 
@@ -58,10 +60,11 @@ workflow golden_dev_issue_to_pr {
     model: "gpt-6.2-sol"
     role: "Implement the scoped AFactory issue cleanly in the isolated worktree with focused regression tests."
     result_schema: "@af/git@1/PatchCandidate"
-    tools: [exec.run, git.apply_patch]
+    accepts: [exec.run@1, git.apply_patch@1]
   }
 
   agent bugs_reviewer from dev_worker {
+    accepts: []
     read_only: true
     provider: env.codex_fast
     model: "gpt-6.1-terra"
@@ -70,6 +73,7 @@ workflow golden_dev_issue_to_pr {
   }
 
   agent correctness_reviewer from dev_worker {
+    accepts: []
     read_only: true
     provider: env.antigravity_reviewer
     model: "gemini-4-neon-low"
@@ -78,6 +82,7 @@ workflow golden_dev_issue_to_pr {
   }
 
   agent evaluator from dev_worker {
+    accepts: []
     read_only: true
     provider: env.antigravity_eval
     model: "gemini-4-neon-low"
@@ -130,6 +135,7 @@ workflow golden_dev_issue_to_pr {
 
     step candidate = agent.run(
       agent: implementer
+      tools: [exec.run@1, git.apply_patch@1]
       context: impl_ctx
       input: { round: state.round, base_sha: worktree.base_sha, base_tree_ref: state.best_tree_ref, prior_sha: state.best_sha }
       timeout: 20m

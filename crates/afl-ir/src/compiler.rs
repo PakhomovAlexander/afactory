@@ -135,6 +135,8 @@ pub(crate) struct Subflow<'s> {
 type TypeNode<'s> = afl_lang::ast::Type<'s>;
 
 pub(crate) struct Compiler<'s> {
+    pub tools_selected: bool,
+    pub tool_names: crate::tools::ToolNames<'s>,
     pub imports: BTreeMap<&'s str, String>,
     pub defaults: BTreeMap<String, Props<'s>>,
     pub schemas: BTreeMap<String, Type>,
@@ -192,6 +194,8 @@ pub(crate) fn compile<'s>(
 ) -> Result<Compilation> {
     check_rc1(program)?;
     let mut compiler = Compiler {
+        tools_selected: program.tool_contract.is_some(),
+        tool_names: BTreeMap::new(),
         imports: BTreeMap::new(),
         defaults: BTreeMap::new(),
         schemas: BTreeMap::new(),
@@ -230,6 +234,7 @@ pub(crate) fn compile<'s>(
                 }
                 insert(&mut compiler.imports, alias, package)?;
             }
+            DeclarationKind::Tool(_) => {}
             DeclarationKind::Schema { name, fields } => {
                 if is_reserved_schema_name(name.kind) {
                     return Err(error(
@@ -289,6 +294,16 @@ pub(crate) fn compile<'s>(
                     return Err(error("E0102", package.span, "unknown defaults package"));
                 }
                 let props = properties(props)?;
+                if let Some(expr) = props.get("accepts").or_else(|| props.get("tools")) {
+                    if !compiler.tools_selected && compiler.tool_choices("", Some(expr)).is_err() {
+                        return Err(crate::tools::contract_required(expr.span));
+                    }
+                    return Err(error(
+                        "E0407",
+                        expr.span,
+                        "defaults cannot declare agent tools; use agent accepts and per-call tools",
+                    ));
+                }
                 only(
                     &props,
                     &[
@@ -352,6 +367,16 @@ pub(crate) fn compile<'s>(
         .collect::<Vec<_>>()
         .try_into()
         .map_err(|_: Vec<_>| error("E0102", program.span, "expected exactly one workflow"))?;
+    for decl in &program.declarations {
+        if let DeclarationKind::Tool(tool @ ToolDeclaration::Binding { .. }) = &decl.kind {
+            compiler.declare_tool("", tool)?;
+        }
+    }
+    for decl in &program.declarations {
+        if let DeclarationKind::Tool(tool @ ToolDeclaration::List { .. }) = &decl.kind {
+            compiler.declare_tool("", tool)?;
+        }
+    }
     for agent in compiler.templates.values().copied().collect::<Vec<_>>() {
         compiler.agent_properties(agent)?;
     }
@@ -645,8 +670,9 @@ impl<'s> Compiler<'s> {
             body.span,
         )?;
         let mut ir = Ir {
-            schema: "afl/ir@5".into(),
+            schema: "afl/ir@6".into(),
             afl_version: 1,
+            tool_contract: self.tools_selected.then(|| crate::tools::CONTRACT.into()),
             workflow_id: name.into(),
             ir_digest: String::new(),
             inputs,

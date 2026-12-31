@@ -149,6 +149,10 @@ struct Route {
 }
 
 fn configure(f: &Fixture, mode: &str) -> String {
+    configure_workflow(f, mode, WORKFLOW.into())
+}
+
+fn configure_workflow(f: &Fixture, mode: &str, workflow: String) -> String {
     f.write("claude-fixture", CLAUDE);
     let executable = f.dir.path().join("claude-fixture").canonicalize().unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -163,7 +167,7 @@ fn configure(f: &Fixture, mode: &str) -> String {
             executable_digest: digest(CLAUDE.as_bytes()),
             config_dir: home.canonicalize().unwrap(),
             model: "claude-opus-5-6".into(),
-            workflow: WORKFLOW.into(),
+            workflow,
             max_attempt_ms: 5000,
             max_input_tokens: 2048,
             max_output_tokens: 128,
@@ -259,7 +263,11 @@ fn dispatches(f: &Fixture) -> String {
 #[test]
 fn claude_runs_critic_then_verifier_and_settles_cached_input() {
     let f = Fixture::new();
-    let pin = configure(&f, "observed");
+    let workflow = WORKFLOW.replace(
+        "read_only: true",
+        "read_only: true\n    workspace_access: readonly",
+    );
+    let pin = configure_workflow(&f, "observed", workflow);
     let (run, status) = signed_start(&f, &pin, 0);
     assert_eq!(
         status["outputs"]["verdict"],
@@ -1152,4 +1160,228 @@ fn claude_live_smoke() {
     // Observed usage settled both calls; the reservation did not stay charged.
     assert!((1..2 * 36_864).contains(&tokens), "{tokens}");
     eprintln!("verdict {} tokens {tokens}", status["outputs"]["verdict"]);
+}
+
+#[test]
+fn claude_tool_contract_keeps_subscription_modes_separate() {
+    use std::{sync::atomic::AtomicBool, time::Duration};
+
+    use afl_engine::reducer::execution::{Allowance, Call, DispatchKind, OperationPin};
+
+    let f = Fixture::new();
+    let pin_digest = configure(&f, "observed");
+    let dir = f.dir.path();
+    let state = State(dir.join("state/afl"));
+    let host_bytes = fs::read_to_string(dir.join("host.toml")).unwrap();
+    let host: host::Host = toml::from_str(&host_bytes).unwrap();
+    let pinned = LoadedPin::reopen(&state, &pin_digest, &host, false).unwrap();
+    let host_doc: toml::Value = toml::from_str(&host_bytes).unwrap();
+    let route = host_doc["execution"]["claude_subscriptions"]["claude_reviewer"].clone();
+    let config: provider::claude_subscription::Configuration = route.clone().try_into().unwrap();
+
+    let trust_bytes = fs::read_to_string(dir.join("trust.toml")).unwrap();
+    let denied_trust = host.verify(&trust_bytes, false, now().unwrap()).unwrap().0;
+    let mut allowed: toml::Value = toml::from_str(&trust_bytes).unwrap();
+    let table = allowed.as_table_mut().unwrap();
+    table.remove("root_signatures");
+    table.remove("policy_admin_signatures");
+    allowed["packages"]["@af/git@1"] = toml::Value::try_from(json!({
+        "allowed_ops": ["apply_patch"],
+        "allowed_effect_classes": ["cas_mutation"]
+    }))
+    .unwrap();
+    allowed["packages"].as_table_mut().unwrap().insert(
+        "@std/exec@1".into(),
+        toml::Value::try_from(json!({
+            "allowed_ops": ["run"],
+            "allowed_effect_classes": ["sandbox_exec"]
+        }))
+        .unwrap(),
+    );
+    let apply = local_git::APPLY;
+    let check = local_git::CHECK;
+    allowed["workflows"]["claude_review"]["allowed_ops"] =
+        toml::Value::try_from(json!(["@std/agent@1.run@1", apply, check])).unwrap();
+    f.sign_trust(&toml::to_string(&allowed).unwrap());
+    let allowed_trust = host
+        .verify(
+            &fs::read_to_string(dir.join("trust.toml")).unwrap(),
+            false,
+            now().unwrap(),
+        )
+        .unwrap()
+        .0;
+
+    let declaration = OperationPin {
+        adapter_digest: digest(b"fixture"),
+        authority_instance_id: "fixture-claude".into(),
+        kind: DispatchKind::Provider,
+        ceiling: Allowance {
+            tokens: 2200,
+            cost_microusd: 0,
+        },
+    };
+    let run = RunContext {
+        pin_digest,
+        trust_digest: digest(b"trust"),
+        trust_serial: 1,
+        workflow: "claude_review".into(),
+        run_id: "fixture-run".into(),
+        repository: "local/example".into(),
+        inputs_digest: digest(b"inputs"),
+        on_behalf_of: STARTER.into(),
+        started_by: STARTER.into(),
+    };
+    let frame = FrameKey::new("fk1:claude-tools").unwrap();
+    let args = json!({
+        "model": "claude-opus-5-6",
+        "role": "implementation",
+        "context": {
+            "include": ["fixture source"],
+            "max_tokens": 2048,
+            "mounts": { "source_tree": "current", "requirements": "reqs", "prior_diff": "diff" }
+        },
+        "input": { "round": 1, "base_sha": "base", "base_tree_ref": "current", "prior_sha": "prior" }
+    });
+    let result_type = json!({"kind": "schema", "value": ["@af/git@1/PatchCandidate", {}]});
+    let cancellation = AtomicBool::new(false);
+    let call = Call {
+        frame: &frame,
+        operation: "@std/agent@1.run@1",
+        arguments: &args,
+        provider: Some("claude_reviewer"),
+        pin: &declaration,
+        timeout: Duration::from_secs(5),
+        tools: &[],
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        read_only: true,
+        workspace_access: None,
+        result_type: &result_type,
+        cancellation: &cancellation,
+        placement: None,
+        pool_target: None,
+        local_launch_lock: None,
+    };
+    let ordinary = config.adapter("claude_reviewer", &pinned, None).unwrap();
+    ordinary.authorize(&allowed_trust, &run, &call).unwrap();
+    ordinary
+        .authorize(
+            &allowed_trust,
+            &run,
+            &Call {
+                workspace_access: Some("readonly"),
+                memory_bindings: Vec::new(),
+                memory_snapshots: Vec::new(),
+                pool_target: None,
+                ..call
+            },
+        )
+        .unwrap();
+    assert!(
+        ordinary
+            .authorize(
+                &allowed_trust,
+                &run,
+                &Call {
+                    read_only: false,
+                    memory_bindings: Vec::new(),
+                    memory_snapshots: Vec::new(),
+                    pool_target: None,
+                    ..call
+                }
+            )
+            .is_err()
+    );
+    let readonly_tool = json!(["@af/workspace@1.read_file@1"]);
+    assert!(
+        ordinary
+            .authorize(
+                &allowed_trust,
+                &run,
+                &Call {
+                    tools: readonly_tool.as_array().unwrap(),
+                    workspace_access: Some("readonly"),
+                    memory_bindings: Vec::new(),
+                    memory_snapshots: Vec::new(),
+                    pool_target: None,
+                    ..call
+                }
+            )
+            .is_err()
+    );
+
+    let mut route = route;
+    route.as_table_mut().unwrap().insert(
+        "implementer".into(),
+        toml::Value::try_from(json!({"artifact_directory": dir})).unwrap(),
+    );
+    let config: provider::claude_subscription::Configuration = route.try_into().unwrap();
+    let repo: local_git::Configuration = serde_json::from_value(json!({
+        "repository": dir, "git": dir.join("unused-git"),
+        "branches": [], "changed_paths": [], "patch_directory": null,
+        "profiles": {"task": {"program": dir.join("unused-check"), "arguments": []}}
+    }))
+    .unwrap();
+    let local = local_git::LocalGit {
+        config: &repo,
+        repository: &run.repository,
+        state: &state,
+        run: &run.run_id,
+    };
+    let implementer = config
+        .adapter("claude_reviewer", &pinned, Some(local))
+        .unwrap();
+    assert!(implementer.authorize(&allowed_trust, &run, &call).is_err());
+
+    for (tools, permitted) in [
+        (vec![apply, check], true),
+        (vec![check, apply], true),
+        (vec![], false),
+        (vec![apply], false),
+        (vec![check], false),
+        (vec![apply, apply], false),
+        (vec![apply, check, "@af/workspace@1.read_file@1"], false),
+    ] {
+        let tools: Vec<_> = tools.into_iter().map(Value::from).collect();
+        let call = Call {
+            read_only: false,
+            tools: &tools,
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            pool_target: None,
+            ..call
+        };
+        assert_eq!(
+            implementer.authorize(&allowed_trust, &run, &call).is_ok(),
+            permitted,
+            "{tools:?}"
+        );
+    }
+    let pair = [Value::from(apply), Value::from(check)];
+    let mut stale = args.clone();
+    stale["input"]["base_tree_ref"] = json!("stale");
+    let writable = Call {
+        read_only: false,
+        tools: &pair,
+        ..call
+    };
+    assert!(
+        implementer
+            .authorize(&denied_trust, &run, &writable)
+            .is_err()
+    );
+    assert!(
+        implementer
+            .authorize(
+                &allowed_trust,
+                &run,
+                &Call {
+                    arguments: &stale,
+                    ..writable
+                }
+            )
+            .is_err()
+    );
+    assert!(dispatches(&f).is_empty());
 }

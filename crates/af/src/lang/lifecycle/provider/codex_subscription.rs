@@ -139,6 +139,9 @@ impl Configuration {
             op.op == "call"
                 && op.operands["harness"] == "afl-harness@1"
                 && super::alias(&op.operands["args"]["provider"]) == Some(id)
+                && op.operands["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
                 && op.operands.get("workspace_access").and_then(Value::as_str) == Some("readonly")
         });
         if requires_readonly_workspace && self.readonly_workspace.is_none() {
@@ -364,6 +367,7 @@ impl Subscription<'_> {
         {
             return Err(Error::PermitDenied.into());
         }
+        super::require_mediated_tools(call)?;
         if !call.memory_bindings.iter().all(|binding| {
             binding.read_only
                 && MemoryScopeKey::parse(&binding.scope_key).is_ok()
@@ -1013,6 +1017,7 @@ impl Adapter for Subscription<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
+        super::require_mediated_tools(call)?;
         let deadline = Instant::now()
             .checked_add(call.timeout)
             .ok_or(reducer::Error::Deadline)?;
@@ -1054,7 +1059,7 @@ impl Adapter for Subscription<'_> {
             request_limit,
         )?;
         match call.workspace_access {
-            Some("readonly") => {
+            Some("readonly") if !call.tools.is_empty() => {
                 if arguments
                     .get("context")
                     .and_then(|ctx| ctx.get("filesystem"))
@@ -1120,7 +1125,7 @@ impl Adapter for Subscription<'_> {
                     },
                 )
             }
-            None | Some("none") => {
+            None | Some("none" | "readonly") => {
                 self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
             }
             Some(_) => Err(Error::InvalidDeclaration.into()),
@@ -2129,7 +2134,8 @@ fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_re
         .unwrap_err();
     assert!(matches!(
         mixed_err,
-        reducer::Error::Connector(Error::InvalidDeclaration)
+        reducer::Error::Connector(Error::AgentDiagnostic(message))
+            if message.contains("filesystem mounts alone")
     ));
     assert!(
         !launch_log.exists(),

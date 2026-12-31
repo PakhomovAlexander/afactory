@@ -114,16 +114,6 @@ impl Configuration {
         if let Some(turns) = self.max_readonly_turns {
             super::readonly_workspace::effective_turns(Some(turns))?;
         }
-        let requires_readonly_workspace = pin.program.ir().opcodes.iter().any(|op| {
-            op.operands["harness"] == "afl-harness@1"
-                && super::alias(&op.operands["args"]["provider"]) == Some(id)
-                && op.operands.get("workspace_access").and_then(Value::as_str) == Some("readonly")
-        });
-        if requires_readonly_workspace && self.readonly_workspace.is_none() {
-            return Err(refused(format!(
-                "AFL Claude subscription provider `{id}` declares `workspace_access: readonly`, but no readonly_workspace is configured"
-            )));
-        }
         if let Some(limit) = self.max_request_bytes
             && !(1..=af_connector::protocol::MAX_FRAME_BYTES - 1024).contains(&limit)
         {
@@ -147,8 +137,6 @@ impl Configuration {
             .ok_or_else(|| refused("invalid AFL Claude subscription token ceiling"))?;
         let turns = if self.implementer.is_some() {
             implementer::TURNS
-        } else if requires_readonly_workspace {
-            super::readonly_workspace::effective_turns(self.max_readonly_turns)? as u64
         } else {
             1
         };
@@ -169,6 +157,19 @@ impl Configuration {
         {
             return Err(refused(
                 "AFL Claude subscription result schema exceeds the inline argument bound",
+            ));
+        }
+        if self.implementer.is_none()
+            && pin.program.ir().opcodes.iter().any(|op| {
+                op.operands["operation"] == AGENT
+                    && super::alias(&op.operands["args"]["provider"]) == Some(id)
+                    && op.operands["tools"]
+                        .as_array()
+                        .is_some_and(|tools| !tools.is_empty())
+            })
+        {
+            return Err(refused(
+                "ordinary AFL Claude subscription calls require an empty tools list",
             ));
         }
         let count = bounded_subscription_attempts(
@@ -308,6 +309,7 @@ impl ClaudeSubscription<'_> {
         {
             return Err(Error::PermitDenied.into());
         }
+        super::require_mediated_tools(call)?;
         if let Some(implementer) = &self.config.implementer {
             implementer.authorize_scope_for_model(
                 self.local_git,
@@ -316,18 +318,8 @@ impl ClaudeSubscription<'_> {
                 call,
                 &self.config.model,
             )?;
-        } else {
-            let tools_ok = if call.workspace_access == Some("readonly") {
-                call.tools.iter().all(|tool| {
-                    tool.as_str()
-                        .is_some_and(super::readonly_workspace::is_supported_tool)
-                })
-            } else {
-                call.tools.is_empty()
-            };
-            if !call.read_only || !tools_ok {
-                return Err(Error::PermitDenied.into());
-            }
+        } else if !call.read_only || !call.tools.is_empty() {
+            return Err(Error::PermitDenied.into());
         }
         self.input_limit(call)?;
         Ok(())
@@ -659,6 +651,7 @@ impl Adapter for ClaudeSubscription<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
+        super::require_mediated_tools(call)?;
         let deadline = Instant::now()
             .checked_add(call.timeout)
             .ok_or(reducer::Error::Deadline)?;
@@ -677,6 +670,9 @@ impl Adapter for ClaudeSubscription<'_> {
                 },
             );
         }
+        if !call.read_only || !call.tools.is_empty() {
+            return Err(Error::PermitDenied.into());
+        }
         let mut arguments = call.arguments.clone();
         context::prepare_for_subscription(
             self.id,
@@ -686,68 +682,7 @@ impl Adapter for ClaudeSubscription<'_> {
             self.local_git.as_ref(),
         )?;
         match call.workspace_access {
-            Some("readonly") => {
-                if arguments
-                    .get("context")
-                    .and_then(|ctx| ctx.get("filesystem"))
-                    .is_some()
-                {
-                    return Err(Error::InvalidDeclaration.into());
-                }
-                let readonly_ws = self
-                    .config
-                    .readonly_workspace
-                    .as_deref()
-                    .ok_or(Error::InvalidDeclaration)?;
-                super::antigravity::verify_readonly_workspace(readonly_ws, false)
-                    .map_err(|err| reducer::Error::Reference(err.message))?;
-                let derived_schema = match &self.config.result_schema {
-                    Some(_) => None,
-                    None => Some(super::json_schema_from_ir_type(call.result_type).map_err(
-                        |msg| {
-                            Error::AgentDiagnostic(format!(
-                                "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
-                                self.id
-                            ))
-                        },
-                    )?),
-                };
-                let result_schema = self
-                    .config
-                    .result_schema
-                    .as_ref()
-                    .or(derived_schema.as_ref())
-                    .ok_or(Error::InvalidDeclaration)?;
-                let optional_wire_format = if derived_schema.is_some() {
-                    super::OptionalWireFormat::BareNullable
-                } else {
-                    super::OptionalWireFormat::Configured
-                };
-                let per_turn_ceiling = self
-                    .config
-                    .max_input_tokens
-                    .checked_add(self.config.max_output_tokens)
-                    .ok_or(afl_engine::storage::Error::Budget)?;
-                let max_turns =
-                    super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
-                        .map_err(|_| Error::InvalidDeclaration)?;
-                super::readonly_workspace::dispatch_turns_with_limit(
-                    readonly_ws,
-                    call,
-                    arguments,
-                    result_schema,
-                    optional_wire_format,
-                    deadline,
-                    request_limit,
-                    per_turn_ceiling,
-                    max_turns,
-                    || self.verify_live_grant(call),
-                    |turn_args, schema| {
-                        self.run_cli_turn(call, &turn_args, deadline, request_limit, schema)
-                    },
-                )
-            }
-            None | Some("none") => {
+            None | Some("none" | "readonly") => {
                 self.run_cli_turn(call, &arguments, deadline, request_limit, None)
             }
             Some(_) => Err(Error::InvalidDeclaration.into()),
@@ -1545,9 +1480,73 @@ mod tests {
         assert!(make_cfg(None, Some(33)).verify_installation().is_err());
     }
 
+    fn exercise_mediated_turns(
+        adapter: &ClaudeSubscription<'_>,
+        call: &Call<'_>,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        let deadline = Instant::now()
+            .checked_add(call.timeout)
+            .ok_or(reducer::Error::Deadline)?;
+        let input_limit = adapter.input_limit(call)?;
+        let request_limit = adapter.request_limit(input_limit)?;
+        let arguments = call.arguments.clone();
+        let readonly_ws = adapter
+            .config
+            .readonly_workspace
+            .as_deref()
+            .ok_or(Error::InvalidDeclaration)?;
+        super::super::antigravity::verify_readonly_workspace(readonly_ws, false)
+            .map_err(|err| reducer::Error::Reference(err.message))?;
+        let derived_schema = match &adapter.config.result_schema {
+            Some(_) => None,
+            None => Some(
+                super::super::json_schema_from_ir_type(call.result_type).map_err(|msg| {
+                    Error::AgentDiagnostic(format!(
+                        "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
+                        adapter.id
+                    ))
+                })?,
+            ),
+        };
+        let result_schema = adapter
+            .config
+            .result_schema
+            .as_ref()
+            .or(derived_schema.as_ref())
+            .ok_or(Error::InvalidDeclaration)?;
+        let optional_wire_format = if derived_schema.is_some() {
+            super::super::OptionalWireFormat::BareNullable
+        } else {
+            super::super::OptionalWireFormat::Configured
+        };
+        let per_turn_ceiling = adapter
+            .config
+            .max_input_tokens
+            .checked_add(adapter.config.max_output_tokens)
+            .ok_or(afl_engine::storage::Error::Budget)?;
+        let max_turns =
+            super::super::readonly_workspace::effective_turns(adapter.config.max_readonly_turns)
+                .map_err(|_| Error::InvalidDeclaration)?;
+        super::super::readonly_workspace::dispatch_turns_with_limit(
+            readonly_ws,
+            call,
+            arguments,
+            result_schema,
+            optional_wire_format,
+            deadline,
+            request_limit,
+            per_turn_ceiling,
+            max_turns,
+            || adapter.verify_live_grant(call),
+            |turn_args, schema| {
+                adapter.run_cli_turn(call, &turn_args, deadline, request_limit, schema)
+            },
+        )
+    }
+
     #[test]
     fn claude_live_grant_refuses_finite_budget_and_revocation_mid_inspection() {
-        use afl_engine::storage::{ConsumerBinding, EffectKey, EffectRequest, FrameKey};
+        use afl_engine::storage::FrameKey;
         use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1656,20 +1655,6 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
             pin: &pin,
             cancellation: &cancel,
         };
-        let effect = EffectRequest {
-            key: EffectKey {
-                authority_instance_id: "a1".into(),
-                effect_id: "e1".into(),
-            },
-            run_id: "run-claude-1".into(),
-            frame: frame.clone(),
-            idempotency_key: "k1".into(),
-            consumer: ConsumerBinding {
-                op_id: AGENT.into(),
-                args_jcs: b"{}".to_vec(),
-            },
-        };
-
         // 1. Finite token-budgeted grant is refused BEFORE launching the Claude CLI.
         let finite_adapter = ClaudeSubscription {
             id: "claude",
@@ -1684,9 +1669,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
                 strict_token_ceiling: true,
             }),
         };
-        let finite_err = finite_adapter
-            .dispatch_with_usage(&ws_call, &effect)
-            .unwrap_err();
+        let finite_err = exercise_mediated_turns(&finite_adapter, &ws_call).unwrap_err();
         assert!(
             finite_err
                 .to_string()
@@ -1721,7 +1704,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
             }),
         };
         let err = crate::auth::with_test_auth_dir(&auth_root, || {
-            live_adapter.dispatch_with_usage(&ws_call, &effect)
+            exercise_mediated_turns(&live_adapter, &ws_call)
         })
         .unwrap_err();
 
@@ -1810,7 +1793,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
             }),
         };
         let probe_err = crate::auth::with_test_auth_dir(&auth_root_probe, || {
-            probe_adapter.dispatch_with_usage(&ws_call, &effect)
+            exercise_mediated_turns(&probe_adapter, &ws_call)
         })
         .unwrap_err();
         let probe_launches = std::fs::read_to_string(&probe_launch_log).unwrap();

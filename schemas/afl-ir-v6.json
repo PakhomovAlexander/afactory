@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:af:schema:afl-ir:5",
+  "$id": "urn:af:schema:afl-ir:6",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,10 +16,13 @@
   ],
   "properties": {
     "schema": {
-      "const": "afl/ir@5"
+      "const": "afl/ir@6"
     },
     "afl_version": {
       "const": 1
+    },
+    "tool_contract": {
+      "const": "afl.tools/1"
     },
     "workflow_id": {
       "type": "string"
@@ -273,7 +276,55 @@
                       "readwrite"
                     ]
                   }
-                }
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "required": [
+                        "operation"
+                      ],
+                      "properties": {
+                        "operation": {
+                          "const": "@std/agent@1.run@1"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "accepts",
+                        "tools",
+                        "read_only"
+                      ],
+                      "properties": {
+                        "accepts": {
+                          "$ref": "#/$defs/AgentToolList"
+                        },
+                        "tools": {
+                          "$ref": "#/$defs/AgentToolList"
+                        },
+                        "read_only": {
+                          "type": "boolean"
+                        }
+                      }
+                    },
+                    "else": {
+                      "not": {
+                        "anyOf": [
+                          {
+                            "required": [
+                              "accepts"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "tools"
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  }
+                ]
               }
             }
           }
@@ -295,6 +346,52 @@
           "type": "string"
         }
       }
+    },
+    "AgentToolList": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "@af/workspace@1.list_files@1",
+          "@af/workspace@1.read_file@1",
+          "@af/workspace@1.search@1",
+          "@af/git@1.apply_patch@1",
+          "@std/exec@1.run@1",
+          "@af/podcast@1.script_outline@1",
+          "@af/media@1.generate_art@1"
+        ]
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "not": {
+          "required": [
+            "tool_contract"
+          ]
+        }
+      },
+      "then": {
+        "properties": {
+          "opcodes": {
+            "items": {
+              "properties": {
+                "operands": {
+                  "properties": {
+                    "accepts": {
+                      "maxItems": 0
+                    },
+                    "tools": {
+                      "maxItems": 0
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

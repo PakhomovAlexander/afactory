@@ -1581,6 +1581,102 @@ mod tests {
     }
 
     #[test]
+    fn oneshot_plan_tools_are_independent_at_both_mediated_sites() {
+        let source = include_str!(
+            "../../../../../../docs/design/afl-v1/scenarios/oneshot-readonly-codebase-plan.afl"
+        );
+        let choice =
+            "    tools: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]\n";
+        let without_choice = |site| {
+            let (position, _) = source.match_indices(choice).nth(site).unwrap();
+            format!(
+                "{}{}",
+                &source[..position],
+                &source[position + choice.len()..]
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "fixture observation").unwrap();
+        let frame = FrameKey::new("fk1:oneshot-plan").unwrap();
+        let arguments = json!({"context": {"include": []}});
+        let pin = test_pin(800);
+        let cancel = AtomicBool::new(false);
+        let returns = [
+            json!({"executive_summary": "Plan", "steps": [], "risks": []}),
+            json!({"approved": true, "blocking_gaps": [], "feedback": "Verified"}),
+        ];
+        for omitted in [None, Some(0), Some(1)] {
+            let input = omitted.map_or_else(|| source.to_owned(), without_choice);
+            let ir = afl_ir::compile("oneshot-readonly-codebase-plan.afl", &input)
+                .unwrap()
+                .ir;
+            for (index, (site, provider)) in [("draft", "agy_neon"), ("audit", "codex_astra")]
+                .into_iter()
+                .enumerate()
+            {
+                let operands = &ir
+                    .opcodes
+                    .iter()
+                    .find(|op| op.path == site)
+                    .unwrap()
+                    .operands;
+                let tools = operands["tools"].as_array().unwrap();
+                let result_type = &operands["result_type"];
+                let result_schema = super::super::json_schema_from_ir_type(result_type).unwrap();
+                let call = Call {
+                    provider: super::super::alias(&operands["args"]["provider"]),
+                    ..test_call(&frame, &arguments, result_type, &pin, &cancel, tools)
+                };
+                assert_eq!(call.provider, Some(provider));
+                let expected_tools = all_readonly_tools();
+                let selected: &[Value] = if omitted == Some(index) {
+                    &[]
+                } else {
+                    &expected_tools
+                };
+                assert_eq!(tools, selected);
+                let mut inspected = false;
+                let result = dispatch_turns(
+                    dir.path(),
+                    &call,
+                    arguments.clone(),
+                    &result_schema,
+                    Instant::now() + Duration::from_secs(30),
+                    65_536,
+                    100,
+                    || Ok(()),
+                    |turn, _| {
+                        let reply = if inspected {
+                            assert!(turn["context"]["include"].as_array().unwrap().iter().any(
+                                |entry| {
+                                    entry
+                                        .as_str()
+                                        .is_some_and(|text| text.contains("fixture observation"))
+                                }
+                            ));
+                            json!({"action": "finish", "tool": null, "path": null,
+                                   "pattern": null, "result": returns[index]})
+                        } else {
+                            inspected = true;
+                            json!({"action": "inspect", "tool": "read_file", "path": "a.txt",
+                                   "pattern": null, "result": null})
+                        };
+                        Ok((reply, None))
+                    },
+                );
+                if omitted == Some(index) {
+                    assert!(matches!(
+                        result,
+                        Err(reducer::Error::Connector(Error::PermitDenied))
+                    ));
+                } else {
+                    assert_eq!(result.unwrap().0, returns[index]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dispatch_turns_enforces_call_tool_allowlist() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "hello world").unwrap();

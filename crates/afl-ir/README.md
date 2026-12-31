@@ -83,13 +83,20 @@ implicit types and agent operations. Built-in selectors are
 Use `import "./vendor/sample/afl-package.toml" as sample` for a file import,
 or `import "@ext/sample@1" as sample` to select the exact version at
 `packages/sample/1/afl-package.toml`. This is an example of a local
-[package descriptor](../../schemas/afl-package-v1.json).
+[package descriptor](../../schemas/afl-package-v2.json) for a workflow that
+selects `tool_contract "afl.tools/1"`.
 
 ```toml
-schema = "afl-package/1"
+schema = "afl-package/2"
 package = "@ext/sample@1"
+tool_contract = "afl.tools/1"
 imports = ["@std/types@1", "./nested/afl-package.toml"]
 ```
+
+Every local descriptor in the import closure must match the workflow's
+tool contract. A workflow without a selector uses
+[package descriptors at version 1](../../schemas/afl-package-v1.json), which
+omit `tool_contract`. Its agent calls have zero callable tools.
 
 A workflow anchors file imports at its containing directory. A descriptor
 anchors its relative imports and artifacts at its own directory. Direct and
@@ -210,14 +217,14 @@ compiled IR under those constraints.
 
 ## Compiler output
 
-Compile writes an [`afl/compilation@6` document](../../schemas/afl-compilation-v6.json)
+Compile writes an [`afl/compilation@7` document](../../schemas/afl-compilation-v7.json)
 with `ir`, `source_map`, exact `source` text, the package `closure` and its
 `closure_digest`, and base64-encoded `package_files`. The package files contain
 the exact transitive descriptors and referenced artifacts. Check and validate
 verify the embedded closure and recompile from those bytes without an adjacent
 lock or package directory. The compiled file is limited to 128 MiB and its
 decoded package files to 32 MiB total.
-The [`afl/ir@5` schema](../../schemas/afl-ir-v5.json) defines the program envelope,
+The [`afl/ir@6` schema](../../schemas/afl-ir-v6.json) defines the program envelope,
 including the monitor opcode. Recompile earlier documents from AFL source.
 An opcode carries a structural path and operands. Named operations retain
 their names, parallel arms append the lane name, and lowered approvals use

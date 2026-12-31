@@ -1,4 +1,5 @@
 afl 1
+tool_contract "afl.tools/1"
 
 import "@std/notify@1" as notify
 import "@af/bench@1" as bench
@@ -35,7 +36,7 @@ workflow autoresearch_loop {
     role: "Autonomous optimization hypothesis author"
     placement: env.bench_pool
     result_schema: "@af/bench@1/PatchProposal"
-    tools: [git.apply_patch]
+    accepts: [git.apply_patch@1]
   }
 
   // Baseline resolves mutable branch to immutable `resolved_commit` & VerifiedOp metadata.
@@ -103,6 +104,7 @@ workflow autoresearch_loop {
     // Reads prior history into researcher context; proposal stays TaskOutput until human approve_pr!
     step proposal = agent.run(
       agent: researcher
+      tools: [git.apply_patch@1]
       context: hyp_ctx
       input: { iteration: state.iter, metric: baseline.verified_metric, best_patch: state.best_patch_sha, base_tree_ref: state.best_tree_ref }
       timeout: 15m

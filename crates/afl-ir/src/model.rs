@@ -448,6 +448,12 @@ pub struct Compilation {
 pub struct Ir {
     pub schema: String,
     pub afl_version: u8,
+    #[serde(
+        default,
+        deserialize_with = "present_tool_contract",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_contract: Option<String>,
     pub workflow_id: String,
     pub ir_digest: String,
     pub inputs: Vec<Json>,
@@ -455,6 +461,12 @@ pub struct Ir {
     pub opcodes: Vec<Opcode>,
     pub edges: Vec<Edge>,
     pub opt_mode: String,
+}
+
+fn present_tool_contract<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -531,8 +543,15 @@ impl Ir {
     }
 
     pub fn check_identity(&mut self) -> std::result::Result<(), String> {
-        if self.schema != "afl/ir@5" || self.afl_version != 1 || self.opt_mode != "none" {
-            return Err("expected afl/ir@5 in identity mode".into());
+        if self.schema != "afl/ir@6" || self.afl_version != 1 || self.opt_mode != "none" {
+            return Err("expected afl/ir@6 in identity mode".into());
+        }
+        if self
+            .tool_contract
+            .as_deref()
+            .is_some_and(|contract| contract != crate::tools::CONTRACT)
+        {
+            return Err("tools.contract_mismatch: unsupported IR tool contract".into());
         }
         if self.inputs.iter().any(|field| {
             !closed_fields(field, &["name", "type", "range", "within", "default"])
@@ -561,11 +580,23 @@ impl Ir {
         {
             return Err("invalid monitor operands".into());
         }
-        if self
-            .opcodes
-            .iter()
-            .any(|opcode| opcode.op == "call" && !call_operands(&opcode.operands))
+        if self.tool_contract.is_none()
+            && self.opcodes.iter().any(|opcode| {
+                opcode.op == "call"
+                    && ["accepts", "tools"].iter().any(|field| {
+                        opcode.operands[field]
+                            .as_array()
+                            .is_some_and(|ids| !ids.is_empty())
+                    })
+            })
         {
+            return Err(
+                "tools.contract_required: tool authority in IR requires afl.tools/1".into(),
+            );
+        }
+        if self.opcodes.iter().any(|opcode| {
+            opcode.op == "call" && !call_operands(&opcode.operands, self.tool_contract.as_deref())
+        }) {
             return Err("invalid call operands".into());
         }
         let digest = self.compute_digest();
@@ -645,10 +676,17 @@ fn monitor_operands(value: &Json) -> bool {
         })
 }
 
-fn call_operands(value: &Json) -> bool {
+fn call_operands(value: &Json, contract: Option<&str>) -> bool {
     let Some(operands) = value.as_object() else {
         return false;
     };
+    if value["operation"] == "@std/agent@1.run@1" {
+        if !crate::tools::validate_ir_call(value, contract) {
+            return false;
+        }
+    } else if operands.contains_key("accepts") || operands.contains_key("tools") {
+        return false;
+    }
     match operands.get("workspace_access") {
         None => true,
         Some(ws) => {
@@ -678,7 +716,7 @@ mod identity_schema_tests {
 
     #[test]
     fn opcode_enum_matches_identity_reader() {
-        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v5.json"))
+        let schema: Json = serde_json::from_str(include_str!("../../../schemas/afl-ir-v6.json"))
             .expect("identity IR schema parses");
         let variants = schema["$defs"]["Opcode"]["properties"]["op"]["enum"]
             .as_array()

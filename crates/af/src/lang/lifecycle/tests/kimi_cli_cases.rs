@@ -634,6 +634,7 @@ fn signed_kimi_cli_applies_the_declared_patch_in_an_isolated_overlay() {
         .to_string(),
     );
     let workflow = r#"afl 1
+tool_contract "afl.tools/1"
 import "@af/git@1" as git
 import "@std/exec@1" as exec
 workflow unavailable {
@@ -652,7 +653,7 @@ workflow unavailable {
         retries: 0
         role: "fixture-repair"
         result_schema: "@af/git@1/PatchCandidate"
-        tools: [exec.run, git.apply_patch]
+        accepts: [exec.run@1, git.apply_patch@1]
     }
     step wt = call git.checkout_worktree@1(repo: in.repo, branch: in.base_branch, issue_number: 1, timeout: 30s, retries: 0)
     cleanup(on: always) {
@@ -669,7 +670,7 @@ workflow unavailable {
         max_tokens: 16000
         on_overflow: fail
     }
-    step patch = agent.run(agent: repairer, context: fix,
+    step patch = agent.run(agent: repairer, context: fix, tools: [exec.run@1, git.apply_patch@1],
         input: { base_sha: wt.base_sha, base_tree_ref: initial.tree_ref, prior_sha: initial.commit_sha })
     step sealed = call git.seal_snapshot@1(
         base_tree_ref: initial.tree_ref, base_sha: wt.base_sha, patch_ref: patch.patch_ref, timeout: 30s, retries: 0

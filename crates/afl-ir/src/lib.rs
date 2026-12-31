@@ -19,6 +19,7 @@ mod model;
 mod monitor;
 pub mod package;
 mod steps;
+mod tools;
 pub mod trust;
 pub mod value;
 
@@ -232,6 +233,8 @@ fn compile_resolved(
 fn parse_error(e: afl_lang::Diagnostic) -> Error {
     let code = match e.kind {
         afl_lang::DiagnosticKind::MissingReviseExit => "E0305",
+        afl_lang::DiagnosticKind::ToolContractRequired => "tools.contract_required",
+        afl_lang::DiagnosticKind::ToolContractMismatch => "tools.contract_mismatch",
         _ => "E0101",
     };
     error(code, e.span, e.message)

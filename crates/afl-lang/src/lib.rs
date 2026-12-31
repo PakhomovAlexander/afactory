@@ -29,6 +29,8 @@ pub enum DiagnosticKind {
     UnsupportedVersion,
     MissingReviseExit,
     NestingLimit,
+    ToolContractRequired,
+    ToolContractMismatch,
 }
 
 /// The first lexical or syntactic error, with its exact source range.

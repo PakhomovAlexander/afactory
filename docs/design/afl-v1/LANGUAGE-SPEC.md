@@ -2,7 +2,7 @@
 
 **Product Release:** AFL V1 (`1.0`) · **Language Header:** `afl 1` (`.afl`) · **Lockfile:** `afl.lock` (`afl-lock/1`) · **Trust Policy:** `afl-trust.toml` (`afl-trust/1`) · **Env Binding:** `afl.env.toml` (`afl-env/1`)  
 **Crates:** `crates/afl-lang` (~1.8k LOC frontend) · `crates/afl-ir` (`verify` + `optimize`) · `crates/afl-engine` · `crates/afl-sim` · `crates/af-connector`  
-**Schemas (independently versioned):** `afl/ir@4` · `afl/opt-report@1` · `afl/sourcemap@1` · `afl/diagnostics@1` · `afl/help@1` · `afl/decision@3` · `afl/signed-decision@3` (compat: `@2`) · `afl/auth-challenge@1` · `afl/status@1` · `afl/policy@9` · `afl-trust/1` · `afl-bundle/1` · `afl-lock/1` · `afl-ext/1` (manifest) · `afl-ext/rpc@1` (wire RPC) · `afl-harness@1` · `afl-env/1` · `afl/ext-test-report@1` · `afl/sim-suite@1`  
+**Schemas (independently versioned):** `afl/ir@6` · `afl/compilation@7` · `afl/opt-report@1` · `afl/sourcemap@1` · `afl/diagnostics@1` · `afl/help@1` · `afl/decision@3` · `afl/signed-decision@3` (compat: `@2`) · `afl/auth-challenge@1` · `afl/status@1` · `afl/policy@9` · `afl-trust/1` · `afl-bundle/1` · `afl-lock/1` · `afl-ext/1` (manifest) · `afl-ext/rpc@1` (wire RPC) · `afl-harness@1` · `afl-env/1` · `afl/ext-test-report@1` · `afl/sim-suite@2`  
 **CLI:** `af lang <init|check|validate|compile|test|dev|explain|help|ext|pkg|trust-dev-init|trust-preimage|auth-challenge|pin|start|resume|wait|restart|decide|status> [--json]`
 
 > **Design Status Notice (Pre-Implementation):** This specification defines the target **AFL V1 (`afl 1`)** language, type system, verifier, optimizer, and machine schemas. As of baseline `PakhomovAlexander/afactory` (`v0.15.3-rc.8` / `4c66a994d`), AFL crates (`crates/afl-*`) are **specified and planned, not yet implemented in Rust**. See [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md) for the exact `Stages 0–3 -> AFL V1.0-rc.1` delivery path vs deferred `Stages 4–7` capabilities.
@@ -19,7 +19,7 @@ AFL is a **public, domain-agnostic, agent-native language for Durable Agent-Nati
 1. **Durability as Syntax (Zero Replay Landmines):** Every `step` is an explicit durable checkpoint (`FrameKey@1`), surviving process crashes, OS sleep, host reboots, and multi-week waits without Temporal/DBOS-style host replay non-determinism bugs.
 2. **Provenance, Choice-Bound & Principal-Deduplicated Authority:** LLM outputs (`TaskOutput`), unpinned `--inputs` (`Untrusted`), and mutable memory cannot steer privileged sinks without a single-use `decide` receipt whose RFC 8785 JCS preimage commits to the permitted `authorized_choices`, exact consumer arguments (`E0506`), and principal-deduplicated signatures.
 3. **Single-Stage Semantics (Zero Staging Cliffs):** Every operator (`&&`, `||`, `is`, `within`, `-`, `branch`, `match`) evaluates in one deterministic IR semantics — never dual build-time vs runtime evaluation.
-4. **Total, Bounded, Optimizable Graphs:** No unrestricted recursion, unbounded `while`, or raw `memory` reads inside pure expressions. Workflows lower to finite, provably bounded `afl/ir@4` DAGs eligible for observational-equivalence optimization (`~_obs`).
+4. **Total, Bounded, Optimizable Graphs:** No unrestricted recursion, unbounded `while`, or raw `memory` reads inside pure expressions. Workflows lower to finite, provably bounded `afl/ir@6` DAGs eligible for observational-equivalence optimization (`~_obs`).
 5. **Cross-OS, Unconditionally Confined Extensions (`afl-ext/1`):** Host paths, credentials, and worker pools live in `afl.env.toml`; out-of-process workers always execute inside network-denied sandboxes with a forced broker proxy (or in-process pure WASM) across Linux, macOS, and Windows.
 
 ---
@@ -380,6 +380,35 @@ bindings at every step. An unproven chain keeps the ambiguity blocking.
 
 ---
 
+### Agent tool authority
+
+Put `tool_contract "afl.tools/1"` immediately after `afl 1` and before imports to
+select this contract. Each agent declares its ceiling with `accepts: [alias.operation@1]`.
+A template supplies a ceiling a derived agent may narrow. Every `agent.run` chooses its own
+subset with `tools: [alias.operation@1]`, `tools: [binding]`, or `tools: list_name`.
+An omitted ceiling or a missing or empty choice gives zero permissions at that level.
+Memory-bearing agents require empty ceilings and choices. Source without a selector can run
+with zero callable tools.
+
+A binding declares `tool binding = alias.operation@1 {}`. This release supports the built-in
+binding defaults and rejects nonempty binding records. An immutable
+`tool_list list_name = [binding, alias.operation@1]` expands at the call site. All references
+resolve to exact built-in operations in the pinned package closure. Local packages imported
+under the selector use `afl-package/2` with the same `tool_contract` in their descriptors.
+The lock binds the exact selector and declarations through the source digest.
+
+`workspace_access: readonly` limits workspace visibility. Choose workspace operations
+explicitly to use the existing AF-mediated read-only route. The
+[codebase planning example](scenarios/oneshot-readonly-codebase-plan.afl) declares a separate
+choice at each call. Provider and host admission still apply.
+
+The ordinary Claude subscription route requires a read-only call with an empty choice.
+A configured Claude implementer requires a writable call with exactly
+`@af/git@1.apply_patch@1` and `@std/exec@1.run@1` in either order. The latter runs the
+configured task check only. Both operations must appear in the ceiling and at the call
+site. The route checks the pinned model, role, result schema, source tree, local Git
+configuration and signed trust before the implementer can act.
+
 ## 6. Normative Schemas (`afl-env/1`, `afl-lock/1`, `afl-bundle/1`), Reference Package & Migration
 
 - **Normative `afl-env/1` (`afl.env.toml`) & `afl/policy@9` (`afl-policy.toml`):** `afl-env/1` defines `[runtime]` (`max_slew_ppm`), `[providers.<id>]` (`backend`, `endpoint`, `model`, `reasoning_effort`, `max_attempt_cost_usd`, `budget_enforcement: "hard" | "soft_per_attempt"`, `credential_ref`), `[pools.<name>]` (`os_targets[]` using standardized OS tokens `linux|macos|windows`, `worker_fingerprint`, **`max_lanes`**, `max_shm_bytes`, `placement_labels[]`), and `[extensions.<pkg>]` (`cas_root_rel`, `target_override`). Host admission permissions (`allow_unsafe_local_trust = false` default) live in host-controlled `/etc/af/host-admission.toml`. `afl/policy@9` defines workflow allowlists and bounds (`allowed_repos[]`, `allowed_metrics[]`, `etl_sources[]`, `trusted_issue_authors[]`, `org_ns`, and integer bounds such as `max_dev_rounds`) — completely separate from `[owners.*]`/`identity_directory`/`payee_directory`/`packages` in signed `afl-trust.toml`. See starter [scenarios/afl-policy.example.toml](scenarios/afl-policy.example.toml).
@@ -579,20 +608,26 @@ step go = call git.tag@1(repo: in.repo, sha: in.target_sha, endorse_with: approv
 }
 ```
 
-- **Normative JSON Contracts (`afl/help@1`, `afl/explain@1`, `afl/decision@3`, `afl/status@1`, `afl/ir@4`):**
+- **Normative JSON Contracts (`afl/help@1`, `afl/explain@1`, `afl/decision@3`, `afl/status@1`, `afl/ir@6`, `afl/compilation@7`):**
   - `afl/help@1` (closed discriminated union by `kind`): `{ schema: "afl/help@1", kind: "catalog", default_opt_mode: "none" | "default", constructs: [{ name, aliases?: [{ name, availability, unsupported_error_code? }], ebnf_rule, availability, unsupported_error_code? }], commands: [{ command, availability: "rc1" | "stage_4" | "stage_5" | "stage_6" | "stage_7", unsupported_error_code?: "E0901" }] } | { schema: "afl/help@1", kind: "construct", construct, aliases?: [{ name, availability, unsupported_error_code? }], ebnf_rule, availability, unsupported_error_code?: "E0901", properties: [{ name, type, required, default?, availability, unsupported_error_code? }], enum_variants?: [{ field, value, availability, unsupported_error_code? }], examples[] }` (reporting exact RC1 vs Stage 5 availability on both aliases like `.settled`, variants like `on_timeout`, and CLI subcommands like `pkg export` / `restart`).
     The implemented `on_exhaust`, `on_drain`, and `on_timeout` hook variants and their filters
     report `stage_5` and omit `unsupported_error_code`.
   - `afl/explain@1`: `{ schema: "afl/explain@1", code, title, summary, minimal_counterexample, remediation_steps[] }`.
   - `afl/decision@3`: `{ schema: "afl/decision@3", run_id, step_path, frame_key, pin_digest, nonce, authority: { quorum: { group, k }, require_groups[], all_of_groups[], exclude_principals_digest, allow_self_approval }, prompt_digest, state: "pending" | "approved" | "cancelled" | "escalated", signed_preimage_sha256?, consumer_op_id, consumer_args_jcs, changed_paths?, diff_ref?, authorized_choices[], choice_preimages: { "<choice>": { canonical_jcs_object, sha256 } }, received_principals[], excluded_principals[], expires_at_ms }` (exposing complete `AuthorityPredicate` and unsigned JCS preimages per choice; signers verify displayed patch matches `diff_digest` before signing).
   - `afl/status@1`: `{ schema, run_id, workflow_id, pin_digest, status: "running" | "waiting_decision" | "waiting_monitor" | "suspended_call" | "succeeded" | "cancelled" | "escalated" | "failed", reason?, error_code?, active_frames[], pending_decisions: afl/decision@3[], outputs? }`.
-  - `afl/ir@5`: `{ schema, afl_version: 1, workflow_id, ir_digest, inputs[], outputs[], opcodes[], edges[], opt_mode, opt_report?: "afl/opt-report@1" }` (adds typed `context.filesystem` and `agent.filesystem_access`; retired `afl/ir@1..@4` fail closed per ADR-0145).
+  - `afl/ir@6` adds the optional `tool_contract` selector and records the agent's ceiling and the
+    site's choices separately. Portable compilation uses `afl/compilation@7`. Recompile source for
+    a new invocation. Captured runs use their original pinned executable and authority.
 - **`afl/ext-test-report@1`:** Binds `manifest_digest` and requires exact non-empty set equality between `locked_targets[]` and the target closure in `afl.lock` (keyed by tagged `python|rust|wasm` target tuples, each binding `artifact_digest` and, when `kind == "harness"` or `runtime == "wasm"`, `harness_abi_version` / `wit_world_digest`); `cross_os_claim_eligible` is derived strictly as `true` iff every declared `os_support` platform in the manifest (and every locked target) has `status == "passed"` (zero `"not_tested"` or `"failed"`).
 - **`afl/sim-suite@2` (Closed Simulation Contract):**
   - Top-level required: `schema: "afl/sim-suite@2"`, `scenario`, `mocks_mode: "strict" | "permissive"`, `policy` (allowlists and numeric/path bounds only), `trust` (`{ owners: { <group>: Principal[] }, identity_directory?, payee_directory?, grant_delegations?: { "<name>": { authority_group, allowed_ops[], max_sends, scope_keys[] } } }`), and `cases[]`. Retired `afl/sim-suite@1` fails closed per ADR-0145.
   - Each `case` requires `{ name, run_meta: { started_by, requested_by?, requester_attestation?: { nonce, verified, status?: "ok" | "missing" | "stale" | "replayed" }, start_time }, inputs, mocks, expect }` plus optional `bytestore_fixtures` (Arrow fixture shards/traps keyed by `manifest_digest` / `bytestore://`) and `cumulative_diff_proofs`.
   - `mocks` map `StepPath := Segment ("/" Segment)*; Segment := IDENT ("@" (INT | "*"))? ("#" IDENT)?` (`#IDENT` addresses `for_batch`/`for_each` shard item keys; named `step x = branch ...` / `match ...` scopes inner `step`s and `decide`s cleanly under `x/<inner_step>`) to a single composable mock object `{ expect_input?, expect_mounts?, expect_filesystem?, latency_ms?, present?, value?, decision?, signers?, bound_payload_digest?, error?, ...output_fields }`. In `"strict"` mode, any missing schema-declared or projected/bound output field fails with `E0803`. Exact selectors override `@*` wildcards; duplicate overlapping selectors fail schema validation; unused `@*` triggers `E0802`.
-  - **Explicit Filesystem Dataflow (`AFLIP-2026-12-23-explicit-filesystem-dataflow`):** Workflows pass typed mountable values (`@af/git@1.RepoTree` emitted by `@af/git@1.snapshot_repo@1` / `checkout_worktree@1` / `seal_snapshot@1` with `afl/repo-tree@2` descriptors, `@std/fs@1.DirRef` with `afl/fs-dir@1` descriptors, or single-file `ArtifactRef`) into `context.filesystem: { cwd?, entries: { "<rel-path>": { source, access, paths? } } }`, paired bidirectionally (`E0407`) with `agent.filesystem_access: "none" | "read_only" | "read_write"` (`read_write` deferred with `E0901`). Static checks enforce non-overlapping NFC + Unicode case-folded paths (`E0201`), `Trust` meet propagation with `OutputTrust = Meet(EffectiveTrust, TaskOutput)` (`E0401`), and zero ambient host paths. Native `codex-cli` and `agy-cli` subscription adapters execute directly inside fail-closed OS read-only confinement (`bwrap --ro-bind` / `sandbox-exec` / `AppContainer`, binding only declared mounts, runtime paths, private `$TMPDIR`, and the admitted CLI profile — never `/etc/af`, `runs.sqlite`, or sibling attempts) with CLI-level web/MCP/write tools disabled, `Transcript::parse` allowlists, and `budget_enforcement = "soft_per_attempt"` (reserving the full Attempt ceiling pre-dispatch and enforcing `E_TOKEN_CEILING_EXCEEDED` on observed turn usage).
+  - **Explicit filesystem dataflow** pairs typed `context.filesystem` entries with
+    `filesystem_access: read_only`. The compiler checks normalized paths, overlapping mounts,
+    source provenance and output trust. Native CLI turns requiring filesystem tools from a mount
+    are refused by this release. The earlier filesystem execution path stays available to
+    captures on their original pinned release.
   - `expect` supports closed `{ status, reason?, error_code?, outputs?, derived_for_batch?, audited_dropped_signers?, valid_quorum_count?, events_observed?, within_grant_limit? }`, with closed `expect.reason` set: `decide_expired`, `decide_expired_short_quorum`, `decide_excluded_and_expired`, `decide_unsatisfiable_escalated`, `max_quarantine_exceeded`, `monitor_exhausted`.
 
 ---

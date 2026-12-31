@@ -1607,29 +1607,29 @@ workflow simple_v5 {
 }
 "#,
     );
-    assert_eq!(artifact.ir.schema, "afl/ir@5");
+    assert_eq!(artifact.ir.schema, "afl/ir@6");
     let current_json = serde_json::to_string(&artifact.ir).unwrap();
-    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@5 parses cleanly");
+    afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@6 parses cleanly");
 
-    for legacy in ["afl/ir@1", "afl/ir@2", "afl/ir@3", "afl/ir@4"] {
+    for legacy in ["afl/ir@1", "afl/ir@2", "afl/ir@3", "afl/ir@4", "afl/ir@5"] {
         let mut old_value: serde_json::Value = serde_json::from_str(&current_json).unwrap();
         old_value["schema"] = serde_json::json!(legacy);
         let old_json = serde_json::to_string(&old_value).unwrap();
         let err =
             afl_ir::Ir::parse_identity(&old_json).expect_err(&format!("{legacy} must be refused"));
         assert!(
-            err.contains("afl/ir@5"),
+            err.contains("afl/ir@6"),
             "unexpected refusal error for {legacy}: {err}"
         );
     }
 }
 
 #[test]
-fn monitor_grant_round_trips_in_ir_v5_and_v4_is_refused() {
+fn monitor_grant_round_trips_in_ir_v6_and_v4_is_refused() {
     let artifact = verify(include_str!(
         "../../afl-lang/tests/fixtures/podcast-episode.afl"
     ));
-    assert_eq!(artifact.ir.schema, "afl/ir@5");
+    assert_eq!(artifact.ir.schema, "afl/ir@6");
     let current = serde_json::to_value(&artifact.ir).unwrap();
     let parsed = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
     assert_eq!(serde_json::to_value(&parsed).unwrap(), current);
@@ -1640,7 +1640,7 @@ fn monitor_grant_round_trips_in_ir_v5_and_v4_is_refused() {
         let mut old = afl_ir::Ir::parse_identity(&current.to_string()).unwrap();
         old.schema = legacy.into();
         let error = old.check_identity().unwrap_err();
-        assert!(error.contains("expected afl/ir@5"), "{error}");
+        assert!(error.contains("expected afl/ir@6"), "{error}");
     }
 }
 
@@ -2531,7 +2531,7 @@ workflow watch_issue {
 }
 "#;
     let compiled = verify(on_diff_external_until);
-    assert_eq!(compiled.ir.schema, "afl/ir@5");
+    assert_eq!(compiled.ir.schema, "afl/ir@6");
     let mon = compiled
         .ir
         .opcodes
@@ -3164,13 +3164,13 @@ workflow suspend_and_hooks {
 }
 
 #[test]
-fn readonly_workspace_access_call_round_trips_in_ir_v5_and_rejects_invalid_operands() {
-    let artifact = verify(include_str!(
-        "../../../docs/design/afl-v1/scenarios/oneshot-readonly-codebase-plan.afl"
-    ));
-    assert_eq!(artifact.ir.schema, "afl/ir@5");
+fn readonly_workspace_access_call_round_trips_in_ir_v6_and_rejects_invalid_operands() {
+    let source =
+        include_str!("../../../docs/design/afl-v1/scenarios/oneshot-readonly-codebase-plan.afl");
+    let artifact = verify(source);
+    assert_eq!(artifact.ir.schema, "afl/ir@6");
     let current_json = serde_json::to_string(&artifact.ir).unwrap();
-    let parsed = afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@5 parses cleanly");
+    let parsed = afl_ir::Ir::parse_identity(&current_json).expect("afl/ir@6 parses cleanly");
     let call = parsed
         .opcodes
         .iter()
@@ -3207,6 +3207,35 @@ fn readonly_workspace_access_call_round_trips_in_ir_v5_and_rejects_invalid_opera
     call.operands["operation"] = serde_json::json!("@af/git@1.read_files@1");
     let err = non_agent.check_identity().unwrap_err();
     assert!(err.contains("invalid call operands"), "{err}");
+
+    for (agent, removed, retained) in [
+        ("planner", "draft", "audit"),
+        ("evaluator", "audit", "draft"),
+    ] {
+        let choice = format!(
+            "agent: {agent}\n    tools: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]"
+        );
+        assert!(source.contains(&choice), "{agent}");
+        let narrowed = verify(&source.replace(&choice, &format!("agent: {agent}")));
+        let tools = |path| {
+            &narrowed
+                .ir
+                .opcodes
+                .iter()
+                .find(|op| op.path == path)
+                .unwrap()
+                .operands["tools"]
+        };
+        assert_eq!(tools(removed), &serde_json::json!([]));
+        assert_eq!(
+            tools(retained),
+            &serde_json::json!([
+                "@af/workspace@1.list_files@1",
+                "@af/workspace@1.read_file@1",
+                "@af/workspace@1.search@1"
+            ])
+        );
+    }
 }
 
 #[test]
@@ -3350,7 +3379,7 @@ workflow explicit_fs_ok {
 }
 "#;
     let compiled = verify(valid);
-    assert_eq!(compiled.ir.schema, "afl/ir@5");
+    assert_eq!(compiled.ir.schema, "afl/ir@6");
     let plan_ctx = compiled
         .ir
         .opcodes
@@ -3497,4 +3526,187 @@ workflow verified_cap {
         .find(|op| op.op == "call" && op.path == "r")
         .expect("r call");
     assert_eq!(r_call.operands["completion"], "TaskOutput");
+}
+
+const TOOL_WORKFLOW: &str = r#"afl 1
+tool_contract "afl.tools/1"
+import "@af/workspace@1" as ws
+
+tool read = ws.read_file@1 {}
+tool_list reader_tools = [read]
+
+agent template base {
+  accepts: [ws.read_file@1, ws.search@1]
+}
+
+workflow tools_example {
+  limits { max_active_wall: 1m, max_wall: 1m, max_cost_usd: 1 }
+  agent reader from base {
+    accepts: [ws.read_file@1]
+    provider: env.reader
+    workspace_access: readonly
+    result_schema: "@std/agent@1/ReviewReport"
+    timeout: 5s
+  }
+  step read = agent.run(agent: reader, tools: reader_tools)
+  step omitted = agent.run(agent: reader)
+  step empty = agent.run(agent: reader, tools: [])
+  outputs { report: read }
+}
+"#;
+
+#[test]
+fn tool_contract_is_explicit_at_each_expanded_call() {
+    let ir = verify(TOOL_WORKFLOW).ir;
+    let tools = |name| {
+        ir.opcodes
+            .iter()
+            .find(|op| op.path == name)
+            .unwrap()
+            .operands["tools"]
+            .clone()
+    };
+    assert_eq!(
+        tools("read"),
+        serde_json::json!(["@af/workspace@1.read_file@1"])
+    );
+    assert_eq!(tools("omitted"), serde_json::json!([]));
+    assert_eq!(tools("empty"), serde_json::json!([]));
+    afl_ir::Ir::parse_identity(&serde_json::to_string(&ir).unwrap()).unwrap();
+
+    let unselected = TOOL_WORKFLOW
+        .lines()
+        .filter(|line| {
+            !["tool", "    accepts:", "  accepts:", "  step read"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("report: read", "report: omitted");
+    let ir = verify(&unselected).ir;
+    assert!(ir.tool_contract.is_none());
+    for call in ir.opcodes.iter().filter(|op| op.op == "call") {
+        assert_eq!(call.operands["tools"], serde_json::json!([]));
+    }
+    for source in [
+        unselected.replace("agent: reader)", "agent: reader, tools: [ws.read_file@1])"),
+        unselected.replace(
+            "workspace_access: readonly",
+            "workspace_access: readonly\n    tools: [ws.read_file]",
+        ),
+        unselected.replace(
+            "workflow tools_example",
+            "defaults @std/agent@1 { tools: [ws.read_file] }\nworkflow tools_example",
+        ),
+    ] {
+        reject(&source, "tools.contract_required");
+    }
+}
+
+#[test]
+fn tool_contract_refuses_invalid_source_before_execution() {
+    for (old, new, code) in [
+        (
+            "tool_contract \"afl.tools/1\"",
+            "tool_contract \"afl.tools/2\"",
+            "tools.contract_mismatch",
+        ),
+        (
+            "tool_contract \"afl.tools/1\"",
+            "tool_contract afl",
+            "tools.contract_mismatch",
+        ),
+        (
+            "tool_contract \"afl.tools/1\"",
+            "tool_contract \"afl.tools/1\"\ntool_contract \"afl.tools/1\"",
+            "tools.contract_mismatch",
+        ),
+        (
+            "import \"@af/workspace@1\" as ws",
+            "import \"@af/workspace@1\" as ws\ntool_contract \"afl.tools/1\"",
+            "tools.contract_mismatch",
+        ),
+        (
+            "tool read = ws.read_file@1",
+            "tool read = ws.read_file@2",
+            "tools.contract_mismatch",
+        ),
+        (
+            "tool read = ws.read_file@1",
+            "tool read = ws.unknown@1",
+            "tools.contract_mismatch",
+        ),
+        (
+            "ws.read_file@1 {}",
+            "ws.read_file@1 { path: \"README.md\" }",
+            "E0407",
+        ),
+        ("[read]", "[read, ws.read_file@1]", "E0407"),
+        ("[read]", "[reader_tools]", "E0407"),
+        (
+            "workflow tools_example",
+            "defaults @std/agent@1 { tools: [ws.read_file@1] }\nworkflow tools_example",
+            "E0407",
+        ),
+        ("tools: reader_tools", "tools: [ws.search@1]", "E0407"),
+        (
+            "accepts: [ws.read_file@1]",
+            "accepts: [ws.list_files@1]",
+            "E0407",
+        ),
+        ("accepts: [ws.read_file@1]", "tools: []", "E0407"),
+        ("tools: reader_tools", "accepts: []", "E0407"),
+        ("tools: reader_tools", "tools: [ws.read_file]", "E0407"),
+        (
+            "workspace_access: readonly",
+            "workspace_access: readwrite",
+            "E0407",
+        ),
+        (
+            "workspace_access: readonly",
+            "workspace_access: readonly\n    memory: []",
+            "E0407",
+        ),
+    ] {
+        reject(&TOOL_WORKFLOW.replace(old, new), code);
+    }
+}
+
+#[test]
+fn tool_contract_ir_rejects_authority_tampering_before_digest_validation() {
+    let ir = verify(TOOL_WORKFLOW).ir;
+    for (key, value) in [
+        ("tools", serde_json::json!(["@af/workspace@1.search@1"])),
+        ("tools", serde_json::json!(["@af/workspace@1.read_file@2"])),
+        (
+            "tools",
+            serde_json::json!(["@af/workspace@1.read_file@1", "@af/workspace@1.read_file@1"]),
+        ),
+        ("accepts", serde_json::json!([])),
+        ("memory", serde_json::json!([{"path": "memory"}])),
+        ("read_only", serde_json::json!(false)),
+    ] {
+        let mut tampered: afl_ir::Ir =
+            serde_json::from_value(serde_json::to_value(&ir).unwrap()).unwrap();
+        let call = tampered
+            .opcodes
+            .iter_mut()
+            .find(|op| op.path == "read")
+            .unwrap();
+        call.operands[key] = value;
+        assert_eq!(
+            tampered.check_identity().unwrap_err(),
+            "invalid call operands",
+            "{key}"
+        );
+    }
+    let mut stripped = ir;
+    stripped.tool_contract = None;
+    assert!(
+        stripped
+            .check_identity()
+            .unwrap_err()
+            .contains("tools.contract_required")
+    );
 }

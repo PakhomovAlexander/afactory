@@ -12,6 +12,10 @@ Provider, Docker, systemd or claw-3 coverage.
 [The pinned AFL V1 workflows](../.af/afl/backlog/) stage the author, independent
 verifier, triage disposition and composed triage flow for offline validation. Run
 the four strict simulation suites from the repository root with the checkout's AFL compiler.
+All four select `afl.tools/1`. The triagers omit per-call choices, so their Snapshot
+evidence and read-only mounts grant zero callable tools. The simulations exercise
+report lineage and mount provenance. The subscription adapters refuse filesystem
+contexts that would require native tools.
 
 ```sh
 cargo build --locked --bin af

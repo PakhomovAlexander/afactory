@@ -105,28 +105,29 @@ impl Construct {
                     property("result_schema", "SchemaName | BundledSchemaId", true),
                     property("model", "Text", false),
                     property("role", "Text", false),
-                    property("tools", "List<Tool>", false),
+                    property("accepts", "List<OperationRef>", false),
                     property("memory", "List<Memory>", false)
                 ]);
                 entry["execution_modes"] = json!([
                     {
                         "mode": "zero_tool_read_only",
-                        "declaration": "read_only: true (workspace_access omitted or `none`)",
+                        "declaration": "read_only: true with tools omitted or []",
                         "behavior": "Pure text/structured completion in an empty scratch directory; any tool call is rejected with E_READONLY_TOOL_ATTEMPT."
                     },
                     {
                         "mode": "codebase_browsing_read_only",
-                        "declaration": "read_only: true, workspace_access: readonly",
-                        "behavior": "Sandboxed read-only inspection of a workspace (--workspace <DIR> or host readonly_workspace). agy allows read_file + read-only run_command; codex runs --sandbox read-only. Mutating/network/MCP/subagent tools fail with E_DISALLOWED_TOOL."
+                        "declaration": "Select afl.tools/1, declare workspace_access: readonly and accepts on the agent, and choose named workspace operations at agent.run.",
+                        "behavior": "AF mediates the explicitly chosen workspace read operations inside the admitted directory. The provider CLI runs with native tools disabled."
                     },
                     {
                         "mode": "bounded_implementer",
-                        "declaration": "read_only: false, workspace_access: readwrite, tools: [exec.run, git.apply_patch]",
+                        "declaration": "select afl.tools/1, declare accepts: [exec.run@1, git.apply_patch@1] on the writable agent, and set tools: [exec.run@1, git.apply_patch@1] at agent.run",
                         "behavior": "Produces verified PatchCandidate diffs inside an isolated host-admitted implementer checkout."
                     }
                 ]);
                 entry["examples"] = json!([
-                    r#"agent planner { provider: env.agy_neon, timeout: 6m, read_only: true, workspace_access: readonly, result_schema: ImplementationPlan }"#
+                    r#"agent planner { provider: env.agy_neon, timeout: 6m, workspace_access: readonly, accepts: [ws.read_file@1], result_schema: ImplementationPlan }"#,
+                    r#"step plan = agent.run(agent: planner, tools: [ws.read_file@1])"#
                 ]);
             }
             "schema" => {

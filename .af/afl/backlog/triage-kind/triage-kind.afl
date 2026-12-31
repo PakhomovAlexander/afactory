@@ -1,4 +1,5 @@
 afl 1
+tool_contract "afl.tools/1"
 
 schema TriageEvidence {
   issue: Int
