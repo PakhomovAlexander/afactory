@@ -190,18 +190,23 @@ workflows (`Review a PR` and `Issue -> PR`).
 ### Reproducible asset generation
 
 Regenerate all derived assets with `python3 brand/gen.py` (or `python3 brand/gen.py --banners-only`
-for `banner/*` only). Prerequisites are Python 3 (standard library only, no Pillow) and
-`rsvg-convert` (`librsvg` built with Fontconfig; `brew install librsvg` on macOS,
-`sudo apt install librsvg2-bin` on Debian/Ubuntu).
+for `banner/*` only). Prerequisites are Python 3 (standard library only, no Pillow),
+`rsvg-convert` (`librsvg` with Fontconfig support), and `fc-match` (`fontconfig`):
+`brew install librsvg fontconfig` on macOS, or `sudo apt install librsvg2-bin fontconfig` on
+Debian/Ubuntu.
 
-To prevent system-font drift when rasterising `banner/social-preview.png` and `banner/og.png`,
-`brand/gen.py` verifies `brand/fonts/FiraCode-VF.ttf` (unmodified Fira Code 6.2 variable font,
-SIL Open Font License 1.1 in `brand/fonts/OFL.txt`) against its pinned SHA-256 digest and runs
-`rsvg-convert` at 96 DPI with `PANGOCAIRO_BACKEND=fc`, an isolated ephemeral `FONTCONFIG_FILE`
-containing only `brand/fonts/` (`hinting=false`, `autohint=false`, `antialias=true`,
-`rgba=none`), and isolated `HOME` / `XDG_*` paths. If `fc-match` is installed, `gen.py` asserts
-that Regular, Medium, SemiBold, and `monospace` all resolve strictly to `brand/fonts/FiraCode-VF.ttf`
-before rasterising, failing closed on missing or modified fonts.
+To prevent system-font drift when rasterising PNGs (`banner/social-preview.png`, `banner/og.png`,
+`mark/favicon-*.png`, and `worker/worker-*.png`), `brand/gen.py` verifies
+`brand/fonts/FiraCode-VF.ttf` (unmodified Fira Code 6.2 variable font, SIL Open Font License 1.1
+in `brand/fonts/OFL.txt`) against its pinned SHA-256 digest and runs every `rsvg-convert` call
+at 96 DPI with `PANGOCAIRO_BACKEND=fc`, an isolated ephemeral `FONTCONFIG_FILE` containing only
+`brand/fonts/` (`hinting=false`, `autohint=false`, `antialias=true`, `rgba=none`), and isolated
+`HOME` / `XDG_*` paths. Before rasterising any asset, `gen.py` requires `fc-match` to resolve
+Regular, Medium, SemiBold, and `monospace` strictly to `brand/fonts/FiraCode-VF.ttf`, and runs
+an empirical probe confirming `rsvg-convert` honours `PANGOCAIRO_BACKEND=fc` and `FONTCONFIG_FILE`
+(comparing a tiny text SVG rendered against `brand/fonts/` versus an empty font directory),
+failing closed if tools are missing, the font digest mismatches, or `rsvg-convert` ignores the
+isolated Fontconfig environment.
 
 ## The TUI
 

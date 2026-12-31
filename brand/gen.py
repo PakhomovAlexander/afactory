@@ -23,10 +23,11 @@ Derived files:
   banner/og.{svg,png}                   1200x630, website Open Graph card
   ascii.txt                    the ASCII worker and wordmark for terminals
 
-Needs `rsvg-convert` (librsvg built with fontconfig) and Python 3 standard
-library only — no Pillow or system-installed fonts are required. Text rasterisation
-uses the pinned `fonts/FiraCode-VF.ttf` (SHA-256 verified) under an isolated
-Fontconfig environment (`PANGOCAIRO_BACKEND=fc`, hinting off, `rgba=none`, 96 DPI).
+Needs `rsvg-convert` (librsvg with Fontconfig backend), `fc-match` (fontconfig),
+and Python 3 standard library only — no Pillow or system-installed fonts are
+required. All PNG rasterisation runs at 96 DPI under an isolated Fontconfig
+environment (`PANGOCAIRO_BACKEND=fc`, hinting off, `rgba=none`) pinned to
+`fonts/FiraCode-VF.ttf` (SHA-256 verified, empirically probed before rendering).
 Pass `--banners-only` to regenerate only `brand/banner/*`.
 """
 
@@ -373,13 +374,8 @@ def verify_pinned_font() -> Path:
     return font_path
 
 
-def pinned_font_env(tmp_dir: Path) -> dict[str, str]:
-    """Build an isolated Fontconfig environment containing only the pinned Fira Code font."""
-    font_path = verify_pinned_font()
-    ver = subprocess.run(["rsvg-convert", "--version"], check=True, capture_output=True, text=True)
-    if "fontconfig" not in ver.stdout.lower():
-        raise RuntimeError("rsvg-convert must be built with fontconfig for deterministic card rasterisation")
-
+def build_fontconfig_env(tmp_dir: Path, font_dir: Path) -> dict[str, str]:
+    """Build a hermetically isolated Fontconfig environment pointing only at `font_dir`."""
     fc_cache = tmp_dir / "fc-cache"
     empty_home = tmp_dir / "home"
     for d in (fc_cache, empty_home, tmp_dir / "config", tmp_dir / "data", tmp_dir / "cache"):
@@ -394,7 +390,7 @@ def pinned_font_env(tmp_dir: Path) -> dict[str, str]:
         '<?xml version="1.0"?>\n'
         '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n'
         "<fontconfig>\n"
-        f"  <dir>{html.escape(str(font_path.parent))}</dir>\n"
+        f"  <dir>{html.escape(str(font_dir))}</dir>\n"
         f"  <cachedir>{html.escape(str(fc_cache))}</cachedir>\n"
         '  <match target="font">\n'
         '    <edit name="hinting" mode="assign"><bool>false</bool></edit>\n'
@@ -406,7 +402,7 @@ def pinned_font_env(tmp_dir: Path) -> dict[str, str]:
         "</fontconfig>\n"
     )
 
-    env = {
+    return {
         "PATH": os.environ.get("PATH", ""),
         "LC_ALL": "C",
         "HOME": str(empty_home),
@@ -418,26 +414,112 @@ def pinned_font_env(tmp_dir: Path) -> dict[str, str]:
         "FONTCONFIG_PATH": str(tmp_dir),
     }
 
-    if shutil.which("fc-match", path=env["PATH"]):
-        for query in (
-            "Fira Code:weight=regular",
-            "Fira Code:weight=medium",
-            "Fira Code:weight=semibold",
-            "monospace",
-        ):
-            res = subprocess.run(
-                ["fc-match", "--format=%{file}\n", query],
-                check=True,
-                capture_output=True,
-                text=True,
-                env=env,
-            )
-            matched = Path(res.stdout.strip()).resolve()
-            if matched != font_path:
-                raise RuntimeError(
-                    f"isolated fontconfig resolved {query!r} to {matched}, expected {font_path}"
-                )
 
+def probe_rsvg_fontconfig(tmp_dir: Path, pinned_env: dict[str, str]) -> None:
+    """Empirically verify `rsvg-convert` honours PANGOCAIRO_BACKEND=fc + FONTCONFIG_FILE."""
+    probe_dir = tmp_dir / "fc-probe"
+    empty_fonts = probe_dir / "empty-fonts"
+    empty_fonts.mkdir(parents=True, exist_ok=True)
+    probe_svg = probe_dir / "probe.svg"
+    probe_svg.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="40" viewBox="0 0 160 40">\n'
+        '  <rect width="160" height="40" fill="#0F0F0F"/>\n'
+        '  <text x="8" y="28" font-family="\'Fira Code\', monospace" font-size="20" '
+        'font-weight="600" fill="#F6EDE4">AF -&gt; 01</text>\n'
+        "</svg>\n"
+    )
+
+    pinned_png = probe_dir / "pinned.png"
+    subprocess.run(
+        [
+            "rsvg-convert",
+            "--dpi-x=96",
+            "--dpi-y=96",
+            "-w",
+            "160",
+            "-h",
+            "40",
+            str(probe_svg),
+            "-o",
+            str(pinned_png),
+        ],
+        check=True,
+        env=pinned_env,
+        capture_output=True,
+    )
+    pinned_bytes = pinned_png.read_bytes()
+    if not pinned_bytes:
+        raise RuntimeError("rsvg-convert produced empty output for pinned-font capability probe")
+
+    empty_env = build_fontconfig_env(probe_dir / "empty-env", empty_fonts)
+    empty_png = probe_dir / "empty.png"
+    empty_res = subprocess.run(
+        [
+            "rsvg-convert",
+            "--dpi-x=96",
+            "--dpi-y=96",
+            "-w",
+            "160",
+            "-h",
+            "40",
+            str(probe_svg),
+            "-o",
+            str(empty_png),
+        ],
+        env=empty_env,
+        capture_output=True,
+    )
+    empty_bytes = empty_png.read_bytes() if empty_png.is_file() else b""
+    if empty_res.returncode == 0 and empty_bytes == pinned_bytes:
+        raise RuntimeError(
+            "rsvg-convert ignored PANGOCAIRO_BACKEND=fc / FONTCONFIG_FILE "
+            "(identical probe output with pinned vs empty font directory); "
+            "ensure librsvg is built with Fontconfig support"
+        )
+
+
+def pinned_font_env(tmp_dir: Path) -> dict[str, str]:
+    """Build and empirically verify an isolated Fontconfig environment for the pinned font."""
+    font_path = verify_pinned_font()
+    path_env = os.environ.get("PATH", "")
+    if not shutil.which("rsvg-convert", path=path_env):
+        raise RuntimeError(
+            "missing required tool `rsvg-convert` (install librsvg: "
+            "`brew install librsvg fontconfig` on macOS, `sudo apt install librsvg2-bin fontconfig` on Debian/Ubuntu)"
+        )
+    subprocess.run(["rsvg-convert", "--version"], check=True, capture_output=True, text=True)
+
+    if not shutil.which("fc-match", path=path_env):
+        raise RuntimeError(
+            "missing required tool `fc-match` (install fontconfig: "
+            "`brew install fontconfig` on macOS, `sudo apt install fontconfig` on Debian/Ubuntu)"
+        )
+
+    env = build_fontconfig_env(tmp_dir, font_path.parent)
+
+    for query in (
+        "Fira Code:weight=regular",
+        "Fira Code:weight=medium",
+        "Fira Code:weight=semibold",
+        "monospace",
+    ):
+        res = subprocess.run(
+            ["fc-match", "--format=%{file}\n", query],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        matched_raw = res.stdout.strip()
+        if not matched_raw:
+            raise RuntimeError(f"isolated fontconfig returned no font for {query!r}")
+        matched = Path(matched_raw).resolve()
+        if matched != font_path:
+            raise RuntimeError(
+                f"isolated fontconfig resolved {query!r} to {matched}, expected {font_path}"
+            )
+
+    probe_rsvg_fontconfig(tmp_dir, env)
     return env
 
 
@@ -607,12 +689,24 @@ def social_card(out: Path, stem: str, W: int, H: int, viewbox, letters, bodies, 
 
 
 # ---- rasters -----------------------------------------------------------------
-def rasterise(mark_dir: Path, worker_dir: Path):
+def rasterise(mark_dir: Path, worker_dir: Path, font_env: dict[str, str]):
     src = mark_dir / "mark.svg"
     for size, scale in ((16, 1), (32, 2), (512, 32)):
         subprocess.run(
-            ["rsvg-convert", "-w", str(16 * scale), "-h", str(16 * scale), str(src), "-o", str(mark_dir / f"favicon-{size}.png")],
+            [
+                "rsvg-convert",
+                "--dpi-x=96",
+                "--dpi-y=96",
+                "-w",
+                str(16 * scale),
+                "-h",
+                str(16 * scale),
+                str(src),
+                "-o",
+                str(mark_dir / f"favicon-{size}.png"),
+            ],
             check=True,
+            env=font_env,
         )
     # 180: an integer 11x render (176) padded to 180 keeps the pixels square without Pillow.
     tile_body = (
@@ -626,15 +720,37 @@ def rasterise(mark_dir: Path, worker_dir: Path):
     tmp_svg.write_text(svg(180, 180, "0 0 180 180", tile_body, "afactory", ' shape-rendering="crispEdges"'))
     try:
         subprocess.run(
-            ["rsvg-convert", "-w", "180", "-h", "180", str(tmp_svg), "-o", str(mark_dir / "favicon-180.png")],
+            [
+                "rsvg-convert",
+                "--dpi-x=96",
+                "--dpi-y=96",
+                "-w",
+                "180",
+                "-h",
+                "180",
+                str(tmp_svg),
+                "-o",
+                str(mark_dir / "favicon-180.png"),
+            ],
             check=True,
+            env=font_env,
         )
     finally:
         tmp_svg.unlink(missing_ok=True)
     for name in WORKERS:
         subprocess.run(
-            ["rsvg-convert", "-w", "202", str(worker_dir / f"worker-{name}.svg"), "-o", str(worker_dir / f"worker-{name}.png")],
+            [
+                "rsvg-convert",
+                "--dpi-x=96",
+                "--dpi-y=96",
+                "-w",
+                "202",
+                str(worker_dir / f"worker-{name}.svg"),
+                "-o",
+                str(worker_dir / f"worker-{name}.png"),
+            ],
             check=True,
+            env=font_env,
         )
 
 
@@ -696,7 +812,7 @@ def main():
         banners(banner, viewbox, letters, bodies, eyes)
         social_card(banner, "social-preview", 1280, 640, viewbox, letters, bodies, eyes, font_env)
         social_card(banner, "og", 1200, 630, viewbox, letters, bodies, eyes, font_env)
-        rasterise(mark, worker)
+        rasterise(mark, worker, font_env)
         (HERE / "ascii.txt").write_text(ASCII)
         print("brand assets regenerated under", HERE)
 
