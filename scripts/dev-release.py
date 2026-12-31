@@ -71,7 +71,7 @@ _SHARDED_CLASS_RE = re.compile(
 _UNSHARDED_CLASS_RE = re.compile(
     r'^validation / class ([a-z0-9_-]+) \((ubuntu-latest|macos-latest)\)$'
 )
-_AFL_NATIVE_REFERENCE_JOBS = frozenset({
+_AFL_NATIVE_REFERENCE_GATE_JOBS = frozenset({
     'classify AFL native reference scope',
     'AFL native reference gate',
 })
@@ -89,12 +89,6 @@ _UNEXPANDED_SKIPPED_VALIDATION_JOBS = frozenset({
 })
 
 
-def _is_afl_native_reference_job(name):
-    return isinstance(name, str) and (
-        name.startswith('afl-native-reference / ') or name in _AFL_NATIVE_REFERENCE_JOBS
-    )
-
-
 def _is_mutually_exclusive_skipped_validation_job(job, *, has_split_base):
     if not (isinstance(job, dict) and job.get('status') == 'completed' and job.get('conclusion') == 'skipped'):
         return False
@@ -106,19 +100,33 @@ def _is_mutually_exclusive_skipped_validation_job(job, *, has_split_base):
 
 def _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted):
     """Verify exact job roster for Linux-only (#1439), legacy/shadow, Linux-only-check, or split-base cutover."""
+    afl_gate_jobs = observed_names & _AFL_NATIVE_REFERENCE_GATE_JOBS
+    if afl_gate_jobs and afl_gate_jobs != _AFL_NATIVE_REFERENCE_GATE_JOBS:
+        return None
+    afl_gate_deps = (
+        {
+            'classify AFL native reference scope': (),
+            'AFL native reference gate': ('classify AFL native reference scope',),
+        }
+        if afl_gate_jobs
+        else {}
+    )
     hosted_names = {'validation / ' + job for job in hosted}
     linux_check = {'validation / check (ubuntu-latest)'}
     linux_base = {'validation / base (ubuntu-latest)'}
     linux_classes = {'validation / class %s (ubuntu-latest)' % c for c in selected_classes}
     linux_only_unsharded = (
         {'validation / resolve', 'validation / lint'}
-        | linux_base | linux_check | linux_classes | hosted_names
+        | linux_base | linux_check | linux_classes | hosted_names | afl_gate_jobs
     )
     if observed_names == linux_only_unsharded:
         upstream_of_gates = tuple(sorted({'validation / resolve'} | linux_base | linux_classes | hosted_names))
         causal_dependencies = {
-            name: ('validation / resolve',)
-            for name in linux_base | linux_classes | hosted_names
+            **afl_gate_deps,
+            **{
+                name: ('validation / resolve',)
+                for name in linux_base | linux_classes | hosted_names
+            },
         }
         for name in {'validation / lint'} | linux_check:
             causal_dependencies[name] = upstream_of_gates
@@ -139,14 +147,17 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
         'validation / check (ubuntu-latest)',
         'validation / check (macos-latest)',
     }
-    legacy = {'validation / resolve', 'validation / lint'} | base_jobs | legacy_checks | unsharded_classes | hosted_names
+    legacy = {'validation / resolve', 'validation / lint'} | base_jobs | legacy_checks | unsharded_classes | hosted_names | afl_gate_jobs
     linux_only_check = legacy - {'validation / check (macos-latest)'}
     if observed_names == legacy or observed_names == linux_only_check:
         check_jobs = legacy_checks if observed_names == legacy else linux_check
         upstream_of_gates = tuple(sorted({'validation / resolve'} | base_jobs | unsharded_classes | hosted_names))
         causal_dependencies = {
-            name: ('validation / resolve',)
-            for name in base_jobs | unsharded_classes | hosted_names
+            **afl_gate_deps,
+            **{
+                name: ('validation / resolve',)
+                for name in base_jobs | unsharded_classes | hosted_names
+            },
         }
         for name in {'validation / lint'} | check_jobs:
             causal_dependencies[name] = upstream_of_gates
@@ -183,6 +194,7 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
         | base_smoke_jobs
         | archive_jobs
         | hosted_names
+        | afl_gate_jobs
     )
     if not split_base_fixed <= observed_names:
         return None
@@ -227,8 +239,11 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
         {'validation / resolve'} | base_lint_jobs | archive_jobs | base_smoke_jobs | class_jobs | hosted_names
     ))
     causal_dependencies = {
-        name: ('validation / resolve',)
-        for name in base_lint_jobs | archive_jobs | hosted_names
+        **afl_gate_deps,
+        **{
+            name: ('validation / resolve',)
+            for name in base_lint_jobs | archive_jobs | hosted_names
+        },
     }
     for os_name in split_oses:
         causal_dependencies[base_smoke_by_os[os_name]] = (
@@ -1298,10 +1313,10 @@ class Controller:
             has_split_base = any(
                 j.get('name') == 'validation / base-lint-policy (ubuntu-latest)' for j in raw_jobs
             )
-            advisory = [j for j in raw_jobs if _is_afl_native_reference_job(j.get('name'))]
+            advisory = [j for j in raw_jobs if j['name'].startswith('afl-native-reference / ')]
             jobs = [
                 j for j in raw_jobs
-                if not _is_afl_native_reference_job(j.get('name'))
+                if not j['name'].startswith('afl-native-reference / ')
                 and not _is_mutually_exclusive_skipped_validation_job(j, has_split_base=has_split_base)
             ]
             if not completed and (not any(j['status'] != 'completed' for j in advisory)
@@ -1335,7 +1350,7 @@ class Controller:
                 val_batch = []
                 for job in raw_jobs_by_attempt[job_att]:
                     name = job.get('name', '')
-                    if _is_afl_native_reference_job(name):
+                    if isinstance(name, str) and name.startswith('afl-native-reference / '):
                         raw_att = job.get('run_attempt', job_att)
                         if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
                                 or type(raw_att) is not int or not (1 <= raw_att <= job_att)):

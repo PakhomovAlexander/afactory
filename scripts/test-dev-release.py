@@ -4672,10 +4672,16 @@ class B7JobNameConsumerTests(unittest.TestCase):
         }
         self.assertTrue(self.mod._matches_release_pr_validation_roster(
             sharded_zero_indexed, selected, hosted))
+        self.assertTrue(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed | {
+                'classify AFL native reference scope',
+                'AFL native reference gate',
+            }, selected, hosted))
+        # Having only one of the two AFL native reference gate jobs MUST fail closed.
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed | {'classify AFL native reference scope'}, selected, hosted))
         self.assertFalse(self.mod._matches_release_pr_validation_roster(
             sharded_zero_indexed - {'validation / class e2e shard 0/6 (ubuntu-latest)'}, selected, hosted))
-        self.assertTrue(self.mod._is_afl_native_reference_job('classify AFL native reference scope'))
-        self.assertTrue(self.mod._is_afl_native_reference_job('AFL native reference gate'))
         self.assertTrue(self.mod._is_mutually_exclusive_skipped_validation_job({
             'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
             'status': 'completed',
