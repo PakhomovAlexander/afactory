@@ -2476,8 +2476,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         },
     };
 
-    // 1. Filesystem-route call revoked during `codex login status` probe on turn 1:
-    //    must fail before reading host auth.json, starting broker, or launching `codex exec`.
+    // 1. A mounted filesystem cannot authorize native tools. An explicitly
+    //    selected mediated read reaches the login probe but must stop on revocation.
     fs::write(&revoke_on_count, "1").unwrap();
     crate::auth::test_issue_and_reserve_unlimited_grant(
         &auth_root,
@@ -2494,16 +2494,17 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
             "filesystem": {"mode": "read_only", "mounts": {}}
         }
     });
-    let empty_tools: Vec<Value> = Vec::new();
-    let fs_call = Call {
+    let args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
+    let tools = [json!(super::readonly_workspace::READ_FILE_TOOL)];
+    let call = Call {
         frame: &frame,
         operation: AGENT,
         provider: Some("codex"),
-        arguments: &fs_args,
+        arguments: &args,
         result_type: &result_type,
         read_only: true,
-        tools: &empty_tools,
-        workspace_access: None,
+        tools: &tools,
+        workspace_access: Some("readonly"),
         memory_bindings: Vec::new(),
         memory_snapshots: Vec::new(),
         placement: None,
@@ -2513,7 +2514,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         pin: &pin,
         cancellation: &cancel,
     };
-    let fs_adapter = Subscription {
+    let first_turn_adapter = Subscription {
         id: "codex",
         config: config.clone(),
         local_git: None,
@@ -2526,28 +2527,49 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
             strict_token_ceiling: false,
         }),
     };
-    let fs_err = crate::auth::with_test_auth_dir(&auth_root, || {
-        fs_adapter.dispatch_with_usage(&fs_call, &effect)
+    let legacy_call = Call {
+        arguments: &fs_args,
+        tools: &[],
+        workspace_access: None,
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        pool_target: None,
+        ..call
+    };
+    let legacy_err = crate::auth::with_test_auth_dir(&auth_root, || {
+        first_turn_adapter.dispatch_with_usage(&legacy_call, &effect)
     })
     .unwrap_err();
+    assert!(
+        legacy_err.to_string().contains("tools.contract_required"),
+        "{legacy_err}"
+    );
+    assert!(!probe_counter.exists() && !launch_log.exists());
+
+    let first_turn_err = crate::auth::with_test_auth_dir(&auth_root, || {
+        first_turn_adapter.dispatch_with_usage(&call, &effect)
+    })
+    .unwrap_err();
+    assert_eq!(fs::read_to_string(&probe_counter).unwrap().trim(), "1");
     assert!(
         !launch_log.exists(),
         "codex exec must not launch when grant is revoked during `codex login status`"
     );
-    match fs_err {
+    match first_turn_err {
         reducer::Error::ObservedProviderUsage { source, usage } => {
             assert!(
                 source.to_string().contains("has been revoked"),
                 "expected revoked grant refusal, got: {source}"
             );
             assert_eq!(usage.tokens, 0);
+            assert_eq!(usage.cost_microusd, 0);
         }
         other => panic!("expected ObservedProviderUsage(revoked, 0), got {other:?}"),
     }
 
     // 2. Multi-turn readonly_workspace call revoked during turn 2's `codex login status`:
     //    turn 2 `codex exec` must not launch AND turn 1's 25 observed tokens must be preserved.
-    let _ = fs::remove_file(&probe_counter);
+    fs::remove_file(&probe_counter).unwrap();
     fs::write(&revoke_on_count, "2").unwrap();
     let auth_root_ws = dir.path().join("auth-probe-ws");
     fs::create_dir(&auth_root_ws).unwrap();
@@ -2564,28 +2586,6 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         auth_root_ws.join("grants.json").to_str().unwrap(),
     )
     .unwrap();
-    let ws_args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
-    let tools = vec![Value::String(
-        super::readonly_workspace::READ_FILE_TOOL.to_owned(),
-    )];
-    let ws_call = Call {
-        frame: &frame,
-        operation: AGENT,
-        provider: Some("codex"),
-        arguments: &ws_args,
-        result_type: &result_type,
-        read_only: true,
-        tools: &tools,
-        workspace_access: Some("readonly"),
-        memory_bindings: Vec::new(),
-        memory_snapshots: Vec::new(),
-        placement: None,
-        pool_target: None,
-        local_launch_lock: None,
-        timeout: Duration::from_secs(10),
-        pin: &pin,
-        cancellation: &cancel,
-    };
     let ws_adapter = Subscription {
         id: "codex",
         config,
@@ -2600,9 +2600,10 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         }),
     };
     let ws_err = crate::auth::with_test_auth_dir(&auth_root_ws, || {
-        ws_adapter.dispatch_with_usage(&ws_call, &effect)
+        ws_adapter.dispatch_with_usage(&call, &effect)
     })
     .unwrap_err();
+    assert_eq!(fs::read_to_string(&probe_counter).unwrap().trim(), "2");
     let launches = fs::read_to_string(&launch_log).unwrap();
     assert_eq!(
         launches.lines().count(),
@@ -2616,6 +2617,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
                 "expected revoked grant refusal on turn 2, got: {source}"
             );
             assert_eq!(usage.tokens, 25);
+            assert_eq!(usage.cost_microusd, 0);
         }
         other => panic!("expected ObservedProviderUsage(revoked, 25), got {other:?}"),
     }

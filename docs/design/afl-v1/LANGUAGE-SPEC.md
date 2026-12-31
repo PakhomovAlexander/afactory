@@ -2,7 +2,7 @@
 
 **Product Release:** AFL V1 (`1.0`) · **Language Header:** `afl 1` (`.afl`) · **Lockfile:** `afl.lock` (`afl-lock/1`) · **Trust Policy:** `afl-trust.toml` (`afl-trust/1`) · **Env Binding:** `afl.env.toml` (`afl-env/1`)  
 **Crates:** `crates/afl-lang` (~1.8k LOC frontend) · `crates/afl-ir` (`verify` + `optimize`) · `crates/afl-engine` · `crates/afl-sim` · `crates/af-connector`  
-**Schemas (independently versioned):** `afl/ir@6` · `afl/compilation@7` · `afl/opt-report@1` · `afl/sourcemap@1` · `afl/diagnostics@1` · `afl/help@1` · `afl/decision@3` · `afl/signed-decision@3` (compat: `@2`) · `afl/auth-challenge@1` · `afl/status@1` · `afl/policy@9` · `afl-trust/1` · `afl-bundle/1` · `afl-lock/1` · `afl-ext/1` (manifest) · `afl-ext/rpc@1` (wire RPC) · `afl-harness@1` · `afl-env/1` · `afl/ext-test-report@1` · `afl/sim-suite@2`  
+**Schemas (independently versioned):** `afl/ir@6` · `afl/compilation@7` · `afl/opt-report@1` · `afl/sourcemap@1` · `afl/diagnostics@1` · `afl/help@1` · `afl/decision@3` · `afl/signed-decision@3` (compat: `@2`) · `afl/auth-challenge@1` · `afl/status@1` · `afl/policy@9` · `afl-trust/1` · `afl-bundle/1` · `afl-lock/1` · `afl-ext/1` (manifest) · `afl-ext/rpc@1` (wire RPC) · `afl-harness@1` · `afl-env/1` · `afl/ext-test-report@1` · `afl/sim-suite@2`\
 **CLI:** `af lang <init|check|validate|compile|test|dev|explain|help|ext|pkg|trust-dev-init|trust-preimage|auth-challenge|pin|start|resume|wait|restart|decide|status> [--json]`
 
 > **Design Status Notice (Pre-Implementation):** This specification defines the target **AFL V1 (`afl 1`)** language, type system, verifier, optimizer, and machine schemas. As of baseline `PakhomovAlexander/afactory` (`v0.15.3-rc.8` / `4c66a994d`), AFL crates (`crates/afl-*`) are **specified and planned, not yet implemented in Rust**. See [IMPLEMENTATION-PLAN.md](IMPLEMENTATION-PLAN.md) for the exact `Stages 0–3 -> AFL V1.0-rc.1` delivery path vs deferred `Stages 4–7` capabilities.
@@ -401,6 +401,8 @@ The lock binds the exact selector and declarations through the source digest.
 explicitly to use the existing AF-mediated read-only route. The
 [codebase planning example](scenarios/oneshot-readonly-codebase-plan.afl) declares a separate
 choice at each call. Provider and host admission still apply.
+The Codex and Claude subscription adapters and the Antigravity CLI adapter reject
+`context.filesystem` before launch. Filesystem mounts confer zero tool authority.
 
 The ordinary Claude subscription route requires a read-only call with an empty choice.
 A configured Claude implementer requires a writable call with exactly
