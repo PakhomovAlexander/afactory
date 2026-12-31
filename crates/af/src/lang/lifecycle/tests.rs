@@ -9663,7 +9663,8 @@ workflow simple {
         );
     }
 
-    let sock_path = f.dir.path().join("export.sock");
+    // Leave room for the physical macOS temporary path and AF's check directory.
+    let sock_path = f.dir.path().join("s");
     let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
     let refuse_socket = f.run(
         &[

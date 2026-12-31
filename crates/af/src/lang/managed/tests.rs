@@ -45,10 +45,12 @@ fn claims(records: &Path) -> rusqlite::Connection {
 #[test]
 fn a_grant_withdrawn_during_reservation_is_rolled_back() {
     let dir = tempfile::tempdir().unwrap();
-    let db = claims(dir.path());
+    // Match the physical service root. SQLite NOFOLLOW also rejects macOS's /var alias.
+    let records = dir.path().canonicalize().unwrap();
+    let db = claims(&records);
     for refuse_at in [1, 2] {
         let checked = Cell::new(0);
-        let result = consume_admission(dir.path(), "job", "challenge", || {
+        let result = consume_admission(&records, "job", "challenge", || {
             checked.set(checked.get() + 1);
             if checked.get() == refuse_at {
                 Err(DENIED)
@@ -62,13 +64,14 @@ fn a_grant_withdrawn_during_reservation_is_rolled_back() {
             .unwrap();
         assert_eq!(spent, 0);
     }
-    consume_admission(dir.path(), "job", "challenge", || Ok(())).unwrap();
+    consume_admission(&records, "job", "challenge", || Ok(())).unwrap();
 }
 
 #[test]
 fn duplicate_claim_waits_for_the_winner_and_reports_the_spent_grant() {
     let dir = tempfile::tempdir().unwrap();
-    let records = dir.path();
+    let records = dir.path().canonicalize().unwrap();
+    let records = records.as_path();
     let db = claims(records);
     db.execute_batch("BEGIN IMMEDIATE; INSERT INTO spent VALUES ('job', 'challenge')")
         .unwrap();

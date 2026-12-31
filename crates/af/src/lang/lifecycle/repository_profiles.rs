@@ -646,9 +646,39 @@ git = "/usr/bin/git"
             fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700)).unwrap();
 
             // Production root ownership policy refuses non-root directory and file.
-            let dir_err = load_repositories_at(&writable_dir, OwnershipPolicy::root())
+            let physical = writable_dir.canonicalize().unwrap();
+            let dir_err = load_repositories_at(&physical, OwnershipPolicy::root())
                 .err()
                 .expect("production root policy must refuse non-root directory");
+            // Under a shared temporary root the production walk must stop at
+            // the first unsafe ancestor, before reaching the non-root fixture.
+            let chain: Vec<_> = physical.ancestors().collect();
+            let expected = chain
+                .into_iter()
+                .rev()
+                .find_map(|path| {
+                    let meta = path.metadata().unwrap();
+                    let path = path.display();
+                    if meta.uid() != 0 {
+                        return Some(format!(
+                            "`{path}` is owned by uid {}, expected uid 0",
+                            meta.uid()
+                        ));
+                    }
+                    (meta.mode() & 0o022 != 0)
+                        .then(|| format!("`{path}` has mode {:04o}", meta.mode() & 0o7777))
+                })
+                .unwrap();
+            assert!(dir_err.message.contains(&expected), "{}", dir_err.message);
+
+            // Check the leaf UID independently even when an ancestor was unsafe.
+            let leaf_policy = OwnershipPolicy {
+                required_uid: 0,
+                ..policy
+            };
+            let dir_err = load_repositories_at(&writable_dir, leaf_policy)
+                .err()
+                .expect("the fixture directory itself must be refused");
             assert!(
                 dir_err.message.contains("expected uid 0"),
                 "{}",
