@@ -1633,6 +1633,72 @@ impl Reducer<'_> {
         Ok(true)
     }
 
+    /// Validates a `monitor` step's watch operation pin and live adapter
+    /// declaration before concurrent barrier workers launch.
+    pub(super) fn preflight_watch_adapter(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+    ) -> Result<()> {
+        let Some(exec) = journal.execution else {
+            return Ok(());
+        };
+        let frame = state.frame(step.path)?;
+        if journal
+            .store
+            .with(|store| store.checkpoint(journal.run_id, &frame))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let watch = &step.operands["watch"];
+        let operation = string(&watch["operation"])?;
+        let pin = exec
+            .pin
+            .operations
+            .get(operation)
+            .ok_or_else(|| Error::AdapterUnavailable(operation.into()))?;
+        if pin.kind != DispatchKind::ReadOnlyObservation
+            || !afl_ir::is_monitor_watch(operation)
+            || pin.authority_instance_id.is_empty()
+            || !af_contracts::is_digest(&pin.adapter_digest)
+        {
+            return Err(Error::Invalid("pinned watch operation declaration"));
+        }
+        let arguments = self
+            .values(&watch["arguments"], state)
+            .unwrap_or_else(|_| json!({}));
+        let call_cancellation = journal
+            .call_cancellation()
+            .unwrap_or_else(|| exec.host.cancellation());
+        let call = Call {
+            frame: &frame,
+            operation,
+            arguments: &arguments,
+            provider: None,
+            pin,
+            timeout: Duration::from_millis(watch["timing"]["timeout_ms"].as_u64().unwrap_or(1)),
+            cancellation: call_cancellation,
+            tools: &[],
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            read_only: true,
+            workspace_access: None,
+            result_type: &watch["return_type"],
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let (_, declaration) = exec.host.adapter(&call)?;
+        if declaration != call.pin {
+            return Err(Error::Invalid(
+                "live adapter differs from pinned declaration",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn effect(
         &self,
         ops: &[Step<'_>],
@@ -2893,7 +2959,7 @@ fn check_call_cancellation(
     Err(Error::Deadline)
 }
 
-fn frame_is_under_barrier(frame: &FrameKey, barrier_frame: &FrameKey) -> bool {
+pub(super) fn frame_is_under_barrier(frame: &FrameKey, barrier_frame: &FrameKey) -> bool {
     let f = frame.as_str();
     let b = barrier_frame.as_str();
     f.strip_prefix(b)
@@ -2909,16 +2975,16 @@ fn frame_is_under_barrier(frame: &FrameKey, barrier_frame: &FrameKey) -> bool {
 /// Validates each unresolved launch's live adapter and pinned declaration outside
 /// the `Store` lock so adapter loss, pin drift, or Store lookup failures fail
 /// closed immediately with `Error::UncertainDispatch` (zero dispatches, zero
-/// error hooks, zero teardown). Returns `Ok(Some(earliest_frame))` if one or
-/// more healthy unresolved launches exist under `barrier_frame`, or `Ok(None)`
-/// only when every pending remote mutation under `barrier_frame` is affirmatively
-/// proven unlaunched.
+/// error hooks, zero teardown). Returns the deterministically sorted list of
+/// healthy unresolved launch frames under `barrier_frame` (empty only when every
+/// pending remote mutation under `barrier_frame` is affirmatively proven
+/// unlaunched).
 pub(super) fn preflight_unresolved_remote_launches_under_barrier(
     journal: &Journal<'_, '_, '_>,
     barrier_frame: &FrameKey,
-) -> Result<Option<FrameKey>> {
+) -> Result<Vec<FrameKey>> {
     let Some(exec) = journal.execution else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let authorities: std::collections::BTreeSet<&str> = exec
         .pin
@@ -2930,7 +2996,7 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
         .map(|(_, pin)| pin.authority_instance_id.as_str())
         .collect();
     if authorities.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut unresolved: Vec<EffectRequest> = journal.store.with(|store| {
         let mut found = Vec::new();
@@ -2979,7 +3045,7 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
         Ok::<_, Error>(found)
     })?;
     if unresolved.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     unresolved.sort_by(|a, b| {
         a.frame
@@ -3043,7 +3109,7 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
             });
         }
     }
-    Ok(Some(unresolved.remove(0).frame))
+    Ok(unresolved.into_iter().map(|req| req.frame).collect())
 }
 
 /// Returns `Ok(true)` if this `RemoteMutation` has a recorded launch whose
