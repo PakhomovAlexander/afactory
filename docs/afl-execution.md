@@ -53,8 +53,9 @@ A successful managed run returns `afl/verified-result@1`. The result bytes are
 canonical JSON of the terminal outputs, excluding the CLI wrapper and any
 trailing newline. The service retains these bytes in the job record. Managed
 status, wait, watch and trace read the verified completion, with no raw trace
-fallback. Revision state and raw artifact listing or export are unavailable
-on these hosts. Before completion a missing receipt gives `E_PROOF_PENDING`.
+fallback. Host diagnostics (`doctor`), revision state and raw artifact listing
+or export are unavailable on these hosts. Before completion a missing
+receipt gives `E_PROOF_PENDING`.
 A committed native failure gives `E_EXECUTION_FAILED`, and corrupt records
 give `E_INVALID_EXECUTION_PROOF`. Neither rejection releases any output.
 If the runner crashes before recording a failure for other readers, it can

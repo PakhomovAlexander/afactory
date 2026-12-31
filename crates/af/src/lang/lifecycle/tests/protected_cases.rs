@@ -280,6 +280,7 @@ fn admitted_native_run_is_verifiable_once_and_can_be_rechecked() {
     let reference = digest(b"private");
     for args in [
         &["status", id, "--revise-state"][..],
+        &["doctor", "--state-dir", "control/afl"],
         &["artifact", "list", id],
         &["artifact", "export", id, &reference, "--out", "private.bin"],
     ] {

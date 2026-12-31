@@ -18,6 +18,8 @@ pub(in crate::lang) fn dispatch(command: &Command) -> Option<i32> {
         Command::Status(a) if a.revise_state => (a.run.json, Err(refused(UNAVAILABLE))),
         Command::Status(a) => (a.run.json, read(Some(&a.run.run_id))),
         Command::Wait(a) => (a.json, read(Some(&a.run_id))),
+        // Host diagnostics inspect caller-selected paths and local repositories.
+        Command::Doctor(a) => (a.json, Err(refused(UNAVAILABLE))),
         // These commands inspect unverified Store data, outside the result receipt.
         Command::Artifact { command } => (
             match command {
