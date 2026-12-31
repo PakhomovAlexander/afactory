@@ -18,6 +18,7 @@ mod memory;
 mod migration;
 mod monitor;
 mod path;
+mod provider_terminal;
 mod schema;
 mod wal;
 
@@ -47,6 +48,7 @@ pub use migration::{
 pub use monitor::{
     MonitorEpochState, MonitorMode, MonitorOutcome, MonitorPhase, MonitorPollSchedule,
 };
+pub use provider_terminal::ProviderStatus;
 #[doc(hidden)]
 pub use schema::JournalTarget;
 
@@ -714,14 +716,14 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn start_local_checked<E: From<Error>>(
+    pub(crate) fn start_local_checked<G, E: From<Error>>(
         &mut self,
         run_id: &str,
         header: &RunHeader,
         nonce: &str,
         proof: &[u8],
         admitted_at_ms: i64,
-        check: impl FnOnce() -> std::result::Result<(), E>,
+        check: impl FnOnce() -> std::result::Result<G, E>,
     ) -> std::result::Result<(), E> {
         let tx = self.writer()?;
         tx.execute(
@@ -739,8 +741,9 @@ impl Store {
         {
             return Err(Error::Conflict("run header").into());
         }
-        check()?;
+        let guard = check()?;
         tx.commit()?;
+        drop(guard);
         self.observe(run_id, RunCommit::Admission);
         Ok(())
     }
@@ -1218,7 +1221,8 @@ impl Store {
         )?)
     }
 
-    pub(crate) fn launch_recorded(&self, key: &EffectKey) -> Result<bool> {
+    /// Entry to dispatch was committed. This says nothing about completion.
+    pub fn launch_recorded(&self, key: &EffectKey) -> Result<bool> {
         launch_recorded(self.connection(), key)
     }
 
@@ -1356,23 +1360,6 @@ impl Store {
         Ok(())
     }
 
-    /// Returns provider usage observed even though the attempt yielded no confirmed result.
-    pub fn provider_failure_usage(&self, key: &EffectKey) -> Result<Option<Allowance>> {
-        let observed: Option<String> = self
-            .connection()
-            .query_row(
-                "SELECT provider_failure_usage FROM operation_attempts
-             WHERE authority_id = ?1 AND effect_id = ?2",
-                params![key.authority_instance_id, key.effect_id],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten();
-        observed
-            .map(|bytes| serde_json::from_str(&bytes).map_err(|_| Error::Unrecognized))
-            .transpose()
-    }
-
     /// Records a remote observation without granting permission to send. Competing
     /// inconclusive observations cannot replace each other, and a definitive result
     /// can settle any unresolved state. A settled result is immutable.
@@ -1415,6 +1402,9 @@ impl Store {
         let saved = read_effect(tx, key)?.ok_or(Error::Missing("effect reservation"))?;
         if &saved.request != effect {
             return Err(Error::Conflict("effect reservation"));
+        }
+        if saved.state == EffectState::Ambiguous && provider_terminal::confirmed(tx, key)? {
+            return Err(Error::Conflict("provider terminal already recorded"));
         }
         let watch_failed = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM operation_attempts

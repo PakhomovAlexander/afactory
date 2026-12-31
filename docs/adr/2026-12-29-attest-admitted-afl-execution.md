@@ -34,6 +34,12 @@ The runner rechecks admission after staging private inputs, before publishing
 them and inside the actor admission transaction. The native reducer checks it
 at dispatch. The adapter checks the job and current principal revocations
 before releasing arguments and again at transmission after TLS setup.
+Serialize controller changes against release with a permanent, root-owned
+advisory lock. Both admission documents share the same lock. The runner
+checks their identities after reading and holds the shared lock through
+each nonblocking write. Backpressure releases the lock so the controller
+can withdraw permission before another byte is sent. This guarantee
+requires every controller writer to acquire the exclusive lock.
 Require a metered read-only turn
 and reject unsupported capabilities before spending the job. A separate issuer
 with a distinct service identity reads the runner's private completion records
@@ -41,6 +47,10 @@ and signs the one committed result. Its socket accepts a wake-up only.
 Concurrent issuers verify and reuse the first valid receipt. Live verification
 requires durable publication and matching signed observations. Record permanent
 failures and uncertain dispatches separately in claim-bound rejection records.
+The claim stays locked for the lifetime of the launcher. Recovery can then
+distinguish a slow owner from a lost one. Record provider terminal status
+and observed usage separately so missing metering cannot look like a lost
+reply or a report of zero usage.
 A single verifier checks the subject, expected job and actual calls on
 completion, on subsequent reads and when evidence is delivered separately.
 An incomplete call set can yield authentic evidence of an insufficient run.

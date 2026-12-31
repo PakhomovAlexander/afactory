@@ -170,13 +170,13 @@ pub fn admit_local_actor(
 
 /// Admit an authenticated actor subject to a final host veto. The requester
 /// proof and the run are tentative until the check inside the writer succeeds.
-pub fn admit_local_actor_checked(
+pub fn admit_local_actor_checked<G>(
     store: &mut Store,
     run: RunContext,
     trust: &VerifiedTrust,
     revoked: &BTreeSet<String>,
     now_ms: i64,
-    check: impl FnOnce() -> Result<()>,
+    check: impl FnOnce() -> Result<G>,
 ) -> Result<()> {
     if run.started_by != run.on_behalf_of {
         return Err(Error::Challenge);

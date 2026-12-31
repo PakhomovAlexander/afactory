@@ -227,6 +227,16 @@ impl Host {
             .revoked_principals)
     }
 
+    pub(super) fn generation() -> Result<super::managed::Generation> {
+        #[cfg(test)]
+        if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {
+            return super::managed::generation(&File::open(path).map_err(refused)?)
+                .map_err(refused);
+        }
+        let path = fs::canonicalize(HOST_ADMISSION).map_err(refused)?;
+        super::managed::generation(&root_file(&path)?).map_err(refused)
+    }
+
     fn read() -> Result<Option<Self>> {
         #[cfg(test)]
         if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {

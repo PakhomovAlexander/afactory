@@ -289,13 +289,169 @@ fn exchange(
 }
 
 #[test]
+fn managed_frame_withholds_the_remainder_after_harness_backpressure() {
+    use std::sync::Arc;
+    let (writer, mut harness) = UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&writer, 8192).unwrap();
+    harness
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut frame = vec![b'x'; MAX_FRAME_BYTES];
+    frame.extend_from_slice(b"tail");
+    let admitted = Arc::new(AtomicBool::new(true));
+    let grant = Arc::clone(&admitted);
+    let acquire = move || {
+        grant
+            .load(Ordering::Acquire)
+            .then_some(Box::new(()) as inference::ReleaseGuard)
+    };
+    std::thread::scope(|scope| {
+        let sending = scope.spawn(|| {
+            let result = rpc_fd::write_managed_frame(
+                &writer,
+                &frame,
+                &acquire,
+                Instant::now() + Duration::from_secs(5),
+                &[],
+            );
+            writer.shutdown(Shutdown::Write).unwrap();
+            result
+        });
+        let mut prefix = [0; 1024];
+        harness.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix, [b'x'; 1024]);
+        // Pause the reader until the writer observes withdrawal. No ability
+        // to resume the frame remains when the harness starts draining again.
+        admitted.store(false, Ordering::Release);
+        let stop = Instant::now() + Duration::from_secs(3);
+        while !sending.is_finished() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !sending.is_finished() {
+            let _ = harness.shutdown(Shutdown::Both);
+            panic!("withdrawal failed to interrupt the blocked harness send");
+        }
+        assert_eq!(sending.join().unwrap(), Err(Error::PermitDenied));
+        admitted.store(true, Ordering::Release);
+        let mut rest = Vec::new();
+        harness.read_to_end(&mut rest).unwrap();
+        assert!(rest.len() + prefix.len() < frame.len());
+        assert!(rest.iter().all(|b| *b == b'x'));
+    });
+}
+
+#[test]
+fn managed_reader_handles_partial_frames_on_the_shared_nonblocking_socket() {
+    use std::io::Write;
+    let (writer, mut harness) = UnixStream::pair().unwrap();
+    let reader = writer.try_clone().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rpc_fd::write_managed_frame(&writer, b"call", &|| Some(Box::new(())), deadline, &[]).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let mut stream = rpc_fd::ManagedReader {
+        socket: &reader,
+        deadline,
+        signals: &[&cancelled],
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut call = [0; 4];
+            harness.read_exact(&mut call).unwrap();
+            assert_eq!(&call, b"call");
+            harness.write_all(b"rep").unwrap();
+            std::thread::sleep(Duration::from_millis(70));
+            harness.write_all(b"ly").unwrap();
+        });
+        let mut response = [0; 5];
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"reply");
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            stream.read(&mut response).unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+    });
+}
+
+#[test]
+fn managed_frame_guard_lives_through_send_and_cancellation_wins_after_acquisition() {
+    use std::sync::Arc;
+    struct Probe(Arc<UnixStream>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let mut buf = [0; 4];
+            (&*self.0).read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"call");
+        }
+    }
+    let (writer, harness) = UnixStream::pair().unwrap();
+    harness.set_nonblocking(true).unwrap();
+    let harness = Arc::new(harness);
+    let probe = Arc::clone(&harness);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    rpc_fd::write_managed_frame(
+        &writer,
+        b"call",
+        &move || Some(Box::new(Probe(Arc::clone(&probe)))),
+        deadline,
+        &[],
+    )
+    .unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    let result = rpc_fd::write_managed_frame(
+        &writer,
+        b"more",
+        &move || {
+            signal.store(true, Ordering::Release);
+            Some(Box::new(()))
+        },
+        deadline,
+        &[&cancelled],
+    );
+    assert_eq!(result, Err(Error::Cancelled));
+    assert_eq!(
+        rpc_fd::write_managed_frame(
+            &writer,
+            b"late",
+            &|| Some(Box::new(())),
+            Instant::now(),
+            &[]
+        ),
+        Err(Error::TimedOut)
+    );
+    assert_eq!(
+        (&*harness).read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_refused_release_cannot_be_reopened_in_the_same_invocation() {
+    use std::sync::Arc;
+    let active = Arc::new(AtomicBool::new(true));
+    let grant = Arc::clone(&active);
+    let permit = issue(binding(b"fixture"))
+        .with_release_guard(move || grant.load(Ordering::Acquire).then_some(Box::new(())))
+        .unwrap();
+    let acquire = permit.release_check().unwrap();
+    assert!(acquire().is_some());
+    active.store(false, Ordering::Release);
+    assert!(acquire().is_none());
+    active.store(true, Ordering::Release);
+    assert!(permit.release_check().unwrap()().is_none());
+}
+
+#[test]
 fn live_grant_is_checked_at_launch_and_again_before_releasing_arguments() {
     use std::sync::atomic::AtomicUsize;
     let (_dir, binary) = native_harness();
-    for allowed_checks in [0, 1] {
+    for allowed_checks in [0, 1, 2] {
         let checks = AtomicUsize::new(0);
         let permit = issue(binding(&std::fs::read(&binary).unwrap()))
-            .with_release_check(move || checks.fetch_add(1, Ordering::Relaxed) < allowed_checks)
+            .with_release_guard(move || {
+                (checks.fetch_add(1, Ordering::Relaxed) < allowed_checks).then_some(Box::new(()))
+            })
             .unwrap();
         let mut transport = FixtureTransport {
             socket: None,

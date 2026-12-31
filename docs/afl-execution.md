@@ -58,6 +58,12 @@ or export are unavailable on these hosts. Before completion a missing
 receipt gives `E_PROOF_PENDING`.
 A committed native failure gives `E_EXECUTION_FAILED`. An unresolved provider
 dispatch gives `E_UNCERTAIN_DISPATCH`. Its usage and outcome remain unknown.
+The runner holds an exclusive lock on the claim from publication through
+completion. Recovery returns pending while that owner is active. After it
+exits, recovery treats a launched request with no durable provider reply
+as uncertain. It never resends the request. A recorded completion without
+usable metering gives `E_INCOMPLETE_EXECUTION`. A recorded failure retains
+any observed usage. An explicit zero is distinct from a missing measurement.
 An unsealable checkpoint gives `E_SIZE_LIMIT` for oversized evidence or
 `E_INCOMPLETE_EXECUTION` for missing or inconsistent native observations.
 Corrupt records give `E_INVALID_EXECUTION_PROOF`. No rejection releases output.
@@ -100,6 +106,19 @@ isolate every adapter and provider from both service identities. Provisioning
 and access policy live outside this change. A system with shared credentials,
 a shared account or untrusted processes under either UID is ineligible.
 
+- During enrollment the supervisor creates a permanent root-owned file
+  `release.lock` in the execution directory, readable by the runner
+  (mode 0640 with the runner's service group). Use local storage supporting
+  shared and exclusive `flock` locks. Never unlink or replace this file.
+  Every controller writer must take the exclusive lock before publishing,
+  withdrawing or replacing either `active.json` or
+  `/etc/af/host-admission.toml`. Publish by atomic rename, sync the file
+  and parent directory, then release the lock. A withdrawal is effective
+  when committed. All writers must honor this protocol.
+  The runner takes the shared lock without waiting, checks both current
+  authorities and holds the lock through each protected write. A missing
+  lock or a busy writer blocks release. The runner drops the lock before
+  waiting for socket capacity and checks again on every partial send.
 - The controller atomically publishes root-controlled `active.json`. Its closed
   `afl/execution-authority@1` record contains `admitted`, distinct non-root
   `runner_uid` and `issuer_uid`, a 32-byte public `verification_key` array, the
@@ -121,6 +140,12 @@ a shared account or untrusted processes under either UID is ineligible.
   the canonical digest of the IR output expressions (`outputs_digest`).
   Every referenced provider must be present with hard budget enforcement
   before the first call. This profile requires zero configured retries.
+  Before spending a job the runner checks signed operation permissions,
+  text-only context messages, positive output capacity and a fixed cost
+  limit. A context with no messages needs a declared role or input.
+  Each individual reservation must fit the run's token and cost ceilings.
+  The runner retains the prepared runtime for execution. Subsequent calls
+  can still exhaust the remaining budget, which permanently ends the run.
   Each required effect specifies a unique frame, operation and digest of the
   canonical bound consumer arguments. Empty means zero expected calls.
   The runtime checks each request at dispatch. The verifier compares the

@@ -448,16 +448,16 @@ impl State {
         self.put_checked(kind, id, bytes, || Ok(()))
     }
 
-    fn put_checked(
+    fn put_checked<G>(
         &self,
         kind: &str,
         id: &str,
         bytes: &[u8],
-        check: impl FnOnce() -> Result<()>,
+        check: impl FnOnce() -> Result<G>,
     ) -> Result<()> {
         let path = self.object(kind, id)?;
         let staged = host::stage_new(&path, bytes)?;
-        check()?;
+        let _guard = check()?;
         match host::publish_new(&path, staged) {
             Ok(()) => Ok(()),
             Err(_)
@@ -1098,6 +1098,82 @@ enum ManagedCompletion {
     Ready(PreparedSeal),
 }
 
+// Inspect a stopped execution only. A launched reservation alone is not
+// proof of a failed request or of any particular amount of provider usage.
+fn stopped_dispatch(
+    access: &managed::Access,
+    store: &Store,
+    run_id: &str,
+) -> Result<Option<Rejection>> {
+    use afl_engine::storage::{EffectKey, EffectStateKind, ProviderStatus};
+
+    let Some(run) = store.inspect_run(run_id).map_err(refused)? else {
+        return Ok(None);
+    };
+    if run.pin_digest != access.job.pin_digest {
+        return Err(refused("E_SUBJECT_MISMATCH"));
+    }
+    let mut rejection = None;
+    for effect in run.effects {
+        if !matches!(
+            effect.state,
+            EffectStateKind::Reserved | EffectStateKind::Ambiguous
+        ) {
+            continue;
+        }
+        let key = EffectKey {
+            authority_instance_id: effect.authority_id,
+            effect_id: effect.effect_id,
+        };
+        match store.provider_terminal(&key).map_err(refused)? {
+            Some((ProviderStatus::Failed, _)) => {
+                rejection.get_or_insert(Rejection::Failed);
+            }
+            Some((ProviderStatus::Completed | ProviderStatus::Incomplete, _)) => {
+                rejection = Some(Rejection::Incomplete);
+            }
+            None if effect.state == EffectStateKind::Ambiguous
+                || store.launch_recorded(&key).map_err(refused)? =>
+            {
+                return Ok(Some(Rejection::Uncertain));
+            }
+            None => {}
+        }
+    }
+    Ok(rejection)
+}
+
+fn managed_authority_block(error: &reducer::Error) -> Option<&'static str> {
+    match error {
+        reducer::Error::Invalid(code) | reducer::Error::Approval(approval::Error::Trust(code))
+            if matches!(
+                *code,
+                "E_OWNER_DENIED"
+                    | "E_ADMISSION_EXPIRED"
+                    | "E_STALE_ADMISSION"
+                    | "E_ADMISSION_REQUIRED"
+                    | "E_INVALID_ADMISSION"
+                    | "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+            ) =>
+        {
+            Some(*code)
+        }
+        _ => None,
+    }
+}
+
+fn managed_terminal_error(error: &reducer::Error) -> bool {
+    use afl_engine::storage::Error::{Budget, BudgetExceeded};
+    match error {
+        reducer::Error::Deadline
+        | reducer::Error::Store(Budget | BudgetExceeded)
+        | reducer::Error::Approval(approval::Error::Store(Budget | BudgetExceeded)) => true,
+        reducer::Error::Approval(approval::Error::Store(_) | approval::Error::Entropy) => false,
+        reducer::Error::Approval(_) => managed_authority_block(error).is_none(),
+        _ => false,
+    }
+}
+
 fn managed_completion(
     access: &managed::Access,
     store: &Store,
@@ -1108,19 +1184,8 @@ fn managed_completion(
         .checkpoint(run_id, &terminal_frame())
         .map_err(refused)?
     else {
-        // Only an explicitly ambiguous dispatch is conclusive. A reserved
-        // effect may still be in flight. Never change usage or retry a call.
-        if let Some(run) = store.inspect_run(run_id).map_err(refused)? {
-            if run.pin_digest != *pin {
-                return Err(refused("E_SUBJECT_MISMATCH"));
-            }
-            if run
-                .effects
-                .iter()
-                .any(|effect| effect.state == afl_engine::storage::EffectStateKind::Ambiguous)
-            {
-                return Ok(ManagedCompletion::Rejected(Rejection::Uncertain));
-            }
+        if let Some(reason) = stopped_dispatch(access, store, run_id)? {
+            return Ok(ManagedCompletion::Rejected(reason));
         }
         return Ok(ManagedCompletion::Pending);
     };
@@ -1215,6 +1280,23 @@ fn advance<'a>(
     slot: Option<&cluster_slot::Slot>,
     response: Option<(&DecisionKey, DecisionResponse)>,
 ) -> Result<Status<'a>> {
+    advance_prepared(
+        state, store, context, pin, inputs, host, slot, response, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_prepared<'a>(
+    state: &State,
+    store: &mut Store,
+    context: &'a RunContext,
+    pin: &LoadedPin,
+    inputs: &Inputs,
+    host: &host::Host,
+    slot: Option<&cluster_slot::Slot>,
+    response: Option<(&DecisionKey, DecisionResponse)>,
+    prepared: Option<(&execution::BoundExecution, execution::Runtime<'_>)>,
+) -> Result<Status<'a>> {
     let run = &context.run_id;
     if let Some(access) = &host.managed {
         access.check_run(run).map_err(refused)?;
@@ -1240,9 +1322,7 @@ fn advance<'a>(
         revoked: &host.revoked_principals,
         now_ms: now()?,
     };
-    let result = if let Some(execution) = execution::BoundExecution::open(state, context)? {
-        let mut runtime = execution.runtime(state, host, pin, context, response)?;
-        runtime.cluster_slot = slot;
+    let mut execute = |execution: &execution::BoundExecution, runtime: &execution::Runtime<'_>| {
         crate::interrupt::forwarding(&runtime.cancellation, || {
             pin.program.execute_admitted(
                 store,
@@ -1253,11 +1333,18 @@ fn advance<'a>(
                     env: &pin.env,
                     execution: execution.policy(),
                 },
-                &runtime,
+                runtime,
             )
         })
+    };
+    let result = if let Some((execution, runtime)) = prepared {
+        execute(execution, &runtime)
     } else if host.managed.is_some() {
         return Err(refused("E_ADMISSION_REQUIRED"));
+    } else if let Some(execution) = execution::BoundExecution::open(state, context)? {
+        let mut runtime = execution.runtime(state, host, pin, context, response)?;
+        runtime.cluster_slot = slot;
+        execute(&execution, &runtime)
     } else {
         pin.program.replay_admitted(
             store,
@@ -1268,6 +1355,13 @@ fn advance<'a>(
             &admission,
         )
     };
+    // A transient loss of execution authority cannot establish what ran.
+    if host.managed.is_some()
+        && let Err(error) = &result
+        && let Some(code) = managed_authority_block(error)
+    {
+        return Err(refused(code));
+    }
     let outcome = match result {
         Ok(reducer::Outcome::Succeeded(outputs)) => TerminalOutcome::Succeeded { outputs },
         Ok(reducer::Outcome::Cancelled(reason)) => TerminalOutcome::Cancelled { reason },
@@ -1293,16 +1387,29 @@ fn advance<'a>(
             return decisions::status(store, &key, context, host);
         }
         Err(
-            error @ (reducer::Error::UnknownOutcome(_) | reducer::Error::UncertainDispatch { .. }),
+            error @ (reducer::Error::UnknownOutcome(_)
+            | reducer::Error::UncertainDispatch { .. }
+            | reducer::Error::ProviderTerminal { .. }),
         ) => {
             let Some(access) = &host.managed else {
                 return Err(refused(error));
             };
+            #[cfg(test)]
+            if std::env::var_os("AF_TEST_INTERRUPT_AFTER_PROVIDER_TERMINAL").is_some()
+                && matches!(error, reducer::Error::ProviderTerminal { .. })
+            {
+                std::process::exit(86);
+            }
             // Protected recovery can only seal. Persist the distinct rejected
             // outcome without converting an unresolved call into a failure.
-            let reason = Rejection::Uncertain;
+            let reason = stopped_dispatch(access, store, run)?.unwrap_or(Rejection::Uncertain);
             access.record_failure(run, reason).map_err(refused)?;
             return Err(refused(reason.code()));
+        }
+        Err(error) if host.managed.is_some() && managed_terminal_error(&error) => {
+            TerminalOutcome::Failed {
+                reason: error.to_string(),
+            }
         }
         Err(
             error @ (reducer::Error::Store(_)
@@ -1332,6 +1439,16 @@ fn advance<'a>(
             &serde_json::to_vec(&document).map_err(invalid)?,
         )
         .map_err(refused)?;
+    // A principal may have been revoked while the grant itself is still
+    // current. Publish the refusal before any success-only release checks.
+    if let Some(access) = &host.managed
+        && matches!(outcome, TerminalOutcome::Failed { .. })
+    {
+        access
+            .record_failure(run, Rejection::Failed)
+            .map_err(refused)?;
+        return Err(refused(Rejection::Failed.code()));
+    }
     if let Some(slot) = slot
         && slot.run_id() == run
     {

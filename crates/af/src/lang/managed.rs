@@ -103,6 +103,13 @@ fn control_file(path: &Path) -> Result<File> {
     super::lifecycle::control_file(path).map_err(|_| MISSING)
 }
 
+pub(super) type Generation = (u64, u64, i64, i64);
+
+pub(super) fn generation(file: &File) -> Result<Generation> {
+    let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
+    Ok((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+}
+
 fn open(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -148,7 +155,7 @@ pub(super) struct Access {
     // Replacing the active record invalidates an outstanding claim even if a
     // later grant happens to restore identical JSON. The authority publishes
     // immutable files via atomic replacement on a single non-rollback host.
-    generation: (u64, u64, i64, i64),
+    generation: Generation,
     policy: Policy,
     runner_uid: u32,
     issuer_uid: u32,
@@ -173,8 +180,7 @@ fn load(root: PathBuf, history: Option<&str>) -> Result<Access> {
         None => root.join("active.json"),
     };
     let file = control_file(&path)?;
-    let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
-    let generation = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+    let observed = generation(&file)?;
     let bytes = bounded(file, 8 * 1024 * 1024)?;
     let authority: Authority = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     if !authority.admitted {
@@ -206,10 +212,15 @@ fn load(root: PathBuf, history: Option<&str>) -> Result<Access> {
     if key.is_weak() {
         return Err(INVALID);
     }
+    // Reading an already open descriptor can return a complete old grant.
+    // Verify the current pathname after the potentially blocking read.
+    if generation(&control_file(&path)?)? != observed {
+        return Err(DENIED);
+    }
     Ok(Access {
         job: authority.job,
         key,
-        generation,
+        generation: observed,
         policy: authority.policy,
         runner_uid: authority.runner_uid,
         issuer_uid: authority.issuer_uid,
@@ -265,6 +276,25 @@ impl Access {
         self.live_time().map(|_| ())
     }
 
+    /// The supervisor takes the exclusive side before publishing either
+    /// control document. The shared descriptor must outlive the actual write.
+    pub(super) fn release_guard(&self) -> Result<File> {
+        let path = self.root.join("release.lock");
+        let lock = control_file(&path)?;
+        fs2::FileExt::try_lock_shared(&lock).map_err(|_| DENIED)?;
+        if generation(&lock)? != generation(&control_file(&path)?)? {
+            return Err(DENIED);
+        }
+        Ok(lock)
+    }
+
+    pub(super) fn check_generation(&self) -> Result<()> {
+        if generation(&control_file(&self.root.join("active.json"))?)? != self.generation {
+            return Err(DENIED);
+        }
+        self.job.validate(clock()?).map_err(|e| e.code())
+    }
+
     // Sample after reading live evidence: an issuer may have completed while
     // the verifier was reading. Historical verification uses its fixed checkpoint.
     pub(super) fn live_time(&self) -> Result<i64> {
@@ -313,7 +343,7 @@ impl Access {
     /// A single durable, service-owned occurrence. Do not release on failure.
     /// This precedes Store admission, so a crash can strand a grant but cannot
     /// launch a second run, even with a different HOME or Store.
-    pub(super) fn claim(&self, run_id: &str, principal: impl Fn() -> Result<()>) -> Result<()> {
+    pub(super) fn claim(&self, run_id: &str, principal: impl Fn() -> Result<()>) -> Result<File> {
         self.require_runner()?;
         self.recheck()?;
         self.contact_issuer(issuer::PREFLIGHT)?;
@@ -321,8 +351,10 @@ impl Access {
         let dir = self.directory()?;
         let parent = dir.parent().ok_or(INVALID)?;
         consume_admission(parent, &self.job.job_id, &self.job.challenge, || {
+            let lock = self.release_guard()?;
             principal()?;
-            self.recheck()
+            self.recheck()?;
+            Ok(lock)
         })?;
         #[cfg(test)]
         interrupt_claim("reserved");
@@ -337,8 +369,16 @@ impl Access {
         sync_directory(parent)?;
         #[cfg(test)]
         interrupt_claim("synced");
-        publish(&dir, "claim", &self.claim_bytes(run_id)?)?;
-        self.check_run(run_id)
+        // Establish ownership before the claim can be observed. The retained
+        // descriptor is close-on-exec, so a provider cannot keep it alive.
+        let claim = stage_record(&dir, &self.claim_bytes(run_id)?)?;
+        fs2::FileExt::try_lock_exclusive(claim.as_file()).map_err(|_| UNAVAILABLE)?;
+        let owner = claim
+            .persist_noclobber(dir.join("claim"))
+            .map_err(|_| UNAVAILABLE)?;
+        sync_directory(&dir)?;
+        self.check_run(run_id)?;
+        Ok(owner)
     }
 
     fn claim_bytes(&self, run_id: &str) -> Result<Vec<u8>> {
@@ -439,11 +479,11 @@ pub(super) const CLAIM_SCHEMA: &str = include_str!("managed/claims.sql");
 
 /// Only enrollment may create this database. A lost index after a crash can
 /// leave a completely empty records directory with both identifiers spent.
-fn consume_admission(
+fn consume_admission<G>(
     records: &Path,
     job: &str,
     challenge: &str,
-    recheck: impl Fn() -> Result<()>,
+    recheck: impl Fn() -> Result<G>,
 ) -> Result<()> {
     use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
@@ -488,7 +528,7 @@ fn consume_admission(
         (job, challenge),
     ) {
         Ok(1) => {
-            recheck()?;
+            let _guard = recheck()?;
             tx.commit().map_err(|_| UNAVAILABLE)?;
             sync_directory(records)
         }
@@ -527,13 +567,18 @@ fn sync_directory(path: &Path) -> Result<()> {
         .map_err(|_| UNAVAILABLE)
 }
 
-fn publish_once(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
+fn stage_record(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| UNAVAILABLE)?;
     file.write_all(bytes).map_err(|_| UNAVAILABLE)?;
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o640))
         .map_err(|_| UNAVAILABLE)?;
     file.as_file().sync_all().map_err(|_| UNAVAILABLE)?;
+    Ok(file)
+}
+
+fn publish_once(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
+    let file = stage_record(dir, bytes)?;
     let path = dir.join(name);
     match file.persist_noclobber(&path) {
         Ok(_) => sync_directory(dir).map(|_| true),

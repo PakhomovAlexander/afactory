@@ -567,6 +567,14 @@ impl Connector {
         let release_check = inference
             .as_ref()
             .and_then(|(permit, _)| permit.release_check());
+        // Managed inference only admits the private socket without mounts.
+        // Pipes and descriptor transfer have no guarded send boundary.
+        if release_check.is_some()
+            && (!invocation.mounts.is_empty()
+                || !matches!(&transport, Transport::RpcFd(mounts) if mounts.is_empty()))
+        {
+            return Err(Error::PermitDenied);
+        }
         let check_active = || {
             if invocation.cancellation.load(Ordering::Acquire) {
                 Err(Error::Cancelled)
@@ -676,17 +684,9 @@ impl Connector {
         let abort = AtomicBool::new(false);
         let failure = Mutex::new(None);
         let negotiated = AtomicBool::new(false);
-        let check_release = || {
-            if release_check.as_ref().is_some_and(|check| !check()) {
-                return Err(Error::PermitDenied);
-            }
-            check_active()
-        };
-        // The broker may have spent time verifying or spawning the harness
-        // and negotiating Hello. Recheck on the writer, after the rendezvous.
         let write_call = |writer: &mut dyn std::io::Write, frames: &mpsc::Receiver<Vec<u8>>| {
             let call = frames.recv().map_err(|_| Error::Frame)?;
-            if let Err(error) = check_release() {
+            if let Err(error) = check_active() {
                 failure.lock().expect("failure lock").get_or_insert(error);
                 abort.store(true, Ordering::Release);
                 return Err(Error::Frame);
@@ -845,7 +845,10 @@ impl Connector {
             }
         };
         let signals = [invocation.cancellation, &abort];
-        check_release()?;
+        if let Some(acquire) = &release_check {
+            drop(acquire().ok_or(Error::PermitDenied)?);
+        }
+        check_active()?;
         let output = match transport {
             Transport::Pipes => run_supervised_duplex_signals(
                 &mut command,
@@ -869,6 +872,28 @@ impl Connector {
                     &signals,
                     stdout,
                     |socket| {
+                        if let Some(acquire) = release_check.as_deref() {
+                            let mut first = Some(hello_frame);
+                            loop {
+                                let result = match first.take().map_or_else(
+                                    || receive.recv_timeout(Duration::from_millis(50)),
+                                    Ok,
+                                ) {
+                                    Ok(frame) => rpc_fd::write_managed_frame(
+                                        socket, &frame, acquire, deadline, &signals,
+                                    ),
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => acquire()
+                                        .ok_or(Error::PermitDenied)
+                                        .and_then(|_| check_active()),
+                                };
+                                if let Err(error) = result {
+                                    failure.lock().expect("failure lock").get_or_insert(error);
+                                    abort.store(true, Ordering::Release);
+                                    return Err(Error::Frame);
+                                }
+                            }
+                        }
                         let mut writer = rpc_fd::FrameWriter(socket);
                         write_bytes(&mut writer, &hello_frame)?;
                         write_call(&mut writer, &receive)?;
@@ -881,7 +906,18 @@ impl Connector {
                         if let Some(fence) = fence {
                             fence.spawned.store(true, Ordering::Release);
                         }
-                        reader(socket, Some(pid))
+                        if release_check.is_some() {
+                            reader(
+                                &mut rpc_fd::ManagedReader {
+                                    socket,
+                                    deadline,
+                                    signals: &signals,
+                                },
+                                Some(pid),
+                            )
+                        } else {
+                            reader(socket, Some(pid))
+                        }
                     },
                 )
             }

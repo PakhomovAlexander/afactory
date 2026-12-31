@@ -158,19 +158,30 @@ impl InferenceChallenge {
 /// Verified, in-memory, single-use authority. Only an opaque handle crosses the RPC boundary.
 pub struct InferencePermit(InferenceGrant, Option<Arc<ReleaseCheck>>);
 
-pub(crate) type ReleaseCheck = dyn Fn() -> bool + Send + Sync;
+pub(crate) type ReleaseGuard = Box<dyn Send + Sync>;
+pub(crate) type ReleaseCheck = dyn Fn() -> Option<ReleaseGuard> + Send + Sync;
 
 impl InferencePermit {
-    /// Narrow the signed permit with a live host-side check. This capability
-    /// never travels to the harness and cannot be replaced once installed.
-    pub fn with_release_check(
+    /// Acquire a host-side guard that excludes authority updates through one
+    /// nonblocking send. Failure permanently closes this single-use permit.
+    pub fn with_release_guard(
         mut self,
-        check: impl Fn() -> bool + Send + Sync + 'static,
+        acquire: impl Fn() -> Option<ReleaseGuard> + Send + Sync + 'static,
     ) -> Result<Self, Error> {
         if self.1.is_some() {
             return Err(Error::PermitDenied);
         }
-        self.1 = Some(Arc::new(check));
+        let denied = AtomicBool::new(false);
+        self.1 = Some(Arc::new(move || {
+            if denied.load(Ordering::Acquire) {
+                return None;
+            }
+            let guard = acquire();
+            if guard.is_none() {
+                denied.store(true, Ordering::Release);
+            }
+            guard
+        }));
         Ok(self)
     }
 
@@ -315,10 +326,24 @@ pub struct InferenceContext<'a> {
 }
 
 impl InferenceContext<'_> {
+    /// Retain the returned guard until the write completes. An unguarded
+    /// ordinary invocation returns Ok(None). A missing live grant is an error.
+    pub fn acquire_release(&self) -> Result<Option<ReleaseGuard>, Error> {
+        let guard = self
+            .release_check
+            .map(|acquire| acquire().ok_or(Error::PermitDenied))
+            .transpose()?;
+        if self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(Error::TimedOut);
+        }
+        Ok(guard)
+    }
+
     pub fn is_active(&self) -> bool {
-        self.release_check.is_none_or(|check| check())
-            && !self.cancellation.load(Ordering::Acquire)
-            && Instant::now() < self.deadline
+        self.acquire_release().is_ok()
     }
 }
 

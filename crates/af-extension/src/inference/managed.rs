@@ -135,6 +135,9 @@ impl<'a> Socket<'a> {
             let timeout = Timespec::try_from(left.min(Duration::from_millis(50)))
                 .map_err(|_| ErrorKind::InvalidInput)?;
             match poll(&mut [PollFd::new(&self.stream, flags)], Some(&timeout)) {
+                Ok(0) if !self.context.is_active() => {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
                 Ok(0) | Err(rustix::io::Errno::INTR) => continue,
                 Ok(_) => return Ok(()),
                 Err(error) => return Err(error.into()),
@@ -152,9 +155,13 @@ impl<'a> Socket<'a> {
             // Recheck at each nonblocking wire write, including after a
             // blocked or partial send. A failed write permanently closes
             // admission even if the TLS stream tries to flush buffered data.
-            if flags == PollFlags::OUT && !self.context.is_active() {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
+            let _guard = if flags == PollFlags::OUT {
+                self.context
+                    .acquire_release()
+                    .map_err(|_| ErrorKind::PermissionDenied)?
+            } else {
+                None
+            };
             match perform(&mut self.stream) {
                 Err(error)
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>

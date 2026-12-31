@@ -1,4 +1,5 @@
 use super::*;
+use crate::inference::ReleaseGuard;
 use crate::inference_tests::binding;
 use std::{
     os::unix::net::UnixStream,
@@ -11,7 +12,11 @@ fn withdrawal_while_connecting_suppresses_the_entire_post() {
     for outcome in ["withdrawn", "cancelled", "expired", "active"] {
         let active = Arc::new(AtomicBool::new(true));
         let grant = Arc::clone(&active);
-        let check = move || grant.load(Ordering::Acquire);
+        let check = move || {
+            grant
+                .load(Ordering::Acquire)
+                .then_some(Box::new(()) as ReleaseGuard)
+        };
         let cancelled = AtomicBool::new(false);
         let context = InferenceContext {
             binding: &binding,
@@ -63,12 +68,25 @@ fn withdrawal_while_connecting_suppresses_the_entire_post() {
 
 #[test]
 fn pinned_socket_rechecks_each_send_and_never_flushes_after_denial() {
+    struct Probe(Arc<AtomicBool>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut binding = binding(b"fixture");
     binding.endpoint.port = listener.local_addr().unwrap().port();
     let active = Arc::new(AtomicBool::new(true));
     let grant = Arc::clone(&active);
-    let check = move || grant.load(Ordering::Acquire);
+    let held = Arc::new(AtomicBool::new(false));
+    let probe = Arc::clone(&held);
+    let check = move || {
+        grant.load(Ordering::Acquire).then(|| {
+            assert!(!probe.swap(true, Ordering::AcqRel));
+            Box::new(Probe(Arc::clone(&probe))) as ReleaseGuard
+        })
+    };
     let cancelled = AtomicBool::new(false);
     let mut socket = Socket::connect(InferenceContext {
         binding: &binding,
@@ -78,7 +96,15 @@ fn pinned_socket_rechecks_each_send_and_never_flushes_after_denial() {
     })
     .unwrap();
     let (mut peer, _) = listener.accept().unwrap();
-    socket.write_all(b"setup").unwrap();
+    assert!(!held.load(Ordering::Acquire));
+    let sent = socket
+        .transfer(PollFlags::OUT, |stream| {
+            assert!(held.load(Ordering::Acquire));
+            stream.write(b"setup")
+        })
+        .unwrap();
+    assert_eq!(sent, 5);
+    assert!(!held.load(Ordering::Acquire));
     active.store(false, Ordering::Release);
     assert_eq!(
         socket.write_all(b"POST").unwrap_err().kind(),

@@ -25,7 +25,7 @@ use afl_engine::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
     },
-    storage::{EffectRequest, FrameKey, MemoryScopeKey},
+    storage::{EffectRequest, FrameKey, MemoryScopeKey, ProviderStatus},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -862,14 +862,10 @@ struct ManagedInvocation {
 }
 
 impl ManagedInvocation {
-    fn active(&self) -> bool {
-        let Ok(revoked) = super::host::Host::live_revocations() else {
-            return false;
-        };
-        self.access.check_run(&self.run.run_id).is_ok()
-            && super::now().is_ok_and(|now| {
-                afl_engine::approval::check_run(&self.run, &self.trust, &revoked, now).is_ok()
-            })
+    fn acquire(&self) -> Option<Box<dyn Send + Sync>> {
+        super::protected::checked_release(&self.access, &self.run, &self.trust)
+            .ok()
+            .map(|lock| Box::new(lock) as Box<dyn Send + Sync>)
     }
 }
 
@@ -1300,7 +1296,7 @@ impl ProviderAdapter<'_> {
             &self.config.minisign_public_key,
         )?;
         if let Some(guard) = self.managed.clone() {
-            return Ok(permit.with_release_check(move || guard.active())?);
+            return Ok(permit.with_release_guard(move || guard.acquire())?);
         }
         Ok(permit)
     }
@@ -1449,10 +1445,21 @@ impl ProviderAdapter<'_> {
                 hard_cost_cap_microusd: hard_cap,
                 expected_body,
                 usage: None,
+                managed_terminal: None,
             };
             let result = active_connector
                 .invoke_inference_fenced(invocation, vec![], permit, &mut transport, fence)
                 .and_then(normalize_if_derived);
+            if let Some(status) = transport.managed_terminal
+                && (status != ProviderStatus::Completed
+                    || transport.usage.is_none()
+                    || result.is_err())
+            {
+                return Err(reducer::Error::ProviderTerminal {
+                    status,
+                    usage: transport.usage,
+                });
+            }
             return with_observed_usage(result.map_err(Into::into), transport.usage);
         }
         #[cfg(test)]
@@ -1571,6 +1578,7 @@ struct ModelTransport<'a> {
     hard_cost_cap_microusd: Option<u64>,
     expected_body: String,
     usage: Option<Allowance>,
+    managed_terminal: Option<ProviderStatus>,
 }
 
 impl InferenceTransport for ModelTransport<'_> {
@@ -1638,15 +1646,15 @@ impl InferenceTransport for ModelTransport<'_> {
             }
             return Ok(response);
         }
-        let response = codex::terminal(&bytes)?;
-        let usage: codex::Usage = serde_json::from_value(response["usage"].clone())
-            .map_err(|_| InferenceTransportError)?;
-        if response["service_tier"] == "default" && response["model"] == request.model {
-            self.usage = usage.allowance(self.pricing);
+        let observed = codex::observe(&bytes, &request.model, self.pricing)?;
+        if self.adapter.managed.is_some() {
+            self.managed_terminal = Some(observed.status);
         }
+        let (usage, charge) = observed.meter.ok_or(InferenceTransportError)?;
+        self.usage = Some(charge);
+        let response = observed.response;
         if !context.is_active()
-            || self.usage.is_none()
-            || response["status"] != "completed"
+            || observed.status != ProviderStatus::Completed
             || serde_json::to_string(&response)
                 .map_err(|_| InferenceTransportError)?
                 .contains(&self.adapter.bearer)
@@ -2271,12 +2279,13 @@ impl FixtureTransport<'_> {
         socket
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .map_err(|_| InferenceTransportError)?;
-        if !context.is_active() {
-            return Err(InferenceTransportError);
-        }
+        let guard = context
+            .acquire_release()
+            .map_err(|_| InferenceTransportError)?;
         socket
             .write_all(body.as_bytes())
             .map_err(|_| InferenceTransportError)?;
+        drop(guard);
         socket
             .shutdown(Shutdown::Write)
             .map_err(|_| InferenceTransportError)?;

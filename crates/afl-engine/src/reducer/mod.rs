@@ -76,6 +76,11 @@ pub enum Error {
         source: Box<Error>,
         usage: storage::Allowance,
     },
+    #[error("AFL provider returned {status:?} without a usable result")]
+    ProviderTerminal {
+        status: storage::ProviderStatus,
+        usage: Option<storage::Allowance>,
+    },
     #[error("AFL deadline, cancellation or boot continuity check failed")]
     Deadline,
     #[error(transparent)]
@@ -364,6 +369,7 @@ impl Program {
                 | Error::Approval(_)
                 | Error::UnknownOutcome(_)
                 | Error::UncertainDispatch { .. }
+                | Error::ProviderTerminal { .. }
                 | Error::Deadline
                 | Error::SubrunCapacity
                 | Error::Subrun(

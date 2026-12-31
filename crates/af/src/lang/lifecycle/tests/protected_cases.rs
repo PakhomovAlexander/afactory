@@ -94,6 +94,7 @@ pub(super) fn enroll(f: &Fixture, source: &str, entrypoint: &str, input: &str) -
         .create(root.join("records"))
         .unwrap();
     // Service enrollment precedes the first grant. Never repeat on activation.
+    f.write("control/release.lock", "");
     let index = root.join("records/.claims.sqlite");
     fs::File::create_new(&index).unwrap();
     fs::set_permissions(&index, fs::Permissions::from_mode(0o600)).unwrap();
@@ -141,6 +142,14 @@ pub(in crate::lang::lifecycle) fn change_authority_at(point: &str) {
         } else {
             fs::rename(root.join("replacement.json"), root.join("active.json")).unwrap();
         }
+    }
+}
+
+pub(in crate::lang::lifecycle) fn change_provider_after_preflight() {
+    if std::env::var_os("AF_TEST_HIDE_BEARER_AFTER_PREFLIGHT").is_some() {
+        let control = PathBuf::from(std::env::var_os("AF_TEST_EXECUTION_ROOT").unwrap());
+        let root = control.parent().unwrap();
+        fs::rename(root.join("bearer"), root.join("saved-bearer")).unwrap();
     }
 }
 
@@ -597,8 +606,58 @@ fn principal_revoked_while_claiming_does_not_consume_the_job() {
 }
 
 #[test]
+fn launch_requires_a_stable_available_controller_lock() {
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let path = f.dir.path().join("control/release.lock");
+    let lock = fs::File::open(&path).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    assert_eq!(f.checked(RUN, 3)["publish"], false);
+    f.assert_unclaimed();
+    drop(lock);
+    fs::rename(&path, path.with_extension("held")).unwrap();
+    assert_eq!(f.checked(RUN, 3)["publish"], false);
+    f.assert_unclaimed();
+    fs::rename(path.with_extension("held"), path).unwrap();
+    assert_eq!(f.checked(RUN, 0)["execution_verified"], true);
+}
+
+#[test]
+fn principal_revoked_during_final_authority_read_stops_release() {
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write(
+        "control/replacement.toml",
+        &host.replace(
+            "revoked_principals = []",
+            &format!("revoked_principals = [\"{STARTER}\"]"),
+        ),
+    );
+    let output = f
+        .protected(RUN)
+        .env("AF_TEST_REPLACE_ADMISSION_AT", "release-read")
+        .output()
+        .unwrap();
+    assert_eq!(
+        Fixture::json_output(RUN, 3, output)["code"],
+        "E_OWNER_DENIED"
+    );
+    let root = f.dir.path().join("control");
+    let claim = fs::read(root.join("records/job-1/claim")).unwrap();
+    let (_, id, _): (Value, String, Value) = serde_json::from_slice(&claim).unwrap();
+    let state = State(root.join("afl"));
+    let inputs = format!("inputs-{}", digest_name(&digest(INPUT.as_bytes())).unwrap());
+    assert!(!state.0.join(inputs).exists());
+    assert!(approval::recorded_run(&state.store_readonly().unwrap(), &id).is_err());
+    assert_eq!(execution_files(&f), 0);
+    assert!(!root.join("issued/job-1").exists());
+}
+
+#[test]
 fn changed_admission_stops_input_staging_or_actor_creation() {
     for (point, code) in [
+        ("release-read", "E_OWNER_DENIED"),
         ("store", "E_OWNER_DENIED"),
         ("input-sync", "E_ADMISSION_EXPIRED"),
         ("inputs", "E_ADMISSION_EXPIRED"),
@@ -606,7 +665,7 @@ fn changed_admission_stops_input_staging_or_actor_creation() {
     ] {
         let (f, mut doc) = prepared();
         f.activate(&doc);
-        if matches!(point, "store" | "actor-writer") {
+        if matches!(point, "store" | "actor-writer" | "release-read") {
             doc["admitted"] = json!(false);
         } else {
             doc["job"]["expires_at_ms"] = json!(1);
@@ -680,6 +739,26 @@ workflow example {
             .find(|op| op.op == "call")
             .unwrap();
         assert_eq!(protected::supports_call(call), !files);
+        if !files {
+            for (include, expected) in [
+                ("[]", Some((2048, false))),
+                ("[\"fixture prompt\"]", Some((2048, true))),
+                ("[true]", None),
+            ] {
+                let compiled = afl_ir::compile(
+                    "pipeline.afl",
+                    &program.replace("include: []", &format!("include: {include}")),
+                )
+                .unwrap();
+                let context = compiled
+                    .ir
+                    .opcodes
+                    .iter()
+                    .find(|op| op.op == "context")
+                    .unwrap();
+                assert_eq!(protected::checked_context(context), expected, "{context:?}");
+            }
+        }
     }
     assert!(!protected::supports_resolved_context(
         &json!({"mounts":{"report":"bytes"},"max_tokens":2048})
@@ -688,7 +767,7 @@ workflow example {
         &json!({"mounts":{},"max_tokens":0})
     ));
     assert!(protected::supports_resolved_context(
-        &json!({"mounts":{},"max_tokens":2048})
+        &json!({"mounts":{},"include":["hi"],"max_tokens":2048})
     ));
 }
 
@@ -911,4 +990,140 @@ fn oversized_committed_native_output_is_permanently_rejected() {
     assert!(!dir.join("ready").exists());
     assert!(!root.join("issued/job-1").exists());
     assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+}
+
+pub(in crate::lang::lifecycle) fn before_reducer() {
+    if std::env::var_os("AF_TEST_PAUSE_BEFORE_REDUCER").is_some() {
+        eprintln!("claimed");
+        io::stdin().read_exact(&mut [0]).unwrap();
+    }
+    change_authority_at("reducer");
+    if let Some(clock) = std::env::var_os("AF_TEST_AFL_CLOCK_FILE") {
+        let later = PathBuf::from(&clock).with_file_name("later-clock.json");
+        if later.exists() {
+            fs::rename(later, clock).unwrap();
+        }
+    }
+}
+
+#[test]
+fn deadline_and_principal_revocation_end_the_claim_with_a_rejection() {
+    for deadline in [true, false] {
+        let (mut f, doc) = prepared();
+        f.activate(&doc);
+        if deadline {
+            // Advance the calibrated execution clock beyond max_wall only
+            // after the real actor, inputs and binding have been committed.
+            f.fixed_clock = false;
+            for (path, elapsed) in [("test-clock.json", 0), ("later-clock.json", 130_000)] {
+                let sample = f.utc_ms.unwrap() + elapsed;
+                let evidence = json!({
+                    "boot_id": "fixture", "boot_ms": elapsed,
+                    "utc_lower_ms": sample - 25, "utc_upper_ms": sample + 25
+                });
+                f.write(path, &evidence.to_string());
+            }
+        } else {
+            let mut host: Value =
+                toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
+                    .unwrap();
+            host["revoked_principals"] = json!([STARTER]);
+            f.write("control/replacement.toml", &toml::to_string(&host).unwrap());
+        }
+        let mut launch = f.protected(RUN);
+        if !deadline {
+            launch.env("AF_TEST_REPLACE_ADMISSION_AT", "reducer");
+        }
+        let first = Fixture::json_output(RUN, 1, launch.output().unwrap());
+        assert_eq!(first["code"], "E_EXECUTION_FAILED");
+        let root = f.dir.path().join("control");
+        let dir = root.join("records/job-1");
+        let (_, id, _): (Value, String, Value) =
+            serde_json::from_slice(&fs::read(dir.join("claim")).unwrap()).unwrap();
+        assert!(dir.join("failed").is_file());
+        assert!(!root.join("issued/job-1").exists());
+        for args in [VERIFY, &["status", &id], &["resume", &id]] {
+            let rejected = f.checked(args, 1);
+            assert_eq!(rejected["code"], "E_EXECUTION_FAILED");
+            assert_eq!(rejected["publish"], false);
+        }
+    }
+}
+
+#[test]
+fn managed_budget_exhaustion_is_terminal_but_authority_loss_is_not() {
+    use afl_engine::storage::Error::{Budget, BudgetExceeded};
+    for error in [Budget, BudgetExceeded] {
+        assert!(managed_terminal_error(&reducer::Error::Store(error)));
+    }
+    for code in [
+        "E_OWNER_DENIED",
+        "E_ADMISSION_EXPIRED",
+        "E_STALE_ADMISSION",
+        "E_ADMISSION_REQUIRED",
+        "E_EXECUTION_AUTHORITY_UNAVAILABLE",
+    ] {
+        for error in [
+            reducer::Error::Invalid(code),
+            reducer::Error::Approval(approval::Error::Trust(code)),
+        ] {
+            assert_eq!(managed_authority_block(&error), Some(code));
+            assert!(!managed_terminal_error(&error));
+        }
+    }
+}
+
+#[test]
+fn invalid_effect_in_a_staged_manifest_is_rejected_before_issuance() {
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let completed = f.checked(RUN, 0);
+    let run = completed["run_id"].as_str().unwrap();
+    let root = f.dir.path().join("control");
+    fs::rename(root.join("issued/job-1"), root.join("withheld")).unwrap();
+    assert_eq!(f.checked(VERIFY, 3)["code"], "E_PROOF_PENDING");
+    let path = root.join("records/job-1/ready");
+    let mut ready: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    ready[2] = json!([{
+        "frame":"fk1:response", "operation":"@std/agent@1.run@1",
+        "request_digest":digest(b"request"), "response_digest":"invalid",
+    }]);
+    fs::write(&path, ready.to_string()).unwrap();
+    for args in [VERIFY, &["status", run], &["resume", run]] {
+        assert_eq!(f.checked(args, 1)["code"], "E_INVALID_EXECUTION_PROOF");
+    }
+    assert!(!root.join("issued/job-1").exists());
+}
+
+#[test]
+fn published_claim_stays_locked_until_the_native_runner_finishes() {
+    use std::io::{BufRead, BufReader};
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let mut runner = f
+        .protected(RUN)
+        .env("AF_TEST_PAUSE_BEFORE_REDUCER", "1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(runner.stderr.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "claimed");
+    let path = f.dir.path().join("control/records/job-1/claim");
+    let claim = fs::File::open(&path).unwrap();
+    let (_, id, _): (Value, String, Value) =
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(
+        fs2::FileExt::try_lock_shared(&claim).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(f.checked(&["resume", &id], 3)["code"], "E_PROOF_PENDING");
+    assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+    runner.stdin.take().unwrap().write_all(b"1").unwrap();
+    let completed = Fixture::json_output(RUN, 0, runner.wait_with_output().unwrap());
+    fs2::FileExt::try_lock_shared(&claim).unwrap();
+    assert_eq!(completed["run_id"], id);
+    assert_eq!(f.checked(&["resume", &id], 0), completed);
 }

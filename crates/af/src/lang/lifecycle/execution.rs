@@ -2628,11 +2628,11 @@ impl BoundExecution {
         Ok(Some(binding))
     }
 
-    pub(super) fn persist(
+    pub(super) fn persist<G>(
         &self,
         state: &State,
         run: &RunContext,
-        check: impl FnOnce() -> Result<()>,
+        check: impl FnOnce() -> Result<G>,
     ) -> Result<()> {
         let bytes = serde_json::to_vec(self).map_err(refused)?;
         let id = digest(&bytes);

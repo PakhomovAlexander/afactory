@@ -50,6 +50,19 @@ fn rejection(marker: &[u8], claim: &[u8]) -> Result<Rejection> {
 }
 
 impl Access {
+    /// No second launch can claim this job. Once a shared probe succeeds on
+    /// its immutable claim, the exclusive launch owner has exited for good.
+    /// Shared probes never mistake another verifier for the original runner.
+    pub(in crate::lang) fn launch_active(&self, run_id: &str) -> Result<bool> {
+        self.check_run(run_id)?;
+        let file = open(&self.directory()?.join("claim"))?;
+        match fs2::FileExt::try_lock_shared(&file) {
+            Ok(()) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
+
     pub(super) fn ensure_no_failure(&self) -> Result<()> {
         if present(&self.directory()?.join("failed"))? {
             return Err(BAD_RECORD);
@@ -162,12 +175,23 @@ impl Access {
                     proof,
                 });
             }
+            // An immutable manifest refused by the issuer will never acquire
+            // a proof. Apply its structural and envelope checks here too.
+            receipt::check_issuable(
+                &self.job,
+                &run_id,
+                effects,
+                result.as_deref().ok_or(BAD_RECORD)?,
+                &self.key,
+            )
+            .map_err(|_| BAD_RECORD)?;
         } else if proof.is_some() {
             return Err(BAD_RECORD);
         }
         if let Some(staged) = result {
             serde_json::from_slice::<serde::de::IgnoredAny>(&staged).map_err(|_| BAD_RECORD)?;
         } else if self.require_runner().is_ok()
+            && !self.launch_active(&run_id)?
             && let Some(reason) = crate::lang::lifecycle::managed_terminal_rejection(self, &run_id)
                 .map_err(|_| UNAVAILABLE)?
         {

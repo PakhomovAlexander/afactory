@@ -2,8 +2,10 @@
 
 use crate::{
     Error, MAX_MOUNTS, hex,
+    inference::ReleaseCheck,
     protocol::{MountHandle, MountTransport, VerifiedReadOnly, valid_digest},
 };
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{
@@ -16,6 +18,8 @@ use std::io::{self, IoSlice, IoSliceMut, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::AsFd;
 use std::os::unix::{fs::FileExt, net::UnixStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const MARKER: u8 = b'M';
 
@@ -176,13 +180,112 @@ fn send(
     bytes: &[u8],
     ancillary: &mut SendAncillaryBuffer<'_, '_, '_>,
 ) -> io::Result<usize> {
+    Ok(sendmsg(
+        socket,
+        &[IoSlice::new(bytes)],
+        ancillary,
+        send_flags(socket)?,
+    )?)
+}
+
+fn send_flags(_socket: &UnixStream) -> io::Result<SendFlags> {
     #[cfg(target_os = "macos")]
-    rustix::net::sockopt::set_socket_nosigpipe(socket, true)?;
+    rustix::net::sockopt::set_socket_nosigpipe(_socket, true)?;
     #[cfg(target_os = "linux")]
     let flags = SendFlags::NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
     let flags = SendFlags::empty();
-    Ok(sendmsg(socket, &[IoSlice::new(bytes)], ancillary, flags)?)
+    Ok(flags)
+}
+
+// The reader and writer share a file description. Managed sockets use
+// O_NONBLOCK on both halves, including platforms where MSG_DONTWAIT alone
+// still lets a large Unix send wait on the peer.
+pub(crate) struct ManagedReader<'a> {
+    pub socket: &'a UnixStream,
+    pub deadline: Instant,
+    pub signals: &'a [&'a AtomicBool],
+}
+
+impl io::Read for ManagedReader<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_nonblocking(true)?;
+        loop {
+            if self
+                .signals
+                .iter()
+                .any(|signal| signal.load(Ordering::Acquire))
+            {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let left = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            match self.socket.read(bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                other => return other,
+            }
+            let timeout = Timespec::try_from(left.min(Duration::from_millis(50)))
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            match poll(
+                &mut [PollFd::new(self.socket, PollFlags::IN)],
+                Some(&timeout),
+            ) {
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+pub(crate) fn write_managed_frame(
+    socket: &UnixStream,
+    mut bytes: &[u8],
+    acquire: &ReleaseCheck,
+    deadline: Instant,
+    signals: &[&AtomicBool],
+) -> Result<(), Error> {
+    socket.set_nonblocking(true).map_err(|_| Error::Frame)?;
+    let flags = send_flags(socket).map_err(|_| Error::Frame)? | SendFlags::DONTWAIT;
+    let remaining = || {
+        if signals.iter().any(|signal| signal.load(Ordering::Acquire)) {
+            return Err(Error::Cancelled);
+        }
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(Error::TimedOut)
+    };
+    while !bytes.is_empty() {
+        let timeout = Timespec::try_from(remaining()?.min(Duration::from_millis(50)))
+            .map_err(|_| Error::TimedOut)?;
+        let writable = match poll(&mut [PollFd::new(socket, PollFlags::OUT)], Some(&timeout)) {
+            Ok(count) => count != 0,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return Err(Error::Frame),
+        };
+        // Never hold the authority lock while waiting for a stalled harness.
+        // On a poll timeout, also notice withdrawal without requiring a drain.
+        let _guard = acquire().ok_or(Error::PermitDenied)?;
+        remaining()?;
+        if !writable {
+            continue;
+        }
+        let part = &bytes[..bytes.len().min(16 * 1024)];
+        match sendmsg(
+            socket,
+            &[IoSlice::new(part)],
+            &mut SendAncillaryBuffer::default(),
+            flags,
+        ) {
+            Ok(0) => return Err(Error::Frame),
+            Ok(n) => bytes = &bytes[n..],
+            Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => continue,
+            Err(_) => return Err(Error::Frame),
+        }
+    }
+    Ok(())
 }
 
 /// Receive the descriptor list immediately after reading the call frame, in

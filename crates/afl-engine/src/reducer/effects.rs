@@ -1744,6 +1744,10 @@ impl Reducer<'_> {
                 exec.host.authorize_dispatch(&effect)?;
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
+                    Err(error @ Error::ProviderTerminal { status, usage }) => {
+                        store.record_provider_terminal(&effect.key, status, usage)?;
+                        return Err(error);
+                    }
                     Err(source) => {
                         if let Some(usage) = observed_failure_usage(&source) {
                             store.record_provider_failure(&effect.key, usage)?;
@@ -1848,6 +1852,7 @@ impl Reducer<'_> {
 
 pub(super) fn observed_failure_usage(error: &Error) -> Option<crate::storage::Allowance> {
     match error {
+        Error::ProviderTerminal { usage, .. } => *usage,
         Error::ObservedProviderUsage { usage, .. } => Some(*usage),
         Error::Pool(crate::pool::PoolError::RemoteUsageFailure { usage, .. }) => {
             Some((*usage).into())

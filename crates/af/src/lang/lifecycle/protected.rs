@@ -175,10 +175,13 @@ pub(super) fn supports_call(op: &afl_ir::Opcode) -> bool {
 pub(super) fn supports_resolved_context(context: &Value) -> bool {
     context["mounts"].as_object().is_some_and(|m| m.is_empty())
         && context["filesystem"].is_null()
+        && context["include"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(Value::is_string))
         && context["max_tokens"].as_u64().is_some_and(|n| n > 0)
 }
 
-fn checked_context(op: &afl_ir::Opcode) -> Option<u64> {
+pub(super) fn checked_context(op: &afl_ir::Opcode) -> Option<(u64, bool)> {
     let args = &op.operands;
     if !args["filesystem"].is_null()
         || !args["mounts"]["expression"]["record"]
@@ -187,7 +190,46 @@ fn checked_context(op: &afl_ir::Opcode) -> Option<u64> {
     {
         return None;
     }
-    args["max_tokens"].as_u64().filter(|n| *n > 0)
+    let include = args["include"].as_array()?;
+    if !include
+        .iter()
+        .all(|entry| entry["ty"]["kind"] == "scalar" && entry["ty"]["value"] == "Text")
+    {
+        return None;
+    }
+    Some((
+        args["max_tokens"].as_u64().filter(|n| *n > 0)?,
+        !include.is_empty(),
+    ))
+}
+
+// Keep the shared supervisor lock through the actual publication or write.
+// Both documents must still be the versions checked after all blocking reads.
+pub(super) fn checked_release(
+    access: &Access,
+    context: &RunContext,
+    trust: &VerifiedTrust,
+) -> approval::Result<fs::File> {
+    let lock = access.release_guard().map_err(approval::Error::Trust)?;
+    let generation = host::Host::generation().map_err(|_| approval::Error::Trust(MISSING))?;
+    let revoked = host::Host::live_revocations().map_err(|_| approval::Error::Trust(MISSING))?;
+    access
+        .check_run(&context.run_id)
+        .map_err(approval::Error::Trust)?;
+    #[cfg(test)]
+    tests::protected_cases::change_authority_at("release-read");
+    if host::Host::generation().ok() != Some(generation) {
+        return Err(approval::Error::Trust("E_OWNER_DENIED"));
+    }
+    access.check_generation().map_err(approval::Error::Trust)?;
+    approval::check_run(
+        context,
+        trust,
+        &revoked,
+        now().map_err(|_| approval::Error::Expired)?,
+    )
+    .map_err(|_| approval::Error::Trust("E_OWNER_DENIED"))?;
+    Ok(lock)
 }
 
 fn launch(
@@ -214,13 +256,18 @@ fn launch(
     }
     // Reject unsupported effects up front. The runtime repeats the check on
     // the resolved call and checks its complete, durable argument binding.
-    if !pin.program.ir().opcodes.iter().any(|op| {
-        op.path == "$limits"
-            && op.op == "limits"
-            && op.operands["max_wall_ms"].as_u64().is_some_and(|ms| ms > 0)
-    }) {
-        return Err(refused(UNAVAILABLE));
-    }
+    let limits = &pin
+        .program
+        .ir()
+        .opcodes
+        .iter()
+        .find(|op| {
+            op.path == "$limits"
+                && op.op == "limits"
+                && op.operands["max_wall_ms"].as_u64().is_some_and(|ms| ms > 0)
+        })
+        .ok_or_else(|| refused(UNAVAILABLE))?
+        .operands;
     let mut contexts = BTreeMap::new();
     for op in pin
         .program
@@ -243,10 +290,28 @@ fn launch(
         if op.op == "call" {
             let alias = provider::alias(&op.operands["args"]["provider"])
                 .ok_or_else(|| refused(UNAVAILABLE))?;
-            let tokens = op.operands["args"]["context"]["expression"]["ref"]
+            let (tokens, has_messages) = op.operands["args"]["context"]["expression"]["ref"]
                 .as_str()
                 .and_then(|path| contexts.get(path))
+                .copied()
                 .ok_or_else(|| refused(UNAVAILABLE))?;
+            if !has_messages
+                && op.operands["args"].get("role").is_none()
+                && op.operands["args"].get("input").is_none()
+            {
+                return Err(refused(UNAVAILABLE));
+            }
+            let operation = op.operands["operation"]
+                .as_str()
+                .ok_or_else(|| refused(UNAVAILABLE))?;
+            if !pin
+                .trust
+                .allows_workflow_operation(&job.entrypoint, &job.repository, operation)
+                .unwrap_or(false)
+                || pin.trust.check_execution_operation(operation).is_err()
+            {
+                return Err(refused("E_OWNER_DENIED"));
+            }
             // A cost ceiling alone does not establish observed provider usage.
             // Refuse an incapable route before reading inputs or spending the job.
             let eligible = host
@@ -255,7 +320,7 @@ fn launch(
                 .and_then(|config| config.provider_config(alias))
                 .zip(pin.environment.provider(alias))
                 .is_some_and(|(route, p)| {
-                    route.supports_managed(p) && route.supports_context_budget(*tokens)
+                    route.supports_managed(p) && route.supports_context_budget(tokens)
                 });
             if !eligible {
                 return Err(refused(UNAVAILABLE));
@@ -306,7 +371,19 @@ fn launch(
     for op in pin.program.ir().opcodes.iter().filter(|op| op.op == "call") {
         let alias = provider::alias(&op.operands["args"]["provider"])
             .ok_or_else(|| refused(UNAVAILABLE))?;
-        if !binding.policy().providers.contains_key(alias) {
+        let policy = binding.policy();
+        let provider = policy
+            .providers
+            .get(alias)
+            .ok_or_else(|| refused(UNAVAILABLE))?;
+        let cost = limits["max_cost_usd"]
+            .as_u64()
+            .unwrap_or(u64::MAX)
+            .saturating_mul(1_000_000);
+        if !limits["max_cost_usd_expr"].is_null()
+            || provider.ceiling.tokens > policy.run_ceiling.tokens
+            || provider.ceiling.cost_microusd > policy.run_ceiling.cost_microusd.min(cost)
+        {
             return Err(refused(UNAVAILABLE));
         }
     }
@@ -315,10 +392,12 @@ fn launch(
         .map_err(refused)?;
     // Open every local prerequisite now. A missing credential or adapter
     // must be repairable without asking for another one-use job.
-    drop(binding.runtime(&state, &host, &pin, &context, None)?);
     host.revoked_principals = host.current_revocations()?;
+    let runtime = binding.runtime(&state, &host, &pin, &context, None)?;
+    #[cfg(test)]
+    tests::protected_cases::change_provider_after_preflight();
     approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
-    access
+    let _launch_owner = access
         .claim(&context.run_id, || {
             #[cfg(test)]
             tests::protected_cases::change_authority_at("claim-writer");
@@ -332,20 +411,7 @@ fn launch(
     // the live service claim at each boundary after a potentially slow write.
     #[cfg(test)]
     tests::protected_cases::change_authority_at("store");
-    let check = || {
-        let revoked = host
-            .current_revocations()
-            .map_err(|_| approval::Error::Trust(MISSING))?;
-        access
-            .check_run(&context.run_id)
-            .map_err(approval::Error::Trust)?;
-        approval::check_run(
-            &context,
-            &pin.trust,
-            &revoked,
-            now().map_err(|_| approval::Error::Expired)?,
-        )
-    };
+    let check = || checked_release(&access, &context, &pin.trust);
     let deny = |err| match err {
         approval::Error::Trust(code) => refused(code),
         other => refused(other),
@@ -376,8 +442,18 @@ fn launch(
     .map_err(deny)?;
     binding.persist(&state, &context, || check().map_err(deny))?;
     check().map_err(deny)?;
-    advance(
-        &state, &mut store, &context, &pin, &inputs, &host, None, None,
+    #[cfg(test)]
+    tests::protected_cases::before_reducer();
+    advance_prepared(
+        &state,
+        &mut store,
+        &context,
+        &pin,
+        &inputs,
+        &host,
+        None,
+        None,
+        Some((&binding, runtime)),
     )?;
     check().map_err(deny)?;
     finish_committed(&access, &store, &context)
@@ -387,7 +463,15 @@ fn launch(
 // second call. A missing terminal or a failed run never becomes a success.
 fn recover(run: &str) -> Result<Value> {
     let access = managed::runner().map_err(refused)?;
-    access.check_run(run).map_err(refused)?;
+    // Probe before opening any Store snapshot. A blocked owner can still
+    // commit a result. An exited owner can never reacquire this spent claim.
+    if access.launch_active(run).map_err(refused)? {
+        return Err(refused("E_PROOF_PENDING"));
+    }
+    if let Some(reason) = managed_terminal_rejection(&access, run)? {
+        access.record_failure(run, reason).map_err(refused)?;
+        return Err(refused(reason.code()));
+    }
     let state = State(access.state_dir().map_err(refused)?);
     let mut store = state.store(false)?;
     let host = host::Host::load()?;
