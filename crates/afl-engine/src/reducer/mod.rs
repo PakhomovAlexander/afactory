@@ -1322,7 +1322,12 @@ enum ParsedStructuralFrame<'a> {
     Path(Vec<ParsedSegment<'a>>),
 }
 
-fn validate_auxiliary_checkpoint(frame: &str, bytes: &[u8]) -> Result<bool> {
+fn split_step_hook_trigger(trigger: &str) -> Option<(&str, &str)> {
+    let (base, event) = trigger.rsplit_once("/$")?;
+    (!base.is_empty() && is_step_hook_event(event)).then_some((base, event))
+}
+
+fn validate_auxiliary_checkpoint(frame: &str, bytes: &[u8], ir: Option<&Ir>) -> Result<bool> {
     if frame == "fk1:$cli_terminal" {
         let value: Value = serde_json::from_slice(bytes)?;
         if !value.is_object()
@@ -1331,6 +1336,80 @@ fn validate_auxiliary_checkpoint(frame: &str, bytes: &[u8]) -> Result<bool> {
             return Err(Error::Invalid("cli terminal checkpoint"));
         }
         return Ok(true);
+    }
+    if frame == BODY_FAILURE_FRAME {
+        let saved = SavedBodyFailure::decode(bytes)
+            .map_err(|_| Error::Invalid("body failure checkpoint"))?;
+        if let Some((base, poll)) = saved.frame.as_str().split_once("#poll@") {
+            if poll.is_empty()
+                || !poll.bytes().all(|b| b.is_ascii_digit())
+                || poll
+                    .parse::<u64>()
+                    .ok()
+                    .is_none_or(|n| n.to_string() != poll)
+            {
+                return Err(Error::Invalid("body failure checkpoint"));
+            }
+            parse_structural_frame(base, ir)?;
+        } else {
+            parse_structural_frame(saved.frame.as_str(), ir)?;
+        }
+        if let Some(registrations) = saved.registrations.as_deref() {
+            Checkpoint::decode(registrations)?;
+        }
+        return Ok(true);
+    }
+    if frame == TEARDOWN_FAILURE_FRAME {
+        let (saved_frame, _message, registrations): (FrameKey, String, Option<Vec<u8>>) =
+            serde_json::from_slice(bytes)
+                .map_err(|_| Error::Invalid("teardown failure checkpoint"))?;
+        parse_structural_frame(saved_frame.as_str(), ir)?;
+        if let Some(registrations) = registrations.as_deref() {
+            Checkpoint::decode(registrations)?;
+        }
+        return Ok(true);
+    }
+    if let Some(suffix) = frame.strip_prefix("fk1:$teardown/") {
+        if suffix.is_empty() {
+            return Err(Error::Invalid("teardown failure checkpoint frame"));
+        }
+        parse_structural_frame(&format!("fk1:{suffix}"), ir)?;
+        let registrations: Option<Vec<u8>> = serde_json::from_slice(bytes)
+            .map_err(|_| Error::Invalid("teardown failure checkpoint"))?;
+        if let Some(registrations) = registrations.as_deref() {
+            Checkpoint::decode(registrations)?;
+        }
+        return Ok(true);
+    }
+    if let Some(body) = frame.strip_prefix("fk1:")
+        && let Some((trigger, hook_tail)) = body.split_once("/$hook/")
+    {
+        if let Some(declaration) = hook_tail.strip_suffix("/$filter") {
+            let Some((base_trigger, _)) = split_step_hook_trigger(trigger) else {
+                return Err(Error::Invalid("step hook filter checkpoint frame"));
+            };
+            if declaration.is_empty() || declaration.contains("/$hook/") {
+                return Err(Error::Invalid("step hook filter checkpoint frame"));
+            }
+            parse_structural_segments(base_trigger, ir, false)?;
+            parse_structural_segments(declaration, ir, false)?;
+            read_step_hook_filter(bytes)?;
+            return Ok(true);
+        }
+        if let Some(declaration) = hook_tail.strip_suffix("/$error") {
+            let Some((base_trigger, event)) = split_step_hook_trigger(trigger) else {
+                return Err(Error::Invalid("step hook error checkpoint frame"));
+            };
+            if event != "on_error" || declaration.is_empty() || declaration.contains("/$hook/") {
+                return Err(Error::Invalid("step hook error checkpoint frame"));
+            }
+            parse_structural_segments(base_trigger, ir, false)?;
+            parse_structural_segments(declaration, ir, false)?;
+            if bytes != b"true" {
+                return Err(Error::Invalid("step hook error checkpoint"));
+            }
+            return Ok(true);
+        }
     }
     if let Some(suffix) = frame.strip_prefix("fk1:review-publication/") {
         if !af_contracts::is_digest(suffix) {
@@ -1412,7 +1491,7 @@ fn parse_structural_segments<'a>(
             let epoch = epoch_str
                 .parse::<u64>()
                 .map_err(|_| Error::Invalid("checkpoint frame"))?;
-            if epoch.to_string() != epoch_str || idx + 1 >= parts.len() {
+            if epoch.to_string() != epoch_str || (idx + 1 >= parts.len() && ir.is_none()) {
                 return Err(Error::Invalid("checkpoint frame"));
             }
             ParsedSegment {
@@ -1420,7 +1499,7 @@ fn parse_structural_segments<'a>(
                 epoch: Some(epoch),
             }
         } else {
-            if *segment == "$hook" {
+            if matches!(*segment, "$hook" | "$teardown" | "$body") {
                 return Err(Error::Invalid("checkpoint frame"));
             }
             ParsedSegment {
@@ -1449,9 +1528,10 @@ fn parse_structural_segments<'a>(
                 };
                 match owner.op.as_str() {
                     "revise" | "for" | "for_each" => {
-                        if owner.operands["upper_bound"]
-                            .as_u64()
-                            .is_none_or(|max| epoch >= max)
+                        if !has_children
+                            || owner.operands["upper_bound"]
+                                .as_u64()
+                                .is_none_or(|max| epoch >= max)
                         {
                             return Err(Error::Invalid("checkpoint frame"));
                         }
@@ -1490,7 +1570,11 @@ fn parse_structural_frame<'a>(
         if trigger.is_empty() || hook_body.is_empty() || hook_body.contains("/$hook/") {
             return Err(Error::Invalid("checkpoint frame"));
         }
-        parse_structural_segments(trigger, ir, true)?;
+        if let Some((base_trigger, _)) = split_step_hook_trigger(trigger) {
+            parse_structural_segments(base_trigger, ir, false)?;
+        } else {
+            parse_structural_segments(trigger, ir, true)?;
+        }
         parse_structural_segments(hook_body, ir, false)?;
         return Ok(ParsedStructuralFrame::Hook);
     }
@@ -1608,7 +1692,7 @@ pub fn inspect_revise_states_with_ir(
         if !seen_frames.insert(frame.to_owned()) {
             return Err(Error::Invalid("duplicate checkpoint frame"));
         }
-        if validate_auxiliary_checkpoint(frame, &record.bytes)? {
+        if validate_auxiliary_checkpoint(frame, &record.bytes, ir)? {
             continue;
         }
         let checkpoint = Checkpoint::decode(&record.bytes)?;
@@ -8420,6 +8504,7 @@ mod revise_inspection_tests {
             obligations: Vec::new(),
             drain_hooks: Vec::new(),
             exit_bench_roots: BTreeMap::new(),
+            cleanups: Vec::new(),
         };
         CheckpointRecord {
             frame: FrameKey::new(frame).unwrap(),
@@ -8878,5 +8963,223 @@ workflow nested_revise {
             inspected[1].epochs[0].step_outputs.get("bumped"),
             Some(&json!(1))
         );
+    }
+
+    #[test]
+    fn tolerates_teardown_failure_and_step_hook_checkpoints_and_rejects_corrupt_variants() {
+        let reg_checkpoint = serde_json::to_vec(&Checkpoint {
+            schema: CHECKPOINT_SCHEMA.into(),
+            control: Control::Next,
+            deferred_writes: None,
+            obligations: Vec::new(),
+            drain_hooks: Vec::new(),
+            exit_bench_roots: BTreeMap::new(),
+            cleanups: Vec::new(),
+        })
+        .unwrap();
+
+        let body_failure_2 = serde_json::to_vec(&("fk1:refine@0/work", "body failed")).unwrap();
+        let body_failure_3 = serde_json::to_vec(&(
+            "fk1:refine@0/work",
+            "body failed",
+            Some(reg_checkpoint.clone()),
+        ))
+        .unwrap();
+        let body_failure_poll =
+            serde_json::to_vec(&("fk1:watch_step#poll@0", "poll failed")).unwrap();
+        let teardown_failure = serde_json::to_vec(&(
+            "fk1:cleanup_a",
+            "teardown failed",
+            Some(reg_checkpoint.clone()),
+        ))
+        .unwrap();
+        let teardown_followup = serde_json::to_vec(&Some(reg_checkpoint)).unwrap();
+
+        for body_bytes in [body_failure_2, body_failure_3, body_failure_poll] {
+            let valid = vec![
+                raw_cp(BODY_FAILURE_FRAME, &body_bytes),
+                raw_cp(TEARDOWN_FAILURE_FRAME, &teardown_failure),
+                raw_cp("fk1:$teardown/cleanup_b", &teardown_followup),
+                raw_cp(
+                    "fk1:refine@0/work/$on_step_start/$hook/audit/$filter",
+                    b"true",
+                ),
+                raw_cp(
+                    "fk1:refine@0/work/$on_step_complete/$hook/audit/$filter",
+                    b"false",
+                ),
+                raw_cp("fk1:refine@0/work/$on_error/$hook/failed/$error", b"true"),
+                cp(
+                    "fk1:refine@0/work/$on_step_start/$hook/audit/note",
+                    Control::Bind(json!("started")),
+                ),
+                cp(
+                    "fk1:refine@0/work/$on_error/$hook/failed/note",
+                    Control::Bind(json!("handled")),
+                ),
+                cp("fk1:refine@0/work", Control::Bind(json!(1))),
+                cp("fk1:refine@0/$exit", Control::Break(json!({"round": 1}))),
+                cp("fk1:refine", Control::Bind(json!({"round": 1}))),
+            ];
+            let loops = inspect_revise_states(&valid).expect("teardown and step hooks must pass");
+            assert_eq!(loops.len(), 1);
+            assert_eq!(loops[0].loop_frame, "fk1:refine");
+            assert_eq!(loops[0].committed_epochs, 1);
+            assert!(loops[0].completed);
+            // Step hook outputs must not leak into loop step_outputs.
+            assert_eq!(loops[0].epochs[0].step_outputs.len(), 1);
+            assert_eq!(loops[0].epochs[0].step_outputs.get("work"), Some(&json!(1)));
+        }
+
+        // Verify with real compiled IR containing step hooks and cleanup.
+        let source = r#"afl 1
+workflow hook_and_revise {
+  hook starting on_step_start(frame_key() == frame_key()) for hook_and_revise {
+    let note = true
+  }
+  hook failed on_error(target: work) for hook_and_revise {
+    let handled = true
+  }
+  cleanup(on: always) {
+    let done = true
+  }
+  step refine = revise(
+    initial: { n: 0 },
+    max_iterations: 2,
+    on_exhaust: emit_state
+  ) state {
+    step work = branch (true) {
+      true => { emit state.n + 1 }
+      else => { emit state.n }
+    }
+    break { n: work }
+  }
+  outputs { n: refine.n }
+}
+"#;
+        let compiled = afl_ir::compile("hook_revise.afl", source).unwrap();
+        let start_hook = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "hook" && op.operands["event"] == "on_step_start")
+            .unwrap()
+            .path
+            .as_str();
+        let error_hook = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "hook" && op.operands["event"] == "on_error")
+            .unwrap()
+            .path
+            .as_str();
+        let cleanup_path = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "cleanup")
+            .unwrap()
+            .path
+            .as_str();
+        let with_ir_records = vec![
+            raw_cp(
+                BODY_FAILURE_FRAME,
+                &serde_json::to_vec(&("fk1:refine@0/work", "failed")).unwrap(),
+            ),
+            raw_cp(
+                TEARDOWN_FAILURE_FRAME,
+                &serde_json::to_vec(&(
+                    format!("fk1:{cleanup_path}"),
+                    "cleanup failed",
+                    None::<Vec<u8>>,
+                ))
+                .unwrap(),
+            ),
+            raw_cp(
+                &format!("fk1:refine@0/work/$on_step_start/$hook/{start_hook}/$filter"),
+                b"true",
+            ),
+            cp(
+                &format!("fk1:refine@0/work/$on_step_start/$hook/{start_hook}/note"),
+                Control::Bind(json!(true)),
+            ),
+            raw_cp(
+                &format!("fk1:refine@0/work/$on_error/$hook/{error_hook}/$error"),
+                b"true",
+            ),
+            cp(
+                &format!("fk1:refine@0/work/$on_error/$hook/{error_hook}/handled"),
+                Control::Bind(json!(true)),
+            ),
+            cp("fk1:refine@0/work", Control::Bind(json!(1))),
+        ];
+        let loops = inspect_revise_states_with_ir(&with_ir_records, Some(&compiled.ir))
+            .expect("compiled IR must validate teardown failure and step hook checkpoints");
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].loop_frame, "fk1:refine");
+        assert_eq!(loops[0].epochs[0].outcome, "in_progress");
+        assert_eq!(loops[0].epochs[0].step_outputs.get("work"), Some(&json!(1)));
+
+        // Also run the workflow end-to-end so real step-hook filter/body/cleanup checkpoints
+        // produced by the reducer pass `inspect_revise_states_with_ir`.
+        let (live_ir, live_checkpoints, live_outcome) =
+            compile_and_run_structural(source, json!({}));
+        assert!(matches!(live_outcome, Outcome::Succeeded(_)));
+        assert!(
+            live_checkpoints
+                .iter()
+                .any(|cp| cp.frame.as_str().contains("/$on_step_start/$hook/")),
+            "expected live run to emit step-hook checkpoints"
+        );
+        let live_loops = inspect_revise_states_with_ir(&live_checkpoints, Some(&live_ir))
+            .expect("live step-hook and cleanup run must pass revise state inspection");
+        assert_eq!(live_loops.len(), 1);
+        assert_eq!(live_loops[0].loop_frame, "fk1:refine");
+        assert!(live_loops[0].completed);
+        assert_eq!(live_loops[0].committed_epochs, 1);
+        assert_eq!(live_loops[0].final_value, Some(json!({"n": 1})));
+
+        // Trailing `@epoch` on non-monitor loop opcodes MUST still be rejected even with IR.
+        assert!(
+            inspect_revise_states_with_ir(&[cp("fk1:refine@0", Control::Next)], Some(&compiled.ir))
+                .is_err()
+        );
+
+        // Negative controls: malformed teardown/hook checkpoints must fail closed.
+        let bad_reg_bytes = serde_json::to_vec(&(
+            "fk1:cleanup_a",
+            "teardown failed",
+            Some(b"{not-a-checkpoint}".to_vec()),
+        ))
+        .unwrap();
+        for corrupt in [
+            raw_cp(BODY_FAILURE_FRAME, b"{not-json"),
+            raw_cp(
+                BODY_FAILURE_FRAME,
+                &serde_json::to_vec(&("fk1:watch#poll@01", "non-canonical poll")).unwrap(),
+            ),
+            raw_cp(TEARDOWN_FAILURE_FRAME, b"{not-json"),
+            raw_cp(TEARDOWN_FAILURE_FRAME, &bad_reg_bytes),
+            raw_cp("fk1:$teardown/cleanup_b", b"{not-json"),
+            raw_cp("fk1:$teardown/$body/extra", b"null"),
+            raw_cp(
+                "fk1:refine@0/work/$on_step_start/$hook/audit/$filter",
+                b"maybe",
+            ),
+            raw_cp("fk1:refine@0/work/$hook/audit/$filter", b"true"),
+            raw_cp(
+                "fk1:refine@0/work/$on_step_start/$hook/audit/$error",
+                b"true",
+            ),
+            raw_cp("fk1:refine@0/work/$on_error/$hook/failed/$error", b"false"),
+            raw_cp("fk1:refine@0/work/$on_error/$hook/failed/note", b"{bad"),
+        ] {
+            assert!(
+                inspect_revise_states(&[corrupt.clone()]).is_err(),
+                "corrupt teardown/hook checkpoint at {} must fail closed",
+                corrupt.frame.as_str()
+            );
+        }
     }
 }
