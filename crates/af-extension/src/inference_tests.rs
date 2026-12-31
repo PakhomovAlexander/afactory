@@ -289,6 +289,67 @@ fn exchange(
 }
 
 #[test]
+fn live_grant_is_checked_at_launch_and_again_before_releasing_arguments() {
+    use std::sync::atomic::AtomicUsize;
+    let (_dir, binary) = native_harness();
+    for allowed_checks in [0, 1] {
+        let checks = AtomicUsize::new(0);
+        let permit = issue(binding(&std::fs::read(&binary).unwrap()))
+            .with_release_check(move || checks.fetch_add(1, Ordering::Relaxed) < allowed_checks)
+            .unwrap();
+        let mut transport = FixtureTransport {
+            socket: None,
+            calls: 0,
+            credential: String::new(),
+        };
+        let result = connector(binary.clone()).invoke_inner(
+            invocation(&AtomicBool::new(false)),
+            Transport::RpcFd(vec![]),
+            Some((permit, &mut transport)),
+            None,
+            |path| {
+                let mut command = Command::new(path);
+                command.env_clear();
+                Ok(command)
+            },
+        );
+        assert_eq!(result, Err(Error::PermitDenied));
+        assert_eq!(transport.calls, 0);
+    }
+}
+
+#[test]
+fn curl_destination_is_withheld_on_expiry_or_revocation_during_setup() {
+    use std::sync::atomic::AtomicUsize;
+    let binding = binding(b"fixture");
+    let input = "data-binary = \"{}\"\n";
+    let url = "https://fixture.invalid:443/inference";
+    for (expired, allowed_checks, expected) in [
+        (true, 2, ""),
+        (false, 0, ""),
+        (false, 1, input),
+        (
+            false,
+            2,
+            "data-binary = \"{}\"\nurl = \"https://fixture.invalid:443/inference\"\n",
+        ),
+    ] {
+        let checks = AtomicUsize::new(0);
+        let active = move || checks.fetch_add(1, Ordering::Relaxed) < allowed_checks;
+        let context = InferenceContext {
+            binding: &binding,
+            deadline: Instant::now() + Duration::from_secs(if expired { 0 } else { 30 }),
+            cancellation: &AtomicBool::new(false),
+            release_check: Some(&active),
+        };
+        let mut written = Vec::new();
+        let result = context.write_curl_input(&mut written, input, url);
+        assert_eq!(result.is_ok(), !expired && allowed_checks == 2);
+        assert_eq!(written, expected.as_bytes());
+    }
+}
+
+#[test]
 fn private_socket_delivers_service_bytes_and_stops_on_cancellation() {
     let (_dir, binary) = native_harness();
     for cancel in [false, true] {

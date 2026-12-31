@@ -1,7 +1,7 @@
 //! Portable evidence of a successful, admitted AFL execution.
 //!
-//! The managed runner owns the signing key and the live execution journal.
-//! Consumers independently supply the expected job, trusted runner key and
+//! The managed runner owns the execution journal. The isolated issuer owns
+//! the signing key. Consumers supply the expected job, trusted issuer key and
 //! current time. A receipt grants no permission to start or repeat a run.
 
 use crate::approval::encoding::{canonical, hash};
@@ -287,7 +287,7 @@ fn sign(statement: &Statement, key: &SigningKey) -> Result<Vec<u8>, Error> {
     Ok(bundle)
 }
 
-/// Called only by the isolated runner after a committed live success. Effects
+/// Called only by the isolated issuer after a committed live success. Effects
 /// are observations from that run's journal, never supplied by the client.
 /// Sign what ran even if the observations fail the consumer's requirements.
 pub fn issue(

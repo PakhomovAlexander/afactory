@@ -119,6 +119,13 @@ fn check_source(path: &Path, source: &str, closure: &str) -> Result<(), Failure>
 
 type Artifacts = (Vec<u8>, Vec<u8>);
 
+fn evidence_error(code: &'static str) -> Failure {
+    match code {
+        "E_EXECUTION_FAILED" | "E_INVALID_EXECUTION_PROOF" | "E_SIZE_LIMIT" => Rejected(code),
+        _ => Blocked(code),
+    }
+}
+
 fn delivered(bundle: &Path, result: &Path) -> Result<Artifacts, Failure> {
     let proof =
         read_file(bundle, MAX_BUNDLE_BYTES).map_err(|_| Rejected("E_EXECUTION_PROOF_REQUIRED"))?;
@@ -155,11 +162,17 @@ fn resolve(cmd: &Command) -> Result<(managed::Access, Artifacts), Failure> {
         managed::resolve(job)
     }
     .map_err(Blocked)?;
+    #[cfg(test)]
+    if std::env::var_os("AF_TEST_WAIT_AFTER_EXECUTION_RESOLVE").is_some() {
+        // Synchronize with an actual issuer without changing either clock.
+        eprintln!("{}", access.now_ms);
+        io::stdin().read_exact(&mut [0]).unwrap();
+    }
     let pair = match files {
-        None => access.read_artifacts().map_err(Blocked)?,
+        None => access.read_artifacts().map_err(evidence_error)?,
         Some((bundle, result)) if offline => delivered(bundle, result)?,
         Some((bundle, result)) => {
-            let committed = access.read_artifacts().map_err(Blocked)?;
+            let committed = access.read_artifacts().map_err(evidence_error)?;
             let provided = delivered(bundle, result)?;
             // A second, differently signed completion cannot stand in for
             // the job's one committed result. Never fall back to the original.
@@ -234,6 +247,17 @@ fn checked(
     )
 }
 
+fn verification_time(
+    cmd: &Command,
+    checkpoint: i64,
+    live: impl FnOnce() -> Result<i64, &'static str>,
+) -> Result<i64, Failure> {
+    match cmd {
+        Command::Verify { offline: true, .. } => Ok(checkpoint),
+        _ => live().map_err(Blocked),
+    }
+}
+
 fn execute(cmd: &Command) -> Result<(i32, Value), Failure> {
     let (access, (bundle, result)) = resolve(cmd)?;
     if let Command::Verify {
@@ -242,9 +266,11 @@ fn execute(cmd: &Command) -> Result<(i32, Value), Failure> {
     {
         check_source(path, &access.job.source_digest, &access.job.closure_digest)?;
     }
-    let proof =
-        execution_receipt::verify(&access.job, &bundle, &result, access.now_ms, &access.key)
-            .map_err(|e| Rejected(e.code()))?;
+    // The receipt can have been committed after resolve opened active.json.
+    // Sample the live authority only after reading the proof and its subject.
+    let now_ms = verification_time(cmd, access.now_ms, || access.live_time())?;
+    let proof = execution_receipt::verify(&access.job, &bundle, &result, now_ms, &access.key)
+        .map_err(|e| Rejected(e.code()))?;
     match cmd {
         Command::Verify { offline, .. } => {
             if !offline {
@@ -327,6 +353,40 @@ mod tests {
     struct Cli {
         #[command(subcommand)]
         command: Command,
+    }
+
+    #[test]
+    fn live_checks_and_exports_use_a_fresh_time_but_offline_keeps_its_checkpoint() {
+        for args in [
+            vec!["verify", "--job", "job"],
+            vec!["export", "--job", "job", "--out", "out"],
+        ] {
+            let cmd = Cli::parse_from(std::iter::once("execution").chain(args)).command;
+            assert_eq!(verification_time(&cmd, 100, || Ok(102)), Ok(102));
+            assert_eq!(
+                verification_time(&cmd, 100, || Err("E_ADMISSION_EXPIRED")),
+                Err(Blocked("E_ADMISSION_EXPIRED"))
+            );
+        }
+        let cmd = Cli::parse_from(["execution", "verify", "--job", "job", "--offline"]).command;
+        assert_eq!(
+            verification_time(&cmd, 100, || panic!("live access")),
+            Ok(100)
+        );
+    }
+
+    #[test]
+    fn pending_evidence_and_terminal_rejections_have_distinct_exit_statuses() {
+        for code in [
+            "E_EXECUTION_FAILED",
+            "E_INVALID_EXECUTION_PROOF",
+            "E_SIZE_LIMIT",
+        ] {
+            assert_eq!(evidence_error(code).details(), (1, "rejected", code));
+        }
+        for code in ["E_OWNER_DENIED", "E_PROOF_PENDING", "E_STALE_ADMISSION"] {
+            assert_eq!(evidence_error(code).details(), (3, "blocked", code));
+        }
     }
 
     #[test]

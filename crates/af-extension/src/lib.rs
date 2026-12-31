@@ -564,6 +564,9 @@ impl Connector {
         if let Some((permit, _)) = &inference {
             deadline = deadline.min(permit.admit(&invocation)?);
         }
+        let release_check = inference
+            .as_ref()
+            .and_then(|(permit, _)| permit.release_check());
         let check_active = || {
             if invocation.cancellation.load(Ordering::Acquire) {
                 Err(Error::Cancelled)
@@ -673,6 +676,23 @@ impl Connector {
         let abort = AtomicBool::new(false);
         let failure = Mutex::new(None);
         let negotiated = AtomicBool::new(false);
+        let check_release = || {
+            if release_check.as_ref().is_some_and(|check| !check()) {
+                return Err(Error::PermitDenied);
+            }
+            check_active()
+        };
+        // The broker may have spent time verifying or spawning the harness
+        // and negotiating Hello. Recheck on the writer, after the rendezvous.
+        let write_call = |writer: &mut dyn std::io::Write, frames: &mpsc::Receiver<Vec<u8>>| {
+            let call = frames.recv().map_err(|_| Error::Frame)?;
+            if let Err(error) = check_release() {
+                failure.lock().expect("failure lock").get_or_insert(error);
+                abort.store(true, Ordering::Release);
+                return Err(Error::Frame);
+            }
+            write_bytes(writer, &call)
+        };
         let mut hello_frame = Vec::new();
         write_frame(&mut hello_frame, &HostMessage::Hello(hello.clone()))?;
         let reader = |stdout: &mut dyn std::io::Read, launcher: Option<u32>| {
@@ -817,7 +837,7 @@ impl Connector {
                 Ok(value) => Some(value),
                 Err(error) => {
                     if error != Error::Frame || negotiated.load(Ordering::Acquire) {
-                        *failure.lock().expect("single failure writer") = Some(error);
+                        failure.lock().expect("failure lock").get_or_insert(error);
                         abort.store(true, Ordering::Release);
                     }
                     None
@@ -825,6 +845,7 @@ impl Connector {
             }
         };
         let signals = [invocation.cancellation, &abort];
+        check_release()?;
         let output = match transport {
             Transport::Pipes => run_supervised_duplex_signals(
                 &mut command,
@@ -833,6 +854,7 @@ impl Connector {
                 &signals,
                 |stdin| {
                     write_bytes(stdin, &hello_frame)?;
+                    write_call(stdin, &receive)?;
                     write_remaining(stdin, receive)
                 },
                 |stdout| reader(stdout, None),
@@ -849,8 +871,7 @@ impl Connector {
                     |socket| {
                         let mut writer = rpc_fd::FrameWriter(socket);
                         write_bytes(&mut writer, &hello_frame)?;
-                        let call = receive.recv().map_err(|_| Error::Frame)?;
-                        write_bytes(&mut writer, &call)?;
+                        write_call(&mut writer, &receive)?;
                         rpc_fd::send_descriptors(socket, &mounts)?;
                         write_remaining(&mut writer, receive)
                     },
@@ -878,7 +899,7 @@ impl Connector {
         if matches!(&output, Err(SupervisedError::TimedOut { .. })) {
             return Err(Error::TimedOut);
         }
-        if let Some(error) = failure.into_inner().expect("single failure writer") {
+        if let Some(error) = failure.into_inner().expect("failure lock") {
             return Err(error);
         }
         let output = output.map_err(|error| match error {

@@ -34,6 +34,7 @@ use super::{
     LoadedPin, Result, digest, execution::ConnectorConfiguration, local_git::LocalGit, refused,
 };
 use crate::lang::config::{BudgetEnforcement, Provider};
+use crate::lang::managed::Access;
 
 pub(super) mod antigravity;
 pub(super) mod claude_subscription;
@@ -408,6 +409,18 @@ impl Configuration {
         self.harness.repositories.contains(repository)
     }
 
+    /// A protected effect needs a single direct turn with observed usage.
+    /// The generic HTTPS broker returns no usage even with a hard reservation.
+    pub(super) fn supports_managed(&self, provider: &Provider) -> bool {
+        provider.backend == "codex-personal"
+            && matches!(provider.budget_enforcement, BudgetEnforcement::Hard)
+            && self.hard_cost_cap_microusd > 0
+            && self.codex.is_some()
+            && self.codex_implementer.is_none()
+            && self.pi.is_none()
+            && self.kimi_cli.is_none()
+    }
+
     pub(super) fn declaration(
         &self,
         id: &str,
@@ -621,6 +634,7 @@ impl Configuration {
             connector,
             bearer,
             signer,
+            managed: None,
         };
         if let Some(cli) = &self.kimi_cli {
             cli.verify(settings)?;
@@ -663,6 +677,7 @@ pub(super) struct ProviderAdapter<'a> {
     connector: Option<Connector>,
     bearer: String,
     signer: minisign::SecretKey,
+    managed: Option<(Access, String)>,
 }
 
 struct ProviderWorkerHandler<'a> {
@@ -897,6 +912,14 @@ impl Adapter for ProviderAdapter<'_> {
         call: &Call<'_>,
         effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
+        if let Some((access, run_id)) = &self.managed {
+            if effect.run_id != *run_id || call.pool_target.is_some() {
+                return Err(reducer::Error::Invalid("E_PROTECTED_ROUTE_UNAVAILABLE"));
+            }
+            access
+                .check_effect(effect)
+                .map_err(reducer::Error::Invalid)?;
+        }
         let start = Instant::now();
         let mut arguments = call.arguments.clone();
         arguments["model"] = Value::String(self.settings.model.clone());
@@ -994,6 +1017,16 @@ impl Adapter for ProviderAdapter<'_> {
 }
 
 impl ProviderAdapter<'_> {
+    pub(super) fn with_managed(mut self, access: Option<&Access>, run_id: &str) -> Result<Self> {
+        if let Some(access) = access {
+            if !self.config.supports_managed(self.settings) {
+                return Err(refused("E_PROTECTED_ROUTE_UNAVAILABLE"));
+            }
+            self.managed = Some((access.clone(), run_id.to_owned()));
+        }
+        Ok(self)
+    }
+
     pub(super) fn materialize_memory_context(
         &self,
         call: &Call<'_>,
@@ -1014,7 +1047,7 @@ impl ProviderAdapter<'_> {
         deadline: Instant,
         max_output_tokens: u32,
     ) -> reducer::Result<af_connector::InferencePermit> {
-        let deadline_unix_ms = super::now()
+        let mut deadline_unix_ms = super::now()
             .ok()
             .and_then(|ms| u64::try_from(ms).ok())
             .and_then(|ms| {
@@ -1024,6 +1057,11 @@ impl ProviderAdapter<'_> {
                 )
             })
             .ok_or(reducer::Error::Deadline)?;
+        if let Some((access, _)) = &self.managed {
+            deadline_unix_ms = deadline_unix_ms.min(
+                u64::try_from(access.job.expires_at_ms).map_err(|_| reducer::Error::Deadline)?,
+            );
+        }
         let challenge = InferenceChallenge::new(InferenceBinding {
             operation: AGENT.into(),
             resource: self.id.into(),
@@ -1049,11 +1087,15 @@ impl ProviderAdapter<'_> {
             None,
         )
         .map_err(|_| Error::PermitDenied)?;
-        Ok(challenge.authorize(
+        let permit = challenge.authorize(
             &grant,
             &signature.into_string(),
             &self.config.minisign_public_key,
-        )?)
+        )?;
+        if let Some((access, run_id)) = self.managed.clone() {
+            return Ok(permit.with_release_check(move || access.check_run(&run_id).is_ok())?);
+        }
+        Ok(permit)
     }
 
     fn turn(
@@ -2010,6 +2052,7 @@ impl FixtureTransport<'_> {
             os::unix::net::UnixStream,
         };
 
+        super::tests::protected_cases::change_authority_at("fixture-provider-send");
         if !context.is_active() || !context.binding.endpoint.address.is_loopback() {
             return Err(InferenceTransportError);
         }
@@ -2021,6 +2064,9 @@ impl FixtureTransport<'_> {
         socket
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .map_err(|_| InferenceTransportError)?;
+        if !context.is_active() {
+            return Err(InferenceTransportError);
+        }
         socket
             .write_all(body.as_bytes())
             .map_err(|_| InferenceTransportError)?;

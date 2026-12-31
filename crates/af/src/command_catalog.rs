@@ -584,7 +584,14 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang trust-preimage", READS),
     ("af lang auth-challenge", writes(&[(Store, None)])),
     ("af lang pin", writes(&[(Store, None)])),
-    ("af lang start", writes(&[(Store, None)])),
+    (
+        "af lang start",
+        Effects {
+            tokens: Tokens::Charges(None),
+            writes: &[(Store, None)],
+            human: &[],
+        },
+    ),
     ("af lang status", READS),
     ("af lang wait", READS),
     ("af lang watch", READS),

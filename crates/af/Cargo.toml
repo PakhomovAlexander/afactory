@@ -69,7 +69,7 @@ portable-pty = { version = "0.9.0", default-features = false }
 zeroize = { version = "1.9.0", features = ["serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["time"] }
+nix = { version = "0.31.3", default-features = false, features = ["socket", "time"] }
 
 [features]
 # Phase spans of `af` itself for the performance laboratory's diagnostic builds (ADR-0174); off

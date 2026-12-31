@@ -53,9 +53,15 @@ A successful managed run returns `afl/verified-result@1`. The result bytes are
 canonical JSON of the terminal outputs, excluding the CLI wrapper and any
 trailing newline. The service retains these bytes in the job record. Managed
 status, wait, watch and trace read the verified completion, with no raw trace
-fallback. Before completion they return a blocked or pending state. Resume may
-finish sealing an existing successful checkpoint under unchanged authority.
-It cannot run a step. Existing interactive approvals, grant overrides, SSH
+fallback. Revision state and raw artifact listing or export are unavailable
+on these hosts. Before completion a missing receipt gives `E_PROOF_PENDING`.
+A committed native failure gives `E_EXECUTION_FAILED`, and corrupt records
+give `E_INVALID_EXECUTION_PROOF`. Neither rejection releases any output.
+If the runner crashes before recording a failure for other readers, it can
+detect the failure from its private Store. Other readers may see pending
+until resume records the failure. Resume may also finish sealing an existing
+successful checkpoint under unchanged authority. It cannot run a step.
+Existing interactive approvals, grant overrides, SSH
 placement, worker, migration, decision and publication routes are unavailable
 for protected runs. Static compile output remains portable.
 
@@ -129,21 +135,29 @@ a shared account or untrusted processes under either UID is ineligible.
   Never bootstrap it from a request, restart or missing file. Recovery
   requires the authoritative, rollback-protected state. A stale copy can
   have a valid schema. Only after the insert commits does the runner
-  create the job directory and persist the claim before staging inputs.
+  create the job directory, persist the claim and save the execution binding.
   Interruption after the insert leaves both identifiers spent. The runner
-  checks authorization at dispatch and completion. It records only
-  successful native output and a completion manifest derived from a
-  consistent Store snapshot. Missing checkpoints,
+  rechecks authority after opening the Store, before admitting the actor,
+  before releasing harness arguments, before sending a provider request
+  and at completion. Withdrawal cannot recall a request already sent.
+  A failed checkpoint produces a `failed` marker bound to the claim digest,
+  without exposing the failure message. On success, the runner records the
+  native output and derives a completion manifest from a consistent Store
+  snapshot. Missing checkpoints,
   unmetered provider calls and partial attempts cannot yield usable evidence.
   An explicit report of zero tokens is valid usage evidence. A missing
   report still prevents issuance.
 - A service manager supplies `issuer.sock` and starts the same trusted binary
   with the internal `--afl-execution-issuer` switch and a connected Unix socket
-  on standard input. The runner sends a preflight or seal signal and the
+  on standard input. The runner checks the socket permissions and verifies
+  that the peer is the root service manager or the designated issuer.
+  The issuer checks the runner's peer UID and its own UID before handling a
+  request. The runner sends a preflight or seal signal and the
   canonical job digest. The issuer reads the current authority and the
   runner-owned claim, result and completion manifest from fixed paths.
   The issuer alone can read `execution.key`, a private 32-byte Ed25519 seed
-  with mode 0400, and write the no-replace receipt in `issued/`. No socket
+  with mode 0400, and write the no-replace receipt in `issued/`. Concurrent
+  retries validate the winning receipt even if their issue times differ. No socket
   operation accepts a statement, output, path or key to sign.
 - A private service group permits only the required reads between identities.
   Service directories use 0750 and exchanged records 0640. The socket is
@@ -159,16 +173,20 @@ a shared account or untrusted processes under either UID is ineligible.
 ## Qualification limits
 
 This path requires explicit wall limits, a single root run and fixed requests.
-Only bounded local, read-only provider calls without tools, workspace, memory
-or delegation are eligible. Unknown or incomplete routes fail closed. Full
+Only bounded local, read-only `codex-personal` turns with a hard cost cap
+and observed usage are eligible. The generic HTTPS route cannot report
+usage and is refused before a claim. Tools, workspace and filesystem access,
+memory declarations and delegation are excluded. Unknown or incomplete
+routes fail closed. Full
 dynamic panel synthesis, broker-side fencing and independently witnessed
 event histories remain outside this scope. Output assurance depends on a
 trusted, independently approved program and output contract. This does not
 prove arbitrary semantic correctness or that a provider independently
 attested its reply.
 
-The test suite uses synthetic inputs, fixed test material, a local socket
-pair, native reducer calls and recording adapters. Before enabling a service,
+The test suite uses synthetic inputs, fixed test material, a Unix listener,
+socket activation in a child process, simulated identities, native reducer
+calls and recording adapters. Before enabling a service,
 qualify the two separate identities, service isolation, controller grant
 lifecycle, supervised socket and recipient checks on the target host. The
 platform must enforce broker access and require verification in each external

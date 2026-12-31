@@ -437,7 +437,7 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
     for (command, (name, writes)) in commands.iter().zip(expected) {
         assert_eq!(command["command"], name);
         assert_eq!(command["runnable"], writes.is_some());
-        let tokens = if name == "af lang run" {
+        let tokens = if matches!(name, "af lang run" | "af lang start") {
             "charges"
         } else {
             "free"

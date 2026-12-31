@@ -957,6 +957,7 @@ mod tests {
                         5
                     }),
                 cancellation: &cancellation,
+                release_check: None,
             };
             let mut child = Command::new("/bin/sh");
             child
@@ -1021,6 +1022,7 @@ read -r response || exit 1
                 binding: &binding,
                 deadline: Instant::now() + Duration::from_secs(5),
                 cancellation: &cancellation,
+                release_check: None,
             };
             let mut child = Command::new("/bin/sh");
             child.arg("-c").arg(
@@ -1058,6 +1060,7 @@ fi"#,
             binding: &binding,
             deadline: Instant::now() + Duration::from_secs(5),
             cancellation: &cancel,
+            release_check: None,
         };
         let url = "https://fixture.invalid/chat/completions";
         let original = json!({

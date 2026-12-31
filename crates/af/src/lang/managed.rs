@@ -19,7 +19,10 @@ use afl_engine::{
 };
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
+mod artifacts;
 mod issuer;
+#[cfg(test)]
+mod tests;
 pub(crate) use issuer::issuer_main;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -28,6 +31,8 @@ const MISSING: &str = "E_ADMISSION_REQUIRED";
 const INVALID: &str = "E_INVALID_ADMISSION";
 const MISMATCH: &str = "E_SUBJECT_MISMATCH";
 const PENDING: &str = "E_PROOF_PENDING";
+const BAD_RECORD: &str = "E_INVALID_EXECUTION_PROOF";
+const FAILED: &str = "E_EXECUTION_FAILED";
 const UNAVAILABLE: &str = "E_EXECUTION_AUTHORITY_UNAVAILABLE";
 
 fn control() -> PathBuf {
@@ -134,6 +139,10 @@ fn identifier(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn independent_services(runner: u32, issuer: u32) -> bool {
+    runner != 0 && issuer != 0 && runner != issuer
+}
+
 fn load(root: PathBuf, history: Option<&str>) -> Result<Access> {
     let path = match history {
         Some(id) if identifier(id) => root.join("history").join(format!("{id}.json")),
@@ -148,11 +157,15 @@ fn load(root: PathBuf, history: Option<&str>) -> Result<Access> {
     if !authority.admitted {
         return Err(DENIED);
     }
+    let separate = independent_services(authority.runner_uid, authority.issuer_uid);
+    #[cfg(test)]
+    let separate = separate
+        || (std::env::var_os("AF_TEST_EXECUTION_ROOT").is_some()
+            && root == control()
+            && authority.runner_uid == nix::unistd::geteuid().as_raw()
+            && authority.issuer_uid == authority.runner_uid);
     if authority.schema != "afl/execution-authority@1"
-        || (!cfg!(test)
-            && (authority.runner_uid == 0
-                || authority.issuer_uid == 0
-                || authority.issuer_uid == authority.runner_uid))
+        || !separate
         || !af_contracts::is_digest(&authority.policy.outputs_digest)
         || !af_contracts::is_digest(&authority.policy.required_ir_digest)
         || authority.job.policy_digest != canonical_digest(&authority.policy)?
@@ -226,6 +239,12 @@ impl Access {
     }
 
     pub(super) fn recheck(&self) -> Result<()> {
+        self.live_time().map(|_| ())
+    }
+
+    // Sample after reading live evidence: an issuer may have completed while
+    // the verifier was reading. Historical verification uses its fixed checkpoint.
+    pub(super) fn live_time(&self) -> Result<i64> {
         let live = load(self.root.clone(), None)?;
         if live.job != self.job
             || live.generation != self.generation
@@ -237,7 +256,7 @@ impl Access {
         {
             return Err(DENIED);
         }
-        Ok(())
+        Ok(live.now_ms)
     }
 
     pub(super) fn matches_policy(
@@ -278,9 +297,12 @@ impl Access {
         self.recheck()?;
         let dir = self.directory()?;
         let parent = dir.parent().ok_or(INVALID)?;
-        consume_admission(parent, &self.job.job_id, &self.job.challenge)?;
+        consume_admission(parent, &self.job.job_id, &self.job.challenge, || {
+            self.recheck()
+        })?;
         #[cfg(test)]
         interrupt_claim("reserved");
+        self.recheck()?;
         fs::DirBuilder::new()
             .mode(0o750)
             .create(&dir)
@@ -291,10 +313,12 @@ impl Access {
         sync_directory(parent)?;
         #[cfg(test)]
         interrupt_claim("synced");
-        let bytes =
-            serde_json::to_vec(&(&self.job, run_id, self.generation)).map_err(|_| INVALID)?;
-        publish(&dir, "claim", &bytes)?;
+        publish(&dir, "claim", &self.claim_bytes(run_id)?)?;
         self.check_run(run_id)
+    }
+
+    fn claim_bytes(&self, run_id: &str) -> Result<Vec<u8>> {
+        serde_json::to_vec(&(&self.job, run_id, self.generation)).map_err(|_| INVALID)
     }
 
     pub(super) fn check_run(&self, run_id: &str) -> Result<()> {
@@ -306,9 +330,7 @@ impl Access {
         let dir = self.directory()?;
         check_directory(&dir, self.runner_uid)?;
         let bytes = record(&dir.join("claim"), self.runner_uid, 8 * 1024 * 1024)?;
-        if bytes
-            != serde_json::to_vec(&(&self.job, run_id, self.generation)).map_err(|_| INVALID)?
-        {
+        if bytes != self.claim_bytes(run_id)? {
             return Err("E_STALE_ADMISSION");
         }
         self.recheck()
@@ -326,22 +348,6 @@ impl Access {
         self.check_run(&effect.run_id)
     }
 
-    /// The receipt is the commit marker. Readers never accept a lone result,
-    /// and a client has no endpoint to supply an issuance payload.
-    pub(super) fn read_artifacts(&self) -> Result<(Vec<u8>, Vec<u8>)> {
-        let dir = self.directory()?;
-        check_directory(&dir, self.runner_uid).map_err(|_| PENDING)?;
-        let proof = record(
-            &self.issued()?.join(&self.job.job_id),
-            self.issuer_uid,
-            MAX_BUNDLE_BYTES,
-        )
-        .map_err(|_| PENDING)?;
-        let result =
-            record(&dir.join("result"), self.runner_uid, MAX_RESULT_BYTES).map_err(|_| PENDING)?;
-        Ok((proof, result))
-    }
-
     pub(super) fn seal(
         &self,
         store: &afl_engine::storage::Store,
@@ -349,6 +355,7 @@ impl Access {
         result: &[u8],
     ) -> Result<()> {
         self.check_run(run_id)?;
+        self.ensure_no_failure()?;
         let effects = store
             .execution_evidence(run_id)
             .map_err(|_| "E_INCOMPLETE_EXECUTION")?;
@@ -370,7 +377,7 @@ impl Access {
         run_id: Option<&str>,
     ) -> Result<(String, serde_json::Value)> {
         let (bundle, result) = self.read_artifacts()?;
-        let verified = receipt::verify(&self.job, &bundle, &result, clock()?, &self.key)
+        let verified = receipt::verify(&self.job, &bundle, &result, self.live_time()?, &self.key)
             .map_err(|e| e.code())?;
         if run_id.is_some_and(|id| id != verified.run_id()) {
             return Err(MISMATCH);
@@ -390,7 +397,12 @@ pub(super) const CLAIM_SCHEMA: &str = include_str!("managed/claims.sql");
 
 /// Only enrollment may create this database. A lost index after a crash can
 /// leave a completely empty records directory with both identifiers spent.
-fn consume_admission(records: &Path, job: &str, challenge: &str) -> Result<()> {
+fn consume_admission(
+    records: &Path,
+    job: &str,
+    challenge: &str,
+    recheck: impl Fn() -> Result<()>,
+) -> Result<()> {
     use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
     let path = records.join(".claims.sqlite");
@@ -407,6 +419,8 @@ fn consume_admission(records: &Path, job: &str, challenge: &str) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| UNAVAILABLE)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| UNAVAILABLE)?;
     db.execute_batch("PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON;")
         .map_err(|_| UNAVAILABLE)?;
     let tx = db
@@ -424,11 +438,15 @@ fn consume_admission(records: &Path, job: &str, challenge: &str) -> Result<()> {
     if !valid {
         return Err(UNAVAILABLE);
     }
+    // BEGIN IMMEDIATE can wait behind another claimant. A grant that lapsed
+    // during that wait must not be consumed on the strength of the preflight.
+    recheck()?;
     match tx.execute(
         "INSERT INTO spent(job, challenge) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
         (job, challenge),
     ) {
         Ok(1) => {
+            recheck()?;
             tx.commit().map_err(|_| UNAVAILABLE)?;
             sync_directory(records)
         }
@@ -467,7 +485,7 @@ fn sync_directory(path: &Path) -> Result<()> {
         .map_err(|_| UNAVAILABLE)
 }
 
-fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+fn publish_once(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| UNAVAILABLE)?;
     file.write_all(bytes).map_err(|_| UNAVAILABLE)?;
     file.as_file()
@@ -476,15 +494,23 @@ fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     file.as_file().sync_all().map_err(|_| UNAVAILABLE)?;
     let path = dir.join(name);
     match file.persist_noclobber(&path) {
-        Ok(_) => sync_directory(dir),
-        Err(e)
-            if e.error.kind() == std::io::ErrorKind::AlreadyExists
-                && bounded(open(&path)?, bytes.len())? == bytes =>
-        {
-            Ok(())
-        }
+        Ok(_) => sync_directory(dir).map(|_| true),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(_) => Err(UNAVAILABLE),
     }
+}
+
+fn publish(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    if publish_once(dir, name, bytes)? {
+        return Ok(());
+    }
+    let path = dir.join(name);
+    let winner =
+        record(&path, nix::unistd::geteuid().as_raw(), bytes.len()).map_err(|_| BAD_RECORD)?;
+    if winner != bytes {
+        return Err(BAD_RECORD);
+    }
+    sync_directory(dir)
 }
 
 pub(crate) fn blocked(code: &str, json: bool) -> i32 {

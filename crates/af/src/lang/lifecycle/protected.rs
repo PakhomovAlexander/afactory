@@ -15,7 +15,17 @@ pub(in crate::lang) fn dispatch(command: &Command) -> Option<i32> {
     let (machine, result) = match command {
         Command::Start(a) => (a.json, start(a)),
         Command::Run(a) => (a.json, one_shot(a)),
-        Command::Status(a) | Command::Wait(a) => (a.json, read(Some(&a.run_id))),
+        Command::Status(a) if a.revise_state => (a.run.json, Err(refused(UNAVAILABLE))),
+        Command::Status(a) => (a.run.json, read(Some(&a.run.run_id))),
+        Command::Wait(a) => (a.json, read(Some(&a.run_id))),
+        // These commands inspect unverified Store data, outside the result receipt.
+        Command::Artifact { command } => (
+            match command {
+                ArtifactCommand::List(a) => a.json,
+                ArtifactCommand::Export(a) => a.json,
+            },
+            Err(refused(UNAVAILABLE)),
+        ),
         Command::Watch(a) if a.store.is_none() => (a.json || a.jsonl, read(Some(&a.run_id))),
         Command::Trace(a) if a.step.is_none() && (a.latest || a.run_id.is_some()) => {
             (a.json, read(a.run_id.as_deref()))
@@ -84,6 +94,7 @@ pub(in crate::lang) fn dispatch(command: &Command) -> Option<i32> {
                 code,
                 "E_REQUIRED_WORK_MISSING"
                     | "E_INVALID_EXECUTION_PROOF"
+                    | "E_SIZE_LIMIT"
                     | "E_SUBJECT_MISMATCH"
                     | "E_EXECUTION_FAILED"
             ) {
@@ -140,6 +151,21 @@ fn one_shot(a: &oneshot::RunArgs) -> Result<Value> {
     launch(access, Some(&a.file), a.inputs.as_deref(), None)
 }
 
+pub(super) fn supports_call(op: &afl_ir::Opcode) -> bool {
+    let args = &op.operands;
+    op.op == "call"
+        && args["harness"] == "afl-harness@1"
+        && args["operation"] == "@std/agent@1.run@1"
+        && args["read_only"] == true
+        && args["tools"].as_array().is_none_or(Vec::is_empty)
+        && args["workspace_access"].is_null()
+        && args["filesystem_access"].is_null()
+        && args["memory"].is_null()
+        && args["timing"]["retries"].as_u64() == Some(0)
+        && args["placement"].is_null()
+        && args["grant"].is_null()
+}
+
 fn launch(
     access: Access,
     source: Option<&Path>,
@@ -172,21 +198,25 @@ fn launch(
         return Err(refused(UNAVAILABLE));
     }
     for op in &pin.program.ir().opcodes {
-        if matches!(op.op.as_str(), "monitor" | "decide" | "grant")
-            || (op.op == "call"
-                && (op.operands["harness"] != "afl-harness@1"
-                    || op.operands["operation"] != "@std/agent@1.run@1"
-                    || op.operands["read_only"] != true
-                    || op.operands["tools"]
-                        .as_array()
-                        .is_some_and(|tools| !tools.is_empty())
-                    || !op.operands["workspace_access"].is_null()
-                    || !op.operands["memory"].is_null()
-                    || op.operands["timing"]["retries"].as_u64() != Some(0)
-                    || !op.operands["placement"].is_null()
-                    || !op.operands["grant"].is_null()))
+        if matches!(op.op.as_str(), "monitor" | "decide" | "grant" | "memory")
+            || (op.op == "call" && !supports_call(op))
         {
             return Err(refused(UNAVAILABLE));
+        }
+        if op.op == "call" {
+            let alias = provider::alias(&op.operands["args"]["provider"])
+                .ok_or_else(|| refused(UNAVAILABLE))?;
+            // A cost ceiling alone does not establish observed provider usage.
+            // Refuse an incapable route before reading inputs or spending the job.
+            let eligible = host
+                .execution
+                .as_ref()
+                .and_then(|config| config.provider_config(alias))
+                .zip(pin.environment.provider(alias))
+                .is_some_and(|(route, p)| route.supports_managed(p));
+            if !eligible {
+                return Err(refused(UNAVAILABLE));
+            }
         }
     }
     access.recheck().map_err(refused)?;
@@ -227,21 +257,13 @@ fn launch(
     }
     approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
     host.managed = Some(access.clone());
-    execution::BoundExecution::bind(&state, &mut context, &pin, &host)?;
-    let binding =
-        execution::BoundExecution::open(&state, &context)?.ok_or_else(|| refused(MISSING))?;
+    let binding = execution::BoundExecution::prepare(&state, &mut context, &pin, &host, None)?
+        .ok_or_else(|| refused(MISSING))?;
     // One missing adapter must block the complete panel before its first call.
     for op in pin.program.ir().opcodes.iter().filter(|op| op.op == "call") {
         let alias = provider::alias(&op.operands["args"]["provider"])
             .ok_or_else(|| refused(UNAVAILABLE))?;
-        if !binding.policy().providers.contains_key(alias)
-            || !pin.environment.provider(alias).is_some_and(|p| {
-                matches!(
-                    p.budget_enforcement,
-                    crate::lang::config::BudgetEnforcement::Hard
-                )
-            })
-        {
+        if !binding.policy().providers.contains_key(alias) {
             return Err(refused(UNAVAILABLE));
         }
     }
@@ -249,8 +271,20 @@ fn launch(
         .matches_policy(binding.policy(), &pin.program.ir().outputs)
         .map_err(refused)?;
     access.claim(&context.run_id).map_err(refused)?;
+    binding.persist(&state, &context)?;
     let mut store = state.store(true)?;
+    // The Store may block on initialization. Recheck both the principal and
+    // the live service claim at each boundary after a potentially slow write.
+    #[cfg(test)]
+    tests::protected_cases::change_authority_at("store");
+    host.revoked_principals = host.current_revocations()?;
+    approval::check_run(&context, &pin.trust, &host.revoked_principals, now()?).map_err(refused)?;
+    access.check_run(&context.run_id).map_err(refused)?;
     state.put("inputs", &inputs.id, inputs.bytes.as_bytes())?;
+    #[cfg(test)]
+    tests::protected_cases::change_authority_at("inputs");
+    host.revoked_principals = host.current_revocations()?;
+    access.check_run(&context.run_id).map_err(refused)?;
     // The service's host identity authenticates the Store row. The independent
     // consumed job, checked above and at each effect, authorizes the operation.
     approval::admit_local_actor(
@@ -262,12 +296,9 @@ fn launch(
     )
     .map_err(refused)?;
     access.check_run(&context.run_id).map_err(refused)?;
-    let status = advance(
+    advance(
         &state, &mut store, &context, &pin, &inputs, &host, None, None,
     )?;
-    if status.status != "succeeded" {
-        return Err(refused("E_EXECUTION_FAILED"));
-    }
     finish_committed(&access, &store, &context)
 }
 
@@ -308,6 +339,7 @@ fn finish_committed(access: &Access, store: &Store, context: &RunContext) -> Res
         .ok_or_else(|| refused("E_PROOF_PENDING"))?;
     let TerminalOutcome::Succeeded { outputs } = decode_terminal(&bytes, id, &context.pin_digest)?
     else {
+        access.record_failure(id).map_err(refused)?;
         return Err(refused("E_EXECUTION_FAILED"));
     };
     let result = af_contracts::canonical_json::canonicalize(&outputs).map_err(refused)?;

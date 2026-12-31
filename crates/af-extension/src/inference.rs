@@ -13,6 +13,7 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -148,14 +149,33 @@ impl InferenceChallenge {
             minisign_verify::Signature::decode(signature).map_err(|_| Error::PermitDenied)?;
         key.verify(&signed.signing_bytes()?, &signature, false)
             .map_err(|_| Error::PermitDenied)?;
-        Ok(InferencePermit(self.0))
+        Ok(InferencePermit(self.0, None))
     }
 }
 
 /// Verified, in-memory, single-use authority. Only an opaque handle crosses the RPC boundary.
-pub struct InferencePermit(InferenceGrant);
+pub struct InferencePermit(InferenceGrant, Option<Arc<ReleaseCheck>>);
+
+pub(crate) type ReleaseCheck = dyn Fn() -> bool + Send + Sync;
 
 impl InferencePermit {
+    /// Narrow the signed permit with a live host-side check. This capability
+    /// never travels to the harness and cannot be replaced once installed.
+    pub fn with_release_check(
+        mut self,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        if self.1.is_some() {
+            return Err(Error::PermitDenied);
+        }
+        self.1 = Some(Arc::new(check));
+        Ok(self)
+    }
+
+    pub(crate) fn release_check(&self) -> Option<Arc<ReleaseCheck>> {
+        self.1.clone()
+    }
+
     /// Run a single native request relay using the same signed invocation and program binding.
     #[cfg(unix)]
     pub fn native<T>(
@@ -182,11 +202,16 @@ impl InferencePermit {
             }
         };
         self.verify_program(program, active)?;
-        let response = run(InferenceContext {
+        let context = InferenceContext {
             binding: &self.0.binding,
             deadline,
             cancellation: invocation.cancellation,
-        })?;
+            release_check: self.1.as_deref(),
+        };
+        if !context.is_active() {
+            return Err(Error::PermitDenied);
+        }
+        let response = run(context)?;
         active()?;
         Ok(response)
     }
@@ -251,6 +276,7 @@ impl InferencePermit {
             binding: &self.0.binding,
             deadline,
             cancellation,
+            release_check: self.1.as_deref(),
         };
         if !context.is_active() {
             return InferenceResult::Denied {};
@@ -283,11 +309,36 @@ pub struct InferenceContext<'a> {
     pub binding: &'a InferenceBinding,
     pub deadline: Instant,
     pub cancellation: &'a AtomicBool,
+    pub release_check: Option<&'a ReleaseCheck>,
 }
 
 impl InferenceContext<'_> {
     pub fn is_active(&self) -> bool {
-        !self.cancellation.load(Ordering::Acquire) && Instant::now() < self.deadline
+        self.release_check.is_none_or(|check| check())
+            && !self.cancellation.load(Ordering::Acquire)
+            && Instant::now() < self.deadline
+    }
+
+    /// curl proceeds on stdin EOF. With a live grant, withhold its only URL
+    /// until setup and the potentially blocking body write are both complete.
+    pub(crate) fn write_curl_input(
+        self,
+        stdin: &mut dyn std::io::Write,
+        input: &str,
+        url: &str,
+    ) -> std::io::Result<()> {
+        if self.release_check.is_none() {
+            return stdin.write_all(input.as_bytes());
+        }
+        let destination = format!("url = \"{url}\"\n");
+        if !self.is_active() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        stdin.write_all(input.as_bytes())?;
+        if !self.is_active() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        stdin.write_all(destination.as_bytes())
     }
 }
 
@@ -506,13 +557,20 @@ impl HttpsInference {
         for (name, value) in headers {
             command.arg("--header").arg(format!("{name}: {value}"));
         }
-        command.args(["--", &format!("https://{hostname}:{port}{path}")]);
+        // valid_https_route restricts the path and hostname to characters
+        // that need no escaping in a quoted curl config value.
+        let url = format!("https://{hostname}:{port}{path}");
+        if context.release_check.is_none() {
+            command.args(["--", &url]);
+        } else if !context.is_active() {
+            return Err(InferenceTransportError);
+        }
         let output = run_supervised_duplex_cancellable_until(
             &mut command,
             context.deadline,
             ExitPolicy::KillProcessGroup,
             context.cancellation,
-            |stdin| stdin.write_all(input.as_bytes()),
+            |stdin| context.write_curl_input(stdin, &input, &url),
             |stdout| {
                 // Bound reads even on curl versions whose --max-filesize only inspects headers.
                 let mut bytes = Vec::new();

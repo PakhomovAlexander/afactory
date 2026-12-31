@@ -12,8 +12,48 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) const PREFLIGHT: u8 = 1;
 pub(super) const SEAL: u8 = 2;
+
+#[cfg(target_os = "linux")]
+fn peer_uid(socket: &UnixStream) -> Result<u32> {
+    rustix::net::sockopt::socket_peercred(socket)
+        .map(|credentials| credentials.uid.as_raw())
+        .map_err(|_| DENIED)
+}
+
+#[cfg(target_os = "macos")]
+fn peer_uid(socket: &UnixStream) -> Result<u32> {
+    nix::unistd::getpeereid(socket)
+        .map(|(uid, _)| uid.as_raw())
+        .map_err(|_| DENIED)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_uid(_: &UnixStream) -> Result<u32> {
+    Err(UNAVAILABLE)
+}
+
+// A root service manager can own the listening socket and hand off the
+// accepted descriptor. Only the assigned runner may use it to wake the issuer.
+fn connect_listener(path: &Path, issuer: u32) -> Result<UnixStream> {
+    let meta = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
+    if !meta.file_type().is_socket()
+        || (meta.uid() != 0 && meta.uid() != issuer)
+        || meta.mode() & 0o007 != 0
+    {
+        return Err(UNAVAILABLE);
+    }
+    let socket = UnixStream::connect(path).map_err(|_| UNAVAILABLE)?;
+    let peer = peer_uid(&socket)?;
+    if peer != 0 && peer != issuer {
+        return Err(DENIED);
+    }
+    Ok(socket)
+}
 
 fn timeout(socket: &UnixStream) -> Result<()> {
     let bound = Some(Duration::from_secs(5));
@@ -22,6 +62,13 @@ fn timeout(socket: &UnixStream) -> Result<()> {
 }
 
 impl Access {
+    fn authenticate(&self, peer: u32, local: u32) -> Result<()> {
+        if peer != self.runner_uid || local != self.issuer_uid {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+
     fn wake(&self, op: u8) -> Result<Vec<u8>> {
         let mut request = vec![op];
         request.extend_from_slice(canonical_digest(&self.job)?.as_bytes());
@@ -31,23 +78,13 @@ impl Access {
     fn connect(&self) -> Result<UnixStream> {
         #[cfg(test)]
         if std::env::var_os("AF_TEST_EXECUTION_ROOT").is_some() {
-            // Both ends stay inside the synthetic CLI test process. Production
-            // requires two distinct service users and an installed listener.
-            let (runner, issuer) = UnixStream::pair().map_err(|_| UNAVAILABLE)?;
+            let (runner, issuer) = tests::connected_pair(self.issuer_uid)?;
             std::thread::spawn(move || {
-                let _ = serve(issuer);
+                let _ = serve(issuer, clock);
             });
             return Ok(runner);
         }
-        let path = self.root.join("issuer.sock");
-        let meta = fs::symlink_metadata(&path).map_err(|_| UNAVAILABLE)?;
-        if !meta.file_type().is_socket()
-            || (meta.uid() != 0 && meta.uid() != self.issuer_uid)
-            || meta.mode() & 0o007 != 0
-        {
-            return Err(UNAVAILABLE);
-        }
-        UnixStream::connect(path).map_err(|_| UNAVAILABLE)
+        connect_listener(&self.root.join("issuer.sock"), self.issuer_uid)
     }
 
     pub(super) fn contact_issuer(&self, op: u8) -> Result<()> {
@@ -70,7 +107,7 @@ impl Access {
         let mut file = open(&self.root.join("execution.key"))?;
         let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
         if meta.uid() != self.issuer_uid
-            || meta.mode() & 0o377 != 0
+            || meta.mode() & 0o7777 != 0o400
             || meta.len() != 32
             || meta.nlink() != 1
         {
@@ -85,7 +122,12 @@ impl Access {
         Ok(key)
     }
 
-    fn issue_committed(&self, key: &SigningKey) -> Result<()> {
+    fn issue_committed(
+        &self,
+        key: &SigningKey,
+        issue_time: impl FnOnce() -> Result<i64>,
+    ) -> Result<()> {
+        self.ensure_no_failure()?;
         let dir = self.directory()?;
         check_directory(&dir, self.runner_uid)?;
         let bytes = record(&dir.join("ready"), self.runner_uid, MAX_BUNDLE_BYTES)?;
@@ -98,25 +140,35 @@ impl Access {
         }
         let issued = self.issued()?;
         let path = issued.join(&self.job.job_id);
-        if path.try_exists().map_err(|_| UNAVAILABLE)? {
-            let bundle = record(&path, self.issuer_uid, MAX_BUNDLE_BYTES)?;
-            let proof = receipt::verify(&self.job, &bundle, &result, clock()?, &self.key)
+        if !path.try_exists().map_err(|_| UNAVAILABLE)? {
+            let bundle = receipt::issue(&self.job, &run_id, effects, &result, issue_time()?, key)
                 .map_err(|e| e.code())?;
-            if proof.run_id() != run_id {
-                return Err(MISMATCH);
+            self.check_claim(&run_id)?;
+            self.ensure_no_failure()?;
+            if publish_once(&issued, &self.job.job_id, &bundle)? {
+                self.ensure_no_failure()?;
+                return self.check_claim(&run_id);
             }
-            return self.recheck();
         }
-        let bundle = receipt::issue(&self.job, &run_id, effects, &result, clock()?, key)
+        // Concurrent issuers can sign at different times. Acknowledge only
+        // the committed winner, including when the other process has yet to
+        // sync the directory. Never overwrite a conflicting or invalid proof.
+        let bundle = record(&path, self.issuer_uid, MAX_BUNDLE_BYTES)?;
+        let proof = receipt::verify(&self.job, &bundle, &result, self.live_time()?, &self.key)
             .map_err(|e| e.code())?;
-        self.check_claim(&run_id)?;
-        publish(&issued, &self.job.job_id, &bundle)
+        if proof.run_id() != run_id {
+            return Err(MISMATCH);
+        }
+        sync_directory(&issued)?;
+        self.ensure_no_failure()?;
+        self.check_claim(&run_id)
     }
 }
 
-fn serve(mut socket: UnixStream) -> Result<()> {
+fn serve(mut socket: UnixStream, issue_time: impl FnOnce() -> Result<i64>) -> Result<()> {
     timeout(&socket)?;
     let access = active()?;
+    access.authenticate(peer_uid(&socket)?, nix::unistd::geteuid().as_raw())?;
     let mut request = [0u8; 1 + 7 + 64]; // operation and sha256:<hex>
     socket.read_exact(&mut request).map_err(|_| UNAVAILABLE)?;
     let op = request[0];
@@ -127,7 +179,7 @@ fn serve(mut socket: UnixStream) -> Result<()> {
     access.directory()?;
     let key = access.issuer_key()?;
     if op == SEAL {
-        access.issue_committed(&key)?;
+        access.issue_committed(&key, issue_time)?;
     }
     access.recheck()?;
     socket.write_all(&[op]).map_err(|_| UNAVAILABLE)
@@ -137,5 +189,5 @@ pub(crate) fn issuer_main() -> i32 {
     let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() else {
         return 1;
     };
-    i32::from(serve(UnixStream::from(fd)).is_err())
+    i32::from(serve(UnixStream::from(fd), clock).is_err())
 }

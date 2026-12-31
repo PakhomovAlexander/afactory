@@ -8,7 +8,7 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use super::*;
 
-mod protected_cases;
+pub(super) mod protected_cases;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod kimi_cli_cases;
@@ -2770,6 +2770,7 @@ mod effects {
     #[cfg(target_os = "linux")]
     mod installed_suspend_wait;
     mod local_git_cases;
+    mod protected_provider_cases;
     mod subrun_cases;
 
     const LOCAL: &str = "@std/notify@1.send@1";

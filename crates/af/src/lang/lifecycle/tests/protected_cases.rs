@@ -8,7 +8,7 @@ const VERIFY: &[&str] = &["execution", "verify", "--job", "job-1"];
 const INPUT: &str = r#"{"count":3}"#;
 
 impl Fixture {
-    fn protected(&self, args: &[&str]) -> Command {
+    pub(super) fn protected(&self, args: &[&str]) -> Command {
         let mut cmd = self.command(args);
         // Like the production /private/etc root, avoid the macOS /var symlink.
         cmd.env(
@@ -17,13 +17,13 @@ impl Fixture {
         );
         cmd
     }
-    fn checked(&self, args: &[&str], exit: i32) -> Value {
+    pub(super) fn checked(&self, args: &[&str], exit: i32) -> Value {
         Self::json_output(args, exit, self.protected(args).output().unwrap())
     }
-    fn activate(&self, doc: &Value) {
+    pub(super) fn activate(&self, doc: &Value) {
         self.write("control/active.json", &doc.to_string());
     }
-    fn assert_unclaimed(&self) {
+    pub(super) fn assert_unclaimed(&self) {
         let records = self.dir.path().join("control/records");
         assert_eq!(fs::read_dir(&records).unwrap().count(), 1);
         let db = rusqlite::Connection::open_with_flags(
@@ -56,7 +56,6 @@ fn fixture_for(source: &str, entrypoint: &str, input: &str) -> (Fixture, Value) 
     let mut host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
     host.push_str("\n[execution.clock]\nmax_slew_ppm = 100\nutc_error_ms = 25\n[execution.run_ceiling]\ncost_microusd = 0\ntokens = 0\n");
     f.write("host.toml", &host);
-    f.write("inputs.json", input);
     if entrypoint == "unavailable" {
         f.write(
             "env.toml",
@@ -74,6 +73,12 @@ credential_ref = "fixture://afl"
 "#,
         );
     }
+    let authority = enroll(&f, source, entrypoint, input);
+    (f, authority)
+}
+
+pub(super) fn enroll(f: &Fixture, source: &str, entrypoint: &str, input: &str) -> Value {
+    f.write("inputs.json", input);
     let pin_id = f.pin(source, false);
     let state = State(f.dir.path().join("state/afl"));
     let (pin, _) = LoadedPin::locator(&state, &pin_id).unwrap();
@@ -85,7 +90,7 @@ credential_ref = "fixture://afl"
     let root = f.dir.path().join("control");
     fs::DirBuilder::new()
         .recursive(true)
-        .mode(0o700)
+        .mode(0o750)
         .create(root.join("records"))
         .unwrap();
     // Service enrollment precedes the first grant. Never repeat on activation.
@@ -109,7 +114,7 @@ credential_ref = "fixture://afl"
         fs::Permissions::from_mode(0o400),
     )
     .unwrap();
-    let authority = json!({
+    json!({
         "schema":"afl/execution-authority@1","admitted":true,
         "runner_uid":nix::unistd::geteuid().as_raw(),
         "issuer_uid":nix::unistd::geteuid().as_raw(),
@@ -121,8 +126,14 @@ credential_ref = "fixture://afl"
             "ir_digest":pin.ir_digest,"inputs_digest":digest(input.as_bytes()),
             "policy_digest":canonical_digest(&policy).unwrap(),
             "expires_at_ms":4_070_908_800_000_i64,"required_effects":[]}
-    });
-    (f, authority)
+    })
+}
+
+pub(in crate::lang::lifecycle) fn change_authority_at(point: &str) {
+    if std::env::var("AF_TEST_REPLACE_ADMISSION_AT").as_deref() == Ok(point) {
+        let root = PathBuf::from(std::env::var_os("AF_TEST_EXECUTION_ROOT").unwrap());
+        fs::rename(root.join("replacement.json"), root.join("active.json")).unwrap();
+    }
 }
 
 fn require_signed_inputs(f: &Fixture) {
@@ -265,8 +276,22 @@ fn admitted_native_run_is_verifiable_once_and_can_be_rechecked() {
     assert_eq!(completed["execution_verified"], true);
     let id = completed["run_id"].as_str().unwrap();
     assert_eq!(f.checked(&["status", id], 0), completed);
+    assert_eq!(f.checked(&["wait", id], 0), completed);
+    let reference = digest(b"private");
+    for args in [
+        &["status", id, "--revise-state"][..],
+        &["artifact", "list", id],
+        &["artifact", "export", id, &reference, "--out", "private.bin"],
+    ] {
+        let response = f.checked(args, 3);
+        assert_eq!(response["code"], "E_PROTECTED_ROUTE_UNAVAILABLE");
+        assert!(response.get("outputs").is_none());
+    }
+    assert!(!f.dir.path().join("private.bin").exists());
     assert_eq!(f.checked(&["resume", id], 0), completed);
+    assert_eq!(execution_files(&f), 1);
     assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+    assert_eq!(execution_files(&f), 1);
     assert_eq!(
         f.checked(
             &[
@@ -317,6 +342,14 @@ fn admitted_native_run_is_verifiable_once_and_can_be_rechecked() {
     assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
 }
 
+fn execution_files(f: &Fixture) -> usize {
+    fs::read_dir(f.dir.path().join("control/afl"))
+        .unwrap()
+        .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
+        .filter(|name| name.starts_with("execution-"))
+        .count()
+}
+
 #[test]
 fn mismatched_subject_or_policy_never_consumes_admission() {
     let (f, doc) = prepared();
@@ -346,6 +379,7 @@ fn mismatched_subject_or_policy_never_consumes_admission() {
     f.activate(&doc);
     assert_eq!(f.checked(VERIFY, 3)["code"], "E_PROOF_PENDING");
     f.assert_unclaimed();
+    assert_eq!(execution_files(&f), 0);
 }
 
 #[test]
@@ -527,6 +561,142 @@ fn a_missing_claim_index_cannot_reset_a_populated_host() {
 }
 
 #[test]
+fn changed_admission_stops_input_staging_or_actor_creation() {
+    for (point, code) in [
+        ("store", "E_OWNER_DENIED"),
+        ("inputs", "E_ADMISSION_EXPIRED"),
+    ] {
+        let (f, mut doc) = prepared();
+        f.activate(&doc);
+        if point == "store" {
+            doc["admitted"] = json!(false);
+        } else {
+            doc["job"]["expires_at_ms"] = json!(1);
+        }
+        f.write("control/replacement.json", &doc.to_string());
+        let response = f
+            .protected(RUN)
+            .env("AF_TEST_REPLACE_ADMISSION_AT", point)
+            .output()
+            .unwrap();
+        assert_eq!(Fixture::json_output(RUN, 3, response)["code"], code);
+        let root = f.dir.path().join("control");
+        let claim = fs::read(root.join("records/job-1/claim")).unwrap();
+        let (_, id, _): (Value, String, Value) = serde_json::from_slice(&claim).unwrap();
+        let state = State(root.join("afl"));
+        let inputs = format!("inputs-{}", digest_name(&digest(INPUT.as_bytes())).unwrap());
+        assert_eq!(state.0.join(inputs).exists(), point == "inputs");
+        assert!(approval::recorded_run(&state.store_readonly().unwrap(), &id).is_err());
+        assert!(!root.join("issued/job-1").exists());
+    }
+}
+
+#[test]
+fn read_only_filesystem_context_is_not_a_protected_provider_call() {
+    let source = r#"afl 1
+workflow example {
+  inputs { report: ArtifactRef }
+  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  agent reader {
+    provider: env.fixture
+    timeout: 5s
+    read_only: true
+    filesystem_access: read_only
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context candidate {
+    include: []
+    filesystem: { entries: { "report.md": { source: in.report, access: read_only } } }
+    max_tokens: 2048
+    on_overflow: fail
+  }
+  step report = agent.run(agent: reader, context: candidate)
+  outputs { value: report.blockers }
+}"#;
+    for files in [true, false] {
+        let program = source
+            .lines()
+            .filter(|line| files || !line.contains("filesystem"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compiled = afl_ir::compile("pipeline.afl", &program).unwrap();
+        let call = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "call")
+            .unwrap();
+        assert_eq!(protected::supports_call(call), !files);
+    }
+}
+
+#[test]
+fn standalone_memory_is_rejected_before_claim() {
+    let source = SIMPLE.replace(
+        "  let next",
+        r#"  limits { max_wall: 2m, max_active_wall: 30s }
+  memory kv_run : KeyValue<Text, Text> {
+    scope: run
+    min_trust: TaskOutput
+  }
+  let next"#,
+    );
+    let (f, doc) = fixture_for(&source, "simple", INPUT);
+    f.activate(&doc);
+    assert_eq!(f.checked(RUN, 3)["code"], "E_PROTECTED_ROUTE_UNAVAILABLE");
+    f.assert_unclaimed();
+}
+
+#[test]
+fn terminal_failure_is_rejected_even_if_interrupted_before_publication() {
+    let source = SIMPLE.replace(
+        "  let next",
+        r#"  limits { max_wall: 2m, max_active_wall: 30s }
+  require in.count == 2 else cancel("private reason")
+  let next"#,
+    );
+    for crash in [false, true] {
+        let (f, doc) = fixture_for(&source, "simple", INPUT);
+        f.activate(&doc);
+        assert_eq!(f.checked(VERIFY, 3)["code"], "E_PROOF_PENDING");
+        if crash {
+            let launch = f
+                .protected(RUN)
+                .env("AF_TEST_AFL_INTERRUPT_AT_COMMIT", TERMINAL_FRAME)
+                .output()
+                .unwrap();
+            assert_eq!(launch.status.code(), Some(86));
+        } else {
+            assert_eq!(f.checked(RUN, 1)["code"], "E_EXECUTION_FAILED");
+        }
+        let root = f.dir.path().join("control");
+        let dir = root.join("records/job-1");
+        let (_, id, _): (Value, String, Value) =
+            serde_json::from_slice(&fs::read(dir.join("claim")).unwrap()).unwrap();
+        for args in [VERIFY, &["status", &id], &["resume", &id], VERIFY] {
+            let rejection = f.checked(args, 1);
+            assert_eq!(rejection["code"], "E_EXECUTION_FAILED");
+            assert_eq!(rejection["publish"], false);
+            assert!(!rejection.to_string().contains("private reason"));
+        }
+        assert!(dir.join("failed").is_file());
+        assert!(!root.join("issued/job-1").exists());
+        assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+    }
+}
+
+#[test]
+fn malformed_committed_artifacts_do_not_return_pending() {
+    for path in ["issued/job-1", "records/job-1/result"] {
+        let (f, doc) = prepared();
+        f.activate(&doc);
+        f.checked(RUN, 0);
+        fs::write(f.dir.path().join("control").join(path), b"malformed").unwrap();
+        assert_eq!(f.checked(VERIFY, 1)["code"], "E_INVALID_EXECUTION_PROOF");
+    }
+}
+
+#[test]
 fn crash_after_native_commit_can_only_repair_the_original_receipt() {
     let (f, doc) = prepared();
     f.activate(&doc);
@@ -582,4 +752,45 @@ fn concurrent_duplicate_requests_have_one_native_winner() {
         "E_ADMISSION_USED"
     );
     assert_eq!(f.checked(VERIFY, 0)["run_id"], id);
+}
+
+#[test]
+fn verification_and_export_accept_a_receipt_issued_after_authority_resolution() {
+    use std::io::{BufRead, BufReader};
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let pause = |args: &[&str]| {
+        let mut child = f
+            .protected(args)
+            .env("AF_TEST_WAIT_AFTER_EXECUTION_RESOLVE", "1")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stderr.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (child, line.trim().parse::<i64>().unwrap())
+    };
+    let export = &[
+        "execution",
+        "export",
+        "--job",
+        "job-1",
+        "--out",
+        "proof.json",
+    ];
+    let (mut verifier, verify_ms) = pause(VERIFY);
+    let (mut exporter, export_ms) = pause(export);
+    // Both readers are waiting before the first artifact read. Let the
+    // millisecond clock tick before the runner contacts the issuer.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let run = f.checked(RUN, 0);
+    verifier.stdin.take().unwrap().write_all(b"1").unwrap();
+    exporter.stdin.take().unwrap().write_all(b"1").unwrap();
+    let verified = Fixture::json_output(VERIFY, 0, verifier.wait_with_output().unwrap());
+    let exported = Fixture::json_output(export, 0, exporter.wait_with_output().unwrap());
+    assert!(verified["issued_at_ms"].as_i64().unwrap() > verify_ms.max(export_ms));
+    assert_eq!(verified["run_id"], run["run_id"]);
+    assert_eq!(exported["run_id"], run["run_id"]);
 }

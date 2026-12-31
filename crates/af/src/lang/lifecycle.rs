@@ -1033,6 +1033,30 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
         .transpose()
 }
 
+// The runner may have exited between committing the terminal checkpoint
+// and publishing its failure record. Readers must never advance the reducer.
+pub(super) fn managed_terminal_failed(
+    state_dir: PathBuf,
+    run_id: &str,
+    pin_digest: &str,
+) -> Result<bool> {
+    let state = State(state_dir);
+    if !state.store_path().try_exists().map_err(refused)? {
+        return Ok(false);
+    }
+    let Some(bytes) = state
+        .store_readonly()?
+        .checkpoint(run_id, &terminal_frame())
+        .map_err(refused)?
+    else {
+        return Ok(false);
+    };
+    Ok(!matches!(
+        decode_terminal(&bytes, run_id, pin_digest)?,
+        TerminalOutcome::Succeeded { .. }
+    ))
+}
+
 fn decode_terminal(bytes: &[u8], run_id: &str, pin_digest: &str) -> Result<TerminalOutcome> {
     let mut document: serde_json::Map<String, Value> =
         serde_json::from_slice(bytes).map_err(refused)?;

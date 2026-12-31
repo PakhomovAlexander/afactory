@@ -197,9 +197,9 @@ impl Host {
             .map(|p| p.to_codex_subscription(env_provider, system_ws(&p.readonly_workspace), false))
     }
 
-    pub(super) fn publication_revocations(&self) -> Result<BTreeSet<String>> {
+    pub(super) fn current_revocations(&self) -> Result<BTreeSet<String>> {
         let mut current = Self::read()?
-            .ok_or_else(|| refused("publication host admission is unavailable"))?
+            .ok_or_else(|| refused("host admission is unavailable"))?
             .revoked_principals;
         current.extend(self.revoked_principals.iter().cloned());
         Ok(current)
