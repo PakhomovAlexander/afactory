@@ -92,6 +92,9 @@ enum JobBehavior {
         timeout_ms: u64,
     },
     ReconcileCompleted,
+    HoldMsThenReconcileUnknown {
+        hold_ms: u64,
+    },
 }
 
 struct BarrierTracker {
@@ -269,6 +272,10 @@ impl<'a> ConcurrencyHost<'a> {
 
     fn dispatched(&self) -> Vec<String> {
         self.state.lock().unwrap().dispatched.clone()
+    }
+
+    fn reconciled(&self) -> Vec<String> {
+        self.state.lock().unwrap().reconciled.clone()
     }
 
     fn dispatch_counts(&self) -> BTreeMap<String, usize> {
@@ -743,6 +750,7 @@ impl Adapter for ConcurrencyHost<'_> {
             | Some(JobBehavior::FailAuthorizeAfterOtherReconciles { .. })
             | Some(JobBehavior::WaitCallCancelledInAuthorize { .. })
             | Some(JobBehavior::ReconcileCompleted)
+            | Some(JobBehavior::HoldMsThenReconcileUnknown { .. })
             | None => {
                 if barrier_hold > Duration::ZERO {
                     std::thread::sleep(barrier_hold);
@@ -846,6 +854,12 @@ impl Adapter for ConcurrencyHost<'_> {
                 } else {
                     Ok(Observation::Completed(json!({})))
                 }
+            }
+            Some(JobBehavior::HoldMsThenReconcileUnknown { hold_ms }) => {
+                if hold_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(hold_ms));
+                }
+                Ok(Observation::Unknown)
             }
             _ => Ok(Observation::Unknown),
         }
@@ -9706,15 +9720,24 @@ scope_keys = ["repo", "sha"]
                 ),
                 (
                     "inner-sibling".into(),
-                    JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms: 40 },
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: remote_frame.into(),
+                        timeout_ms: 3_000,
+                    },
                 ),
                 (
                     "dyn-pre".into(),
-                    JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms: 40 },
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: remote_frame.into(),
+                        timeout_ms: 3_000,
+                    },
                 ),
                 (
                     "third-arm".into(),
-                    JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms: 40 },
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: remote_frame.into(),
+                        timeout_ms: 3_000,
+                    },
                 ),
             ]),
         );
@@ -9774,6 +9797,770 @@ scope_keys = ["repo", "sha"]
                 && (shape != "parallel_dynamic_incomplete"
                     || host3.dispatched().contains(&"inner-sibling".to_string())),
             "{shape}: Phase 2 must execute remaining siblings after reconciliation completes, got: {:?}",
+            host3.dispatched()
+        );
+    }
+}
+
+#[test]
+fn nested_barrier_saved_body_failure_does_not_suppress_enclosing_barrier_preflight() {
+    // Regression for Round-7 Finding 1: `preflight_parallel_arms` and
+    // `preflight_for_each_items` must skip preflight ONLY on an exact-frame match
+    // (`&saved.frame == barrier_frame`), NEVER when `saved_body_failure` belongs to
+    // a descendant nested barrier. Otherwise a saved failure inside a nested barrier
+    // suppresses the enclosing barrier's durable Store scan and adapter preflight.
+    const OUTER_PARALLEL_ENCLOSING_NESTED: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step outer = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    nested_arm: parallel(max_concurrency: 2, fail_fast: false) {
+      a: call notify.send@1(recipient: policy.maintainers, message: "nested-a", timeout: 1m)
+      b: call notify.send@1(recipient: policy.maintainers, message: "nested-b", timeout: 1m)
+    }
+  }
+  outputs { commit_sha: outer.mut_arm.commit_sha }
+}
+"#;
+
+    const OUTER_FOREACH_ENCLOSING_NESTED: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step outer = for_each job in policy.jobs with (max_items: 2, parallel: 2) {
+    step item_res = branch job == "mut" {
+      true => {
+        step t = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-ok"
+      }
+      else => {
+        step nested = parallel(max_concurrency: 2, fail_fast: false) {
+          a: call notify.send@1(recipient: policy.maintainers, message: "nested-a", timeout: 1m)
+          b: call notify.send@1(recipient: policy.maintainers, message: "nested-b", timeout: 1m)
+        }
+        emit "nested-ok"
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let inputs = json!({"repo": REPO});
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "target_sha": SHA,
+        "jobs": ["mut", "nested"],
+    });
+
+    for (shape, source, remote_frame, nested_failure_frame) in [
+        (
+            "outer_parallel",
+            OUTER_PARALLEL_ENCLOSING_NESTED,
+            "fk1:outer/mut_arm",
+            "fk1:outer/nested_arm",
+        ),
+        (
+            "outer_foreach",
+            OUTER_FOREACH_ENCLOSING_NESTED,
+            "fk1:outer@0/item_res/$arm0/t",
+            "fk1:outer@1/item_res/$arm1/nested",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let fixture = Fixture::new();
+        let body = fixture
+            .trust_body_with_pr_read(false)
+            .replace(
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+            )
+            + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+        let trust =
+            VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+        let prog = pinned(dir.path(), Some(source));
+        let pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "concurrency-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::from([
+                (
+                    WORKER_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('2'),
+                        authority_instance_id: "concurrency-notify".into(),
+                        kind: DispatchKind::Local,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (REMOTE.into(), remote_pin.clone()),
+            ]),
+            providers: BTreeMap::new(),
+        };
+        let ctx = prog
+            .execution_context(
+                {
+                    let mut base = run(&trust, false);
+                    base.workflow = prog.ir().workflow_id.clone();
+                    base
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&db_path).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+
+        // Run 1: persist a real unresolved remote launch under `outer`'s first arm while
+        // the nested arm's calls fail pre-dispatch so they stay uncheckpointed.
+        let host1 = ConcurrencyHost::new(
+            trust.clone(),
+            &pin,
+            0,
+            BTreeMap::from([
+                (
+                    remote_frame.into(),
+                    JobBehavior::FailDispatch {
+                        hold_ms: 0,
+                        timeout: true,
+                    },
+                ),
+                (
+                    "nested-a".into(),
+                    JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms: 40 },
+                ),
+                (
+                    "nested-b".into(),
+                    JobBehavior::HoldMsThenFailAuthorizeOnce { hold_ms: 40 },
+                ),
+            ]),
+        );
+        let err1 = prog
+            .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+            .unwrap_err();
+        assert!(
+            matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == remote_frame),
+            "{shape}: Run 1 must stop with UncertainDispatch at {remote_frame}, got: {err1:?}"
+        );
+
+        // Persist a `BODY_FAILURE_FRAME` pointing at the DESCENDANT nested barrier frame
+        // (NOT `fk1:outer` itself!).
+        let saved_body_bytes = serde_json::to_vec(&(
+            nested_failure_frame,
+            "nested barrier failure",
+            Option::<Vec<u8>>::None,
+        ))
+        .unwrap();
+        store
+            .record_checkpoint(
+                &ctx.run_id,
+                &FrameKey::new("fk1:$teardown/$body").unwrap(),
+                &saved_body_bytes,
+            )
+            .unwrap();
+        drop(store);
+
+        // Run 2 (reopened Store): remote adapter is unavailable. Because `saved.frame`
+        // is a descendant of `fk1:outer` (not exact match), `outer` MUST STILL run its
+        // Store scan and preflight, failing closed with `UncertainDispatch` and ZERO
+        // dispatches of `nested-a`, `nested-b`, or `cleanup-ran`!
+        let mut store2 = Store::open(&db_path).unwrap();
+        let host2 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new())
+            .with_unavailable_operations(BTreeSet::from([REMOTE.into()]));
+        let err2 = prog
+            .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                ReduceError::UncertainDispatch { ref frame, ref source }
+                    if frame == remote_frame
+                        && matches!(source.as_ref(), ReduceError::AdapterUnavailable(op) if op == REMOTE)
+            ),
+            "{shape}: enclosing barrier must NOT skip preflight for a descendant saved_body_failure, got: {err2:?}"
+        );
+        assert!(
+            host2.dispatched().is_empty(),
+            "{shape}: ZERO nested calls or cleanup may dispatch when enclosing barrier runs preflight, got: {:?}",
+            host2.dispatched()
+        );
+    }
+}
+
+#[test]
+fn phase1_reconciles_only_recorded_launches_without_advancing_subsequent_calls_in_parallel_and_for_each()
+ {
+    // Regression for Round-7 Finding 2:
+    // Phase 1 must reconcile ONLY the persisted unresolved remote launches, without
+    // advancing any lane into subsequent unlaunched calls or hooks — both when an
+    // incomplete dynamic sibling exists AND when EVERY lane contains an unresolved
+    // remote launch!
+    //
+    // In every scenario below:
+    // - Lane 0 has `[mut_0 (unresolved git.tag@1), next_0 (unlaunched notify.send)]`.
+    // - Lane 1 has `[mut_1 (unresolved git.tag@1), next_1 (unlaunched notify.send)]`.
+    // - Optional Lane 2 has a dynamic incomplete branch (`dyn-pre` -> `branch pre.summary`).
+    // - Run 2: `mut_0` reconciles immediately (`ReconcileCompleted`), while `mut_1` holds
+    //   for 40ms then returns `Observation::Unknown`.
+    //   Assert Run 2 fails with `UnknownOutcome(mut_1_frame)` and dispatches ZERO calls
+    //   (specifically `arm0-next` NEVER dispatches even though `mut_0` finished first!),
+    //   ZERO `on_error` hooks, and ZERO `cleanup`!
+    // - Run 3: `mut_1` now returns `ReconcileCompleted`.
+    //   Assert Run 3 succeeds (`RunOutcome::Succeeded`), neither `mut_0` nor `mut_1` is
+    //   re-dispatched, `mut_0` is NOT even re-reconciled (already persisted Completed in
+    //   Run 2), and every subsequent call (`arm0-next`, `arm1-next`, and `dyn-pre` if
+    //   present) executes cleanly!
+    const PARALLEL_MULTI_WITH_INCOMPLETE: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  agent local_worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 2
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 3, fail_fast: false) {
+    arm0: branch true {
+      true => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step next0 = call notify.send@1(recipient: policy.maintainers, message: "arm0-next", timeout: 1m)
+        emit mut0.commit_sha
+      }
+      else => { emit policy.target_sha }
+    }
+    arm1: branch true {
+      true => {
+        step mut1 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step next1 = call notify.send@1(recipient: policy.maintainers, message: "arm1-next", timeout: 1m)
+        emit mut1.commit_sha
+      }
+      else => { emit policy.target_sha }
+    }
+    dyn_arm: branch true {
+      true => {
+        context ctx_dyn { include: ["dyn-pre"], max_tokens: 4, on_overflow: fail }
+        step pre = agent.run(agent: local_worker, context: ctx_dyn)
+        step next = branch pre.summary == "dyn-pre" {
+          true => { emit "dyn-done" }
+          else => { emit "dyn-other" }
+        }
+        emit next
+      }
+      else => { emit "skip" }
+    }
+  }
+  outputs { commit_sha: fan.arm0 }
+}
+"#;
+
+    const PARALLEL_ALL_UNRESOLVED: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 2
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    arm0: branch true {
+      true => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step next0 = call notify.send@1(recipient: policy.maintainers, message: "arm0-next", timeout: 1m)
+        emit mut0.commit_sha
+      }
+      else => { emit policy.target_sha }
+    }
+    arm1: branch true {
+      true => {
+        step mut1 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step next1 = call notify.send@1(recipient: policy.maintainers, message: "arm1-next", timeout: 1m)
+        emit mut1.commit_sha
+      }
+      else => { emit policy.target_sha }
+    }
+  }
+  outputs { commit_sha: fan.arm0 }
+}
+"#;
+
+    const FOREACH_MULTI_WITH_INCOMPLETE: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  agent local_worker {
+    provider: env.local
+    read_only: true
+    timeout: 15m
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 2
+    expires: 2m
+  }
+  step loop_res = for_each job in policy.jobs with (max_items: 3, parallel: 3) {
+    step item_res = branch job {
+      "m0" => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step next0 = call notify.send@1(recipient: policy.maintainers, message: "arm0-next", timeout: 1m)
+        emit "m0-done"
+      }
+      "m1" => {
+        step mut1 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step next1 = call notify.send@1(recipient: policy.maintainers, message: "arm1-next", timeout: 1m)
+        emit "m1-done"
+      }
+      else => {
+        context ctx_dyn { include: ["dyn-pre"], max_tokens: 4, on_overflow: fail }
+        step pre = agent.run(agent: local_worker, context: ctx_dyn)
+        step next = branch pre.summary == "dyn-pre" {
+          true => { emit "dyn-done" }
+          else => { emit "dyn-other" }
+        }
+        emit next
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    const FOREACH_ALL_UNRESOLVED: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 2
+    expires: 2m
+  }
+  step loop_res = for_each job in policy.jobs with (max_items: 2, parallel: 2) {
+    step item_res = branch job {
+      "m0" => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step next0 = call notify.send@1(recipient: policy.maintainers, message: "arm0-next", timeout: 1m)
+        emit "m0-done"
+      }
+      else => {
+        step mut1 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step next1 = call notify.send@1(recipient: policy.maintainers, message: "arm1-next", timeout: 1m)
+        emit "m1-done"
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let provider_pin = OperationPin {
+        adapter_digest: digest('3'),
+        authority_instance_id: "concurrency-provider".into(),
+        kind: DispatchKind::Provider,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 10,
+        },
+    };
+    let inputs = json!({"repo": REPO});
+    let env = json!({"local": "local"});
+
+    for (shape, source, jobs, mut0_frame, mut1_frame, has_dyn) in [
+        (
+            "parallel_multi_with_incomplete",
+            PARALLEL_MULTI_WITH_INCOMPLETE,
+            json!([]),
+            "fk1:fan/arm0/$arm0/mut0",
+            "fk1:fan/arm1/$arm0/mut1",
+            true,
+        ),
+        (
+            "parallel_all_unresolved",
+            PARALLEL_ALL_UNRESOLVED,
+            json!([]),
+            "fk1:fan/arm0/$arm0/mut0",
+            "fk1:fan/arm1/$arm0/mut1",
+            false,
+        ),
+        (
+            "foreach_multi_with_incomplete",
+            FOREACH_MULTI_WITH_INCOMPLETE,
+            json!(["m0", "m1", "dyn"]),
+            "fk1:loop_res@0/item_res/$arm0/mut0",
+            "fk1:loop_res@1/item_res/$arm1/mut1",
+            true,
+        ),
+        (
+            "foreach_all_unresolved",
+            FOREACH_ALL_UNRESOLVED,
+            json!(["m0", "m1"]),
+            "fk1:loop_res@0/item_res/$arm0/mut0",
+            "fk1:loop_res@1/item_res/$arm1/mut1",
+            false,
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let fixture = Fixture::new();
+        let body = fixture
+            .trust_body_with_pr_read(false)
+            .replace(
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/agent@1.run@1", "@std/control@1.issue_grant@1"]"#,
+            )
+            + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 2
+scope_keys = ["repo", "sha"]
+"#;
+        let trust =
+            VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+        let prog = pinned(dir.path(), Some(source));
+        let policy = json!({
+            "allowed_repos": [REPO],
+            "target_sha": SHA,
+            "jobs": jobs,
+        });
+        let pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "concurrency-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::from([
+                (
+                    WORKER_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('2'),
+                        authority_instance_id: "concurrency-notify".into(),
+                        kind: DispatchKind::Local,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (REMOTE.into(), remote_pin.clone()),
+            ]),
+            providers: BTreeMap::from([("local".into(), provider_pin.clone())]),
+        };
+        let ctx = prog
+            .execution_context(
+                {
+                    let mut base = run(&trust, false);
+                    base.workflow = prog.ir().workflow_id.clone();
+                    base
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&db_path).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+        let admitted = AdmittedExecution {
+            run: &ctx,
+            inputs: &inputs,
+            policy: &policy,
+            env: &env,
+            execution: &pin,
+        };
+
+        // Run 1: BOTH `mut0` and `mut1` meet at the pair barrier inside `dispatch` so
+        // both deterministically record their remote launches before timing out
+        // (`UncertainDispatch`), while `dyn-pre` (if present) fails pre-dispatch so it
+        // stays unlaunched and uncheckpointed. Neither `arm0-next` nor `arm1-next` runs.
+        let host1 = ConcurrencyHost::new(
+            trust.clone(),
+            &pin,
+            2,
+            BTreeMap::from([
+                (
+                    mut0_frame.into(),
+                    JobBehavior::FailDispatch {
+                        hold_ms: 0,
+                        timeout: true,
+                    },
+                ),
+                (
+                    mut1_frame.into(),
+                    JobBehavior::FailDispatch {
+                        hold_ms: 0,
+                        timeout: true,
+                    },
+                ),
+                (
+                    "dyn-pre".into(),
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: mut0_frame.into(),
+                        timeout_ms: 3_000,
+                    },
+                ),
+            ]),
+        );
+        let err1 = prog
+            .execute_admitted(&mut store, admitted, &host1)
+            .unwrap_err();
+        assert!(
+            matches!(err1, ReduceError::UncertainDispatch { .. }),
+            "{shape}: Run 1 must stop with UncertainDispatch, got: {err1:?}"
+        );
+        assert!(
+            host1.dispatched().contains(&mut0_frame.to_string())
+                && host1.dispatched().contains(&mut1_frame.to_string()),
+            "{shape}: Run 1 must launch both remote mutations, got: {:?}",
+            host1.dispatched()
+        );
+        assert!(
+            !host1.dispatched().contains(&"arm0-next".to_string())
+                && !host1.dispatched().contains(&"arm1-next".to_string()),
+            "{shape}: Run 1 must not dispatch subsequent calls, got: {:?}",
+            host1.dispatched()
+        );
+        drop(store);
+
+        // Run 2 (reopened Store): `mut0` reconciles immediately (`ReconcileCompleted`),
+        // while `mut1` holds for 50ms then returns `Observation::Unknown`.
+        // Phase 1 reconciles ONLY the recorded launches — `arm0-next` MUST NOT dispatch
+        // even though `mut0` finished reconciling well before `mut1` failed!
+        let mut store2 = Store::open(&db_path).unwrap();
+        let host2 = ConcurrencyHost::new(
+            trust.clone(),
+            &pin,
+            0,
+            BTreeMap::from([
+                (mut0_frame.into(), JobBehavior::ReconcileCompleted),
+                (
+                    mut1_frame.into(),
+                    JobBehavior::HoldMsThenReconcileUnknown { hold_ms: 50 },
+                ),
+            ]),
+        );
+        let err2 = prog
+            .execute_admitted(&mut store2, admitted, &host2)
+            .unwrap_err();
+        assert!(
+            matches!(err2, ReduceError::UnknownOutcome(ref frame) if frame == mut1_frame),
+            "{shape}: Run 2 must fail closed with UnknownOutcome({mut1_frame}), got: {err2:?}"
+        );
+        assert!(
+            host2.reconciled().contains(&mut0_frame.to_string())
+                && host2.reconciled().contains(&mut1_frame.to_string()),
+            "{shape}: Phase 1 must reconcile both recorded launches, got: {:?}",
+            host2.reconciled()
+        );
+        assert!(
+            host2.dispatched().is_empty(),
+            "{shape}: Run 2 must dispatch ZERO subsequent calls (`arm0-next`, `arm1-next`), ZERO siblings (`dyn-pre`), ZERO hooks, and ZERO cleanup, got: {:?}",
+            host2.dispatched()
+        );
+        drop(store2);
+
+        // Run 3 (reopened Store): `mut1` now reconciles `Completed`.
+        // `mut0` was already durably persisted as `Completed` in Run 2 (not re-reconciled
+        // or re-dispatched); once `mut1` reconciles `Completed`, Phase 2 runs all lanes,
+        // dispatching `arm0-next`, `arm1-next` (and `dyn-pre` if present) cleanly!
+        let mut store3 = Store::open(&db_path).unwrap();
+        let host3 = ConcurrencyHost::new(
+            trust,
+            &pin,
+            0,
+            BTreeMap::from([(mut1_frame.into(), JobBehavior::ReconcileCompleted)]),
+        );
+        let out3 = prog
+            .execute_admitted(&mut store3, admitted, &host3)
+            .unwrap();
+        assert!(
+            matches!(out3, RunOutcome::Succeeded(_)),
+            "{shape}: Run 3 must succeed after all unresolved launches reconcile Completed, got: {out3:?}"
+        );
+        assert!(
+            !host3.reconciled().contains(&mut0_frame.to_string())
+                && host3.reconciled().contains(&mut1_frame.to_string()),
+            "{shape}: Run 3 must reconcile only still-unresolved mut1 (mut0 already Completed in Run 2), got: {:?}",
+            host3.reconciled()
+        );
+        assert!(
+            !host3.dispatched().contains(&mut0_frame.to_string())
+                && !host3.dispatched().contains(&mut1_frame.to_string()),
+            "{shape}: Run 3 must NOT re-dispatch either reconciled remote mutation, got: {:?}",
+            host3.dispatched()
+        );
+        assert!(
+            host3.dispatched().contains(&"arm0-next".to_string())
+                && host3.dispatched().contains(&"arm1-next".to_string())
+                && (!has_dyn || host3.dispatched().contains(&"dyn-pre".to_string())),
+            "{shape}: Run 3 must dispatch all subsequent/sibling calls cleanly after reconciliation succeeds, got: {:?}",
             host3.dispatched()
         );
     }

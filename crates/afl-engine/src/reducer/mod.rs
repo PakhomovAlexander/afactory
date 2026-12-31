@@ -2037,7 +2037,6 @@ struct Journal<'a, 'store, 'host> {
     pub(super) batch_cancel_triggered: bool,
     pub(super) parent_batch_cancel_triggered: bool,
     pub(super) uncertain_remote_mutation: bool,
-    reconcile_only_unresolved: bool,
     in_teardown: bool,
     body_failure: Option<SavedBodyFailure>,
     saved_body_failure: Option<&'a SavedBodyFailure>,
@@ -2182,7 +2181,6 @@ impl<'a, 'store, 'host> Journal<'a, 'store, 'host> {
             batch_cancel_triggered: false,
             parent_batch_cancel_triggered: false,
             uncertain_remote_mutation: false,
-            reconcile_only_unresolved: false,
             in_teardown: false,
             body_failure: None,
             saved_body_failure,
@@ -2417,7 +2415,6 @@ struct LaneShared<'a, 'store, 'host> {
     parent_batch_cancel: Option<Arc<AtomicBool>>,
     batch_cancel: Arc<AtomicBool>,
     barrier_epoch: u64,
-    reconcile_only_unresolved: bool,
     in_teardown: bool,
     saved_body_failure: Option<&'a SavedBodyFailure>,
 }
@@ -2441,17 +2438,12 @@ impl<'a, 'store, 'host> LaneShared<'a, 'store, 'host> {
             parent_batch_cancel: parent.batch_cancel.clone(),
             batch_cancel,
             barrier_epoch,
-            reconcile_only_unresolved: parent.reconcile_only_unresolved,
             in_teardown: parent.in_teardown,
             saved_body_failure: parent.saved_body_failure,
         }
     }
 
-    fn make_lane_journal(
-        &self,
-        is_parallel: bool,
-        reconcile_only_unresolved: bool,
-    ) -> Journal<'_, 'store, 'host> {
+    fn make_lane_journal(&self, is_parallel: bool) -> Journal<'_, 'store, 'host> {
         let mut scope = BarrierScope::new(self.barrier_epoch);
         if is_parallel {
             scope.hook_failed = Some(false);
@@ -2476,7 +2468,6 @@ impl<'a, 'store, 'host> LaneShared<'a, 'store, 'host> {
             batch_cancel_triggered: false,
             parent_batch_cancel_triggered: false,
             uncertain_remote_mutation: false,
-            reconcile_only_unresolved: self.reconcile_only_unresolved || reconcile_only_unresolved,
             in_teardown: self.in_teardown,
             body_failure: None,
             saved_body_failure: self.saved_body_failure,
@@ -5103,16 +5094,15 @@ impl Reducer<'_> {
         arms: &[ParallelArmSpec<'_>],
         state: &State,
         journal: &Journal<'_, '_, '_>,
-    ) -> std::result::Result<Vec<FrameKey>, Box<PreflightFailure>> {
+    ) -> std::result::Result<Vec<crate::storage::EffectRequest>, Box<PreflightFailure>> {
         if !journal.in_teardown
-            && journal.saved_body_failure.is_some_and(|saved| {
-                &saved.frame == barrier_frame
-                    || effects::frame_is_under_barrier(&saved.frame, barrier_frame)
-            })
+            && journal
+                .saved_body_failure
+                .is_some_and(|saved| &saved.frame == barrier_frame)
         {
             return Ok(Vec::new());
         }
-        let unresolved_frames = match effects::preflight_unresolved_remote_launches_under_barrier(
+        let unresolved_requests = match effects::preflight_unresolved_remote_launches_under_barrier(
             journal,
             barrier_frame,
         ) {
@@ -5130,7 +5120,7 @@ impl Reducer<'_> {
                 }));
             }
         };
-        let mut unresolved_remote_launch = unresolved_frames.first().cloned();
+        let mut unresolved_remote_launch = unresolved_requests.first().map(|req| req.frame.clone());
         let mut any_incomplete = false;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(arms.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
@@ -5193,8 +5183,8 @@ impl Reducer<'_> {
             }
             return Err(failure);
         }
-        if (any_incomplete || journal.reconcile_only_unresolved) && !unresolved_frames.is_empty() {
-            Ok(unresolved_frames)
+        if !unresolved_requests.is_empty() && (any_incomplete || unresolved_requests.len() > 1) {
+            Ok(unresolved_requests)
         } else {
             Ok(Vec::new())
         }
@@ -5210,16 +5200,15 @@ impl Reducer<'_> {
         items: &[Value],
         state: &State,
         journal: &Journal<'_, '_, '_>,
-    ) -> std::result::Result<Vec<FrameKey>, Box<PreflightFailure>> {
+    ) -> std::result::Result<Vec<crate::storage::EffectRequest>, Box<PreflightFailure>> {
         if !journal.in_teardown
-            && journal.saved_body_failure.is_some_and(|saved| {
-                &saved.frame == barrier_frame
-                    || effects::frame_is_under_barrier(&saved.frame, barrier_frame)
-            })
+            && journal
+                .saved_body_failure
+                .is_some_and(|saved| &saved.frame == barrier_frame)
         {
             return Ok(Vec::new());
         }
-        let unresolved_frames = match effects::preflight_unresolved_remote_launches_under_barrier(
+        let unresolved_requests = match effects::preflight_unresolved_remote_launches_under_barrier(
             journal,
             barrier_frame,
         ) {
@@ -5237,7 +5226,7 @@ impl Reducer<'_> {
                 }));
             }
         };
-        let mut unresolved_remote_launch = unresolved_frames.first().cloned();
+        let mut unresolved_remote_launch = unresolved_requests.first().map(|req| req.frame.clone());
         let mut any_incomplete = false;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(items.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
@@ -5316,11 +5305,173 @@ impl Reducer<'_> {
             }
             return Err(failure);
         }
-        if (any_incomplete || journal.reconcile_only_unresolved) && !unresolved_frames.is_empty() {
-            Ok(unresolved_frames)
+        if !unresolved_requests.is_empty() && (any_incomplete || unresolved_requests.len() > 1) {
+            Ok(unresolved_requests)
         } else {
             Ok(Vec::new())
         }
+    }
+
+    /// Phase-1 reconciliation-only pass: reconciles ONLY the persisted
+    /// unresolved `RemoteMutation` launches under a concurrent barrier
+    /// (bounded by `max_concurrency`) without advancing any lane into
+    /// subsequent unlaunched calls, watches, or hooks. Returns `Ok(())` only
+    /// once every recorded launch has reconciled to `Completed` in `Store`.
+    fn reconcile_unresolved_remote_launches(
+        &self,
+        ops: &[Step<'_>],
+        requests: &[crate::storage::EffectRequest],
+        max_concurrency: u64,
+        parent_journal: &mut Journal<'_, '_, '_>,
+    ) -> Result<()> {
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let Some(exec) = parent_journal.execution else {
+            return Ok(());
+        };
+        let store = parent_journal.store;
+        let worker_count = usize::try_from(max_concurrency)
+            .unwrap_or(requests.len())
+            .min(requests.len())
+            .max(1);
+        let parent_batch_cancel = parent_journal.batch_cancel.clone();
+        let host_cancelled = || exec.host.cancellation().load(Ordering::Acquire);
+        let parent_batch_cancelled = || {
+            parent_batch_cancel
+                .as_deref()
+                .is_some_and(|cancel| cancel.load(Ordering::Acquire))
+        };
+        let parent_cancelled = || host_cancelled() || parent_batch_cancelled();
+        let run_deadline_expired =
+            || matches!(store.with(|store| exec.time(store)), Err(Error::Deadline));
+        let batch_cancel = Arc::new(AtomicBool::new(parent_cancelled()));
+        let abort = AtomicBool::new(false);
+        let next_pos = AtomicUsize::new(0);
+        let remaining_workers = AtomicUsize::new(worker_count);
+        let watcher_done = (Mutex::new(false), Condvar::new());
+        let slots: Mutex<Vec<Option<std::result::Result<(), (Error, bool)>>>> =
+            Mutex::new((0..requests.len()).map(|_| None).collect());
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (lock, cvar) = &watcher_done;
+                let mut done = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*done {
+                    if parent_cancelled() {
+                        batch_cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(done, Duration::from_millis(5))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    done = guard;
+                }
+            });
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let _exit_guard = WorkerExitGuard {
+                        remaining: &remaining_workers,
+                        done: &watcher_done,
+                    };
+                    loop {
+                        if abort.load(Ordering::Acquire) || parent_cancelled() {
+                            break;
+                        }
+                        let idx = next_pos.fetch_add(1, Ordering::AcqRel);
+                        if idx >= requests.len() {
+                            break;
+                        }
+                        if abort.load(Ordering::Acquire) || parent_cancelled() {
+                            break;
+                        }
+                        let outcome = effects::reconcile_unresolved_remote_launch(
+                            ops,
+                            &requests[idx],
+                            store,
+                            exec,
+                            &batch_cancel,
+                        );
+                        match outcome {
+                            Ok(()) => {
+                                slots
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
+                                    Some(Ok(()));
+                            }
+                            Err(err) => {
+                                let consequential = abort.load(Ordering::Acquire)
+                                    && !host_cancelled()
+                                    && !parent_batch_cancelled()
+                                    && !run_deadline_expired()
+                                    && is_consequential_cancel_error(&err);
+                                slots
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
+                                    Some(Err((err, consequential)));
+                                abort.store(true, Ordering::Release);
+                                batch_cancel.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let slots = slots
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut best_primary: Option<Error> = None;
+        let mut best_consequential: Option<Error> = None;
+        let mut first_unstarted_frame: Option<&FrameKey> = None;
+        for (req, slot) in requests.iter().zip(slots) {
+            match slot {
+                None => {
+                    if first_unstarted_frame.is_none() {
+                        first_unstarted_frame = Some(&req.frame);
+                    }
+                }
+                Some(Ok(())) => {}
+                Some(Err((err, consequential))) => {
+                    let target = if consequential {
+                        &mut best_consequential
+                    } else {
+                        &mut best_primary
+                    };
+                    if target
+                        .as_ref()
+                        .is_none_or(|cur| error_stop_priority(&err) > error_stop_priority(cur))
+                    {
+                        *target = Some(err);
+                    }
+                }
+            }
+        }
+        let mut best = best_primary.or(best_consequential);
+        if let Some(unstarted_frame) = first_unstarted_frame
+            && (parent_cancelled() || best.is_none())
+        {
+            let cancel_err = Error::UncertainDispatch {
+                frame: unstarted_frame.as_str().into(),
+                source: Box::new(Error::Deadline),
+            };
+            if best
+                .as_ref()
+                .is_none_or(|cur| error_stop_priority(&cancel_err) > error_stop_priority(cur))
+            {
+                best = Some(cancel_err);
+            }
+        }
+        if let Some(err) = best {
+            if !matches!(err, Error::Suspended(_)) {
+                parent_journal.uncertain_remote_mutation = true;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn commit_preflight_registrations(
@@ -5621,183 +5772,152 @@ impl Reducer<'_> {
             }
             entry.replay_body_failure(&barrier_frame)?;
         }
-        let reconcile_first_frames = match journal
+        let reconcile_first = match journal
             .as_ref()
             .map(|entry| self.preflight_parallel_arms(ops, &barrier_frame, &arms, state, entry))
         {
             Some(Err(failure)) => {
                 return self.finish_preflight_failure(ops, barrier_frame, failure, state, journal);
             }
-            Some(Ok(frames)) => frames,
+            Some(Ok(requests)) => requests,
             None => Vec::new(),
         };
 
-        // Bounded concurrent execution using scoped worker threads. When an
-        // unresolved remote mutation coexists with an incomplete structural
-        // preflight in another arm, reconcile the unresolved arm(s) first so
-        // unlaunched siblings never dispatch while a remote launch is unresolved.
-        let phase_batches: Vec<Vec<usize>> = if reconcile_first_frames.is_empty() {
-            vec![(0..arms.len()).collect()]
-        } else {
-            let mut phase1 = Vec::new();
-            let mut phase2 = Vec::new();
-            for (idx, arm) in arms.iter().enumerate() {
-                let arm_frame = state.frame(arm.step.path)?;
-                let has_unresolved = reconcile_first_frames
-                    .iter()
-                    .any(|f| f == &arm_frame || effects::frame_is_under_barrier(f, &arm_frame));
-                if has_unresolved {
-                    phase1.push(idx);
-                } else {
-                    phase2.push(idx);
-                }
-            }
-            if phase1.is_empty() || phase2.is_empty() {
-                vec![(0..arms.len()).collect()]
-            } else {
-                vec![phase1, phase2]
-            }
-        };
+        let parent_journal = journal.as_mut().expect("verified journal");
+        // Phase 1 (reconciliation-only): when unresolved remote launches must be
+        // settled before any lane advances into unlaunched calls, watches, or hooks,
+        // reconcile ONLY the recorded launches first (including when every arm
+        // contains an unresolved launch).
+        if !reconcile_first.is_empty() {
+            self.reconcile_unresolved_remote_launches(
+                ops,
+                &reconcile_first,
+                max_concurrency,
+                parent_journal,
+            )?;
+        }
 
+        // Bounded concurrent execution using scoped worker threads.
         let epoch = barrier_epoch.expect("concurrent parallel requires barrier epoch");
         let worker_count = usize::try_from(max_concurrency)
             .unwrap_or(arms.len())
             .min(arms.len());
-        let parent_journal = journal.as_mut().expect("verified journal");
         let shared = LaneShared::from_journal(parent_journal, epoch);
+        let next_index = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
+        let remaining_workers = AtomicUsize::new(worker_count);
+        let watcher_done = (Mutex::new(false), Condvar::new());
         let slots: Mutex<Vec<Option<ParallelLaneOutcome>>> =
             Mutex::new((0..arms.len()).map(|_| None).collect());
 
-        let mut stop_before_next_phase = false;
-        for (batch_idx, batch) in phase_batches.iter().enumerate() {
-            if stop_before_next_phase || abort.load(Ordering::Acquire) || shared.parent_cancelled()
-            {
-                break;
-            }
-            let reconcile_phase = phase_batches.len() > 1 && batch_idx == 0;
-            let batch_worker_count = worker_count.min(batch.len());
-            let next_pos = AtomicUsize::new(0);
-            let remaining_workers = AtomicUsize::new(batch_worker_count);
-            let watcher_done = (Mutex::new(false), Condvar::new());
-            let batch_had_stop = AtomicBool::new(false);
-
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let (lock, cvar) = &watcher_done;
-                    let mut done = lock
-                        .lock()
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (lock, cvar) = &watcher_done;
+                let mut done = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*done {
+                    if shared.parent_cancelled() {
+                        shared.cancel_batch();
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(done, Duration::from_millis(5))
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    while !*done {
-                        if shared.parent_cancelled() {
+                    done = guard;
+                }
+            });
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let _exit_guard = WorkerExitGuard {
+                        remaining: &remaining_workers,
+                        done: &watcher_done,
+                    };
+                    loop {
+                        if abort.load(Ordering::Acquire) || shared.parent_cancelled() {
+                            break;
+                        }
+                        let idx = next_index.fetch_add(1, Ordering::AcqRel);
+                        if idx >= arms.len() {
+                            break;
+                        }
+                        if abort.load(Ordering::Acquire) || shared.parent_cancelled() {
+                            break;
+                        }
+                        let mut arm_state = state.clone();
+                        let mut lane_journal = Some(shared.make_lane_journal(true));
+                        let outcome = Reducer::default().frame(
+                            ops,
+                            arms[idx].step,
+                            &mut arm_state,
+                            &mut lane_journal,
+                        );
+                        let mut lj = lane_journal.take().expect("lane journal");
+                        debug_assert!(lj.pending_barrier_commit.is_none());
+                        let (outbox, reads, from_hook) = lj
+                            .barriers
+                            .pop()
+                            .map(|b| (b.outbox, b.reads, b.hook_failed.unwrap_or(false)))
+                            .unwrap_or_default();
+                        let mapped = match outcome {
+                            Ok(Control::Bind(value)) => Ok(value),
+                            Ok(exit) => Err(LaneStop::Exit(exit)),
+                            Err(err) => Err(LaneStop::Err(err)),
+                        };
+                        let consequential_cancel = lj.batch_cancel_triggered
+                            && !shared.host_cancelled()
+                            && !shared.run_deadline_expired()
+                            && !lj.uncertain_remote_mutation
+                            && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));
+                        let should_abort = match &mapped {
+                            Ok(_) => false,
+                            Err(stop) => {
+                                !consequential_cancel
+                                    && should_abort_parallel_queue(stop, fail_fast)
+                            }
+                        };
+                        let lane = match mapped {
+                            Ok(value) => ParallelLaneOutcome {
+                                outcome: Ok(value),
+                                exit_bench_roots: arm_state.exit_bench_roots,
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                from_hook,
+                                consequential_cancel: false,
+                                parent_batch_cancel_triggered: false,
+                                uncertain_remote_mutation: lj.uncertain_remote_mutation,
+                                outbox,
+                                reads,
+                            },
+                            Err(stop) => ParallelLaneOutcome {
+                                outcome: Err(stop),
+                                exit_bench_roots: BTreeMap::new(),
+                                cleanups: lj.cleanups,
+                                obligations: lj.obligations,
+                                drain_hooks: lj.drain_hooks,
+                                body_failure: lj.body_failure,
+                                from_hook,
+                                consequential_cancel,
+                                parent_batch_cancel_triggered: lj.parent_batch_cancel_triggered,
+                                uncertain_remote_mutation: lj.uncertain_remote_mutation,
+                                outbox,
+                                reads,
+                            },
+                        };
+                        slots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] = Some(lane);
+                        if should_abort {
+                            abort.store(true, Ordering::Release);
                             shared.cancel_batch();
                             break;
                         }
-                        let (guard, _) = cvar
-                            .wait_timeout(done, Duration::from_millis(5))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        done = guard;
                     }
                 });
-                for _ in 0..batch_worker_count {
-                    scope.spawn(|| {
-                        let _exit_guard = WorkerExitGuard {
-                            remaining: &remaining_workers,
-                            done: &watcher_done,
-                        };
-                        loop {
-                            if abort.load(Ordering::Acquire) || shared.parent_cancelled() {
-                                break;
-                            }
-                            let pos = next_pos.fetch_add(1, Ordering::AcqRel);
-                            if pos >= batch.len() {
-                                break;
-                            }
-                            let idx = batch[pos];
-                            if abort.load(Ordering::Acquire) || shared.parent_cancelled() {
-                                break;
-                            }
-                            let mut arm_state = state.clone();
-                            let mut lane_journal =
-                                Some(shared.make_lane_journal(true, reconcile_phase));
-                            let outcome = Reducer::default().frame(
-                                ops,
-                                arms[idx].step,
-                                &mut arm_state,
-                                &mut lane_journal,
-                            );
-                            let mut lj = lane_journal.take().expect("lane journal");
-                            debug_assert!(lj.pending_barrier_commit.is_none());
-                            let (outbox, reads, from_hook) = lj
-                                .barriers
-                                .pop()
-                                .map(|b| (b.outbox, b.reads, b.hook_failed.unwrap_or(false)))
-                                .unwrap_or_default();
-                            let mapped = match outcome {
-                                Ok(Control::Bind(value)) => Ok(value),
-                                Ok(exit) => Err(LaneStop::Exit(exit)),
-                                Err(err) => Err(LaneStop::Err(err)),
-                            };
-                            let consequential_cancel = lj.batch_cancel_triggered
-                                && !shared.host_cancelled()
-                                && !shared.run_deadline_expired()
-                                && !lj.uncertain_remote_mutation
-                                && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));
-                            let should_abort = match &mapped {
-                                Ok(_) => false,
-                                Err(stop) => {
-                                    batch_had_stop.store(true, Ordering::Release);
-                                    !consequential_cancel
-                                        && should_abort_parallel_queue(stop, fail_fast)
-                                }
-                            };
-                            let lane = match mapped {
-                                Ok(value) => ParallelLaneOutcome {
-                                    outcome: Ok(value),
-                                    exit_bench_roots: arm_state.exit_bench_roots,
-                                    cleanups: lj.cleanups,
-                                    obligations: lj.obligations,
-                                    drain_hooks: lj.drain_hooks,
-                                    body_failure: lj.body_failure,
-                                    from_hook,
-                                    consequential_cancel: false,
-                                    parent_batch_cancel_triggered: false,
-                                    uncertain_remote_mutation: lj.uncertain_remote_mutation,
-                                    outbox,
-                                    reads,
-                                },
-                                Err(stop) => ParallelLaneOutcome {
-                                    outcome: Err(stop),
-                                    exit_bench_roots: BTreeMap::new(),
-                                    cleanups: lj.cleanups,
-                                    obligations: lj.obligations,
-                                    drain_hooks: lj.drain_hooks,
-                                    body_failure: lj.body_failure,
-                                    from_hook,
-                                    consequential_cancel,
-                                    parent_batch_cancel_triggered: lj.parent_batch_cancel_triggered,
-                                    uncertain_remote_mutation: lj.uncertain_remote_mutation,
-                                    outbox,
-                                    reads,
-                                },
-                            };
-                            slots
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
-                                Some(lane);
-                            if should_abort {
-                                abort.store(true, Ordering::Release);
-                                shared.cancel_batch();
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-            if batch_had_stop.load(Ordering::Acquire) {
-                stop_before_next_phase = true;
             }
-        }
+        });
 
         let run_deadline_expired = shared.run_deadline_expired();
         drop(shared);
@@ -6399,171 +6519,137 @@ impl Reducer<'_> {
             }
             entry.replay_body_failure(&barrier_frame)?;
         }
-        let reconcile_first_frames = match journal.as_ref().map(|entry| {
+        let reconcile_first = match journal.as_ref().map(|entry| {
             self.preflight_for_each_items(ops, &barrier_frame, path, args, items, state, entry)
         }) {
             Some(Err(failure)) => {
                 return self.finish_preflight_failure(ops, barrier_frame, failure, state, journal);
             }
-            Some(Ok(frames)) => frames,
+            Some(Ok(requests)) => requests,
             None => Vec::new(),
         };
 
-        // Bounded concurrent execution using scoped worker threads. When an
-        // unresolved remote mutation coexists with an incomplete structural
-        // preflight in another iteration, reconcile the unresolved iteration(s)
-        // first so unlaunched siblings never dispatch while a remote launch is
-        // unresolved.
-        let phase_batches: Vec<Vec<usize>> = if reconcile_first_frames.is_empty() {
-            vec![(0..items.len()).collect()]
-        } else {
-            let mut phase1 = Vec::new();
-            let mut phase2 = Vec::new();
-            for idx in 0..items.len() {
-                let iter_prefix = FrameKey::new(format!("{}@{idx}", barrier_frame.as_str()))?;
-                let has_unresolved = reconcile_first_frames
-                    .iter()
-                    .any(|f| f == &iter_prefix || effects::frame_is_under_barrier(f, &iter_prefix));
-                if has_unresolved {
-                    phase1.push(idx);
-                } else {
-                    phase2.push(idx);
-                }
-            }
-            if phase1.is_empty() || phase2.is_empty() {
-                vec![(0..items.len()).collect()]
-            } else {
-                vec![phase1, phase2]
-            }
-        };
+        let parent_journal = journal.as_mut().expect("verified journal");
+        // Phase 1 (reconciliation-only): when unresolved remote launches must be
+        // settled before any iteration advances into unlaunched calls, watches, or
+        // hooks, reconcile ONLY the recorded launches first (including when every
+        // iteration contains an unresolved launch).
+        if !reconcile_first.is_empty() {
+            self.reconcile_unresolved_remote_launches(
+                ops,
+                &reconcile_first,
+                max_concurrency,
+                parent_journal,
+            )?;
+        }
 
+        // Bounded concurrent execution using scoped worker threads.
         let epoch = barrier_epoch.expect("concurrent for_each requires barrier epoch");
         let worker_count = usize::try_from(max_concurrency)
             .unwrap_or(items.len())
             .min(items.len());
-        let parent_journal = journal.as_mut().expect("verified journal");
         let shared = LaneShared::from_journal(parent_journal, epoch);
+        let next_index = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
+        let remaining_workers = AtomicUsize::new(worker_count);
+        let watcher_done = (Mutex::new(false), Condvar::new());
         let slots: Mutex<Vec<Option<ForEachLaneOutcome>>> =
             Mutex::new((0..items.len()).map(|_| None).collect());
 
-        let mut stop_before_next_phase = false;
-        for (batch_idx, batch) in phase_batches.iter().enumerate() {
-            if stop_before_next_phase || abort.load(Ordering::Acquire) || shared.parent_cancelled()
-            {
-                break;
-            }
-            let reconcile_phase = phase_batches.len() > 1 && batch_idx == 0;
-            let batch_worker_count = worker_count.min(batch.len());
-            let next_pos = AtomicUsize::new(0);
-            let remaining_workers = AtomicUsize::new(batch_worker_count);
-            let watcher_done = (Mutex::new(false), Condvar::new());
-            let batch_had_stop = AtomicBool::new(false);
-
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let (lock, cvar) = &watcher_done;
-                    let mut done = lock
-                        .lock()
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (lock, cvar) = &watcher_done;
+                let mut done = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*done {
+                    if shared.parent_cancelled() {
+                        shared.cancel_batch();
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(done, Duration::from_millis(5))
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    while !*done {
-                        if shared.parent_cancelled() {
+                    done = guard;
+                }
+            });
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let _exit_guard = WorkerExitGuard {
+                        remaining: &remaining_workers,
+                        done: &watcher_done,
+                    };
+                    loop {
+                        if abort.load(Ordering::Acquire) || shared.parent_cancelled() {
+                            break;
+                        }
+                        let idx = next_index.fetch_add(1, Ordering::AcqRel);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        if abort.load(Ordering::Acquire) || shared.parent_cancelled() {
+                            break;
+                        }
+                        let mut nested = state.clone();
+                        nested.epochs.push((path.into(), idx as u64));
+                        nested
+                            .values
+                            .insert(format!("{path}/$item"), items[idx].clone());
+                        record_expr_bench_roots(
+                            &format!("{path}/$item"),
+                            &args["source"]["expression"],
+                            &state.bench_roots,
+                            &mut nested.bench_roots,
+                        );
+                        let mut lane_journal = Some(shared.make_lane_journal(false));
+                        let outcome =
+                            Reducer::default().block(ops, path, &mut nested, &mut lane_journal);
+                        let mut lj = lane_journal.take().expect("lane journal");
+                        debug_assert!(lj.pending_barrier_commit.is_none());
+                        let (outbox, reads) = lj
+                            .barriers
+                            .pop()
+                            .map(|b| (b.outbox, b.reads))
+                            .unwrap_or_default();
+                        let mapped = match outcome {
+                            Ok(Control::Emit(val)) => Ok(Some(val)),
+                            Ok(Control::Next) => Ok(None),
+                            Ok(exit @ (Control::Cancelled(_) | Control::Escalated(_))) => {
+                                Err(LaneStop::Exit(exit))
+                            }
+                            Ok(_) => Err(LaneStop::Err(Error::Invalid("for_each exit"))),
+                            Err(err) => Err(LaneStop::Err(err)),
+                        };
+                        let consequential_cancel = lj.batch_cancel_triggered
+                            && !shared.host_cancelled()
+                            && !shared.run_deadline_expired()
+                            && !lj.uncertain_remote_mutation
+                            && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));
+                        let should_abort = mapped.is_err() && !consequential_cancel;
+                        let lane = ForEachLaneOutcome {
+                            outcome: mapped,
+                            cleanups: lj.cleanups,
+                            obligations: lj.obligations,
+                            drain_hooks: lj.drain_hooks,
+                            body_failure: lj.body_failure,
+                            consequential_cancel,
+                            parent_batch_cancel_triggered: lj.parent_batch_cancel_triggered,
+                            uncertain_remote_mutation: lj.uncertain_remote_mutation,
+                            outbox,
+                            reads,
+                        };
+                        slots
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] = Some(lane);
+                        if should_abort {
+                            abort.store(true, Ordering::Release);
                             shared.cancel_batch();
                             break;
                         }
-                        let (guard, _) = cvar
-                            .wait_timeout(done, Duration::from_millis(5))
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        done = guard;
                     }
                 });
-                for _ in 0..batch_worker_count {
-                    scope.spawn(|| {
-                        let _exit_guard = WorkerExitGuard {
-                            remaining: &remaining_workers,
-                            done: &watcher_done,
-                        };
-                        loop {
-                            if abort.load(Ordering::Acquire) || shared.parent_cancelled() {
-                                break;
-                            }
-                            let pos = next_pos.fetch_add(1, Ordering::AcqRel);
-                            if pos >= batch.len() {
-                                break;
-                            }
-                            let idx = batch[pos];
-                            if abort.load(Ordering::Acquire) || shared.parent_cancelled() {
-                                break;
-                            }
-                            let mut nested = state.clone();
-                            nested.epochs.push((path.into(), idx as u64));
-                            nested
-                                .values
-                                .insert(format!("{path}/$item"), items[idx].clone());
-                            record_expr_bench_roots(
-                                &format!("{path}/$item"),
-                                &args["source"]["expression"],
-                                &state.bench_roots,
-                                &mut nested.bench_roots,
-                            );
-                            let mut lane_journal =
-                                Some(shared.make_lane_journal(false, reconcile_phase));
-                            let outcome =
-                                Reducer::default().block(ops, path, &mut nested, &mut lane_journal);
-                            let mut lj = lane_journal.take().expect("lane journal");
-                            debug_assert!(lj.pending_barrier_commit.is_none());
-                            let (outbox, reads) = lj
-                                .barriers
-                                .pop()
-                                .map(|b| (b.outbox, b.reads))
-                                .unwrap_or_default();
-                            let mapped = match outcome {
-                                Ok(Control::Emit(val)) => Ok(Some(val)),
-                                Ok(Control::Next) => Ok(None),
-                                Ok(exit @ (Control::Cancelled(_) | Control::Escalated(_))) => {
-                                    Err(LaneStop::Exit(exit))
-                                }
-                                Ok(_) => Err(LaneStop::Err(Error::Invalid("for_each exit"))),
-                                Err(err) => Err(LaneStop::Err(err)),
-                            };
-                            let consequential_cancel = lj.batch_cancel_triggered
-                                && !shared.host_cancelled()
-                                && !shared.run_deadline_expired()
-                                && !lj.uncertain_remote_mutation
-                                && matches!(&mapped, Err(stop) if is_consequential_cancel_stop(stop));
-                            if mapped.is_err() {
-                                batch_had_stop.store(true, Ordering::Release);
-                            }
-                            let should_abort = mapped.is_err() && !consequential_cancel;
-                            let lane = ForEachLaneOutcome {
-                                outcome: mapped,
-                                cleanups: lj.cleanups,
-                                obligations: lj.obligations,
-                                drain_hooks: lj.drain_hooks,
-                                body_failure: lj.body_failure,
-                                consequential_cancel,
-                                parent_batch_cancel_triggered: lj.parent_batch_cancel_triggered,
-                                uncertain_remote_mutation: lj.uncertain_remote_mutation,
-                                outbox,
-                                reads,
-                            };
-                            slots
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
-                                Some(lane);
-                            if should_abort {
-                                abort.store(true, Ordering::Release);
-                                shared.cancel_batch();
-                                break;
-                            }
-                        }
-                    });
-                }
-            });
-            if batch_had_stop.load(Ordering::Acquire) {
-                stop_before_next_phase = true;
             }
-        }
+        });
 
         let run_deadline_expired = shared.run_deadline_expired();
         drop(shared);

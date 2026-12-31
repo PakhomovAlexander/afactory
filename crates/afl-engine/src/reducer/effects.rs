@@ -2976,13 +2976,13 @@ pub(super) fn frame_is_under_barrier(frame: &FrameKey, barrier_frame: &FrameKey)
 /// the `Store` lock so adapter loss, pin drift, or Store lookup failures fail
 /// closed immediately with `Error::UncertainDispatch` (zero dispatches, zero
 /// error hooks, zero teardown). Returns the deterministically sorted list of
-/// healthy unresolved launch frames under `barrier_frame` (empty only when every
-/// pending remote mutation under `barrier_frame` is affirmatively proven
+/// healthy unresolved launch requests under `barrier_frame` (empty only when
+/// every pending remote mutation under `barrier_frame` is affirmatively proven
 /// unlaunched).
 pub(super) fn preflight_unresolved_remote_launches_under_barrier(
     journal: &Journal<'_, '_, '_>,
     barrier_frame: &FrameKey,
-) -> Result<Vec<FrameKey>> {
+) -> Result<Vec<EffectRequest>> {
     let Some(exec) = journal.execution else {
         return Ok(Vec::new());
     };
@@ -3109,7 +3109,303 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
             });
         }
     }
-    Ok(unresolved.into_iter().map(|req| req.frame).collect())
+    Ok(unresolved)
+}
+
+/// Reconciles a single persisted unresolved `RemoteMutation` effect strictly
+/// against its recorded launch, without claiming any new launch, executing any
+/// subsequent steps in its lane, or invoking any hooks.
+///
+/// The `Store` mutex is never held across external adapter reconciliation or
+/// authorization calls so multiple unresolved launches in Phase 1 reconcile
+/// concurrently up to `max_concurrency`.
+pub(super) fn reconcile_unresolved_remote_launch(
+    ops: &[Step<'_>],
+    effect: &EffectRequest,
+    store: &SharedStore<'_>,
+    exec: &Execution<'_>,
+    call_cancellation: &AtomicBool,
+) -> Result<()> {
+    let wrap_uncertain = |err: Error| -> Error {
+        if matches!(
+            err,
+            Error::UncertainDispatch { .. } | Error::UnknownOutcome(_)
+        ) {
+            return err;
+        }
+        Error::UncertainDispatch {
+            frame: effect.frame.as_str().into(),
+            source: Box::new(err),
+        }
+    };
+
+    if let Some((_, EffectState::Completed(_))) = store
+        .with(|store| store.effect(&effect.key))
+        .map_err(|err| wrap_uncertain(err.into()))?
+    {
+        return Ok(());
+    }
+
+    let ir_path = super::ir_path_from_frame_key(effect.frame.as_str());
+    let step = ops
+        .iter()
+        .copied()
+        .find(|op| {
+            op.path == ir_path
+                && op.opcode == "call"
+                && op.operands["operation"] == effect.consumer.op_id
+        })
+        .ok_or_else(|| wrap_uncertain(Error::Invalid("effect frame does not match call")))?;
+
+    let bound: Value = serde_json::from_slice(&effect.consumer.args_jcs)
+        .map_err(|err| wrap_uncertain(err.into()))?;
+    let arguments = recorded_arguments(&bound["business_args"]).map_err(wrap_uncertain)?;
+    let mut call = make_call(
+        exec.pin,
+        call_cancellation,
+        step,
+        &State::default(),
+        &effect.frame,
+        &arguments,
+    )
+    .map_err(wrap_uncertain)?;
+
+    let operation = effect.consumer.op_id.as_str();
+    let key = operation_key(exec, &effect.frame, operation, call.pin).map_err(wrap_uncertain)?;
+    if key != effect.key || key.effect_id != effect.idempotency_key {
+        return Err(wrap_uncertain(Error::Invalid("reserved effect binding")));
+    }
+
+    if publication::owns_effect(&exec.run.pin_digest, effect)
+        || exec.host.publication(&call).is_some()
+    {
+        let observed = store.with(|store| {
+            exec.with_admission(store, |store, _, remaining| {
+                if call.cancellation.load(Ordering::Acquire) {
+                    return Err(Error::Deadline);
+                }
+                exec.authorize(&call)?;
+                call.timeout = reconciliation_timeout(step.operands, call.timeout).min(remaining);
+                let lookup = publication::lookup_dispatch(store, &exec.run, effect)
+                    .map_err(publication_error)?;
+                let sink = exec
+                    .host
+                    .publication(&call)
+                    .ok_or_else(|| Error::AdapterUnavailable(call.operation.into()))?;
+                sink.lookup(&call, &lookup)
+            })
+        });
+        let receipt = match observed {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => {
+                store
+                    .with(|store| store.record_reconciliation(effect, &EffectState::Ambiguous))
+                    .map_err(|err| wrap_uncertain(err.into()))?;
+                return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
+            }
+            Err(err) => return Err(wrap_uncertain(err)),
+        };
+        let bytes = canonical(&receipt).map_err(|err| wrap_uncertain(err.into()))?;
+        let value = store
+            .with(|store| {
+                publication::completed_replay(
+                    store,
+                    &exec.run.pin_digest,
+                    &exec.run.workflow,
+                    effect,
+                    &bytes,
+                )
+                .map_err(publication_error)
+            })
+            .map_err(wrap_uncertain)?;
+        result(step, &call, value).map_err(wrap_uncertain)?;
+        store
+            .with(|store| store.record_reconciliation(effect, &EffectState::Completed(bytes)))
+            .map_err(|err| wrap_uncertain(err.into()))?;
+        return Ok(());
+    }
+
+    let (adapter, declaration) = exec.host.adapter(&call).map_err(wrap_uncertain)?;
+    if declaration != call.pin {
+        return Err(wrap_uncertain(Error::Invalid(
+            "live adapter differs from pinned declaration",
+        )));
+    }
+    if call.cancellation.load(Ordering::Acquire) {
+        return Err(wrap_uncertain(Error::Deadline));
+    }
+    exec.authorize(&call).map_err(wrap_uncertain)?;
+
+    if step.operands["timing"]["execution_mode"] == "suspend_wait" {
+        let Some(record) = store
+            .with(|store| store.suspend_wait(&effect.key))
+            .map_err(|err| wrap_uncertain(err.into()))?
+        else {
+            return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
+        };
+        if record.phase == crate::storage::SuspendWaitPhase::Completed {
+            let bytes = record
+                .result
+                .as_deref()
+                .ok_or_else(|| wrap_uncertain(Error::Invalid(super::RECORDED_SHAPE)))?;
+            let value: Value =
+                serde_json::from_slice(bytes).map_err(|err| wrap_uncertain(err.into()))?;
+            result(step, &call, value).map_err(wrap_uncertain)?;
+            store
+                .with(|store| {
+                    if !matches!(
+                        store.effect(&effect.key)?,
+                        Some((_, EffectState::Completed(_)))
+                    ) {
+                        store.complete_operation(effect, bytes.to_vec(), None)?;
+                    }
+                    Ok::<_, Error>(())
+                })
+                .map_err(wrap_uncertain)?;
+            return Ok(());
+        }
+        if record.phase == crate::storage::SuspendWaitPhase::TimedOut {
+            return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
+        }
+        match adapter
+            .poll_suspend_wait(&call, effect, &record)
+            .map_err(wrap_uncertain)?
+        {
+            super::execution::SuspendResumeOutcome::Completed(value) => {
+                let bytes = canonical(&value).map_err(|err| wrap_uncertain(err.into()))?;
+                result(step, &call, value).map_err(wrap_uncertain)?;
+                store
+                    .with(|store| {
+                        store.complete_suspend_wait(&effect.key, bytes.clone())?;
+                        store.complete_operation(effect, bytes, None)?;
+                        Ok::<_, Error>(())
+                    })
+                    .map_err(wrap_uncertain)?;
+                return Ok(());
+            }
+            super::execution::SuspendResumeOutcome::Pending => {
+                let (now, _) = store
+                    .with(|store| exec.clock(store))
+                    .map_err(wrap_uncertain)?;
+                if record.phase == crate::storage::SuspendWaitPhase::Suspended
+                    && record.timeout_reconciliation.attempts == 0
+                    && !record.remaining(&now).is_zero()
+                {
+                    let suspend_deadline_boot_ms = record
+                        .suspend_deadline_boot_ms
+                        .unwrap_or(record.deadline_anchor_boot_ms);
+                    let suspend_deadline_utc_hi_ms = record
+                        .suspend_deadline_utc_hi_ms
+                        .unwrap_or(record.deadline_anchor_utc_hi_ms);
+                    return Err(Error::Suspended(Box::new(crate::storage::SuspendWaitKey {
+                        authority_instance_id: effect.key.authority_instance_id.clone(),
+                        effect_id: effect.key.effect_id.clone(),
+                        run_id: exec.run.run_id.clone(),
+                        frame: effect.frame.clone(),
+                        host_wait_token: record.host_wait_token,
+                        suspend_deadline_boot_ms,
+                        suspend_deadline_utc_hi_ms,
+                    })));
+                }
+                return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
+            }
+        }
+    }
+
+    let remaining = store
+        .with(|store| {
+            exec.with_admission(store, |_, _, remaining| {
+                if call.cancellation.load(Ordering::Acquire) {
+                    return Err(Error::Deadline);
+                }
+                Ok(remaining)
+            })
+        })
+        .map_err(wrap_uncertain)?;
+    call.timeout = reconciliation_timeout(step.operands, call.timeout).min(remaining);
+    if call.cancellation.load(Ordering::Acquire) {
+        return Err(wrap_uncertain(Error::Deadline));
+    }
+
+    let (value, usage) = match adapter.reconcile_with_usage(&call, effect) {
+        Ok((Observation::Completed(value), usage)) => (value, usage),
+        Ok((Observation::Unknown | Observation::ReadFailed, _)) => {
+            let completed = store
+                .with(|store| {
+                    store.note_unknown(&effect.key)?;
+                    if let Some((_, EffectState::Completed(bytes))) = store.effect(&effect.key)? {
+                        return Ok::<_, Error>(Some(bytes));
+                    }
+                    Ok(None)
+                })
+                .map_err(wrap_uncertain)?;
+            if completed.is_some() {
+                return Ok(());
+            }
+            return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
+        }
+        Err(source) => {
+            store
+                .with(|store| {
+                    if let Some(usage) = observed_failure_usage(&source) {
+                        store.record_provider_failure(&effect.key, usage)
+                    } else {
+                        store.note_unknown(&effect.key)
+                    }
+                })
+                .map_err(|err| wrap_uncertain(err.into()))?;
+            if source.stops_teardown()
+                && !matches!(
+                    source,
+                    Error::NotDispatched(_)
+                        | Error::Approval(
+                            approval::Error::PendingExpired | approval::Error::PendingExpiry(..)
+                        )
+                )
+            {
+                return Err(source);
+            }
+            return Err(Error::UncertainDispatch {
+                frame: effect.frame.as_str().into(),
+                source: Box::new(source),
+            });
+        }
+    };
+
+    let outcome = (|| {
+        let bytes = canonical(&value)?;
+        let _ = result(step, &call, value)?;
+        Ok::<_, Error>(bytes)
+    })();
+    match outcome {
+        Ok(bytes) => {
+            store
+                .with(|store| store.complete_operation(effect, bytes, usage))
+                .map_err(|err| wrap_uncertain(err.into()))?;
+            Ok(())
+        }
+        Err(err) => {
+            store
+                .with(|store| {
+                    if let Some(usage) = usage {
+                        store.record_provider_failure(&effect.key, usage)
+                    } else {
+                        store.note_unknown(&effect.key)
+                    }
+                })
+                .map_err(|store_err| wrap_uncertain(store_err.into()))?;
+            let recorded = store
+                .with(|store| store.effect(&effect.key))
+                .map_err(|store_err| wrap_uncertain(store_err.into()))?;
+            if let Some((_, EffectState::Completed(_))) = recorded {
+                return Ok(());
+            }
+            Err(Error::UncertainDispatch {
+                frame: effect.frame.as_str().into(),
+                source: Box::new(err),
+            })
+        }
+    }
 }
 
 /// Returns `Ok(true)` if this `RemoteMutation` has a recorded launch whose
