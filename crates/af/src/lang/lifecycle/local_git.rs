@@ -357,9 +357,6 @@ impl LocalGit<'_> {
         let origin_path = self
             .state
             .object(&origin_artifacts.kind("origin"), digest_id)?;
-        if !record_exists(&origin_path)? {
-            return Ok(OriginLookup::Invalid);
-        }
         Ok(match read_bounded(&origin_path, MAX_TREE)? {
             Some(bytes) => match validate(&bytes, origin_hash_hex) {
                 Some((run_id, repo_slug, origin_issuer)) => OriginLookup::Attested {
@@ -1879,14 +1876,6 @@ fn record_exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn read_optional_record(path: &Path) -> Result<Option<Vec<u8>>> {
-    if record_exists(path)? {
-        read_bounded(path, MAX_TREE)
-    } else {
-        Ok(None)
-    }
-}
-
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     read_bounded(path, limit)?.ok_or_else(|| refused("AFL local artifact exceeds its size limit"))
 }
@@ -3235,9 +3224,13 @@ mod symlink_graph_tests {
 
         // 1. Custom mount names resolve PATCH from diff and patch namespaces.
         assert_eq!(
-            lg.mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap(), true)
-                .unwrap()
-                .as_deref(),
+            lg.mount(
+                "design_patch",
+                &ArtifactRef::parse(&diff_ref).unwrap(),
+                true
+            )
+            .unwrap()
+            .as_deref(),
             Some(diff_bytes.as_slice())
         );
         assert_eq!(
@@ -3381,7 +3374,11 @@ mod symlink_graph_tests {
         };
         assert_eq!(
             other
-                .mount("design_patch", &ArtifactRef::parse(&diff_ref).unwrap(), true)
+                .mount(
+                    "design_patch",
+                    &ArtifactRef::parse(&diff_ref).unwrap(),
+                    true
+                )
                 .unwrap(),
             None
         );
