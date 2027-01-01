@@ -51,6 +51,13 @@ enum JobBehavior {
         other_job: String,
         timeout_ms: u64,
     },
+    FailAuthorizeAfterCheckpointAndOtherFinishes {
+        db_path: std::path::PathBuf,
+        run_id: String,
+        checkpoint_frame: String,
+        other_job: String,
+        timeout_ms: u64,
+    },
     FailAuthorizeAfterHostCancelled {
         timeout_ms: u64,
     },
@@ -106,6 +113,14 @@ enum JobBehavior {
         timeout_ms: u64,
     },
     ReconcileCompleted,
+    ReconcileCompletedAfterOtherReconciles {
+        other_job: String,
+        timeout_ms: u64,
+    },
+    ReconcileUnknownAfterOtherStartsReconcile {
+        other_job: String,
+        timeout_ms: u64,
+    },
     HoldMsThenReconcileUnknown {
         hold_ms: u64,
     },
@@ -127,6 +142,7 @@ struct BarrierTracker {
     intervals: Vec<Interval>,
     dispatched: Vec<String>,
     reconciled: Vec<String>,
+    reconcile_finished: BTreeSet<String>,
     suspend_initiates: Vec<String>,
     watch_prepared_count: usize,
     dispatch_counts: BTreeMap<String, usize>,
@@ -151,6 +167,7 @@ impl BarrierTracker {
             intervals: Vec::new(),
             dispatched: Vec::new(),
             reconciled: Vec::new(),
+            reconcile_finished: BTreeSet::new(),
             suspend_initiates: Vec::new(),
             watch_prepared_count: 0,
             dispatch_counts: BTreeMap::new(),
@@ -206,6 +223,8 @@ struct ConcurrencyHost<'a> {
     unavailable_providers: BTreeSet<String>,
     unavailable_operations: BTreeSet<String>,
     host_unavailable_operations: BTreeSet<String>,
+    unavailable_frames: BTreeSet<String>,
+    host_unavailable_frames: BTreeSet<String>,
     mismatched_operations: BTreeMap<String, OperationPin>,
     publication_operations: BTreeSet<String>,
     suspend_initiate_behaviors: BTreeMap<String, SuspendInitiateBehavior>,
@@ -234,6 +253,8 @@ impl<'a> ConcurrencyHost<'a> {
             unavailable_providers: BTreeSet::new(),
             unavailable_operations: BTreeSet::new(),
             host_unavailable_operations: BTreeSet::new(),
+            unavailable_frames: BTreeSet::new(),
+            host_unavailable_frames: BTreeSet::new(),
             mismatched_operations: BTreeMap::new(),
             publication_operations: BTreeSet::new(),
             suspend_initiate_behaviors: BTreeMap::new(),
@@ -263,6 +284,16 @@ impl<'a> ConcurrencyHost<'a> {
 
     fn with_host_unavailable_operations(mut self, operations: BTreeSet<String>) -> Self {
         self.host_unavailable_operations = operations;
+        self
+    }
+
+    fn with_unavailable_frames(mut self, frames: BTreeSet<String>) -> Self {
+        self.unavailable_frames = frames;
+        self
+    }
+
+    fn with_host_unavailable_frames(mut self, frames: BTreeSet<String>) -> Self {
+        self.host_unavailable_frames = frames;
         self
     }
 
@@ -455,6 +486,15 @@ impl Host for ConcurrencyHost<'_> {
                 .ok_or_else(|| ReduceError::AdapterUnavailable(call.operation.into()))?;
             return Ok((self, pin));
         }
+        if self.unavailable_frames.contains(call.frame.as_str()) {
+            return Err(ReduceError::AdapterUnavailable(call.operation.into()));
+        }
+        if self.host_unavailable_frames.contains(call.frame.as_str()) {
+            return Err(ReduceError::HostUnavailable(format!(
+                "host unavailable for frame {}",
+                call.frame.as_str()
+            )));
+        }
         if self.unavailable_operations.contains(call.operation) {
             return Err(ReduceError::AdapterUnavailable(call.operation.into()));
         }
@@ -629,6 +669,43 @@ impl Host for ConcurrencyHost<'_> {
         }) = self.behaviors.get(&job).cloned()
             && guard.fail_authorize_once_consumed.insert(job.clone())
         {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            while !guard.finished_jobs.contains(&other_job) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
+                guard = g;
+            }
+            return Err(ReduceError::Invalid("injected pre-launch failure"));
+        }
+        if let Some(JobBehavior::FailAuthorizeAfterCheckpointAndOtherFinishes {
+            db_path,
+            run_id,
+            checkpoint_frame,
+            other_job,
+            timeout_ms,
+        }) = self.behaviors.get(&job).cloned()
+        {
+            drop(guard);
+            let conn = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let exists = conn
+                .query_row(
+                    "SELECT 1 FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                    rusqlite::params![&run_id, &checkpoint_frame],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            drop(conn);
+            if !exists {
+                return Ok(());
+            }
+            let mut guard = self.state.lock().unwrap();
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             while !guard.finished_jobs.contains(&other_job) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -868,6 +945,7 @@ impl Adapter for ConcurrencyHost<'_> {
             Some(JobBehavior::FailAuthorizeOnce)
             | Some(JobBehavior::HoldMsThenFailAuthorizeOnce { .. })
             | Some(JobBehavior::FailAuthorizeOnceAfterOtherFinishes { .. })
+            | Some(JobBehavior::FailAuthorizeAfterCheckpointAndOtherFinishes { .. })
             | Some(JobBehavior::FailAuthorizeAfterHostCancelled { .. })
             | Some(JobBehavior::FailAuthorizeAfterOtherStarts { .. })
             | Some(JobBehavior::FailAuthorizeAfterWatchPrepared { .. })
@@ -876,6 +954,8 @@ impl Adapter for ConcurrencyHost<'_> {
             | Some(JobBehavior::FailAuthorizeAfterOtherReconciles { .. })
             | Some(JobBehavior::WaitCallCancelledInAuthorize { .. })
             | Some(JobBehavior::ReconcileCompleted)
+            | Some(JobBehavior::ReconcileCompletedAfterOtherReconciles { .. })
+            | Some(JobBehavior::ReconcileUnknownAfterOtherStartsReconcile { .. })
             | Some(JobBehavior::HoldMsThenReconcileUnknown { .. })
             | Some(JobBehavior::FailReconcile { .. })
             | None => {
@@ -959,7 +1039,7 @@ impl Adapter for ConcurrencyHost<'_> {
             guard.reconciled.push(job.clone());
             self.cond.notify_all();
         }
-        match self.behaviors.get(&job).cloned() {
+        let outcome = match self.behaviors.get(&job).cloned() {
             Some(JobBehavior::BlockUntilCallCancelled { max_wait_ms }) => {
                 let deadline = Instant::now() + Duration::from_millis(max_wait_ms);
                 while Instant::now() < deadline {
@@ -993,6 +1073,53 @@ impl Adapter for ConcurrencyHost<'_> {
                     Ok(Observation::Completed(json!({})))
                 }
             }
+            Some(JobBehavior::ReconcileCompletedAfterOtherReconciles {
+                other_job,
+                timeout_ms,
+            }) => {
+                let mut guard = self.state.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                while !guard.reconcile_finished.contains(&other_job) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
+                    guard = g;
+                }
+                drop(guard);
+                // Give the sibling worker a brief window to finish storing its error and
+                // check whether `batch_cancel` erroneously fired.
+                std::thread::sleep(Duration::from_millis(25));
+                if call.cancellation.load(Ordering::Acquire) {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .cancelled_observed
+                        .insert(job.clone());
+                    Err(ReduceError::Connector(af_connector::Error::Cancelled))
+                } else if call.operation == REMOTE || call.operation == MERGE_OP {
+                    Ok(Observation::Completed(json!({ "commit_sha": SHA })))
+                } else {
+                    Ok(Observation::Completed(json!({})))
+                }
+            }
+            Some(JobBehavior::ReconcileUnknownAfterOtherStartsReconcile {
+                other_job,
+                timeout_ms,
+            }) => {
+                let mut guard = self.state.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                while !guard.reconciled.contains(&other_job) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (g, _) = self.cond.wait_timeout(guard, remaining).unwrap();
+                    guard = g;
+                }
+                Ok(Observation::Unknown)
+            }
             Some(JobBehavior::HoldMsThenReconcileUnknown { hold_ms }) => {
                 if hold_ms > 0 {
                     std::thread::sleep(Duration::from_millis(hold_ms));
@@ -1007,7 +1134,13 @@ impl Adapter for ConcurrencyHost<'_> {
                 }
             }
             _ => Ok(Observation::Unknown),
+        };
+        {
+            let mut guard = self.state.lock().unwrap();
+            guard.reconcile_finished.insert(job);
+            self.cond.notify_all();
         }
+        outcome
     }
 
     fn initiate_suspend_wait(
@@ -14422,6 +14555,694 @@ scope_keys = ["repo", "sha"]
             assert!(
                 host2.dispatched().is_empty(),
                 "{shape}/unfinished_filter: ZERO dispatches allowed on corrupt approval child $filter, got: {:?}",
+                host2.dispatched()
+            );
+        }
+    }
+}
+
+#[test]
+fn phase1_reconciliation_fail_fast_false_reconciles_all_unresolved_launches_without_cancelling_siblings()
+ {
+    // Regression for `reconcile_unresolved_remote_launches` respecting `fail_fast`:
+    // 1. Concurrent (`max_concurrency: 2, fail_fast: false`) with 3 unresolved launches
+    //    `[mut0, mut1, mut2]`: `mut0` returning `UnknownOutcome` must NOT cancel in-flight
+    //    `mut1` and must NOT skip queued `mut2`; BOTH `mut1` and `mut2` reconcile to
+    //    `EffectState::Completed` while Run 2 still returns `UnknownOutcome(mut0)` with zero
+    //    subsequent calls, unlaunched siblings, error hooks, or cleanup dispatched.
+    // 2. Sequential (`max_concurrency: 1, fail_fast: false`) with 2 unresolved launches
+    //    `[mut0, mut1]`: `mut0` returning `UnknownOutcome` must NOT break before reconciling
+    //    `mut1` to `EffectState::Completed`, while still returning `UnknownOutcome(mut0)` with
+    //    zero subsequent calls, unlaunched siblings, hooks, or cleanup.
+    // 3. Positive control (`max_concurrency: 2, fail_fast: true`): `mut0` returning
+    //    `UnknownOutcome` STILL cancels in-flight `mut1` and skips queued `mut2`.
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let inputs = json!({"repo": REPO});
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "target_sha": SHA,
+    });
+
+    for (label, max_concurrency, fail_fast, three_launches) in [
+        ("concurrent_fail_fast_false", 2u64, false, true),
+        ("sequential_fail_fast_false", 1u64, false, false),
+        ("concurrent_fail_fast_true", 2u64, true, true),
+    ] {
+        let arm2_entry = if three_launches {
+            r#"
+    arm2: branch true {
+      true => {
+        step mut2 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step after2 = call notify.send@1(recipient: policy.maintainers, message: "after-mut2", timeout: 1m)
+        emit "arm2-done"
+      }
+      else => { emit "arm2-skip" }
+    }"#
+        } else {
+            ""
+        };
+        let max_sends = if three_launches { 3 } else { 2 };
+        let source = format!(
+            r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {{
+  policy {{
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }}
+  inputs {{
+    repo: git.RepoSlug within policy.allowed_repos
+  }}
+  limits {{ max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }}
+  hook on_err on_error() for tag_release {{
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }}
+  cleanup(on: always) {{
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }}
+  step tag_grant = grant(policy.owner) {{
+    scope: {{ repo: in.repo, sha: policy.target_sha }}
+    targets: [git.tag@1]
+    max_sends: {max_sends}
+    expires: 2m
+  }}
+  step fan = parallel(max_concurrency: {max_concurrency}, fail_fast: {fail_fast}) {{
+    arm0: branch true {{
+      true => {{
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step after0 = call notify.send@1(recipient: policy.maintainers, message: "after-mut0", timeout: 1m)
+        emit "arm0-done"
+      }}
+      else => {{ emit "arm0-skip" }}
+    }}
+    arm1: branch true {{
+      true => {{
+        step mut1 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        step after1 = call notify.send@1(recipient: policy.maintainers, message: "after-mut1", timeout: 1m)
+        emit "arm1-done"
+      }}
+      else => {{ emit "arm1-skip" }}
+    }}{arm2_entry}
+    sib: call notify.send@1(recipient: policy.maintainers, message: "unlaunched-sibling", timeout: 1m)
+  }}
+  outputs {{ ok: fan.arm0 }}
+}}
+"#
+        );
+
+        let dir = tempdir().unwrap();
+        let fixture = Fixture::new();
+        let body = fixture
+            .trust_body_with_pr_read(false)
+            .replace(
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+            )
+            + &format!(
+                r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = {max_sends}
+scope_keys = ["repo", "sha"]
+"#
+            );
+        let trust =
+            VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+        let prog = pinned(dir.path(), Some(&source));
+        let pin = ExecutionPolicy {
+            origin: ClockEvidence {
+                boot_id: "concurrency-boot".into(),
+                boot_ms: 0,
+                utc_lower_ms: NOW,
+                utc_upper_ms: NOW,
+            },
+            max_slew_ppm: 100_500,
+            run_ceiling: Allowance {
+                cost_microusd: 1_000_000,
+                tokens: 100,
+            },
+            operations: BTreeMap::from([
+                (
+                    WORKER_OP.into(),
+                    OperationPin {
+                        adapter_digest: digest('2'),
+                        authority_instance_id: "concurrency-notify".into(),
+                        kind: DispatchKind::Local,
+                        ceiling: Allowance {
+                            cost_microusd: 0,
+                            tokens: 0,
+                        },
+                    },
+                ),
+                (REMOTE.into(), remote_pin.clone()),
+            ]),
+            providers: BTreeMap::new(),
+        };
+        let ctx = prog
+            .execution_context(
+                {
+                    let mut base = run(&trust, false);
+                    base.workflow = prog.ir().workflow_id.clone();
+                    base
+                },
+                &inputs,
+                &policy,
+                &pin,
+            )
+            .unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let mut store = Store::create(&db_path).unwrap();
+        start(
+            &mut store,
+            &fixture,
+            &ctx,
+            &Admission {
+                trust: &trust,
+                revoked: &BTreeSet::new(),
+                now_ms: NOW,
+            },
+        );
+
+        let mut0_frame = "fk1:fan/arm0/$arm0/mut0";
+        let mut1_frame = "fk1:fan/arm1/$arm0/mut1";
+        let mut2_frame = "fk1:fan/arm2/$arm0/mut2";
+
+        // Run 1: Persist genuine `effects` + `operation_attempts` launch rows for all target
+        // `mut*` frames while keeping `after*`, `arm*`, and `unlaunched-sibling` uncheckpointed
+        // and unlaunched. Let `mut0` (and `mut1` in the 3-launch case) complete in Run 1 while
+        // `after0`/`after1` fail authorize and the last `mut` fails dispatch with TimedOut; then
+        // reset the earlier `mut*` effect rows to `reserved` and remove their checkpoints to
+        // represent an in-flight crash across all target launches cleanly and deterministically.
+        let last_mut = if three_launches {
+            mut2_frame
+        } else {
+            mut1_frame
+        };
+        let mut run1_behaviors: BTreeMap<String, JobBehavior> = BTreeMap::from([
+            (mut0_frame.into(), JobBehavior::Normal { hold_ms: 0 }),
+            ("after-mut0".into(), JobBehavior::FailAuthorizeOnce),
+            ("after-mut1".into(), JobBehavior::FailAuthorizeOnce),
+            ("after-mut2".into(), JobBehavior::FailAuthorizeOnce),
+            (
+                "unlaunched-sibling".into(),
+                JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                    other_job: last_mut.into(),
+                    timeout_ms: 5_000,
+                },
+            ),
+        ]);
+        if three_launches {
+            run1_behaviors.insert(
+                mut1_frame.into(),
+                JobBehavior::HoldUntilOtherFinishes {
+                    other_job: mut0_frame.into(),
+                    timeout_ms: 5_000,
+                },
+            );
+            if fail_fast {
+                // Under `fail_fast: true`, let `after-mut0` and `after-mut1` succeed in Run 1 so
+                // arm0 finishes and frees a worker to dequeue arm2 while arm1 finishes `mut1`,
+                // then `mut2` waits for `mut1`'s checkpoint before timing out.
+                run1_behaviors.insert("after-mut0".into(), JobBehavior::Normal { hold_ms: 0 });
+                run1_behaviors.insert("after-mut1".into(), JobBehavior::Normal { hold_ms: 0 });
+            }
+            run1_behaviors.insert(
+                mut2_frame.into(),
+                JobBehavior::FailDispatchAfterCheckpoint {
+                    db_path: db_path.clone(),
+                    run_id: ctx.run_id.clone(),
+                    checkpoint_frame: mut1_frame.into(),
+                    timeout_ms: 5_000,
+                },
+            );
+        } else {
+            run1_behaviors.insert(
+                mut1_frame.into(),
+                JobBehavior::FailDispatch {
+                    hold_ms: 0,
+                    timeout: true,
+                },
+            );
+        }
+        let host1 = ConcurrencyHost::new(trust.clone(), &pin, 0, run1_behaviors);
+        let err1 = prog
+            .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+            .unwrap_err();
+        assert!(
+            matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == last_mut),
+            "{label}: Run 1 must stop with UncertainDispatch at {last_mut}, got: {err1:?}"
+        );
+        drop(store);
+
+        // Simulate crash before `mut0` (and `mut1` in 3-launch case) settled: mark their real
+        // launched `effects` rows back to `reserved` and clear arm/call checkpoints so Phase 1
+        // observes all target unresolved launches durably in SQLite.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let reset_frames: &[&str] = if three_launches {
+            &[mut0_frame, mut1_frame]
+        } else {
+            &[mut0_frame]
+        };
+        for f in reset_frames {
+            let updated = conn
+                .execute(
+                    "UPDATE effects SET state = 'reserved', result = NULL WHERE run_id = ?1 AND frame_key = ?2",
+                    rusqlite::params![&ctx.run_id, f],
+                )
+                .unwrap();
+            assert_eq!(
+                updated, 1,
+                "{label}: Run 1 must have persisted effect row for {f}"
+            );
+        }
+        conn.execute(
+            "DELETE FROM checkpoints WHERE run_id = ?1 AND frame_key LIKE 'fk1:fan%'",
+            rusqlite::params![&ctx.run_id],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Verify all target unresolved launches exist with `launch_recorded == true` and
+        // non-completed state before Run 2.
+        let mut store2 = Store::open(&db_path).unwrap();
+        let all_reqs = store2
+            .effect_requests(&ctx.run_id, "concurrency-git", true)
+            .unwrap();
+        let expected_launch_count = if three_launches { 3 } else { 2 };
+        assert_eq!(
+            all_reqs.len(),
+            expected_launch_count,
+            "{label}: expected {expected_launch_count} launched effects before Run 2"
+        );
+        let req_by_frame: BTreeMap<String, afl_engine::storage::EffectRequest> = all_reqs
+            .into_iter()
+            .map(|req| (req.frame.as_str().to_owned(), req))
+            .collect();
+
+        // Run 2: `mut0` returns `Observation::Unknown`.
+        let mut run2_behaviors: BTreeMap<String, JobBehavior> = BTreeMap::new();
+        if !fail_fast && three_launches {
+            run2_behaviors.insert(
+                mut0_frame.into(),
+                JobBehavior::HoldMsThenReconcileUnknown { hold_ms: 0 },
+            );
+            run2_behaviors.insert(
+                mut1_frame.into(),
+                JobBehavior::ReconcileCompletedAfterOtherReconciles {
+                    other_job: mut0_frame.into(),
+                    timeout_ms: 5_000,
+                },
+            );
+            run2_behaviors.insert(mut2_frame.into(), JobBehavior::ReconcileCompleted);
+        } else if !fail_fast {
+            run2_behaviors.insert(
+                mut0_frame.into(),
+                JobBehavior::HoldMsThenReconcileUnknown { hold_ms: 0 },
+            );
+            run2_behaviors.insert(mut1_frame.into(), JobBehavior::ReconcileCompleted);
+        } else {
+            run2_behaviors.insert(
+                mut0_frame.into(),
+                JobBehavior::ReconcileUnknownAfterOtherStartsReconcile {
+                    other_job: mut1_frame.into(),
+                    timeout_ms: 5_000,
+                },
+            );
+            run2_behaviors.insert(
+                mut1_frame.into(),
+                JobBehavior::BlockUntilCallCancelled { max_wait_ms: 3_000 },
+            );
+            run2_behaviors.insert(mut2_frame.into(), JobBehavior::ReconcileCompleted);
+        }
+
+        let host2 = ConcurrencyHost::new(trust, &pin, 0, run2_behaviors);
+        let err2 = prog
+            .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+            .unwrap_err();
+        assert!(
+            matches!(err2, ReduceError::UnknownOutcome(ref frame) if frame == mut0_frame),
+            "{label}: Run 2 must fail closed with UnknownOutcome({mut0_frame}), got: {err2:?}"
+        );
+        // Zero subsequent calls, unlaunched siblings, error hooks, or cleanup in ALL cases!
+        assert!(
+            host2.dispatched().is_empty(),
+            "{label}: ZERO dispatches allowed while an unresolved launch fails Phase 1, got: {:?}",
+            host2.dispatched()
+        );
+
+        let reconciled = host2.reconciled();
+        if !fail_fast {
+            assert!(
+                host2.cancelled_observed().is_empty(),
+                "{label}: fail_fast=false must NOT cancel sibling reconciliations, got: {:?}",
+                host2.cancelled_observed()
+            );
+            assert!(
+                reconciled.contains(&mut0_frame.to_string())
+                    && reconciled.contains(&mut1_frame.to_string()),
+                "{label}: fail_fast=false must reconcile both mut0 and mut1, got: {reconciled:?}"
+            );
+            assert!(
+                matches!(
+                    store2.effect(&req_by_frame[mut1_frame].key).unwrap(),
+                    Some((_, EffectState::Completed(_)))
+                ),
+                "{label}: mut1 must be durably settled as Completed in Store"
+            );
+            if three_launches {
+                assert!(
+                    reconciled.contains(&mut2_frame.to_string()),
+                    "{label}: fail_fast=false must also dequeue and reconcile queued mut2, got: {reconciled:?}"
+                );
+                assert!(
+                    matches!(
+                        store2.effect(&req_by_frame[mut2_frame].key).unwrap(),
+                        Some((_, EffectState::Completed(_)))
+                    ),
+                    "{label}: queued mut2 must be durably settled as Completed in Store"
+                );
+            }
+        } else {
+            assert!(
+                host2.cancelled_observed().contains(mut1_frame),
+                "{label}: fail_fast=true control must cancel in-flight mut1, observed={:?}",
+                host2.cancelled_observed()
+            );
+            assert!(
+                !reconciled.contains(&mut2_frame.to_string()),
+                "{label}: fail_fast=true control must skip queued mut2, reconciled={reconciled:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn approved_inline_approval_sibling_live_adapter_failure_fails_closed_before_phase1() {
+    // Regression for `effects.rs::preflight_call_adapter`:
+    // When an inline-approval sibling `call` (`with approval(...)`) ALREADY has a persisted
+    // `Approved` checkpoint (`choice == "approve"`), is NOT yet launched/checkpointed itself,
+    // and its live adapter fails (`HostUnavailable` or `AdapterUnavailable`), barrier preflight
+    // MUST check the live adapter and fail closed with `UncertainDispatch(mut0_frame, source)`
+    // BEFORE admitting Phase-1 reconciliation on the sibling arm's unresolved remote launch.
+    const PARALLEL_APPROVED_SIB: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sib_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, timeout: 1m) with approval(policy.maintainers, quorum: 1, expires: 2m)
+  }
+  outputs { commit_sha: fan.mut_arm.commit_sha }
+}
+"#;
+
+    const FOREACH_APPROVED_SIB: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step loop_res = for_each job in policy.jobs with (max_items: 2, parallel: 2) {
+    step item_res = branch job == "mut" {
+      true => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step sib = call git.tag@1(repo: in.repo, sha: policy.target_sha, timeout: 1m) with approval(policy.maintainers, quorum: 1, expires: 2m)
+        emit "sib-done"
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let inputs = json!({"repo": REPO});
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "target_sha": SHA,
+        "jobs": ["mut", "sib"],
+    });
+
+    for (shape, source, mut0_frame, parent_frame, approval_frame) in [
+        (
+            "parallel",
+            PARALLEL_APPROVED_SIB,
+            "fk1:fan/mut_arm",
+            "fk1:fan/sib_arm",
+            "fk1:fan/sib_arm/approval",
+        ),
+        (
+            "for_each",
+            FOREACH_APPROVED_SIB,
+            "fk1:loop_res@0/item_res/$arm0/mut0",
+            "fk1:loop_res@1/item_res/$arm1/sib",
+            "fk1:loop_res@1/item_res/$arm1/sib/approval",
+        ),
+    ] {
+        for fault in ["host_unavailable", "adapter_unavailable"] {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            // Run 1: Sibling inline approval completes and commits `approval_frame`
+            // (`choice == "approve"`), then `sib` fails `authorize` AFTER `mut0` fails dispatch
+            // so `sib` stays unlaunched and uncheckpointed while `mut0` persists an unresolved
+            // launch. `mut0` waits on `approval_frame` in SQLite (zero race!).
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([
+                    (
+                        mut0_frame.into(),
+                        JobBehavior::FailDispatchAfterCheckpoint {
+                            db_path: db_path.clone(),
+                            run_id: ctx.run_id.clone(),
+                            checkpoint_frame: approval_frame.into(),
+                            timeout_ms: 5_000,
+                        },
+                    ),
+                    (
+                        parent_frame.into(),
+                        JobBehavior::FailAuthorizeAfterCheckpointAndOtherFinishes {
+                            db_path: db_path.clone(),
+                            run_id: ctx.run_id.clone(),
+                            checkpoint_frame: approval_frame.into(),
+                            other_job: mut0_frame.into(),
+                            timeout_ms: 5_000,
+                        },
+                    ),
+                ]),
+            );
+            let err1 = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                .unwrap_err();
+            assert!(
+                matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == mut0_frame),
+                "{shape}/{fault}: Run 1 must stop with UncertainDispatch at {mut0_frame}, got: {err1:?}"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(approval_frame).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "{shape}/{fault}: inline approval checkpoint {approval_frame} must exist from Run 1"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(parent_frame).unwrap())
+                    .unwrap()
+                    .is_none(),
+                "{shape}/{fault}: sibling call checkpoint {parent_frame} must be absent from Run 1"
+            );
+            assert!(
+                !host1.dispatched().contains(&parent_frame.to_string()),
+                "{shape}/{fault}: sibling call must remain unlaunched in Run 1, got: {:?}",
+                host1.dispatched()
+            );
+            drop(store);
+
+            // Run 2: `mut0`'s own live adapter is healthy and ready to reconcile, while the
+            // Approved-but-unlaunched inline-approval sibling's live adapter fails with
+            // `HostUnavailable` / `AdapterUnavailable`. Preflight MUST catch it and return
+            // `UncertainDispatch(mut0_frame, source)` BEFORE admitting Phase-1 reconciliation!
+            let mut store2 = Store::open(&db_path).unwrap();
+            let host2 = ConcurrencyHost::new(
+                trust,
+                &pin,
+                0,
+                BTreeMap::from([(mut0_frame.into(), JobBehavior::ReconcileCompleted)]),
+            );
+            let host2 = match fault {
+                "host_unavailable" => {
+                    host2.with_host_unavailable_frames(BTreeSet::from([parent_frame.into()]))
+                }
+                "adapter_unavailable" => {
+                    host2.with_unavailable_frames(BTreeSet::from([parent_frame.into()]))
+                }
+                _ => unreachable!(),
+            };
+            let err2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap_err();
+            let expected = match &err2 {
+                ReduceError::UncertainDispatch { frame, source } if frame == mut0_frame => {
+                    match fault {
+                        "host_unavailable" => {
+                            matches!(source.as_ref(), ReduceError::HostUnavailable(_))
+                        }
+                        "adapter_unavailable" => {
+                            matches!(source.as_ref(), ReduceError::AdapterUnavailable(_))
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                _ => false,
+            };
+            assert!(
+                expected,
+                "{shape}/{fault}: expected UncertainDispatch({mut0_frame}, {fault}), got: {err2:?}"
+            );
+            assert!(
+                host2.reconciled().is_empty(),
+                "{shape}/{fault}: Phase 1 must NOT run when Approved sibling adapter fails, got: {:?}",
+                host2.reconciled()
+            );
+            assert!(
+                host2.dispatched().is_empty(),
+                "{shape}/{fault}: ZERO dispatches allowed on Approved sibling adapter failure, got: {:?}",
                 host2.dispatched()
             );
         }

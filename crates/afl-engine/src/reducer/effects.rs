@@ -1516,6 +1516,7 @@ impl Reducer<'_> {
                 err
             }
         };
+        let mut inline_approved = false;
         if let Some(approval) = inline_approval(ops, step) {
             let approval_frame = state.frame(approval.path)?;
             if let Some(bytes) = journal
@@ -1524,9 +1525,11 @@ impl Reducer<'_> {
                 .map_err(Error::from)
                 .map_err(wrap_unresolved)?
             {
-                Checkpoint::decode(&bytes).map_err(wrap_unresolved)?;
+                let cp = Checkpoint::decode(&bytes).map_err(wrap_unresolved)?;
+                inline_approved =
+                    matches!(&cp.control, Control::Bind(val) if val["choice"] == "approve");
             }
-            if !remote_launch_unresolved {
+            if !remote_launch_unresolved && !inline_approved {
                 return Ok(false);
             }
         }
@@ -1551,6 +1554,7 @@ impl Reducer<'_> {
             None
         };
         if !remote_launch_unresolved
+            && !inline_approved
             && is_remote_mutation
             && step.operands["endorse_with"].is_null()
             && step.operands["grant"].is_null()

@@ -6067,6 +6067,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         requests: &[crate::storage::EffectRequest],
         max_concurrency: u64,
+        fail_fast: bool,
         parent_journal: &mut Journal<'_, '_, '_>,
     ) -> Result<()> {
         if requests.is_empty() {
@@ -6115,7 +6116,7 @@ impl Reducer<'_> {
                     {
                         best = Some(err);
                     }
-                    if !is_parked {
+                    if fail_fast && !is_parked {
                         break;
                     }
                 }
@@ -6204,6 +6205,7 @@ impl Reducer<'_> {
                             Err(err) => {
                                 let is_parked = matches!(err, Error::Suspended(_));
                                 let consequential = !is_parked
+                                    && fail_fast
                                     && abort.load(Ordering::Acquire)
                                     && !host_cancelled()
                                     && !parent_batch_cancelled()
@@ -6213,7 +6215,7 @@ impl Reducer<'_> {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
                                     Some(Err((err, consequential)));
-                                if !is_parked {
+                                if fail_fast && !is_parked {
                                     abort.store(true, Ordering::Release);
                                     batch_cancel.store(true, Ordering::Release);
                                     break;
@@ -6469,6 +6471,7 @@ impl Reducer<'_> {
                     ops,
                     &reconcile_first,
                     if run_concurrent { max_concurrency } else { 1 },
+                    fail_fast,
                     parent_journal,
                 )?;
             }
@@ -7292,6 +7295,7 @@ impl Reducer<'_> {
                     ops,
                     &reconcile_first,
                     if run_concurrent { max_concurrency } else { 1 },
+                    true,
                     parent_journal,
                 )?;
             }
