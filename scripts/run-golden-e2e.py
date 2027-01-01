@@ -56,6 +56,32 @@ EXPECTED_TRUST_SCHEMA = "afl-trust/1"
 EXPECTED_MOCKS_MODE = "strict"
 EXPECTED_COST_MODE = "pinned_ceilings"
 
+DIAGNOSTICS_TOP_KEYS = frozenset(
+    {"schema", "source_digest", "error_count", "warning_count", "diagnostics"}
+)
+SCAFFOLD_MOCKS_ITEM_KEYS = frozenset({"source", "ir_digest", "mocks"})
+SUITE_FIXTURE_TOP_KEYS = frozenset(
+    {"schema", "scenario", "mocks_mode", "policy", "trust", "cases"}
+)
+SUITE_FIXTURE_TRUST_REQ_KEYS = frozenset({"owners"})
+SUITE_FIXTURE_TRUST_OPT_KEYS = frozenset(
+    {"identity_directory", "payee_directory", "grant_delegations"}
+)
+SUITE_FIXTURE_CASE_REQ_KEYS = frozenset({"name", "run_meta", "inputs", "mocks", "expect"})
+SUITE_FIXTURE_CASE_OPT_KEYS = frozenset({"bytestore_fixtures", "cumulative_diff_proofs"})
+SUITE_FIXTURE_EXPECT_REQ_KEYS = frozenset({"status"})
+SUITE_FIXTURE_EXPECT_OPT_KEYS = frozenset(
+    {
+        "reason",
+        "error_code",
+        "outputs",
+        "audited_dropped_signers",
+        "valid_quorum_count",
+        "events_observed",
+        "derived_for_batch",
+        "within_grant_limit",
+    }
+)
 COMPILATION_TOP_KEYS = frozenset(
     {
         "schema",
@@ -375,6 +401,7 @@ class ExpectedSuite:
     workflow_sha256: str
     workflow_source: str
     cases: tuple[ExpectedCase, ...]
+    expected_tool_contract: str | None = None
 
 
 SCENARIOS: tuple[GoldenScenario, ...] = (
@@ -912,6 +939,55 @@ def _read_regular_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def _extract_source_tool_contract(workflow_source: str) -> str | None:
+    """Extract optional header `tool_contract` immediately after `afl 1` per afl-lang."""
+    non_empty: list[str] = []
+    for raw_line in workflow_source.splitlines():
+        in_str = False
+        escaped = False
+        cut = len(raw_line)
+        i = 0
+        while i < len(raw_line):
+            ch = raw_line[i]
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "/" and i + 1 < len(raw_line) and raw_line[i + 1] == "/":
+                    cut = i
+                    break
+            i += 1
+        line = raw_line[:cut].strip(" \t")
+        if line:
+            non_empty.append(line)
+            if len(non_empty) >= 2:
+                break
+    if not non_empty or not re.fullmatch(r"afl[ \t]+1", non_empty[0]):
+        raise ValueError("workflow source must begin with 'afl 1'")
+    if len(non_empty) >= 2:
+        m = re.fullmatch(r'tool_contract[ \t]+"([^"\\]*)"', non_empty[1])
+        if m:
+            contract = m.group(1)
+            if contract != EXPECTED_TOOL_CONTRACT:
+                raise ValueError(
+                    f"workflow source declares unsupported tool_contract "
+                    f"{_format_bounded_value(contract)}; expected {EXPECTED_TOOL_CONTRACT!r}"
+                )
+            return contract
+        if re.match(r"tool_contract(?:[ \t]|$)", non_empty[1]):
+            raise ValueError(
+                f"invalid tool_contract declaration in workflow source: "
+                f"{_format_bounded_value(non_empty[1])}"
+            )
+    return None
+
+
 def load_expected_suite(
     suite_dir: Path, sc: GoldenScenario, seeds: int
 ) -> tuple[ExpectedSuite | None, dict[str, Any]]:
@@ -931,6 +1007,7 @@ def load_expected_suite(
     try:
         afl_bytes = _read_regular_bytes(suite_dir / sc.afl)
         workflow_source = afl_bytes.decode("utf-8")
+        expected_tool_contract = _extract_source_tool_contract(workflow_source)
         sim_bytes = _read_regular_bytes(suite_dir / sc.sim)
         _read_regular_bytes(suite_dir / sc.policy)
         _read_regular_bytes(suite_dir / "afl.env.toml")
@@ -950,6 +1027,12 @@ def load_expected_suite(
         summary["mocks_mode"] = _bounded_report_scalar(mocks_mode)
         summary["scenario"] = _bounded_report_scalar(scenario_file)
 
+        if not _keys_match_exact(payload, SUITE_FIXTURE_TOP_KEYS):
+            raise ValueError(
+                f"fixture {sc.sim}: top-level keys mismatch "
+                f"{_format_key_mismatch(payload, SUITE_FIXTURE_TOP_KEYS)}"
+            )
+
         if schema != EXPECTED_SUITE_SCHEMA:
             raise ValueError(
                 f"fixture {sc.sim}: expected schema {EXPECTED_SUITE_SCHEMA!r}, "
@@ -967,8 +1050,18 @@ def load_expected_suite(
             )
         if not isinstance(payload.get("policy"), dict):
             raise ValueError(f"fixture {sc.sim}: missing or non-object policy")
-        if not isinstance(payload.get("trust"), dict):
+        trust_obj = payload.get("trust")
+        if not isinstance(trust_obj, dict):
             raise ValueError(f"fixture {sc.sim}: missing or non-object trust")
+        if not _keys_match_allowed(
+            trust_obj,
+            SUITE_FIXTURE_TRUST_REQ_KEYS,
+            SUITE_FIXTURE_TRUST_REQ_KEYS | SUITE_FIXTURE_TRUST_OPT_KEYS,
+        ):
+            raise ValueError(
+                f"fixture {sc.sim}: trust keys mismatch "
+                f"{_format_key_mismatch(trust_obj, SUITE_FIXTURE_TRUST_REQ_KEYS, SUITE_FIXTURE_TRUST_REQ_KEYS | SUITE_FIXTURE_TRUST_OPT_KEYS)}"
+            )
 
         raw_cases = payload.get("cases")
         if not isinstance(raw_cases, list) or not raw_cases:
@@ -979,6 +1072,15 @@ def load_expected_suite(
         for idx, item in enumerate(raw_cases):
             if not isinstance(item, dict):
                 raise ValueError(f"fixture {sc.sim}: cases[{idx}] must be an object")
+            if not _keys_match_allowed(
+                item,
+                SUITE_FIXTURE_CASE_REQ_KEYS,
+                SUITE_FIXTURE_CASE_REQ_KEYS | SUITE_FIXTURE_CASE_OPT_KEYS,
+            ):
+                raise ValueError(
+                    f"fixture {sc.sim}: cases[{idx}] keys mismatch "
+                    f"{_format_key_mismatch(item, SUITE_FIXTURE_CASE_REQ_KEYS, SUITE_FIXTURE_CASE_REQ_KEYS | SUITE_FIXTURE_CASE_OPT_KEYS)}"
+                )
             name = item.get("name")
             if not isinstance(name, str) or not name:
                 raise ValueError(f"fixture {sc.sim}: cases[{idx}].name must be a non-empty string")
@@ -990,6 +1092,15 @@ def load_expected_suite(
             expect = item.get("expect")
             if not isinstance(expect, dict):
                 raise ValueError(f"fixture {sc.sim}: case {name_disp} missing expect object")
+            if not _keys_match_allowed(
+                expect,
+                SUITE_FIXTURE_EXPECT_REQ_KEYS,
+                SUITE_FIXTURE_EXPECT_REQ_KEYS | SUITE_FIXTURE_EXPECT_OPT_KEYS,
+            ):
+                raise ValueError(
+                    f"fixture {sc.sim}: case {name_disp} expect keys mismatch "
+                    f"{_format_key_mismatch(expect, SUITE_FIXTURE_EXPECT_REQ_KEYS, SUITE_FIXTURE_EXPECT_REQ_KEYS | SUITE_FIXTURE_EXPECT_OPT_KEYS)}"
+                )
             status = expect.get("status")
             if not isinstance(status, str) or status not in VALID_STATUSES:
                 raise ValueError(
@@ -1043,6 +1154,7 @@ def load_expected_suite(
                 fixture_sha256=fixture_sha256,
                 workflow_sha256=workflow_sha256,
                 workflow_source=workflow_source,
+                expected_tool_contract=expected_tool_contract,
                 cases=tuple(expected_cases),
             ),
             summary,
@@ -1178,6 +1290,12 @@ def validate_check_output(
         entry["source_digest"] = _bounded_report_scalar(source_digest)
         entry["error_count"] = _bounded_report_scalar(error_count)
         entry["warning_count"] = _bounded_report_scalar(warning_count)
+
+        if not _keys_match_exact(payload, DIAGNOSTICS_TOP_KEYS):
+            raise ValueError(
+                f"check: top-level keys mismatch "
+                f"{_format_key_mismatch(payload, DIAGNOSTICS_TOP_KEYS)}"
+            )
 
         if schema != EXPECTED_DIAGNOSTICS_SCHEMA:
             raise ValueError(
@@ -1389,7 +1507,12 @@ def _validate_call_operands(
             raise ValueError(f"{label}: invalid workspace_access {_format_bounded_value(ws)}")
 
 
-def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
+_UNSET_TOOL_CONTRACT = object()
+
+
+def validate_and_hash_identity_ir(
+    ir: Any, label: str, *, expected_tool_contract: Any = _UNSET_TOOL_CONTRACT
+) -> str:
     """Validate `afl/ir@7` identity IR matching `crates/afl-ir/src/model.rs::Ir::check_identity`
     and recompute `ir_digest` with an empty digest slot via `Ir::compute_digest`.
     """
@@ -1421,6 +1544,17 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
                 f"got {_format_bounded_value(tc)}"
             )
         tool_contract = tc
+    if expected_tool_contract is not _UNSET_TOOL_CONTRACT:
+        if expected_tool_contract is not None and tool_contract != expected_tool_contract:
+            raise ValueError(
+                f"{label}: ir.tool_contract {_format_bounded_value(tool_contract)} does not match "
+                f"workflow source tool_contract {expected_tool_contract!r}"
+            )
+        if expected_tool_contract is None and tool_contract is not None:
+            raise ValueError(
+                f"{label}: unexpected ir.tool_contract {_format_bounded_value(tool_contract)} "
+                f"(workflow source does not declare tool_contract)"
+            )
     workflow_id = ir["workflow_id"]
     if not isinstance(workflow_id, str) or not IDENTIFIER_RE.fullmatch(workflow_id):
         raise ValueError(f"{label}: invalid ir.workflow_id {_format_bounded_value(workflow_id)}")
@@ -1574,7 +1708,18 @@ def validate_compile_output(
                 f"compile: expected schema {EXPECTED_COMPILATION_SCHEMA!r}, got {_format_bounded_value(schema)}"
             )
 
-        ir_digest = validate_and_hash_identity_ir(payload.get("ir"), "compile")
+        if expected_suite is not None:
+            expected_tc: Any = expected_suite.expected_tool_contract
+        else:
+            raw_src = payload.get("source")
+            expected_tc = (
+                _extract_source_tool_contract(raw_src)
+                if isinstance(raw_src, str) and raw_src
+                else _UNSET_TOOL_CONTRACT
+            )
+        ir_digest = validate_and_hash_identity_ir(
+            payload.get("ir"), "compile", expected_tool_contract=expected_tc
+        )
         entry["ir_digest"] = ir_digest
 
         source_map = payload.get("source_map")
@@ -1594,10 +1739,11 @@ def validate_compile_output(
                 or not isinstance(loc, dict)
                 or not _keys_match_exact(loc, SOURCEMAP_LOCATION_KEYS)
                 or not isinstance(loc["file"], str)
-                or not _is_u64(loc["line"])
-                or not _is_u64(loc["col"])
+                or not _is_pos_u64(loc["line"])
+                or not _is_pos_u64(loc["col"])
                 or not _is_u64(loc["byte_start"])
                 or not _is_u64(loc["byte_end"])
+                or loc["byte_start"] > loc["byte_end"]
             ):
                 raise ValueError(
                     f"compile: invalid source_map.spans["
@@ -1705,6 +1851,11 @@ def validate_scaffold_mocks_output(
         mocks = item.get("mocks")
         entry["source"] = _bounded_report_scalar(source)
         entry["ir_digest"] = _bounded_report_scalar(ir_digest)
+        if not _keys_match_exact(item, SCAFFOLD_MOCKS_ITEM_KEYS):
+            raise ValueError(
+                f"scaffold-mocks: entry[0] keys mismatch "
+                f"{_format_key_mismatch(item, SCAFFOLD_MOCKS_ITEM_KEYS)}"
+            )
 
         if source != sc.afl:
             raise ValueError(

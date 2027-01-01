@@ -64,25 +64,44 @@ def _copy_writable_tree(src: Path, dst: Path) -> None:
                 os.chmod(p, 0o600)
 
 
-def _make_valid_identity_ir(afl_name: str) -> tuple[dict[str, Any], str]:
+_UNSET_TC = object()
+
+
+def _make_valid_identity_ir(
+    afl_name: str, *, tool_contract: Any = _UNSET_TC
+) -> tuple[dict[str, Any], str]:
     workflow_id = "golden_" + afl_name.removesuffix(".afl").replace("-", "_")
+    if tool_contract is _UNSET_TC:
+        fixture_path = GOLDEN_DIR / afl_name
+        if fixture_path.is_file():
+            tool_contract = HARNESS._extract_source_tool_contract(
+                fixture_path.read_text(encoding="utf-8")
+            )
+        else:
+            tool_contract = None
     ir: dict[str, Any] = {
         "schema": "afl/ir@7",
         "afl_version": 1,
-        "workflow_id": workflow_id,
-        "ir_digest": "",
-        "inputs": [],
-        "outputs": [],
-        "opcodes": [
-            {
-                "path": "outputs",
-                "op": "outputs",
-                "operands": [],
-            }
-        ],
-        "edges": [],
-        "opt_mode": "none",
     }
+    if tool_contract is not None:
+        ir["tool_contract"] = tool_contract
+    ir.update(
+        {
+            "workflow_id": workflow_id,
+            "ir_digest": "",
+            "inputs": [],
+            "outputs": [],
+            "opcodes": [
+                {
+                    "path": "outputs",
+                    "op": "outputs",
+                    "operands": [],
+                }
+            ],
+            "edges": [],
+            "opt_mode": "none",
+        }
+    )
     encoded = json.dumps(ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     digest = HARNESS.sha256_bytes(encoded)
     ir["ir_digest"] = digest
@@ -397,9 +416,18 @@ def sha256_bytes(data: bytes) -> str:
 
 def make_identity_ir(afl_name: str):
     workflow_id = "golden_" + afl_name.removesuffix(".afl").replace("-", "_")
+    src_lines = [
+        ln.split("//", 1)[0].strip(" \\t")
+        for ln in (cwd / afl_name).read_text(encoding="utf-8").splitlines()
+    ]
+    non_empty = [ln for ln in src_lines if ln]
     ir = {{
         "schema": "afl/ir@7",
         "afl_version": 1,
+    }}
+    if len(non_empty) >= 2 and non_empty[1] == 'tool_contract "afl.tools/1"':
+        ir["tool_contract"] = "afl.tools/1"
+    ir.update({{
         "workflow_id": workflow_id,
         "ir_digest": "",
         "inputs": [],
@@ -407,7 +435,7 @@ def make_identity_ir(afl_name: str):
         "opcodes": [{{"path": "outputs", "op": "outputs", "operands": []}}],
         "edges": [],
         "opt_mode": "none",
-    }}
+    }})
     digest = sha256_bytes(json.dumps(ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     ir["ir_digest"] = digest
     return ir, digest
@@ -764,6 +792,8 @@ class StepValidatorTests(unittest.TestCase):
             ("nonzero_errors", _make_cmd_result(json.dumps({**valid_payload, "error_count": 1}))),
             ("bool_error_count", _make_cmd_result(json.dumps({**valid_payload, "error_count": False}))),
             ("nonempty_diags", _make_cmd_result(json.dumps({**valid_payload, "diagnostics": [{"code": "E0001"}]}))),
+            ("extra_top_key", _make_cmd_result(json.dumps({**valid_payload, "unexpected": True}))),
+            ("missing_warning_count", _make_cmd_result(json.dumps({k: v for k, v in valid_payload.items() if k != "warning_count"}))),
         ]
         for label, res in bad_cases:
             with self.subTest(label=label):
@@ -892,6 +922,7 @@ class StepValidatorTests(unittest.TestCase):
             ("wrong_source", _make_cmd_result(json.dumps([{**valid[0], "source": "other.afl"}]))),
             ("ir_mismatch", _make_cmd_result(json.dumps([{**valid[0], "ir_digest": "sha256:" + "1" * 64}]))),
             ("mocks_not_dict", _make_cmd_result(json.dumps([{**valid[0], "mocks": []}]))),
+            ("extra_key", _make_cmd_result(json.dumps([{**valid[0], "unexpected": True}]))),
         ]:
             with self.subTest(label=label):
                 out = HARNESS.validate_scaffold_mocks_output(res, self.sc01, ir_digest)
@@ -4074,6 +4105,7 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
             workflow_sha256=base_suite.workflow_sha256,
             workflow_source=base_suite.workflow_source,
             cases=synth_cases,
+            expected_tool_contract=base_suite.expected_tool_contract,
         )
 
         real_sorted = sorted
@@ -5503,6 +5535,193 @@ sys.exit(proc.returncode)
             self.assertEqual(fix_stdout_doc, fix_file_doc)
             self.assertFalse(fix_file_doc["passed"])
             self.assertEqual(fix_stderr_doc["error"], "golden e2e harness failed")
+
+    def test_schema_strictness_tool_contract_binding_and_sourcemap_bounds(self):
+        # 1. Fixture derivation binds expected_tool_contract directly from the .afl source.
+        for sc in HARNESS.SCENARIOS:
+            suite, summary = HARNESS.load_expected_suite(GOLDEN_DIR, sc, 1)
+            self.assertIsNotNone(suite, summary)
+            expected_tc = "afl.tools/1" if sc.id == "05-dev-issue-to-pr" else None
+            self.assertEqual(suite.expected_tool_contract, expected_tc)
+
+        # 2. Closed-key enforcement in load_expected_suite (top-level, trust, case, expect).
+        sc01 = HARNESS.SCENARIOS[0]
+        sc05 = HARNESS.SCENARIOS[4]
+        suite01, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc01, 1)
+        suite05, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc05, 1)
+        self.assertIsNotNone(suite01)
+        self.assertIsNotNone(suite05)
+        for label, mutate in (
+            ("top_extra", lambda d: d.__setitem__("unexpected", 1)),
+            ("trust_extra", lambda d: d["trust"].__setitem__("unexpected", 1)),
+            ("case_extra", lambda d: d["cases"][0].__setitem__("unexpected", 1)),
+            ("expect_extra", lambda d: d["cases"][0]["expect"].__setitem__("unexpected", 1)),
+        ):
+            with self.subTest(fixture_closed_key=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    bad_dir = Path(tmp) / "suite"
+                    _copy_writable_tree(GOLDEN_DIR, bad_dir)
+                    sim_path = bad_dir / sc01.sim
+                    sim_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+                    mutate(sim_doc)
+                    sim_path.write_text(json.dumps(sim_doc), encoding="utf-8")
+                    s, summ = HARNESS.load_expected_suite(bad_dir, sc01, 1)
+                    self.assertIsNone(s)
+                    self.assertFalse(summ["passed"])
+                    self.assertIn("keys mismatch", summ["error"] or "")
+
+        # 3. validate_check_output rejects extra keys (including many long unexpected keys) with bounded error.
+        chk_many_extra = {
+            "schema": "afl/diagnostics@1",
+            "source_digest": suite01.workflow_sha256,
+            "error_count": 0,
+            "warning_count": 0,
+            "diagnostics": [],
+            **{f"extra_{i:04d}_" + "k" * 80: i for i in range(200)},
+        }
+        chk_res = HARNESS.validate_check_output(
+            _make_cmd_result(json.dumps(chk_many_extra)), suite01
+        )
+        self.assertFalse(chk_res["passed"])
+        self.assertIn("top-level keys mismatch", chk_res["error"] or "")
+        self.assertLessEqual(len(chk_res["error"]), 500)
+
+        # 4. Source-map span bounds: line >= 1, col >= 1, byte_start <= byte_end, exact keys.
+        def _compile_doc(
+            suite: Any, ir_obj: dict[str, Any], ir_digest: str, spans: dict[str, Any]
+        ) -> dict[str, Any]:
+            closure, closure_digest = _make_valid_lock_closure(suite.workflow_sha256)
+            return {
+                "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
+                "ir": ir_obj,
+                "source_map": {
+                    "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
+                    "source_digest": suite.workflow_sha256,
+                    "ir_digest": ir_digest,
+                    "spans": spans,
+                },
+                "source": suite.workflow_source,
+                "closure": closure,
+                "package_files": {},
+                "closure_digest": closure_digest,
+            }
+
+        ir01, d01 = _make_valid_identity_ir(sc01.afl)
+        valid_span = {
+            "file": sc01.afl,
+            "line": 1,
+            "col": 1,
+            "byte_start": 0,
+            "byte_end": 5,
+        }
+        ok_span = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(_compile_doc(suite01, ir01, d01, {"outputs": valid_span}))),
+            suite01,
+        )
+        self.assertTrue(ok_span["passed"], ok_span)
+
+        for label, bad_span in (
+            ("line_zero", {**valid_span, "line": 0}),
+            ("col_zero", {**valid_span, "col": 0}),
+            ("line_bool", {**valid_span, "line": True}),
+            ("col_bool", {**valid_span, "col": True}),
+            ("byte_end_before_start", {**valid_span, "byte_start": 10, "byte_end": 5}),
+            ("extra_span_key", {**valid_span, "extra": 1}),
+        ):
+            with self.subTest(bad_span=label):
+                bad_res = HARNESS.validate_compile_output(
+                    _make_cmd_result(
+                        json.dumps(_compile_doc(suite01, ir01, d01, {"outputs": bad_span}))
+                    ),
+                    suite01,
+                )
+                self.assertFalse(bad_res["passed"], bad_res)
+                self.assertIn("invalid source_map.spans", bad_res["error"] or "")
+
+        # 5. Binding ir.tool_contract to the .afl fixture source:
+        #    (a) 05-dev-issue-to-pr WITH tool_contract="afl.tools/1" passes.
+        ir05_ok, d05_ok = _make_valid_identity_ir(sc05.afl, tool_contract="afl.tools/1")
+        res05_ok = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(_compile_doc(suite05, ir05_ok, d05_ok, {}))),
+            suite05,
+        )
+        self.assertTrue(res05_ok["passed"], res05_ok)
+
+        #    (b) 05-dev-issue-to-pr DROPPING tool_contract (even with empty calls and matching recomputed digest) MUST FAIL!
+        ir05_dropped, d05_dropped = _make_valid_identity_ir(sc05.afl, tool_contract=None)
+        res05_dropped = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(_compile_doc(suite05, ir05_dropped, d05_dropped, {}))),
+            suite05,
+        )
+        self.assertFalse(res05_dropped["passed"], res05_dropped)
+        self.assertIn("workflow source tool_contract", res05_dropped["error"] or "")
+
+        #    (c) 01-parallel-research ADDING unexpected tool_contract="afl.tools/1" (with matching recomputed digest) MUST FAIL!
+        ir01_extra_tc, d01_extra_tc = _make_valid_identity_ir(sc01.afl, tool_contract="afl.tools/1")
+        res01_extra_tc = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(_compile_doc(suite01, ir01_extra_tc, d01_extra_tc, {}))),
+            suite01,
+        )
+        self.assertFalse(res01_extra_tc["passed"], res01_extra_tc)
+        self.assertIn("unexpected ir.tool_contract", res01_extra_tc["error"] or "")
+
+        #    (d) End-to-end subprocess check: fake af strips tool_contract from 05-dev-issue-to-pr
+        #        compile IR (and recomputes digest across compile/scaffold/simulation) -> MUST FAIL CLOSED!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_af = tmp_path / "fake-af"
+            _write_fake_af_script(fake_af)
+            strip_tc_af = tmp_path / "strip-tc-af"
+            strip_tc_af.write_text(
+                f"""#!{sys.executable}
+import hashlib, json, subprocess, sys
+args = sys.argv[1:]
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=True, text=True)
+if proc.returncode == 0 and len(args) >= 3 and args[:2] == ["lang", "compile"] and args[2] == "05-dev-issue-to-pr.afl":
+    doc = json.loads(proc.stdout)
+    ir = doc["ir"]
+    ir.pop("tool_contract", None)
+    ir["ir_digest"] = ""
+    new_digest = "sha256:" + hashlib.sha256(
+        json.dumps(ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    ir["ir_digest"] = new_digest
+    doc["source_map"]["ir_digest"] = new_digest
+    print(json.dumps(doc))
+    sys.exit(0)
+sys.stdout.write(proc.stdout)
+sys.stderr.write(proc.stderr)
+sys.exit(proc.returncode)
+""",
+                encoding="utf-8",
+            )
+            strip_tc_af.chmod(0o755)
+            out_path = tmp_path / "strip-tc-report.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    str(strip_tc_af),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                    "--out",
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1)
+            rep = HARNESS.parse_json_strict(out_path.read_text(encoding="utf-8"), "--out")
+            self.assertFalse(rep["passed"])
+            sc05_rep = next(s for s in rep["scenarios"] if s["id"] == "05-dev-issue-to-pr")
+            self.assertFalse(sc05_rep["compile"]["passed"])
+            self.assertIn("workflow source tool_contract", sc05_rep["compile"]["error"] or "")
 
 
 if __name__ == "__main__":
