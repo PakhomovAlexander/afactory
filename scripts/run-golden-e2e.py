@@ -33,6 +33,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,8 +41,9 @@ from typing import Any
 
 
 EXPECTED_DIAGNOSTICS_SCHEMA = "afl/diagnostics@1"
-EXPECTED_COMPILATION_SCHEMA = "afl/compilation@6"
-EXPECTED_IR_SCHEMA = "afl/ir@5"
+EXPECTED_COMPILATION_SCHEMA = "afl/compilation@8"
+EXPECTED_IR_SCHEMA = "afl/ir@7"
+EXPECTED_TOOL_CONTRACT = "afl.tools/1"
 EXPECTED_IR_AFL_VERSION = 1
 EXPECTED_IR_OPT_MODE = "none"
 EXPECTED_SOURCEMAP_SCHEMA = "afl/sourcemap@1"
@@ -78,6 +80,24 @@ IR_TOP_KEYS = frozenset(
         "opt_mode",
     }
 )
+IR_OPT_KEYS = frozenset({"tool_contract"})
+WORKSPACE_READ_TOOLS = frozenset(
+    {
+        "@af/workspace@1.list_files@1",
+        "@af/workspace@1.read_file@1",
+        "@af/workspace@1.search@1",
+    }
+)
+WRITE_TOOLS = frozenset(
+    {
+        "@af/git@1.apply_patch@1",
+        "@std/exec@1.run@1",
+        "@af/media@1.generate_art@1",
+    }
+)
+PURE_TOOLS = frozenset({"@af/podcast@1.script_outline@1"})
+AGENT_TOOL_IDS = WORKSPACE_READ_TOOLS | WRITE_TOOLS | PURE_TOOLS
+WORKSPACE_TOOL_BINDING_KEYS = frozenset({"operation", "path"})
 IR_INPUT_KEYS = frozenset({"name", "type", "range", "within", "default"})
 IR_OUTPUT_KEYS = frozenset({"name", "value"})
 IR_OPCODE_KEYS = frozenset({"path", "op", "operands"})
@@ -480,6 +500,29 @@ MAX_DIAG_KEY_CHARS = 64
 MAX_DIAG_ITEMS = 5
 MAX_DIAG_DEPTH = 2
 MAX_JSON_DEPTH = 128
+MAX_REPORT_SCALAR_CHARS = 128
+MAX_ERROR_CHARS = 500
+
+
+def _bound_error_text(text: str, *, max_chars: int = MAX_ERROR_CHARS) -> str:
+    """Ensure a single diagnostic error string is strictly bounded in length."""
+    if len(text) <= max_chars:
+        return text
+    keep = max(16, max_chars - 24)
+    return f"{text[:keep]}... (len={len(text)})"
+
+
+def _bounded_report_scalar(
+    value: Any, *, max_chars: int = MAX_REPORT_SCALAR_CHARS
+) -> Any:
+    """Preserve valid short scalar metadata in reports; bound oversized or non-scalar values."""
+    if value is None or type(value) is bool:
+        return value
+    if _is_strict_int(value) and I64_MIN <= value <= U64_MAX:
+        return value
+    if isinstance(value, str) and len(value) <= max_chars:
+        return value
+    return _format_bounded_value(value, max_chars=max_chars)
 
 
 def _format_bounded_value(
@@ -684,7 +727,9 @@ def _find_rust_int_range_violations(
                     )
                     child_path = f"{parent_path}[{seg}]"
                 else:
-                    child_path = parent_path + "[...]"
+                    child_path = (
+                        parent_path if parent_path.endswith("[...]") else parent_path + "[...]"
+                    )
             else:
                 child_path = ""
             frames.append((child_path, True, iter(child.items())))
@@ -698,7 +743,9 @@ def _find_rust_int_range_violations(
                     )
                     child_path = f"{parent_path}[{seg}]"
                 else:
-                    child_path = parent_path + "[...]"
+                    child_path = (
+                        parent_path if parent_path.endswith("[...]") else parent_path + "[...]"
+                    )
             else:
                 child_path = ""
             frames.append((child_path, False, iter(enumerate(child))))
@@ -713,7 +760,9 @@ def _find_rust_int_range_violations(
                     )
                     child_path = f"{parent_path}[{seg}]"
                 else:
-                    child_path = parent_path + "[...]"
+                    child_path = (
+                        parent_path if parent_path.endswith("[...]") else parent_path + "[...]"
+                    )
                 samples.append(
                     f"{label}: integer at {child_path} out of Rust [i64::MIN, u64::MAX] range: "
                     f"{_format_bounded_value(child, max_chars=48)}"
@@ -846,7 +895,9 @@ def parse_json_strict(raw: str, label: str) -> Any:
             parse_float=_parse_finite_float,
         )
     except (ValueError, RecursionError) as exc:
-        raise ValueError(f"{label}: malformed JSON: {exc}") from exc
+        raise ValueError(
+            f"{label}: malformed JSON: {_bound_error_text(str(exc), max_chars=300)}"
+        ) from exc
     _reject_surrogates(parsed, label)
     return parsed
 
@@ -895,21 +946,24 @@ def load_expected_suite(
         schema = payload.get("schema")
         mocks_mode = payload.get("mocks_mode")
         scenario_file = payload.get("scenario")
-        summary["schema"] = schema
-        summary["mocks_mode"] = mocks_mode
-        summary["scenario"] = scenario_file
+        summary["schema"] = _bounded_report_scalar(schema)
+        summary["mocks_mode"] = _bounded_report_scalar(mocks_mode)
+        summary["scenario"] = _bounded_report_scalar(scenario_file)
 
         if schema != EXPECTED_SUITE_SCHEMA:
             raise ValueError(
-                f"fixture {sc.sim}: expected schema {EXPECTED_SUITE_SCHEMA!r}, got {schema!r}"
+                f"fixture {sc.sim}: expected schema {EXPECTED_SUITE_SCHEMA!r}, "
+                f"got {_format_bounded_value(schema)}"
             )
         if scenario_file != sc.afl:
             raise ValueError(
-                f"fixture {sc.sim}: expected scenario {sc.afl!r}, got {scenario_file!r}"
+                f"fixture {sc.sim}: expected scenario {sc.afl!r}, "
+                f"got {_format_bounded_value(scenario_file)}"
             )
         if mocks_mode != EXPECTED_MOCKS_MODE:
             raise ValueError(
-                f"fixture {sc.sim}: expected mocks_mode {EXPECTED_MOCKS_MODE!r}, got {mocks_mode!r}"
+                f"fixture {sc.sim}: expected mocks_mode {EXPECTED_MOCKS_MODE!r}, "
+                f"got {_format_bounded_value(mocks_mode)}"
             )
         if not isinstance(payload.get("policy"), dict):
             raise ValueError(f"fixture {sc.sim}: missing or non-object policy")
@@ -928,32 +982,36 @@ def load_expected_suite(
             name = item.get("name")
             if not isinstance(name, str) or not name:
                 raise ValueError(f"fixture {sc.sim}: cases[{idx}].name must be a non-empty string")
+            name_disp = _format_bounded_value(name, max_chars=MAX_DIAG_KEY_CHARS)
             if name in seen_names:
-                raise ValueError(f"fixture {sc.sim}: duplicate fixture case name {name!r}")
+                raise ValueError(f"fixture {sc.sim}: duplicate fixture case name {name_disp}")
             seen_names.add(name)
 
             expect = item.get("expect")
             if not isinstance(expect, dict):
-                raise ValueError(f"fixture {sc.sim}: case {name!r} missing expect object")
+                raise ValueError(f"fixture {sc.sim}: case {name_disp} missing expect object")
             status = expect.get("status")
             if not isinstance(status, str) or status not in VALID_STATUSES:
                 raise ValueError(
-                    f"fixture {sc.sim}: case {name!r} invalid expect.status {status!r}"
+                    f"fixture {sc.sim}: case {name_disp} invalid expect.status "
+                    f"{_format_bounded_value(status)}"
                 )
             reason = expect.get("reason")
             if reason is not None and (not isinstance(reason, str) or reason not in VALID_REASONS):
                 raise ValueError(
-                    f"fixture {sc.sim}: case {name!r} invalid expect.reason {reason!r}"
+                    f"fixture {sc.sim}: case {name_disp} invalid expect.reason "
+                    f"{_format_bounded_value(reason)}"
                 )
             error_code = expect.get("error_code")
             if error_code is not None and (not isinstance(error_code, str) or not error_code):
                 raise ValueError(
-                    f"fixture {sc.sim}: case {name!r} invalid expect.error_code {error_code!r}"
+                    f"fixture {sc.sim}: case {name_disp} invalid expect.error_code "
+                    f"{_format_bounded_value(error_code)}"
                 )
             outputs = expect.get("outputs", {})
             if not isinstance(outputs, dict):
                 raise ValueError(
-                    f"fixture {sc.sim}: case {name!r} expect.outputs must be an object"
+                    f"fixture {sc.sim}: case {name_disp} expect.outputs must be an object"
                 )
             expected_cases.append(
                 ExpectedCase(
@@ -965,7 +1023,6 @@ def load_expected_suite(
                 )
             )
 
-        summary["expected_cases"] = [c.name for c in expected_cases]
         summary["expected_case_count"] = len(expected_cases)
         summary["expected_unique_passes"] = len(expected_cases) * seeds
 
@@ -974,6 +1031,7 @@ def load_expected_suite(
                 f"fixture {sc.sim}: expected {sc.expected_cases} cases, found {len(expected_cases)}"
             )
 
+        summary["expected_cases"] = [_bounded_report_scalar(c.name) for c in expected_cases]
         summary["passed"] = True
         return (
             ExpectedSuite(
@@ -990,7 +1048,7 @@ def load_expected_suite(
             summary,
         )
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        summary["error"] = str(exc)
+        summary["error"] = _bound_error_text(str(exc))
         return None, summary
 
 
@@ -1063,7 +1121,7 @@ def run_cmd(
             "exit_code": 127 if isinstance(exc, FileNotFoundError) else 126,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "stdout": "",
-            "stderr": f"failed to launch subprocess: {exc}",
+            "stderr": _bound_error_text(f"failed to launch subprocess: {exc}", max_chars=300),
         }
 
 
@@ -1072,13 +1130,22 @@ def validate_version(cmd_res: dict[str, Any]) -> tuple[bool, str, str | None]:
     stdout = (cmd_res.get("stdout") or "").strip()
     if exit_code != 0:
         detail = (cmd_res.get("stderr") or stdout or "nonzero exit").strip()[:300]
-        return False, stdout, f"af --version exited {exit_code}: {detail}"
+        return (
+            False,
+            _bound_error_text(stdout, max_chars=MAX_REPORT_SCALAR_CHARS),
+            f"af --version exited {exit_code}: {detail}",
+        )
     if not stdout:
         return False, "", "af --version returned empty stdout"
     first_line = stdout.splitlines()[0].strip()
+    bounded_line = _bound_error_text(first_line, max_chars=MAX_REPORT_SCALAR_CHARS)
     if not AF_VERSION_RE.match(first_line):
-        return False, first_line, f"af --version returned unexpected output: {first_line!r}"
-    return True, first_line, None
+        return (
+            False,
+            bounded_line,
+            f"af --version returned unexpected output: {_format_bounded_value(first_line)}",
+        )
+    return True, bounded_line, None
 
 
 def validate_check_output(
@@ -1107,31 +1174,41 @@ def validate_check_output(
         error_count = payload.get("error_count")
         warning_count = payload.get("warning_count")
         diagnostics = payload.get("diagnostics")
-        entry["schema"] = schema
-        entry["source_digest"] = source_digest
-        entry["error_count"] = error_count
-        entry["warning_count"] = warning_count
+        entry["schema"] = _bounded_report_scalar(schema)
+        entry["source_digest"] = _bounded_report_scalar(source_digest)
+        entry["error_count"] = _bounded_report_scalar(error_count)
+        entry["warning_count"] = _bounded_report_scalar(warning_count)
 
         if schema != EXPECTED_DIAGNOSTICS_SCHEMA:
             raise ValueError(
-                f"check: expected schema {EXPECTED_DIAGNOSTICS_SCHEMA!r}, got {schema!r}"
+                f"check: expected schema {EXPECTED_DIAGNOSTICS_SCHEMA!r}, "
+                f"got {_format_bounded_value(schema)}"
             )
         if not _is_sha256_digest(source_digest):
-            raise ValueError(f"check: invalid source_digest {source_digest!r}")
+            raise ValueError(
+                f"check: invalid source_digest {_format_bounded_value(source_digest)}"
+            )
         if expected_suite is not None and source_digest != expected_suite.workflow_sha256:
             raise ValueError(
                 f"check: source_digest {source_digest} does not match fixture workflow "
                 f"{expected_suite.workflow_sha256}"
             )
         if not _is_strict_int(error_count) or error_count != 0:
-            raise ValueError(f"check: expected error_count == 0, got {error_count!r}")
+            raise ValueError(
+                f"check: expected error_count == 0, got {_format_bounded_value(error_count)}"
+            )
         if not _is_strict_int(warning_count) or warning_count != 0:
-            raise ValueError(f"check: expected warning_count == 0, got {warning_count!r}")
+            raise ValueError(
+                f"check: expected warning_count == 0, got {_format_bounded_value(warning_count)}"
+            )
         if not isinstance(diagnostics, list) or diagnostics:
-            raise ValueError(f"check: expected empty diagnostics array, got {len(diagnostics) if isinstance(diagnostics, list) else type(diagnostics).__name__}")
+            raise ValueError(
+                f"check: expected empty diagnostics array, got "
+                f"{len(diagnostics) if isinstance(diagnostics, list) else type(diagnostics).__name__}"
+            )
         entry["passed"] = True
     except ValueError as exc:
-        entry["error"] = str(exc)
+        entry["error"] = _bound_error_text(str(exc))
     return entry
 
 
@@ -1173,9 +1250,130 @@ def _validate_monitor_operands(operands: Any, label: str) -> None:
             )
 
 
-def _validate_call_operands(operands: Any, label: str) -> None:
+def _is_restricted_workspace_path(path: Any) -> bool:
+    """Mirror `crates/afl-ir/src/tools.rs::restricted_path`."""
+    if not isinstance(path, str) or SURROGATE_RE.search(path):
+        return False
+    if len(path.encode("utf-8")) > 4096:
+        return False
+    if path.strip() != path:
+        return False
+    if "\\" in path or ":" in path:
+        return False
+    if any(unicodedata.category(ch) == "Cc" for ch in path):
+        return False
+    return all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def _validate_call_operands(
+    operands: Any, label: str, tool_contract: str | None = None
+) -> None:
+    """Mirror `crates/afl-ir/src/model.rs::call_operands` and `tools::validate_ir_call`."""
     if not isinstance(operands, dict):
         raise ValueError(f"{label}: call operands must be an object")
+
+    if operands.get("operation") == "@std/agent@1.run@1":
+        raw_accepts = operands.get("accepts")
+        raw_tools = operands.get("tools")
+        read_only = operands.get("read_only")
+        if not isinstance(raw_accepts, list):
+            raise ValueError(f"{label}: agent.run accepts must be a list")
+        accepts_ids: set[str] = set()
+        for entry in raw_accepts:
+            if not isinstance(entry, str) or entry not in AGENT_TOOL_IDS:
+                raise ValueError(
+                    f"{label}: invalid agent.run accepts entry {_format_bounded_value(entry)}"
+                )
+            if entry in accepts_ids:
+                raise ValueError(
+                    f"{label}: duplicate agent.run accepts entry {_format_bounded_value(entry)}"
+                )
+            accepts_ids.add(entry)
+
+        if not isinstance(raw_tools, list):
+            raise ValueError(f"{label}: agent.run tools must be a list")
+        tools_ids: set[str] = set()
+        for entry in raw_tools:
+            if isinstance(entry, dict):
+                if not _keys_match_exact(entry, WORKSPACE_TOOL_BINDING_KEYS):
+                    raise ValueError(
+                        f"{label}: invalid workspace tool binding keys "
+                        f"{_format_key_mismatch(entry, WORKSPACE_TOOL_BINDING_KEYS)}"
+                    )
+                op_id = entry["operation"]
+                bind_path = entry["path"]
+                if not isinstance(op_id, str) or op_id not in WORKSPACE_READ_TOOLS:
+                    raise ValueError(
+                        f"{label}: invalid workspace tool binding operation "
+                        f"{_format_bounded_value(op_id)}"
+                    )
+                if not _is_restricted_workspace_path(bind_path):
+                    raise ValueError(
+                        f"{label}: invalid workspace tool binding path "
+                        f"{_format_bounded_value(bind_path)}"
+                    )
+                tool_id = op_id
+            elif isinstance(entry, str):
+                if entry not in AGENT_TOOL_IDS or entry in WORKSPACE_READ_TOOLS:
+                    raise ValueError(
+                        f"{label}: invalid agent.run tools entry {_format_bounded_value(entry)}"
+                    )
+                tool_id = entry
+            else:
+                raise ValueError(
+                    f"{label}: invalid agent.run tools entry {_format_bounded_value(entry)}"
+                )
+            if tool_id in tools_ids:
+                raise ValueError(
+                    f"{label}: duplicate agent.run tools entry {_format_bounded_value(tool_id)}"
+                )
+            tools_ids.add(tool_id)
+
+        if type(read_only) is not bool:
+            raise ValueError(
+                f"{label}: agent.run read_only must be boolean, got {_format_bounded_value(read_only)}"
+            )
+        if tool_contract != EXPECTED_TOOL_CONTRACT and (accepts_ids or tools_ids):
+            raise ValueError(
+                f"{label}: tools.contract_required: tool authority in IR requires "
+                f"{EXPECTED_TOOL_CONTRACT!r}"
+            )
+        if not tools_ids.issubset(accepts_ids):
+            raise ValueError(f"{label}: agent.run tools must be a subset of accepts")
+
+        workspace = (
+            operands.get("workspace_access")
+            if isinstance(operands.get("workspace_access"), str)
+            else None
+        )
+        for tool_id in tools_ids:
+            if tool_id in PURE_TOOLS:
+                continue
+            if tool_id in WORKSPACE_READ_TOOLS:
+                if not (read_only is True and workspace == "readonly"):
+                    raise ValueError(
+                        f"{label}: workspace read tool {_format_bounded_value(tool_id)} "
+                        f"requires read_only=true and workspace_access='readonly'"
+                    )
+            elif tool_id in WRITE_TOOLS:
+                if not (read_only is False and workspace != "readonly"):
+                    raise ValueError(
+                        f"{label}: write tool {_format_bounded_value(tool_id)} "
+                        f"requires read_only=false and workspace_access!='readonly'"
+                    )
+            else:
+                raise ValueError(
+                    f"{label}: unsupported agent tool {_format_bounded_value(tool_id)}"
+                )
+        if accepts_ids and "memory" in operands:
+            raise ValueError(
+                f"{label}: agent.run cannot declare memory alongside non-empty accepts"
+            )
+    elif "accepts" in operands or "tools" in operands:
+        raise ValueError(
+            f"{label}: accepts/tools are only valid on @std/agent@1.run@1"
+        )
+
     if "workspace_access" in operands:
         if operands.get("operation") != "@std/agent@1.run@1":
             raise ValueError(f"{label}: workspace_access is only valid on @std/agent@1.run@1")
@@ -1188,18 +1386,19 @@ def _validate_call_operands(operands: Any, label: str) -> None:
             if ro is not False:
                 raise ValueError(f"{label}: readwrite workspace_access requires read_only=false")
         else:
-            raise ValueError(f"{label}: invalid workspace_access {ws!r}")
+            raise ValueError(f"{label}: invalid workspace_access {_format_bounded_value(ws)}")
 
 
 def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
-    """Validate `afl/ir@5` identity IR matching `crates/afl-ir/src/model.rs::Ir::check_identity`
+    """Validate `afl/ir@7` identity IR matching `crates/afl-ir/src/model.rs::Ir::check_identity`
     and recompute `ir_digest` with an empty digest slot via `Ir::compute_digest`.
     """
     if not isinstance(ir, dict):
         raise ValueError(f"{label}: missing or non-object ir")
-    if not _keys_match_exact(ir, IR_TOP_KEYS):
+    if not _keys_match_allowed(ir, IR_TOP_KEYS, IR_TOP_KEYS | IR_OPT_KEYS):
         raise ValueError(
-            f"{label}: ir keys mismatch {_format_key_mismatch(ir, IR_TOP_KEYS)}"
+            f"{label}: ir keys mismatch "
+            f"{_format_key_mismatch(ir, IR_TOP_KEYS, IR_TOP_KEYS | IR_OPT_KEYS)}"
         )
     if (
         ir["schema"] != EXPECTED_IR_SCHEMA
@@ -1213,6 +1412,15 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
             f"afl_version={_format_bounded_value(ir['afl_version'])}, "
             f"opt_mode={_format_bounded_value(ir['opt_mode'])}"
         )
+    tool_contract: str | None = None
+    if "tool_contract" in ir:
+        tc = ir["tool_contract"]
+        if not isinstance(tc, str) or tc != EXPECTED_TOOL_CONTRACT:
+            raise ValueError(
+                f"{label}: tools.contract_mismatch: expected {EXPECTED_TOOL_CONTRACT!r}, "
+                f"got {_format_bounded_value(tc)}"
+            )
+        tool_contract = tc
     workflow_id = ir["workflow_id"]
     if not isinstance(workflow_id, str) or not IDENTIFIER_RE.fullmatch(workflow_id):
         raise ValueError(f"{label}: invalid ir.workflow_id {_format_bounded_value(workflow_id)}")
@@ -1264,7 +1472,9 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
         if opcode["op"] == "monitor":
             _validate_monitor_operands(opcode["operands"], f"{label}: ir.opcodes[{idx}]")
         elif opcode["op"] == "call":
-            _validate_call_operands(opcode["operands"], f"{label}: ir.opcodes[{idx}]")
+            _validate_call_operands(
+                opcode["operands"], f"{label}: ir.opcodes[{idx}]", tool_contract
+            )
         ordered_opcodes.append(
             {
                 "path": opcode["path"],
@@ -1289,17 +1499,23 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
 
     # Recompute Ir::compute_digest: serialize in exact Rust struct declaration order with
     # ir_digest == "" and preserved key order inside serde_json::Value fields (preserve_order).
-    rebuilt_ir = {
+    rebuilt_ir: dict[str, Any] = {
         "schema": ir["schema"],
         "afl_version": ir["afl_version"],
-        "workflow_id": workflow_id,
-        "ir_digest": "",
-        "inputs": inputs,
-        "outputs": outputs,
-        "opcodes": ordered_opcodes,
-        "edges": ordered_edges,
-        "opt_mode": ir["opt_mode"],
     }
+    if tool_contract is not None:
+        rebuilt_ir["tool_contract"] = tool_contract
+    rebuilt_ir.update(
+        {
+            "workflow_id": workflow_id,
+            "ir_digest": "",
+            "inputs": inputs,
+            "outputs": outputs,
+            "opcodes": ordered_opcodes,
+            "edges": ordered_edges,
+            "opt_mode": ir["opt_mode"],
+        }
+    )
     try:
         encoded = json.dumps(
             rebuilt_ir, separators=(",", ":"), ensure_ascii=False, allow_nan=False
@@ -1311,7 +1527,7 @@ def validate_and_hash_identity_ir(ir: Any, label: str) -> str:
     recomputed = sha256_bytes(encoded)
     if claimed_digest != recomputed:
         raise ValueError(
-            f"{label}: ir.ir_digest {claimed_digest!r} does not match "
+            f"{label}: ir.ir_digest {_format_bounded_value(claimed_digest)} does not match "
             f"recomputed IR digest {recomputed!r}"
         )
     return recomputed
@@ -1333,7 +1549,8 @@ def validate_compile_output(
     }
     if compile_schema != EXPECTED_COMPILATION_SCHEMA:
         entry["error"] = (
-            f"compile: retired or unsupported compile_schema {compile_schema!r}; "
+            f"compile: retired or unsupported compile_schema "
+            f"{_format_bounded_value(compile_schema)}; "
             f"only current {EXPECTED_COMPILATION_SCHEMA!r} is permitted"
         )
         return entry
@@ -1351,7 +1568,7 @@ def validate_compile_output(
                 f"{_format_key_mismatch(payload, COMPILATION_TOP_KEYS)}"
             )
         schema = payload.get("schema")
-        entry["schema"] = schema if isinstance(schema, str) and len(schema) <= 128 else None
+        entry["schema"] = _bounded_report_scalar(schema)
         if schema != EXPECTED_COMPILATION_SCHEMA:
             raise ValueError(
                 f"compile: expected schema {EXPECTED_COMPILATION_SCHEMA!r}, got {_format_bounded_value(schema)}"
@@ -1382,19 +1599,27 @@ def validate_compile_output(
                 or not _is_u64(loc["byte_start"])
                 or not _is_u64(loc["byte_end"])
             ):
-                raise ValueError(f"compile: invalid source_map.spans[{span_key!r}] location")
+                raise ValueError(
+                    f"compile: invalid source_map.spans["
+                    f"{_format_bounded_value(span_key, max_chars=MAX_DIAG_KEY_CHARS, max_depth=0)}"
+                    f"] location"
+                )
         if source_map.get("schema") != EXPECTED_SOURCEMAP_SCHEMA:
             raise ValueError(
                 f"compile: expected source_map.schema {EXPECTED_SOURCEMAP_SCHEMA!r}, "
-                f"got {source_map.get('schema')!r}"
+                f"got {_format_bounded_value(source_map.get('schema'))}"
             )
         if source_map.get("ir_digest") != ir_digest:
             raise ValueError(
-                f"compile: source_map.ir_digest {source_map.get('ir_digest')!r} != ir.ir_digest {ir_digest!r}"
+                f"compile: source_map.ir_digest "
+                f"{_format_bounded_value(source_map.get('ir_digest'))} != ir.ir_digest {ir_digest!r}"
             )
         sm_source_digest = source_map.get("source_digest")
         if not _is_sha256_digest(sm_source_digest):
-            raise ValueError(f"compile: invalid source_map.source_digest {sm_source_digest!r}")
+            raise ValueError(
+                f"compile: invalid source_map.source_digest "
+                f"{_format_bounded_value(sm_source_digest)}"
+            )
         if expected_suite is not None and sm_source_digest != expected_suite.workflow_sha256:
             raise ValueError(
                 f"compile: source_map.source_digest {sm_source_digest} does not match "
@@ -1403,7 +1628,9 @@ def validate_compile_output(
 
         closure_digest = payload.get("closure_digest")
         if not _is_sha256_digest(closure_digest):
-            raise ValueError(f"compile: invalid closure_digest {closure_digest!r}")
+            raise ValueError(
+                f"compile: invalid closure_digest {_format_bounded_value(closure_digest)}"
+            )
         entry["closure_digest"] = closure_digest
 
         recomputed_closure_digest = validate_and_hash_lock_closure(
@@ -1411,12 +1638,15 @@ def validate_compile_output(
         )
         if closure_digest != recomputed_closure_digest:
             raise ValueError(
-                f"compile: closure_digest {closure_digest!r} does not match "
+                f"compile: closure_digest {_format_bounded_value(closure_digest)} does not match "
                 f"recomputed closure digest {recomputed_closure_digest!r}"
             )
 
-        if not isinstance(payload.get("package_files"), dict):
-            raise ValueError("compile: package_files must be an object")
+        package_files = payload.get("package_files")
+        if not isinstance(package_files, dict) or not all(
+            isinstance(pk, str) and isinstance(pv, str) for pk, pv in package_files.items()
+        ):
+            raise ValueError("compile: package_files must be an object mapping strings to strings")
 
         embedded_source = payload.get("source")
         if not isinstance(embedded_source, str) or not embedded_source:
@@ -1439,7 +1669,7 @@ def validate_compile_output(
                 )
         entry["passed"] = True
     except ValueError as exc:
-        entry["error"] = str(exc)
+        entry["error"] = _bound_error_text(str(exc))
     return entry
 
 
@@ -1473,13 +1703,17 @@ def validate_scaffold_mocks_output(
         source = item.get("source")
         ir_digest = item.get("ir_digest")
         mocks = item.get("mocks")
-        entry["source"] = source
-        entry["ir_digest"] = ir_digest
+        entry["source"] = _bounded_report_scalar(source)
+        entry["ir_digest"] = _bounded_report_scalar(ir_digest)
 
         if source != sc.afl:
-            raise ValueError(f"scaffold-mocks: expected source {sc.afl!r}, got {source!r}")
+            raise ValueError(
+                f"scaffold-mocks: expected source {sc.afl!r}, got {_format_bounded_value(source)}"
+            )
         if not _is_sha256_digest(ir_digest):
-            raise ValueError(f"scaffold-mocks: invalid ir_digest {ir_digest!r}")
+            raise ValueError(
+                f"scaffold-mocks: invalid ir_digest {_format_bounded_value(ir_digest)}"
+            )
         if expected_ir_digest is not None and ir_digest != expected_ir_digest:
             raise ValueError(
                 f"scaffold-mocks: ir_digest {ir_digest} != compiled ir_digest {expected_ir_digest}"
@@ -1488,7 +1722,7 @@ def validate_scaffold_mocks_output(
             raise ValueError("scaffold-mocks: mocks must be an object")
         entry["passed"] = True
     except ValueError as exc:
-        entry["error"] = str(exc)
+        entry["error"] = _bound_error_text(str(exc))
     return entry
 
 
@@ -1691,7 +1925,8 @@ def validate_simulation_report(
 
     if not valid_seed_range:
         errors.append(
-            f"simulation: invalid expected seed range {expected_seed_start!r}..={expected_seed_end!r} "
+            f"simulation: invalid expected seed range "
+            f"{_format_bounded_value(expected_seed_start)}..={_format_bounded_value(expected_seed_end)} "
             f"(must satisfy 1 <= seed_start <= seed_end <= {U64_MAX})"
         )
         summary["errors"] = errors
@@ -2073,7 +2308,8 @@ def validate_simulation_report(
                     actual_v = outputs.get(out_k)
                     _case_err(
                         lambda k=out_k, ev=out_v, av=actual_v: (
-                            f"{ctx}: output {k!r} mismatch: expected {_format_bounded_value(ev)} "
+                            f"{ctx}: output {_format_bounded_value(k, max_chars=MAX_DIAG_KEY_CHARS)} "
+                            f"mismatch: expected {_format_bounded_value(ev)} "
                             f"({type(ev).__name__}), got {_format_bounded_value(av)} "
                             f"({type(av).__name__})"
                         )
@@ -2262,8 +2498,8 @@ def validate_simulation_report(
         and observed_cost_all_true != paid_budget_verified
     ):
         aggregate_errors.append(
-            f"simulation: top-level paid_budget_verified={paid_budget_verified!r} disagrees with "
-            f"per-case cost.paid_budget_verified"
+            f"simulation: top-level paid_budget_verified={_format_bounded_value(paid_budget_verified)} "
+            f"disagrees with per-case cost.paid_budget_verified"
         )
 
     # Full recursive (iterative) Rust integer range validation across the entire parsed report,
@@ -2360,7 +2596,7 @@ def validate_offline_trust(af_bin: str) -> dict[str, Any]:
     try:
         tmp_ctx = tempfile.TemporaryDirectory(prefix="af-golden-trust-")
     except OSError as exc:
-        summary["error"] = f"trust verification tempdir setup failed: {exc}"
+        summary["error"] = _bound_error_text(f"trust verification tempdir setup failed: {exc}")
         return summary
     with tmp_ctx as tmp:
         tmp_path = Path(tmp)
@@ -2397,7 +2633,7 @@ def validate_offline_trust(af_bin: str) -> dict[str, Any]:
             inner_file = tmp_path / "embedded-trust.toml"
             inner_file.write_text(inner_raw, encoding="utf-8")
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError) as exc:
-            summary["error"] = f"trust-preimage setup failed: {exc}"
+            summary["error"] = _bound_error_text(f"trust-preimage setup failed: {exc}")
             return summary
 
         preimage_res = run_cmd(
@@ -2434,10 +2670,12 @@ def run_offline(
     redact: bool = False,
 ) -> dict[str, Any]:
     if not _is_pos_u64(seeds):
-        raise ValueError(f"seeds must be a positive u64 integer (1..={U64_MAX}), got {seeds!r}")
+        raise ValueError(
+            f"seeds must be a positive u64 integer (1..={U64_MAX}), got {_format_bounded_value(seeds)}"
+        )
     if compile_schema != EXPECTED_COMPILATION_SCHEMA:
         raise ValueError(
-            f"retired or unsupported compile_schema {compile_schema!r}; "
+            f"retired or unsupported compile_schema {_format_bounded_value(compile_schema)}; "
             f"only current {EXPECTED_COMPILATION_SCHEMA!r} is permitted"
         )
 
@@ -2656,14 +2894,14 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
             )
         os_name = target["os"]
         if os_name not in ("linux", "macos", "windows"):
-            raise ValueError(f"{label}: invalid python target os {os_name!r}")
+            raise ValueError(f"{label}: invalid python target os {_format_bounded_value(os_name)}")
         if not isinstance(target["arch"], str) or not target["arch"]:
             raise ValueError(f"{label}: invalid python target arch")
         libc = target.get("libc")
         if os_name == "linux" and (not isinstance(libc, str) or not libc):
             raise ValueError(f"{label}: linux python target requires non-empty libc")
         if libc is not None and (not isinstance(libc, str) or not libc):
-            raise ValueError(f"{label}: invalid python target libc {libc!r}")
+            raise ValueError(f"{label}: invalid python target libc {_format_bounded_value(libc)}")
         if not isinstance(target["python_abi"], str) or not target["python_abi"]:
             raise ValueError(f"{label}: invalid python_abi")
         for df in ("python_runtime_cas_sha256", "stdlib_cas_sha256", "uv_lock_sha256"):
@@ -2706,14 +2944,14 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
             )
         os_name = target["os"]
         if os_name not in ("linux", "macos", "windows"):
-            raise ValueError(f"{label}: invalid rust target os {os_name!r}")
+            raise ValueError(f"{label}: invalid rust target os {_format_bounded_value(os_name)}")
         if not isinstance(target["arch"], str) or not target["arch"]:
             raise ValueError(f"{label}: invalid rust target arch")
         libc = target.get("libc")
         if os_name == "linux" and (not isinstance(libc, str) or not libc):
             raise ValueError(f"{label}: linux rust target requires non-empty libc")
         if libc is not None and (not isinstance(libc, str) or not libc):
-            raise ValueError(f"{label}: invalid rust target libc {libc!r}")
+            raise ValueError(f"{label}: invalid rust target libc {_format_bounded_value(libc)}")
         if not _is_sha256_digest(target["bin_cas_sha256"]):
             raise ValueError(f"{label}: invalid rust target bin_cas_sha256")
         if not isinstance(target["native_deps_cas"], list) or not all(
@@ -2752,7 +2990,7 @@ def _validate_target_entry(target: Any, label: str) -> dict[str, Any]:
             "wit_world_digest": target["wit_world_digest"],
             "wasm_cas_sha256": target["wasm_cas_sha256"],
         }
-    raise ValueError(f"{label}: unknown target kind {kind!r}")
+    raise ValueError(f"{label}: unknown target kind {_format_bounded_value(kind)}")
 
 
 def validate_and_hash_lock_closure(
@@ -2771,10 +3009,12 @@ def validate_and_hash_lock_closure(
         )
     source_digest = closure["source_digest"]
     if not _is_sha256_digest(source_digest):
-        raise ValueError(f"{label}: invalid closure.source_digest {source_digest!r}")
+        raise ValueError(
+            f"{label}: invalid closure.source_digest {_format_bounded_value(source_digest)}"
+        )
     if source_digest != expected_source_digest:
         raise ValueError(
-            f"{label}: closure.source_digest {source_digest!r} != "
+            f"{label}: closure.source_digest {_format_bounded_value(source_digest)} != "
             f"expected source digest {expected_source_digest!r}"
         )
 
@@ -2788,7 +3028,8 @@ def validate_and_hash_lock_closure(
             raise ValueError(f"{label}: closure.imports key must be non-empty string")
         if not isinstance(imp_val, str) or not PACKAGE_SELECTOR_RE.fullmatch(imp_val):
             raise ValueError(
-                f"{label}: closure.imports[{imp_key!r}] invalid selector {imp_val!r}"
+                f"{label}: closure.imports[{_format_bounded_value(imp_key, max_chars=MAX_DIAG_KEY_CHARS)}] "
+                f"invalid selector {_format_bounded_value(imp_val)}"
             )
         ordered_imports[imp_key] = imp_val
 
@@ -2810,9 +3051,9 @@ def validate_and_hash_lock_closure(
             )
         selector = pkg["selector"]
         if not isinstance(selector, str) or not PACKAGE_SELECTOR_RE.fullmatch(selector):
-            raise ValueError(f"{pkg_ctx}.selector invalid: {selector!r}")
+            raise ValueError(f"{pkg_ctx}.selector invalid: {_format_bounded_value(selector)}")
         if selector in seen_selectors:
-            raise ValueError(f"{pkg_ctx}.selector duplicate: {selector!r}")
+            raise ValueError(f"{pkg_ctx}.selector duplicate: {_format_bounded_value(selector)}")
         seen_selectors.add(selector)
 
         pkg_path = pkg["path"]
@@ -2820,7 +3061,9 @@ def validate_and_hash_lock_closure(
             raise ValueError(f"{pkg_ctx}.path must be null or non-empty string")
         pkg_src_digest = pkg["source_digest"]
         if not _is_sha256_digest(pkg_src_digest):
-            raise ValueError(f"{pkg_ctx}.source_digest invalid: {pkg_src_digest!r}")
+            raise ValueError(
+                f"{pkg_ctx}.source_digest invalid: {_format_bounded_value(pkg_src_digest)}"
+            )
 
         deps = pkg["dependencies"]
         if not isinstance(deps, list):
@@ -2828,9 +3071,13 @@ def validate_and_hash_lock_closure(
         seen_deps: set[str] = set()
         for dep in deps:
             if not isinstance(dep, str) or not PACKAGE_SELECTOR_RE.fullmatch(dep):
-                raise ValueError(f"{pkg_ctx}.dependencies invalid selector: {dep!r}")
+                raise ValueError(
+                    f"{pkg_ctx}.dependencies invalid selector: {_format_bounded_value(dep)}"
+                )
             if dep in seen_deps:
-                raise ValueError(f"{pkg_ctx}.dependencies duplicate selector: {dep!r}")
+                raise ValueError(
+                    f"{pkg_ctx}.dependencies duplicate selector: {_format_bounded_value(dep)}"
+                )
             seen_deps.add(dep)
         sorted_deps = sorted(seen_deps)
         if deps != sorted_deps:
@@ -2970,7 +3217,7 @@ def _ed_decode_point(raw: bytes) -> tuple[int, int, int, int] | None:
 
 def _ed_decode_pubkey(encoded: Any, label: str) -> tuple[bytes, tuple[int, int, int, int]]:
     if not isinstance(encoded, str) or not ED25519_PUBKEY_RE.fullmatch(encoded):
-        raise ValueError(f"{label}: invalid ed25519 pubkey {encoded!r}")
+        raise ValueError(f"{label}: invalid ed25519 pubkey {_format_bounded_value(encoded)}")
     raw = bytes.fromhex(encoded[8:])
     point = _ed_decode_point(raw)
     if point is None:
@@ -3017,7 +3264,9 @@ def _canonical_json_bytes(value: Any) -> bytes:
         return b"true" if value else b"false"
     if _is_strict_int(value):
         if abs(value) > JCS_MAX_SAFE_INT:
-            raise ValueError(f"canonical JSON integer exceeds interoperable range: {value}")
+            raise ValueError(
+                f"canonical JSON integer exceeds interoperable range: {_format_bounded_value(value)}"
+            )
         return str(value).encode("ascii")
     if isinstance(value, str):
         if SURROGATE_RE.search(value):
@@ -3043,7 +3292,9 @@ def _validate_glob_pattern(pattern: Any, label: str) -> str:
     (`GlobBuilder::new(pat).literal_separator(true).backslash_escape(false).build()`).
     """
     if not isinstance(pattern, str) or SURROGATE_RE.search(pattern):
-        raise ValueError(f"{label}: invalid protected path pattern {pattern!r}")
+        raise ValueError(
+            f"{label}: invalid protected path pattern {_format_bounded_value(pattern)}"
+        )
     n = len(pattern)
     brace_depth = 0
     idx = 0
@@ -3076,7 +3327,7 @@ def _validate_glob_pattern(pattern: Any, label: str) -> str:
                         if ord("-") < ord(start):
                             raise ValueError(
                                 f"{label}: invalid descending character range [{start}--] "
-                                f"in glob pattern {pattern!r}"
+                                f"in glob pattern {_format_bounded_value(pattern)}"
                             )
                         ranges[-1][1] = "-"
                         in_range = False
@@ -3088,7 +3339,7 @@ def _validate_glob_pattern(pattern: Any, label: str) -> str:
                         if ord(c) < ord(start):
                             raise ValueError(
                                 f"{label}: invalid descending character range [{start}-{c}] "
-                                f"in glob pattern {pattern!r}"
+                                f"in glob pattern {_format_bounded_value(pattern)}"
                             )
                         ranges[-1][1] = c
                     else:
@@ -3096,15 +3347,22 @@ def _validate_glob_pattern(pattern: Any, label: str) -> str:
                     in_range = False
                 first = False
             if not closed:
-                raise ValueError(f"{label}: unclosed character class in glob pattern {pattern!r}")
+                raise ValueError(
+                    f"{label}: unclosed character class in glob pattern "
+                    f"{_format_bounded_value(pattern)}"
+                )
         elif ch == "{":
             brace_depth += 1
         elif ch == "}":
             if brace_depth == 0:
-                raise ValueError(f"{label}: unmatched '}}' in glob pattern {pattern!r}")
+                raise ValueError(
+                    f"{label}: unmatched '}}' in glob pattern {_format_bounded_value(pattern)}"
+                )
             brace_depth -= 1
     if brace_depth != 0:
-        raise ValueError(f"{label}: unclosed brace alternation in glob pattern {pattern!r}")
+        raise ValueError(
+            f"{label}: unclosed brace alternation in glob pattern {_format_bounded_value(pattern)}"
+        )
     return pattern
 
 
@@ -3117,7 +3375,9 @@ def _validate_key_quorum(quorum: Any, label: str) -> dict[str, Any]:
         )
     threshold = quorum["threshold"]
     if not _is_strict_int(threshold) or threshold < 1:
-        raise ValueError(f"{label}: threshold must be positive integer, got {threshold!r}")
+        raise ValueError(
+            f"{label}: threshold must be positive integer, got {_format_bounded_value(threshold)}"
+        )
     key_map = quorum["keys"]
     if not isinstance(key_map, dict) or not key_map:
         raise ValueError(f"{label}: keys must be a non-empty table")
@@ -3125,9 +3385,10 @@ def _validate_key_quorum(quorum: Any, label: str) -> dict[str, Any]:
     for signer, pubkey in key_map.items():
         if not isinstance(signer, str) or not signer:
             raise ValueError(f"{label}: signer key must be non-empty string")
-        raw, _ = _ed_decode_pubkey(pubkey, f"{label}.keys[{signer!r}]")
+        signer_disp = _format_bounded_value(signer, max_chars=MAX_DIAG_KEY_CHARS)
+        raw, _ = _ed_decode_pubkey(pubkey, f"{label}.keys[{signer_disp}]")
         if raw in distinct_raw:
-            raise ValueError(f"{label}: duplicate public key in quorum for {signer!r}")
+            raise ValueError(f"{label}: duplicate public key in quorum for {signer_disp}")
         distinct_raw.add(raw)
     if threshold > len(distinct_raw):
         raise ValueError(
@@ -3147,15 +3408,16 @@ def _validate_trust_proofs(
             raise ValueError(f"{label}[{idx}]: proof must have signer and signature")
         signer = proof["signer"]
         sig = proof["signature"]
+        signer_disp = _format_bounded_value(signer, max_chars=MAX_DIAG_KEY_CHARS)
         if not isinstance(signer, str) or signer not in quorum["keys"]:
-            raise ValueError(f"{label}[{idx}]: signer {signer!r} not in anchor quorum keys")
+            raise ValueError(f"{label}[{idx}]: signer {signer_disp} not in anchor quorum keys")
         if signer in valid_signers:
-            raise ValueError(f"{label}[{idx}]: duplicate signature for signer {signer!r}")
+            raise ValueError(f"{label}[{idx}]: duplicate signature for signer {signer_disp}")
         if not isinstance(sig, str) or not ED25519_SIG_RE.fullmatch(sig):
             raise ValueError(f"{label}[{idx}]: invalid ed25519 signature format")
         if not _ed_verify_strict(quorum["keys"][signer], sig, message):
             raise ValueError(
-                f"{label}[{idx}]: ed25519 signature verification failed for signer {signer!r}"
+                f"{label}[{idx}]: ed25519 signature verification failed for signer {signer_disp}"
             )
         valid_signers.add(signer)
     if len(valid_signers) < quorum["threshold"]:
@@ -3188,7 +3450,8 @@ def validate_trust_dev_init_output(
             raise ValueError("trust-dev-init: trust path must be a non-empty string")
         if not _paths_match(trust_out, trust_file):
             raise ValueError(
-                f"trust-dev-init: trust path {trust_out!r} does not match expected {str(trust_file)!r}"
+                f"trust-dev-init: trust path {_format_bounded_value(trust_out)} "
+                f"does not match expected {str(trust_file)!r}"
             )
         trust_bytes = _read_regular_bytes(trust_file)
         if not trust_bytes:
@@ -3196,7 +3459,9 @@ def validate_trust_dev_init_output(
         try:
             doc = tomllib.loads(trust_bytes.decode("utf-8"))
         except (UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as exc:
-            raise ValueError(f"trust-dev-init: invalid TOML in trust file: {exc}") from exc
+            raise ValueError(
+                f"trust-dev-init: invalid TOML in trust file: {_bound_error_text(str(exc), max_chars=250)}"
+            ) from exc
 
         if not _keys_match_exact(doc, DEV_TRUST_TOP_KEYS):
             raise ValueError(
@@ -3206,7 +3471,7 @@ def validate_trust_dev_init_output(
         if doc["schema"] != EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA:
             raise ValueError(
                 f"trust-dev-init: expected trust file schema {EXPECTED_UNSAFE_LOCAL_TRUST_SCHEMA!r}, "
-                f"got {doc['schema']!r}"
+                f"got {_format_bounded_value(doc['schema'])}"
             )
 
         anchor = doc["anchor"]
@@ -3220,7 +3485,7 @@ def validate_trust_dev_init_output(
         min_serial = anchor["minimum_serial"]
         if not _is_strict_int(min_serial) or min_serial < 1 or min_serial > JCS_MAX_SAFE_INT:
             raise ValueError(
-                f"trust-dev-init: anchor.minimum_serial must be >= 1, got {min_serial!r}"
+                f"trust-dev-init: anchor.minimum_serial must be >= 1, got {_format_bounded_value(min_serial)}"
             )
         roots_quorum = _validate_key_quorum(anchor["roots"], "trust-dev-init: anchor.roots")
         admins_quorum = _validate_key_quorum(
@@ -3233,7 +3498,9 @@ def validate_trust_dev_init_output(
         try:
             inner = tomllib.loads(inner_raw)
         except (tomllib.TOMLDecodeError, RecursionError) as exc:
-            raise ValueError(f"trust-dev-init: invalid embedded trust TOML: {exc}") from exc
+            raise ValueError(
+                f"trust-dev-init: invalid embedded trust TOML: {_bound_error_text(str(exc), max_chars=250)}"
+            ) from exc
 
         if not _keys_match_allowed(
             inner, TRUST_BODY_REQ_KEYS, TRUST_BODY_REQ_KEYS | TRUST_BODY_OPT_KEYS
@@ -3245,12 +3512,12 @@ def validate_trust_dev_init_output(
         if inner["schema"] != EXPECTED_TRUST_SCHEMA:
             raise ValueError(
                 f"trust-dev-init: expected embedded trust schema {EXPECTED_TRUST_SCHEMA!r}, "
-                f"got {inner['schema']!r}"
+                f"got {_format_bounded_value(inner['schema'])}"
             )
         serial = inner["serial"]
         if not _is_strict_int(serial) or serial < 1 or serial < min_serial or serial > JCS_MAX_SAFE_INT:
             raise ValueError(
-                f"trust-dev-init: embedded serial {serial!r} must be >= {min_serial}"
+                f"trust-dev-init: embedded serial {_format_bounded_value(serial)} must be >= {min_serial}"
             )
         expires_at = inner["expires_at"]
         if not isinstance(expires_at, str) or not RFC3339_RE.fullmatch(expires_at):
@@ -3259,12 +3526,15 @@ def validate_trust_dev_init_output(
             parsed_expiry = datetime.fromisoformat(expires_at)
         except ValueError as exc:
             raise ValueError(
-                f"trust-dev-init: embedded expires_at invalid RFC 3339 timestamp: {exc}"
+                f"trust-dev-init: embedded expires_at invalid RFC 3339 timestamp: "
+                f"{_bound_error_text(str(exc), max_chars=200)}"
             ) from exc
         if parsed_expiry.tzinfo is None:
             raise ValueError("trust-dev-init: embedded expires_at must include timezone offset")
         if parsed_expiry <= datetime.now(timezone.utc):
-            raise ValueError(f"trust-dev-init: embedded trust document expired at {expires_at!r}")
+            raise ValueError(
+                f"trust-dev-init: embedded trust document expired at {_format_bounded_value(expires_at)}"
+            )
 
         principals = inner["principals"]
         if not isinstance(principals, dict) or not principals:
@@ -3272,14 +3542,15 @@ def validate_trust_dev_init_output(
         seen_pubkeys: set[bytes] = set()
         normalized_principals: dict[str, dict[str, str]] = {}
         for pname, pentry in principals.items():
+            pname_disp = _format_bounded_value(pname, max_chars=MAX_DIAG_KEY_CHARS)
             if not isinstance(pname, str) or not PRINCIPAL_RE.fullmatch(pname):
-                raise ValueError(f"trust-dev-init: invalid principal name {pname!r}")
+                raise ValueError(f"trust-dev-init: invalid principal name {pname_disp}")
             if not isinstance(pentry, dict) or not _keys_match_exact(pentry, TRUST_PRINCIPAL_KEYS):
-                raise ValueError(f"trust-dev-init: principal {pname!r} must declare only pubkey")
+                raise ValueError(f"trust-dev-init: principal {pname_disp} must declare only pubkey")
             pk = pentry["pubkey"]
-            pk_raw, _ = _ed_decode_pubkey(pk, f"trust-dev-init: principal {pname!r}")
+            pk_raw, _ = _ed_decode_pubkey(pk, f"trust-dev-init: principal {pname_disp}")
             if pk_raw in seen_pubkeys:
-                raise ValueError(f"trust-dev-init: duplicate principal pubkey on {pname!r}")
+                raise ValueError(f"trust-dev-init: duplicate principal pubkey on {pname_disp}")
             seen_pubkeys.add(pk_raw)
             normalized_principals[pname] = {"pubkey": pk}
 
@@ -3288,14 +3559,16 @@ def validate_trust_dev_init_output(
             raise ValueError("trust-dev-init: embedded owners must be a non-empty table")
         normalized_owners: dict[str, list[str]] = {}
         for gname, members in owners.items():
+            gname_disp = _format_bounded_value(gname, max_chars=MAX_DIAG_KEY_CHARS)
             if not isinstance(gname, str) or not IDENTIFIER_RE.fullmatch(gname):
-                raise ValueError(f"trust-dev-init: invalid owner group {gname!r}")
+                raise ValueError(f"trust-dev-init: invalid owner group {gname_disp}")
             if not isinstance(members, list) or not members:
-                raise ValueError(f"trust-dev-init: owner group {gname!r} must be non-empty list")
+                raise ValueError(f"trust-dev-init: owner group {gname_disp} must be non-empty list")
             for member in members:
                 if not isinstance(member, str) or member not in normalized_principals:
                     raise ValueError(
-                        f"trust-dev-init: owner group {gname!r} references unknown principal {member!r}"
+                        f"trust-dev-init: owner group {gname_disp} references unknown principal "
+                        f"{_format_bounded_value(member, max_chars=MAX_DIAG_KEY_CHARS)}"
                     )
             normalized_owners[gname] = sorted(set(members))
 
@@ -3304,60 +3577,61 @@ def validate_trust_dev_init_output(
             raise ValueError("trust-dev-init: embedded workflows must be a non-empty table")
         normalized_workflows: dict[str, dict[str, Any]] = {}
         for wname, wpol in workflows.items():
+            wname_disp = _format_bounded_value(wname, max_chars=MAX_DIAG_KEY_CHARS)
             if not isinstance(wname, str) or not IDENTIFIER_RE.fullmatch(wname):
-                raise ValueError(f"trust-dev-init: invalid workflow identifier {wname!r}")
+                raise ValueError(f"trust-dev-init: invalid workflow identifier {wname_disp}")
             if not isinstance(wpol, dict):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} must be a table")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} must be a table")
             if not _keys_match_allowed(
                 wpol, TRUST_WORKFLOW_REQ_KEYS, TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS
             ):
                 raise ValueError(
-                    f"trust-dev-init: workflow {wname!r} keys mismatch "
+                    f"trust-dev-init: workflow {wname_disp} keys mismatch "
                     f"{_format_key_mismatch(wpol, TRUST_WORKFLOW_REQ_KEYS, TRUST_WORKFLOW_REQ_KEYS | TRUST_WORKFLOW_OPT_KEYS)}"
                 )
             if not isinstance(wpol["repositories"], list) or not wpol["repositories"] or not all(
                 isinstance(r, str) and bool(r) for r in wpol["repositories"]
             ):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} repositories must be non-empty string list")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} repositories must be non-empty string list")
             if not isinstance(wpol["allowed_ops"], list) or not wpol["allowed_ops"] or not all(
                 isinstance(op, str) and bool(op) for op in wpol["allowed_ops"]
             ):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} allowed_ops must be non-empty string list")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} allowed_ops must be non-empty string list")
             if type(wpol["allow_self_approval"]) is not bool:
-                raise ValueError(f"trust-dev-init: workflow {wname!r} allow_self_approval must be bool")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} allow_self_approval must be bool")
             if not isinstance(wpol["quorum_group"], str) or wpol["quorum_group"] not in normalized_owners:
-                raise ValueError(f"trust-dev-init: workflow {wname!r} quorum_group must reference owners")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} quorum_group must reference owners")
             if (
                 not _is_strict_int(wpol["minimum_quorum"])
                 or wpol["minimum_quorum"] < 1
                 or wpol["minimum_quorum"] > JCS_MAX_SAFE_INT
             ):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} minimum_quorum must be >= 1")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} minimum_quorum must be >= 1")
             if not isinstance(wpol["required_groups"], list) or not all(
                 isinstance(g, str) and g in normalized_owners for g in wpol["required_groups"]
             ):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} invalid required_groups")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} invalid required_groups")
             if not isinstance(wpol["protected_paths"], list):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} protected_paths must be list")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} protected_paths must be list")
             for pp in wpol["protected_paths"]:
-                _validate_glob_pattern(pp, f"trust-dev-init: workflow {wname!r} protected_paths")
+                _validate_glob_pattern(pp, f"trust-dev-init: workflow {wname_disp} protected_paths")
             if "sole_operator" in wpol and (
                 not isinstance(wpol["sole_operator"], str)
                 or wpol["sole_operator"] not in normalized_principals
             ):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} sole_operator must reference principals")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} sole_operator must reference principals")
             if "all_of_groups" in wpol and (
                 not isinstance(wpol["all_of_groups"], list)
                 or not all(isinstance(g, str) and g in normalized_owners for g in wpol["all_of_groups"])
             ):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} invalid all_of_groups")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} invalid all_of_groups")
             if "protected_group" in wpol and (
                 not isinstance(wpol["protected_group"], str)
                 or wpol["protected_group"] not in normalized_owners
             ):
-                raise ValueError(f"trust-dev-init: workflow {wname!r} invalid protected_group")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} invalid protected_group")
             if wpol["protected_paths"] and "protected_group" not in wpol:
-                raise ValueError(f"trust-dev-init: workflow {wname!r} protected_paths requires protected_group")
+                raise ValueError(f"trust-dev-init: workflow {wname_disp} protected_paths requires protected_group")
             normalized_workflows[wname] = {
                 "repositories": sorted(set(wpol["repositories"])),
                 "allowed_ops": sorted(set(wpol["allowed_ops"])),
@@ -3376,49 +3650,50 @@ def validate_trust_dev_init_output(
             raise ValueError("trust-dev-init: embedded packages must be a table")
         normalized_packages: dict[str, dict[str, Any]] = {}
         for pkg_name, pkg_pol in packages.items():
+            pkg_disp = _format_bounded_value(pkg_name, max_chars=MAX_DIAG_KEY_CHARS)
             if not isinstance(pkg_name, str) or not pkg_name or not isinstance(pkg_pol, dict):
-                raise ValueError(f"trust-dev-init: invalid package policy entry {pkg_name!r}")
+                raise ValueError(f"trust-dev-init: invalid package policy entry {pkg_disp}")
             if not _keys_match_allowed(
                 pkg_pol, TRUST_PACKAGE_REQ_KEYS, TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS
             ):
                 raise ValueError(
-                    f"trust-dev-init: package {pkg_name!r} keys mismatch "
+                    f"trust-dev-init: package {pkg_disp} keys mismatch "
                     f"{_format_key_mismatch(pkg_pol, TRUST_PACKAGE_REQ_KEYS, TRUST_PACKAGE_REQ_KEYS | TRUST_PACKAGE_OPT_KEYS)}"
                 )
             p_ops = pkg_pol["allowed_ops"]
             if not isinstance(p_ops, list) or not all(isinstance(op, str) and bool(op) for op in p_ops):
                 raise ValueError(
-                    f"trust-dev-init: package {pkg_name!r} allowed_ops must be list of non-empty strings"
+                    f"trust-dev-init: package {pkg_disp} allowed_ops must be list of non-empty strings"
                 )
             p_effects = pkg_pol["allowed_effect_classes"]
             if not isinstance(p_effects, list) or not all(
                 isinstance(ec, str) and ec in EFFECT_CLASS_INDEX for ec in p_effects
             ):
                 raise ValueError(
-                    f"trust-dev-init: package {pkg_name!r} allowed_effect_classes must be list of "
+                    f"trust-dev-init: package {pkg_disp} allowed_effect_classes must be list of "
                     f"valid EffectClass values {list(EFFECT_CLASS_ORDER)}"
                 )
             p_paths = pkg_pol.get("protected_paths", [])
             if not isinstance(p_paths, list):
                 raise ValueError(
-                    f"trust-dev-init: package {pkg_name!r} protected_paths must be list of strings"
+                    f"trust-dev-init: package {pkg_disp} protected_paths must be list of strings"
                 )
             for pp in p_paths:
-                _validate_glob_pattern(pp, f"trust-dev-init: package {pkg_name!r} protected_paths")
+                _validate_glob_pattern(pp, f"trust-dev-init: package {pkg_disp} protected_paths")
             p_max_trust = pkg_pol.get("max_output_trust")
             if "max_output_trust" in pkg_pol and (
                 not isinstance(p_max_trust, str) or p_max_trust not in TRUST_LEVEL_VALUES
             ):
                 raise ValueError(
-                    f"trust-dev-init: package {pkg_name!r} max_output_trust must be one of "
-                    f"{sorted(TRUST_LEVEL_VALUES)}, got {p_max_trust!r}"
+                    f"trust-dev-init: package {pkg_disp} max_output_trust must be one of "
+                    f"{sorted(TRUST_LEVEL_VALUES)}, got {_format_bounded_value(p_max_trust)}"
                 )
             p_attest = pkg_pol.get("allowed_attestations", [])
             if not isinstance(p_attest, list) or not all(
                 isinstance(att, str) and bool(att) for att in p_attest
             ):
                 raise ValueError(
-                    f"trust-dev-init: package {pkg_name!r} allowed_attestations must be list of non-empty strings"
+                    f"trust-dev-init: package {pkg_disp} allowed_attestations must be list of non-empty strings"
                 )
             normalized_packages[pkg_name] = {
                 "allowed_ops": sorted(set(p_ops)),
@@ -3436,13 +3711,15 @@ def validate_trust_dev_init_output(
             if not isinstance(id_dir, dict):
                 raise ValueError("trust-dev-init: embedded identity_directory must be a table")
             for alias, princ in id_dir.items():
+                alias_disp = _format_bounded_value(alias, max_chars=MAX_DIAG_KEY_CHARS)
                 if not isinstance(alias, str) or not alias:
                     raise ValueError(
-                        f"trust-dev-init: embedded identity_directory key must be non-empty string, got {alias!r}"
+                        f"trust-dev-init: embedded identity_directory key must be non-empty string, got {alias_disp}"
                     )
                 if not isinstance(princ, str) or princ not in normalized_principals:
                     raise ValueError(
-                        f"trust-dev-init: embedded identity_directory[{alias!r}] must reference a declared principal, got {princ!r}"
+                        f"trust-dev-init: embedded identity_directory[{alias_disp}] must reference a declared principal, "
+                        f"got {_format_bounded_value(princ)}"
                     )
                 normalized_identity_dir[alias] = princ
 
@@ -3452,13 +3729,15 @@ def validate_trust_dev_init_output(
             if not isinstance(payee_dir, dict):
                 raise ValueError("trust-dev-init: embedded payee_directory must be a table")
             for payee, princ in payee_dir.items():
+                payee_disp = _format_bounded_value(payee, max_chars=MAX_DIAG_KEY_CHARS)
                 if not isinstance(payee, str) or not payee:
                     raise ValueError(
-                        f"trust-dev-init: embedded payee_directory key must be non-empty string, got {payee!r}"
+                        f"trust-dev-init: embedded payee_directory key must be non-empty string, got {payee_disp}"
                     )
                 if not isinstance(princ, str) or princ not in normalized_principals:
                     raise ValueError(
-                        f"trust-dev-init: embedded payee_directory[{payee!r}] must reference a declared principal, got {princ!r}"
+                        f"trust-dev-init: embedded payee_directory[{payee_disp}] must reference a declared principal, "
+                        f"got {_format_bounded_value(princ)}"
                     )
                 normalized_payee_dir[payee] = princ
 
@@ -3468,18 +3747,20 @@ def validate_trust_dev_init_output(
             if not isinstance(req_del, dict):
                 raise ValueError("trust-dev-init: embedded requester_delegates must be a table")
             for req_princ, delegates in req_del.items():
+                req_disp = _format_bounded_value(req_princ, max_chars=MAX_DIAG_KEY_CHARS)
                 if not isinstance(req_princ, str) or req_princ not in normalized_principals:
                     raise ValueError(
-                        f"trust-dev-init: embedded requester_delegates key {req_princ!r} must reference a declared principal"
+                        f"trust-dev-init: embedded requester_delegates key {req_disp} must reference a declared principal"
                     )
                 if not isinstance(delegates, list) or not delegates:
                     raise ValueError(
-                        f"trust-dev-init: embedded requester_delegates[{req_princ!r}] must be non-empty list of principals"
+                        f"trust-dev-init: embedded requester_delegates[{req_disp}] must be non-empty list of principals"
                     )
                 for dprinc in delegates:
                     if not isinstance(dprinc, str) or dprinc not in normalized_principals:
                         raise ValueError(
-                            f"trust-dev-init: embedded requester_delegates[{req_princ!r}] references unknown principal {dprinc!r}"
+                            f"trust-dev-init: embedded requester_delegates[{req_disp}] references unknown principal "
+                            f"{_format_bounded_value(dprinc, max_chars=MAX_DIAG_KEY_CHARS)}"
                         )
                 normalized_delegates[req_princ] = sorted(set(delegates))
 
@@ -3489,44 +3770,47 @@ def validate_trust_dev_init_output(
             if not isinstance(grants_map, dict):
                 raise ValueError("trust-dev-init: embedded grants must be a table")
             for gw_name, wf_grants in grants_map.items():
+                gw_disp = _format_bounded_value(gw_name, max_chars=MAX_DIAG_KEY_CHARS)
                 if not isinstance(gw_name, str) or not gw_name or not isinstance(wf_grants, dict):
                     raise ValueError(
-                        f"trust-dev-init: embedded grants[{gw_name!r}] must be a table of grants"
+                        f"trust-dev-init: embedded grants[{gw_disp}] must be a table of grants"
                     )
                 norm_wf_grants: dict[str, dict[str, Any]] = {}
                 for g_name, g_entry in wf_grants.items():
+                    g_disp = _format_bounded_value(g_name, max_chars=MAX_DIAG_KEY_CHARS)
                     if not isinstance(g_name, str) or not g_name or not isinstance(g_entry, dict):
                         raise ValueError(
-                            f"trust-dev-init: embedded grants[{gw_name!r}][{g_name!r}] must be a table"
+                            f"trust-dev-init: embedded grants[{gw_disp}][{g_disp}] must be a table"
                         )
                     if not _keys_match_allowed(
                         g_entry, TRUST_GRANT_REQ_KEYS, TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS
                     ):
                         raise ValueError(
-                            f"trust-dev-init: grant {gw_name}.{g_name} keys mismatch "
+                            f"trust-dev-init: grant {gw_disp}.{g_disp} keys mismatch "
                             f"{_format_key_mismatch(g_entry, TRUST_GRANT_REQ_KEYS, TRUST_GRANT_REQ_KEYS | TRUST_GRANT_OPT_KEYS)}"
                         )
                     if not isinstance(g_entry["authority_group"], str) or not g_entry["authority_group"]:
                         raise ValueError(
-                            f"trust-dev-init: grant {gw_name}.{g_name} authority_group must be non-empty string"
+                            f"trust-dev-init: grant {gw_disp}.{g_disp} authority_group must be non-empty string"
                         )
                     if not isinstance(g_entry["allowed_ops"], list) or not all(
                         isinstance(op, str) and bool(op) for op in g_entry["allowed_ops"]
                     ):
                         raise ValueError(
-                            f"trust-dev-init: grant {gw_name}.{g_name} allowed_ops must be list of non-empty strings"
+                            f"trust-dev-init: grant {gw_disp}.{g_disp} allowed_ops must be list of non-empty strings"
                         )
                     max_sends = g_entry["max_sends"]
                     if not _is_strict_int(max_sends) or max_sends < 0 or max_sends > JCS_MAX_SAFE_INT:
                         raise ValueError(
-                            f"trust-dev-init: grant {gw_name}.{g_name} max_sends must be non-negative integer, got {max_sends!r}"
+                            f"trust-dev-init: grant {gw_disp}.{g_disp} max_sends must be non-negative integer, "
+                            f"got {_format_bounded_value(max_sends)}"
                         )
                     scope_keys = g_entry.get("scope_keys", [])
                     if not isinstance(scope_keys, list) or not all(
                         isinstance(sk, str) and bool(sk) for sk in scope_keys
                     ):
                         raise ValueError(
-                            f"trust-dev-init: grant {gw_name}.{g_name} scope_keys must be list of non-empty strings"
+                            f"trust-dev-init: grant {gw_disp}.{g_disp} scope_keys must be list of non-empty strings"
                         )
                     norm_wf_grants[g_name] = {
                         "authority_group": g_entry["authority_group"],
@@ -3566,7 +3850,7 @@ def validate_trust_dev_init_output(
         )
         return True, None, sha256_bytes(trust_bytes), sha256_bytes(signing_preimage)
     except (OSError, ValueError) as exc:
-        return False, str(exc), None, None
+        return False, _bound_error_text(str(exc)), None, None
 
 
 def validate_pkg_lock_output(
@@ -3591,10 +3875,13 @@ def validate_pkg_lock_output(
         expected_lock_path = work_dir / "afl.lock"
         if not _paths_match(lock_out, expected_lock_path, base_dir=work_dir):
             raise ValueError(
-                f"pkg lock: lock path {lock_out!r} does not resolve to {str(expected_lock_path)!r}"
+                f"pkg lock: lock path {_format_bounded_value(lock_out)} "
+                f"does not resolve to {str(expected_lock_path)!r}"
             )
         if not _is_sha256_digest(closure_digest):
-            raise ValueError(f"pkg lock: invalid closure_digest {closure_digest!r}")
+            raise ValueError(
+                f"pkg lock: invalid closure_digest {_format_bounded_value(closure_digest)}"
+            )
 
         lock_bytes = _read_regular_bytes(expected_lock_path)
         lock_doc = parse_json_strict(lock_bytes.decode("utf-8"), "afl.lock")
@@ -3606,24 +3893,26 @@ def validate_pkg_lock_output(
             )
         if lock_doc["schema"] != EXPECTED_LOCK_SCHEMA:
             raise ValueError(
-                f"pkg lock: expected afl.lock schema {EXPECTED_LOCK_SCHEMA!r}, got {lock_doc['schema']!r}"
+                f"pkg lock: expected afl.lock schema {EXPECTED_LOCK_SCHEMA!r}, "
+                f"got {_format_bounded_value(lock_doc['schema'])}"
             )
         recomputed_digest = validate_and_hash_lock_closure(
             lock_doc["closure"], expected_source_digest, "pkg lock: afl.lock"
         )
         if lock_doc["closure_digest"] != recomputed_digest:
             raise ValueError(
-                f"pkg lock: afl.lock closure_digest {lock_doc['closure_digest']!r} != "
+                f"pkg lock: afl.lock closure_digest "
+                f"{_format_bounded_value(lock_doc['closure_digest'])} != "
                 f"recomputed closure digest {recomputed_digest!r}"
             )
         if closure_digest != recomputed_digest:
             raise ValueError(
-                f"pkg lock: stdout closure_digest {closure_digest!r} != "
+                f"pkg lock: stdout closure_digest {_format_bounded_value(closure_digest)} != "
                 f"recomputed closure digest {recomputed_digest!r}"
             )
         return True, None, recomputed_digest
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        return False, str(exc), None
+        return False, _bound_error_text(str(exc)), None
 
 
 def validate_pin_output(
@@ -3671,7 +3960,8 @@ def validate_pin_output(
             )
         if pin_obj["schema"] != EXPECTED_PIN_SCHEMA:
             raise ValueError(
-                f"pin: expected pin.schema {EXPECTED_PIN_SCHEMA!r}, got {pin_obj['schema']!r}"
+                f"pin: expected pin.schema {EXPECTED_PIN_SCHEMA!r}, "
+                f"got {_format_bounded_value(pin_obj['schema'])}"
             )
 
         for field_name, expected_path in (
@@ -3685,7 +3975,8 @@ def validate_pin_output(
                 raise ValueError(f"pin: pin.{field_name} must be a non-empty string")
             if not _paths_match(val, expected_path, base_dir=work_dir):
                 raise ValueError(
-                    f"pin: pin.{field_name} {val!r} does not match expected {str(expected_path)!r}"
+                    f"pin: pin.{field_name} {_format_bounded_value(val)} "
+                    f"does not match expected {str(expected_path)!r}"
                 )
 
         for digest_field, expected_val in (
@@ -3699,11 +3990,14 @@ def validate_pin_output(
             val = pin_obj[digest_field]
             if val != expected_val:
                 raise ValueError(
-                    f"pin: pin.{digest_field} {val!r} != expected {expected_val!r}"
+                    f"pin: pin.{digest_field} {_format_bounded_value(val)} "
+                    f"!= expected {expected_val!r}"
                 )
 
         if not _is_sha256_digest(pin_obj["ir_digest"]):
-            raise ValueError(f"pin: invalid pin.ir_digest {pin_obj['ir_digest']!r}")
+            raise ValueError(
+                f"pin: invalid pin.ir_digest {_format_bounded_value(pin_obj['ir_digest'])}"
+            )
 
         pin_hex = pin_digest.removeprefix("sha256:")
         persisted_path = state_dir / "afl" / f"pin-{pin_hex}"
@@ -3718,7 +4012,7 @@ def validate_pin_output(
             raise ValueError("pin: persisted pin object does not match emitted pin")
         return True, None, pin_digest
     except (OSError, UnicodeDecodeError, ValueError) as exc:
-        return False, str(exc), None
+        return False, _bound_error_text(str(exc)), None
 
 
 def run_live_admission_probe(
@@ -3741,13 +4035,14 @@ def run_live_admission_probe(
     try:
         tmp_ctx = tempfile.TemporaryDirectory(prefix="af-golden-probe-")
     except OSError as exc:
-        report["errors"].append(f"probe tempdir setup failed: {exc}")
+        err_msg = _bound_error_text(f"probe tempdir setup failed: {exc}", max_chars=300)
+        report["errors"].append(err_msg)
         report["trust_dev_init"] = {
             "exit_code": None,
             "ok": False,
             "trust_document_digest": None,
             "trust_digest": None,
-            "error": f"probe tempdir setup failed: {exc}",
+            "error": err_msg,
         }
         if redact:
             report = redact_value(report)
@@ -3765,13 +4060,14 @@ def run_live_admission_probe(
                 policy_digest = sha256_bytes(_read_regular_bytes(work_dir / sc.policy))
                 scenario_digests.append((sc, source_digest, policy_digest))
         except (OSError, ValueError) as exc:
-            report["errors"].append(f"suite setup failed: {exc}")
+            err_msg = _bound_error_text(f"suite setup failed: {exc}", max_chars=300)
+            report["errors"].append(err_msg)
             report["trust_dev_init"] = {
                 "exit_code": None,
                 "ok": False,
                 "trust_document_digest": None,
                 "trust_digest": None,
-                "error": f"suite setup failed: {exc}",
+                "error": err_msg,
             }
             if redact:
                 report = redact_value(report)
@@ -3999,7 +4295,7 @@ def _emit_report_and_stderr(
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(encoded_pre + "\n", encoding="utf-8")
         except (OSError, RuntimeError) as exc:
-            write_err = f"failed to write --out report: {exc}"
+            write_err = _bound_error_text(f"failed to write --out report: {exc}", max_chars=300)
             if redact:
                 write_err = _redact_text(write_err)
             result["passed"] = False

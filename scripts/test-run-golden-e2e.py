@@ -67,7 +67,7 @@ def _copy_writable_tree(src: Path, dst: Path) -> None:
 def _make_valid_identity_ir(afl_name: str) -> tuple[dict[str, Any], str]:
     workflow_id = "golden_" + afl_name.removesuffix(".afl").replace("-", "_")
     ir: dict[str, Any] = {
-        "schema": "afl/ir@5",
+        "schema": "afl/ir@7",
         "afl_version": 1,
         "workflow_id": workflow_id,
         "ir_digest": "",
@@ -398,7 +398,7 @@ def sha256_bytes(data: bytes) -> str:
 def make_identity_ir(afl_name: str):
     workflow_id = "golden_" + afl_name.removesuffix(".afl").replace("-", "_")
     ir = {{
-        "schema": "afl/ir@5",
+        "schema": "afl/ir@7",
         "afl_version": 1,
         "workflow_id": workflow_id,
         "ir_digest": "",
@@ -452,7 +452,7 @@ if len(args) >= 3 and args[0] == "lang" and args[1] == "compile":
     closure_encoded = json.dumps(closure, separators=(",", ":"), ensure_ascii=False)
     closure_digest = sha256_bytes(f"afl-lock/1\\n{{closure_encoded}}".encode("utf-8"))
     print(json.dumps({{
-        "schema": "afl/compilation@6",
+        "schema": "afl/compilation@8",
         "ir": ir_obj,
         "source_map": {{
             "schema": "afl/sourcemap@1",
@@ -777,7 +777,7 @@ class StepValidatorTests(unittest.TestCase):
             self.suite01.workflow_sha256
         )
         valid_payload = {
-            "schema": "afl/compilation@6",
+            "schema": "afl/compilation@8",
             "ir": valid_ir,
             "source_map": {
                 "schema": "afl/sourcemap@1",
@@ -806,24 +806,27 @@ class StepValidatorTests(unittest.TestCase):
         self.assertFalse(bad_cd["passed"])
         self.assertIn("recomputed closure digest", bad_cd["error"])
 
-        # Retired compilation@5 MUST fail closed unconditionally — even if compile_schema is overridden.
-        v5_payload = {**valid_payload, "schema": "afl/compilation@5"}
-        res_v5_default = HARNESS.validate_compile_output(
-            _make_cmd_result(json.dumps(v5_payload)), self.suite01
-        )
-        self.assertFalse(res_v5_default["passed"])
-        self.assertIn("afl/compilation@6", res_v5_default["error"])
+        # Retired compilation schemas (@5, @6, @7) MUST fail closed unconditionally — even if overridden.
+        for retired_schema in ("afl/compilation@5", "afl/compilation@6", "afl/compilation@7"):
+            retired_payload = {**valid_payload, "schema": retired_schema}
+            res_default = HARNESS.validate_compile_output(
+                _make_cmd_result(json.dumps(retired_payload)), self.suite01
+            )
+            self.assertFalse(res_default["passed"])
+            self.assertIn("afl/compilation@8", res_default["error"])
 
-        res_v5_override = HARNESS.validate_compile_output(
-            _make_cmd_result(json.dumps(v5_payload)),
-            self.suite01,
-            compile_schema="afl/compilation@5",
-        )
-        self.assertFalse(res_v5_override["passed"])
-        self.assertIn("retired or unsupported compile_schema", res_v5_override["error"])
+            res_override = HARNESS.validate_compile_output(
+                _make_cmd_result(json.dumps(retired_payload)),
+                self.suite01,
+                compile_schema=retired_schema,
+            )
+            self.assertFalse(res_override["passed"])
+            self.assertIn("retired or unsupported compile_schema", res_override["error"])
 
-        with self.assertRaisesRegex(ValueError, "retired or unsupported compile_schema"):
-            HARNESS.run_offline("/usr/bin/true", GOLDEN_DIR, seeds=1, compile_schema="afl/compilation@5")
+            with self.assertRaisesRegex(ValueError, "retired or unsupported compile_schema"):
+                HARNESS.run_offline(
+                    "/usr/bin/true", GOLDEN_DIR, seeds=1, compile_schema=retired_schema
+                )
 
         for label, res in [
             ("empty", _make_cmd_result("")),
@@ -1658,30 +1661,32 @@ sys.exit(1)
             self.assertEqual(report["host"], "<redacted>")
 
     def test_cli_refuses_retired_compile_schema_flag(self):
-        proc = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                str(SCRIPT),
-                "--af-bin",
-                "/usr/bin/true",
-                "--compile-schema",
-                "afl/compilation@5",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 2)
-        self.assertTrue(proc.stdout.isascii() and proc.stderr.isascii())
-        stdout_doc = HARNESS.parse_json_strict(proc.stdout, "stdout")
-        stderr_doc = HARNESS.parse_json_strict(proc.stderr, "stderr")
-        self.assertFalse(stdout_doc["passed"])
-        self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
-        self.assertIn("afl/compilation@6", proc.stderr)
-        self.assertIn("refused", proc.stderr)
+        for retired_schema in ("afl/compilation@5", "afl/compilation@6", "afl/compilation@7"):
+            with self.subTest(retired_schema=retired_schema):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-B",
+                        str(SCRIPT),
+                        "--af-bin",
+                        "/usr/bin/true",
+                        "--compile-schema",
+                        retired_schema,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertTrue(proc.stdout.isascii() and proc.stderr.isascii())
+                stdout_doc = HARNESS.parse_json_strict(proc.stdout, "stdout")
+                stderr_doc = HARNESS.parse_json_strict(proc.stderr, "stderr")
+                self.assertFalse(stdout_doc["passed"])
+                self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+                self.assertIn("afl/compilation@8", proc.stderr)
+                self.assertIn("refused", proc.stderr)
 
     def test_live_admission_probe_rejects_empty_json_objects_and_missing_artifacts(self):
         # Fake binary emitting `af 1` for --version and `{}` for every other command MUST FAIL CLOSED.
@@ -3777,7 +3782,7 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
             expires_ms: Any = 60000,
         ) -> dict[str, Any]:
             ir = {
-                "schema": "afl/ir@5",
+                "schema": "afl/ir@7",
                 "afl_version": 1,
                 "workflow_id": "golden_monitor_bounds",
                 "ir_digest": "",
@@ -4280,7 +4285,7 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                 ),
                 (
                     "non_ascii_compile_schema",
-                    ["--af-bin", "/usr/bin/true", "--compile-schema", "afl/compilation@6-\u00e9", "--redact"],
+                    ["--af-bin", "/usr/bin/true", "--compile-schema", "afl/compilation@8-\u00e9", "--redact"],
                     2,
                     "refused",
                 ),
@@ -5050,6 +5055,454 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
                     self.assertEqual(stdout_doc, file_doc)
                     self.assertFalse(file_doc["passed"])
                     self.assertEqual(stderr_doc["error"], "golden e2e harness failed")
+
+    def test_ir_v7_tool_contract_and_agent_call_validation(self):
+        def _build_ir(
+            *,
+            schema: str = "afl/ir@7",
+            include_contract: bool = True,
+            tool_contract: Any = "afl.tools/1",
+            opcodes: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any]:
+            ir: dict[str, Any] = {
+                "schema": schema,
+                "afl_version": 1,
+            }
+            if include_contract:
+                ir["tool_contract"] = tool_contract
+            ir.update(
+                {
+                    "workflow_id": "golden_tool_contract",
+                    "ir_digest": "",
+                    "inputs": [],
+                    "outputs": [],
+                    "opcodes": opcodes or [],
+                    "edges": [],
+                    "opt_mode": "none",
+                }
+            )
+            encoded = json.dumps(ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ir["ir_digest"] = HARNESS.sha256_bytes(encoded)
+            return ir
+
+        # 1. Valid afl/ir@7 with tool_contract="afl.tools/1", write tools, readonly workspace
+        # binding, and pure tool passes and recomputes exact Rust field-order digest.
+        valid_ops = [
+            {
+                "path": "implement",
+                "op": "call",
+                "operands": {
+                    "operation": "@std/agent@1.run@1",
+                    "read_only": False,
+                    "workspace_access": "readwrite",
+                    "accepts": ["@std/exec@1.run@1", "@af/git@1.apply_patch@1"],
+                    "tools": ["@std/exec@1.run@1", "@af/git@1.apply_patch@1"],
+                },
+            },
+            {
+                "path": "read_code",
+                "op": "call",
+                "operands": {
+                    "operation": "@std/agent@1.run@1",
+                    "read_only": True,
+                    "workspace_access": "readonly",
+                    "accepts": [
+                        "@af/workspace@1.read_file@1",
+                        "@af/podcast@1.script_outline@1",
+                    ],
+                    "tools": [
+                        {"operation": "@af/workspace@1.read_file@1", "path": "src/lib.rs"},
+                        "@af/podcast@1.script_outline@1",
+                    ],
+                },
+            },
+        ]
+        ir_ok = _build_ir(include_contract=True, opcodes=valid_ops)
+        self.assertEqual(
+            HARNESS.validate_and_hash_identity_ir(ir_ok, "compile"),
+            ir_ok["ir_digest"],
+        )
+
+        # 2. Valid afl/ir@7 WITHOUT tool_contract when agent.run has empty accepts/tools.
+        ir_no_contract_ok = _build_ir(
+            include_contract=False,
+            opcodes=[
+                {
+                    "path": "review",
+                    "op": "call",
+                    "operands": {
+                        "operation": "@std/agent@1.run@1",
+                        "read_only": True,
+                        "accepts": [],
+                        "tools": [],
+                    },
+                }
+            ],
+        )
+        self.assertEqual(
+            HARNESS.validate_and_hash_identity_ir(ir_no_contract_ok, "compile"),
+            ir_no_contract_ok["ir_digest"],
+        )
+
+        # 3. Retired IR schemas (@5, @6) MUST be rejected.
+        for legacy_ir_schema in ("afl/ir@5", "afl/ir@6"):
+            with self.subTest(legacy_ir_schema=legacy_ir_schema):
+                legacy_ir = _build_ir(schema=legacy_ir_schema, include_contract=False)
+                with self.assertRaisesRegex(ValueError, "afl/ir@7"):
+                    HARNESS.validate_and_hash_identity_ir(legacy_ir, "compile")
+
+        # 4. Null or unknown tool_contract MUST be rejected (matching Rust present_tool_contract).
+        for bad_tc in (None, "", "afl.tools/2", 1):
+            with self.subTest(bad_tc=bad_tc):
+                bad_ir = _build_ir(include_contract=True, tool_contract=bad_tc)
+                with self.assertRaisesRegex(ValueError, "tools.contract_mismatch"):
+                    HARNESS.validate_and_hash_identity_ir(bad_ir, "compile")
+
+        # 5. Missing tool_contract with non-empty accepts/tools MUST be rejected.
+        missing_tc_ir = _build_ir(include_contract=False, opcodes=[valid_ops[0]])
+        with self.assertRaisesRegex(ValueError, "tools.contract_required"):
+            HARNESS.validate_and_hash_identity_ir(missing_tc_ir, "compile")
+
+        # 6. Authority-tampering negative controls (matching crates/afl-ir/tests/compiler.rs).
+        base_read_operands = {
+            "operation": "@std/agent@1.run@1",
+            "read_only": True,
+            "workspace_access": "readonly",
+            "accepts": ["@af/workspace@1.read_file@1"],
+            "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "README.md"}],
+        }
+        tamper_cases: list[tuple[str, dict[str, Any]]] = [
+            ("bare_workspace_tool", {**base_read_operands, "tools": ["@af/workspace@1.read_file@1"]}),
+            ("unknown_tool_version", {**base_read_operands, "tools": ["@af/workspace@1.read_file@2"]}),
+            ("abs_binding_path", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "/README.md"}]}),
+            ("parent_traversal_path", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "../Cargo.toml"}]}),
+            ("backslash_path", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "src\\lib.rs"}]}),
+            ("colon_path", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "C:foo"}]}),
+            ("control_char_path", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "src/\x00a"}]}),
+            ("leading_ws_path", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": " src/lib.rs"}]}),
+            ("empty_path", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": ""}]}),
+            ("overlong_path", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "a" * 4097}]}),
+            ("extra_binding_key", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "README.md", "extra": True}]}),
+            ("dup_tools_op", {**base_read_operands, "tools": [{"operation": "@af/workspace@1.read_file@1", "path": "README.md"}, {"operation": "@af/workspace@1.read_file@1", "path": "Cargo.toml"}]}),
+            ("not_subset_of_accepts", {**base_read_operands, "accepts": []}),
+            ("memory_with_accepts", {**base_read_operands, "memory": []}),
+            ("readonly_false_with_ws_read", {**base_read_operands, "read_only": False, "workspace_access": "readwrite"}),
+            ("write_tool_with_readonly", {"operation": "@std/agent@1.run@1", "read_only": True, "workspace_access": "readonly", "accepts": ["@std/exec@1.run@1"], "tools": ["@std/exec@1.run@1"]}),
+            ("non_agent_with_tools", {"operation": "@af/git@1.read_files@1", "tools": []}),
+            ("non_agent_with_accepts", {"operation": "@af/git@1.read_files@1", "accepts": []}),
+            ("null_workspace_access", {**base_read_operands, "workspace_access": None, "accepts": [], "tools": []}),
+        ]
+        for label, bad_operands in tamper_cases:
+            with self.subTest(tamper=label):
+                bad_ir = _build_ir(
+                    include_contract=True,
+                    opcodes=[{"path": "step", "op": "call", "operands": bad_operands}],
+                )
+                with self.assertRaises(ValueError):
+                    HARNESS.validate_and_hash_identity_ir(bad_ir, "compile")
+
+    def test_bounded_diagnostics_and_report_fields_across_all_validators(self):
+        sc01 = HARNESS.SCENARIOS[0]
+        suite01, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc01, 1)
+        self.assertIsNotNone(suite01)
+        huge_array = ["x" * 1000] * 5000
+        huge_str = "z" * 100_000
+
+        # 1. validate_check_output with huge array in schema (unit check)
+        chk_res = HARNESS.validate_check_output(
+            _make_cmd_result(
+                json.dumps(
+                    {
+                        "schema": huge_array,
+                        "source_digest": huge_array,
+                        "error_count": huge_array,
+                        "warning_count": huge_array,
+                        "diagnostics": [],
+                    }
+                )
+            ),
+            suite01,
+        )
+        self.assertFalse(chk_res["passed"])
+        self.assertLessEqual(len(chk_res["error"]), 500)
+        self.assertLess(len(json.dumps(chk_res)), 2048)
+
+        # 2. load_expected_suite with huge array/string in fixture schema, scenario, mocks_mode, name
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dir = Path(tmp) / "suite"
+            _copy_writable_tree(GOLDEN_DIR, bad_dir)
+            sim_path = bad_dir / sc01.sim
+            sim_data = json.loads(sim_path.read_text(encoding="utf-8"))
+            for field_name, bad_val in (
+                ("schema", huge_array),
+                ("scenario", huge_array),
+                ("mocks_mode", huge_str),
+            ):
+                with self.subTest(fixture_field=field_name):
+                    mutated = dict(sim_data)
+                    mutated[field_name] = bad_val
+                    sim_path.write_text(json.dumps(mutated), encoding="utf-8")
+                    exp_suite, summary = HARNESS.load_expected_suite(bad_dir, sc01, 1)
+                    self.assertIsNone(exp_suite)
+                    self.assertFalse(summary["passed"])
+                    self.assertLessEqual(len(summary["error"]), 500)
+                    self.assertLess(len(json.dumps(summary)), 2048)
+
+            # Huge case name with bad status in fixture
+            mutated_case = json.loads(json.dumps(sim_data))
+            mutated_case["cases"][0]["name"] = huge_str
+            mutated_case["cases"][0]["expect"]["status"] = huge_array
+            sim_path.write_text(json.dumps(mutated_case), encoding="utf-8")
+            exp_suite, summary = HARNESS.load_expected_suite(bad_dir, sc01, 1)
+            self.assertIsNone(exp_suite)
+            self.assertFalse(summary["passed"])
+            self.assertLessEqual(len(summary["error"]), 500)
+            self.assertLess(len(json.dumps(summary)), 2048)
+
+        # 3. validate_compile_output with huge schema / source_map.schema / closure_digest
+        valid_ir, ir_digest = _make_valid_identity_ir(sc01.afl)
+        valid_closure, valid_closure_digest = _make_valid_lock_closure(
+            suite01.workflow_sha256
+        )
+        base_compile = {
+            "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
+            "ir": valid_ir,
+            "source_map": {
+                "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
+                "source_digest": suite01.workflow_sha256,
+                "ir_digest": ir_digest,
+                "spans": {},
+            },
+            "source": suite01.workflow_source,
+            "closure": valid_closure,
+            "package_files": {},
+            "closure_digest": valid_closure_digest,
+        }
+        for label, mutated_compile in (
+            ("huge_schema", {**base_compile, "schema": huge_array}),
+            (
+                "huge_sm_schema",
+                {
+                    **base_compile,
+                    "source_map": {**base_compile["source_map"], "schema": huge_array},
+                },
+            ),
+            ("huge_closure_digest", {**base_compile, "closure_digest": huge_array}),
+        ):
+            with self.subTest(compile_case=label):
+                res = HARNESS.validate_compile_output(
+                    _make_cmd_result(json.dumps(mutated_compile)), suite01
+                )
+                self.assertFalse(res["passed"])
+                self.assertLessEqual(len(res["error"]), 500)
+                self.assertLess(len(json.dumps(res)), 2048)
+
+        # 4. validate_scaffold_mocks_output with huge source & ir_digest
+        scaf_res = HARNESS.validate_scaffold_mocks_output(
+            _make_cmd_result(json.dumps([{"source": huge_array, "ir_digest": huge_array, "mocks": {}}])),
+            sc01,
+            ir_digest,
+        )
+        self.assertFalse(scaf_res["passed"])
+        self.assertLessEqual(len(scaf_res["error"]), 500)
+        self.assertLess(len(json.dumps(scaf_res)), 2048)
+
+        # 5. validate_version with huge stdout (both unexpected and matching prefix)
+        ver_bad_ok, ver_bad_line, ver_bad_err = HARNESS.validate_version(
+            _make_cmd_result(huge_str)
+        )
+        self.assertFalse(ver_bad_ok)
+        self.assertLessEqual(len(ver_bad_line), 128)
+        self.assertLessEqual(len(ver_bad_err), 500)
+
+        ver_long_ok, ver_long_line, ver_long_err = HARNESS.validate_version(
+            _make_cmd_result("af 0.16.0 " + huge_str)
+        )
+        self.assertTrue(ver_long_ok)
+        self.assertIsNone(ver_long_err)
+        self.assertLessEqual(len(ver_long_line), 128)
+
+        # 6. validate_pkg_lock_output, validate_trust_dev_init_output, validate_pin_output
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work_dir = tmp_path / "work"
+            _copy_writable_tree(GOLDEN_DIR, work_dir)
+            state_dir = tmp_path / "state"
+            state_dir.mkdir(mode=0o700)
+            trust_file = tmp_path / "dev-trust.toml"
+            trust_file.write_text(
+                f'schema = "{huge_str}"\n[anchor]\nminimum_serial = 1\ntrust = ""\n',
+                encoding="utf-8",
+            )
+            t_ok, t_err, _, _ = HARNESS.validate_trust_dev_init_output(
+                _make_cmd_result(json.dumps({"trust": str(trust_file)})), trust_file
+            )
+            self.assertFalse(t_ok)
+            self.assertLessEqual(len(t_err), 500)
+
+            lock_path = work_dir / "afl.lock"
+            lock_path.write_text(
+                json.dumps(
+                    {
+                        "schema": huge_array,
+                        "closure": valid_closure,
+                        "closure_digest": valid_closure_digest,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            l_ok, l_err, _ = HARNESS.validate_pkg_lock_output(
+                _make_cmd_result(
+                    json.dumps({"lock": str(lock_path), "closure_digest": valid_closure_digest})
+                ),
+                work_dir,
+                suite01.workflow_sha256,
+            )
+            self.assertFalse(l_ok)
+            self.assertLessEqual(len(l_err), 500)
+
+            p_ok, p_err, _ = HARNESS.validate_pin_output(
+                _make_cmd_result(
+                    json.dumps(
+                        {
+                            "pin_digest": "sha256:" + "a" * 64,
+                            "pin": {
+                                "schema": huge_array,
+                                "source": str(work_dir / sc01.afl),
+                                "env": str(work_dir / "afl.env.toml"),
+                                "trust": str(trust_file),
+                                "policy": str(work_dir / sc01.policy),
+                                "source_digest": suite01.workflow_sha256,
+                                "ir_digest": ir_digest,
+                                "closure_digest": valid_closure_digest,
+                                "environment_digest": "sha256:" + "b" * 64,
+                                "trust_digest": "sha256:" + "c" * 64,
+                                "trust_document_digest": "sha256:" + "d" * 64,
+                                "policy_digest": "sha256:" + "e" * 64,
+                            },
+                        }
+                    )
+                ),
+                sc01,
+                work_dir,
+                trust_file,
+                state_dir,
+                expected_source_digest=suite01.workflow_sha256,
+                expected_env_digest="sha256:" + "b" * 64,
+                expected_policy_digest="sha256:" + "e" * 64,
+                expected_trust_document_digest="sha256:" + "d" * 64,
+                expected_trust_digest="sha256:" + "c" * 64,
+                expected_closure_digest=valid_closure_digest,
+            )
+            self.assertFalse(p_ok)
+            self.assertLessEqual(len(p_err), 500)
+
+        # 7. End-to-end subprocess checks under active PYTHONIOENCODING=ascii:
+        #    (a) fake af returning 5 MB array in check.schema -> bounded stdout, --out, stderr
+        #    (b) malformed fixture with 5 MB array in fixture.schema -> bounded stdout, --out, stderr
+        ascii_env = self._make_verified_ascii_stdio_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_af = tmp_path / "fake-af"
+            _write_fake_af_script(fake_af)
+
+            bloated_check_af = tmp_path / "bloated-check-af"
+            bloated_check_af.write_text(
+                f"""#!{sys.executable}
+import json, subprocess, sys
+args = sys.argv[1:]
+if len(args) >= 2 and args[:2] == ["lang", "check"]:
+    print(json.dumps({{
+        "schema": ["x" * 1000] * 5000,
+        "source_digest": "sha256:" + "0" * 64,
+        "error_count": 0,
+        "warning_count": 0,
+        "diagnostics": [],
+    }}))
+    sys.exit(0)
+proc = subprocess.run([{str(fake_af)!r}, *args], capture_output=False)
+sys.exit(proc.returncode)
+""",
+                encoding="utf-8",
+            )
+            bloated_check_af.chmod(0o755)
+            out_check = tmp_path / "check-report.json"
+            proc_chk = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    str(bloated_check_af),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                    "--out",
+                    str(out_check),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="ascii",
+                errors="strict",
+                env=ascii_env,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc_chk.returncode, 1)
+            self.assertNotIn("Traceback", proc_chk.stderr)
+            file_chk_raw = out_check.read_text(encoding="ascii")
+            self.assertLess(len(proc_chk.stdout), 30_000)
+            self.assertLess(len(file_chk_raw), 30_000)
+            self.assertLess(len(proc_chk.stderr), 4_000)
+            chk_stdout_doc = HARNESS.parse_json_strict(proc_chk.stdout, "stdout")
+            chk_file_doc = HARNESS.parse_json_strict(file_chk_raw, "--out")
+            chk_stderr_doc = HARNESS.parse_json_strict(proc_chk.stderr, "stderr")
+            self.assertEqual(chk_stdout_doc, chk_file_doc)
+            self.assertFalse(chk_file_doc["passed"])
+            self.assertEqual(chk_stderr_doc["error"], "golden e2e harness failed")
+
+            bad_suite_dir = tmp_path / "bad-suite"
+            _copy_writable_tree(GOLDEN_DIR, bad_suite_dir)
+            sim01_path = bad_suite_dir / sc01.sim
+            sim01 = json.loads(sim01_path.read_text(encoding="utf-8"))
+            sim01["schema"] = huge_array
+            sim01_path.write_text(json.dumps(sim01), encoding="utf-8")
+            out_fix = tmp_path / "fixture-report.json"
+            proc_fix = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SCRIPT),
+                    "--af-bin",
+                    str(fake_af),
+                    "--suite-dir",
+                    str(bad_suite_dir),
+                    "--seeds",
+                    "1",
+                    "--redact",
+                    "--out",
+                    str(out_fix),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="ascii",
+                errors="strict",
+                env=ascii_env,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc_fix.returncode, 1)
+            self.assertNotIn("Traceback", proc_fix.stderr)
+            file_fix_raw = out_fix.read_text(encoding="ascii")
+            self.assertLess(len(proc_fix.stdout), 30_000)
+            self.assertLess(len(file_fix_raw), 30_000)
+            self.assertLess(len(proc_fix.stderr), 4_000)
+            fix_stdout_doc = HARNESS.parse_json_strict(proc_fix.stdout, "stdout")
+            fix_file_doc = HARNESS.parse_json_strict(file_fix_raw, "--out")
+            fix_stderr_doc = HARNESS.parse_json_strict(proc_fix.stderr, "stderr")
+            self.assertEqual(fix_stdout_doc, fix_file_doc)
+            self.assertFalse(fix_file_doc["passed"])
+            self.assertEqual(fix_stderr_doc["error"], "golden e2e harness failed")
 
 
 if __name__ == "__main__":
