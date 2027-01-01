@@ -3,14 +3,17 @@
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use af_connector::protocol::InvocationMode;
 use af_connector::{
     Connector, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
-    InferenceEndpoint, InferenceTransport, InferenceTransportError, Invocation,
+    InferenceEndpoint, InferenceTransport, InferenceTransportError, Invocation, ReleasePoint,
     protocol::{
         AgentMessage, EffectClass, HostMessage, InferenceCall, InferenceMessage, InferenceRequest,
         InferenceResponse, InferenceResult, InferenceRole, InferenceUsage, read_frame, write_frame,
@@ -596,6 +599,53 @@ impl Configuration {
                 .is_some_and(|amount| amount <= self.hard_cost_cap_microusd)
     }
 
+    /// Check the actual serialized single-turn request before spending the
+    /// one-use job. The adapter repeats these checks on the live invocation.
+    pub(super) fn check_fixed_request(
+        &self,
+        mut arguments: Value,
+        result_type: &Value,
+    ) -> reducer::Result<()> {
+        let route = self.codex.as_ref().ok_or(Error::InvalidDeclaration)?;
+        if !super::protected::supports_resolved_context(&arguments["context"]) {
+            return Err(Error::InvalidArguments.into());
+        }
+        let input = arguments["context"]["max_tokens"]
+            .as_u64()
+            .ok_or(afl_engine::storage::Error::Budget)?;
+        let ceiling = self.harness.ceiling;
+        let output = output_capacity(ceiling, input, self.max_output_tokens)?;
+        arguments["model"] = Value::String(route.model.clone());
+        arguments["effort"] = Value::String(route.effort.clone());
+        arguments["max_output_tokens"] = Value::from(output);
+        if self.has_declared_context(&arguments) {
+            // Protected contexts cannot have mounts or workspace access.
+            context::prepare(None, &mut arguments, self.max_request_bytes, None)?;
+        }
+        let derived;
+        let schema = match self.harness.result_schema.as_ref() {
+            Some(schema) => schema,
+            None => {
+                derived =
+                    json_schema_from_ir_type(result_type).map_err(|_| Error::InvalidDeclaration)?;
+                &derived
+            }
+        };
+        af_connector::Operation::new(self.harness.operation.clone(), schema)?
+            .validate_arguments(&arguments)?;
+        let request = inference_request(&arguments)?;
+        let body = bounded_model_body(&request, schema, false, self.max_request_bytes, input)?;
+        check_worst_case_budget(
+            &route.pricing,
+            body.len() as u64,
+            input,
+            u64::from(output),
+            1,
+            ceiling,
+            Some(self.hard_cost_cap_microusd),
+        )
+    }
+
     pub(super) fn declaration(
         &self,
         id: &str,
@@ -852,7 +902,7 @@ pub(super) struct ProviderAdapter<'a> {
     connector: Option<Connector>,
     bearer: String,
     signer: minisign::SecretKey,
-    managed: Option<std::sync::Arc<ManagedInvocation>>,
+    managed: Option<Arc<ManagedInvocation>>,
 }
 
 struct ManagedInvocation {
@@ -862,10 +912,56 @@ struct ManagedInvocation {
 }
 
 impl ManagedInvocation {
-    fn acquire(&self) -> Option<Box<dyn Send + Sync>> {
-        super::protected::checked_release(&self.access, &self.run, &self.trust)
-            .ok()
-            .map(|lock| Box::new(lock) as Box<dyn Send + Sync>)
+    fn acquire(&self, point: ReleasePoint, blocked: &AtomicBool) -> Option<Box<dyn Send + Sync>> {
+        let point = match point {
+            ReleasePoint::Check => "check",
+            ReleasePoint::Harness => "harness",
+            ReleasePoint::Provider => "provider",
+        };
+        match super::protected::checked_release_at(&self.access, &self.run, &self.trust, point) {
+            Ok(lock) => Some(Box::new(lock)),
+            Err(afl_engine::approval::Error::Trust("E_OWNER_DENIED")) => None,
+            Err(_) => {
+                blocked.store(true, Ordering::Release);
+                None
+            }
+        }
+    }
+}
+
+// Never share a delivery observation across calls on the same provider.
+#[derive(Default)]
+struct ManagedAttempt {
+    sent: bool,
+    blocked: Arc<AtomicBool>,
+}
+
+impl ManagedAttempt {
+    fn classify(&self, cause: reducer::Error) -> reducer::Error {
+        if self.sent
+            || matches!(
+                cause,
+                reducer::Error::ProviderTerminal { .. }
+                    | reducer::Error::ObservedProviderUsage { .. }
+            )
+        {
+            return cause;
+        }
+        // A confirmed denial is a refusal. A withdrawn job still blocks
+        // publication of that refusal at the claim-bound release check.
+        let status = if self.blocked.load(Ordering::Acquire)
+            || cause
+                .managed_authority_block()
+                .is_some_and(|code| code != "E_OWNER_DENIED")
+        {
+            ProviderStatus::Blocked
+        } else {
+            ProviderStatus::NotSent
+        };
+        reducer::Error::ProviderTerminal {
+            status,
+            usage: None,
+        }
     }
 }
 
@@ -990,6 +1086,7 @@ impl ProviderWorkerHandler<'_> {
                     .and_then(|transport| transport.with_invocation(identity, mode))
                     .map_err(|error| error.to_string())?,
                 fence,
+                None,
             )
             .map(|(value, usage)| (value, usage.map(Into::into)))
             .map_err(|error| match error {
@@ -1072,12 +1169,10 @@ impl ProviderAdapter<'_> {
     }
 
     fn output_tokens(&self, call: &Call<'_>) -> reducer::Result<u32> {
-        let remaining = call.arguments["context"]["max_tokens"]
+        let input = call.arguments["context"]["max_tokens"]
             .as_u64()
-            .and_then(|tokens| call.pin.ceiling.tokens.checked_sub(tokens))
-            .filter(|remaining| *remaining > 0)
             .ok_or(afl_engine::storage::Error::Budget)?;
-        Ok(remaining.min(u64::from(self.config.max_output_tokens)) as u32)
+        output_capacity(call.pin.ceiling, input, self.config.max_output_tokens)
     }
 
     fn https(&self) -> std::result::Result<HttpsInference, Error> {
@@ -1090,16 +1185,12 @@ impl ProviderAdapter<'_> {
     }
 }
 
-impl Adapter for ProviderAdapter<'_> {
-    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
-        self.dispatch_with_usage(call, effect)
-            .map(|(value, _)| value)
-    }
-
-    fn dispatch_with_usage(
+impl ProviderAdapter<'_> {
+    fn dispatch_attempt(
         &self,
         call: &Call<'_>,
         effect: &EffectRequest,
+        attempt: Option<&mut ManagedAttempt>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         if let Some(guard) = &self.managed {
             if effect.run_id != guard.run.run_id
@@ -1178,7 +1269,27 @@ impl Adapter for ProviderAdapter<'_> {
         if self.config.model_route().is_some() {
             arguments["max_output_tokens"] = Value::from(output);
         }
-        self.turn(call, arguments, deadline, output, None)
+        self.turn(call, arguments, deadline, output, None, attempt)
+    }
+}
+
+impl Adapter for ProviderAdapter<'_> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        self.dispatch_with_usage(call, effect)
+            .map(|(value, _)| value)
+    }
+
+    fn dispatch_with_usage(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        if self.managed.is_none() {
+            return self.dispatch_attempt(call, effect, None);
+        }
+        let mut attempt = ManagedAttempt::default();
+        self.dispatch_attempt(call, effect, Some(&mut attempt))
+            .map_err(|cause| attempt.classify(cause))
     }
 
     fn reconcile(
@@ -1220,7 +1331,7 @@ impl ProviderAdapter<'_> {
             if !self.config.supports_managed(self.settings) {
                 return Err(refused("E_PROTECTED_ROUTE_UNAVAILABLE"));
             }
-            self.managed = Some(std::sync::Arc::new(ManagedInvocation {
+            self.managed = Some(Arc::new(ManagedInvocation {
                 access: access.clone(),
                 run: run.clone(),
                 trust: trust.clone(),
@@ -1248,6 +1359,7 @@ impl ProviderAdapter<'_> {
         arguments: &Value,
         deadline: Instant,
         max_output_tokens: u32,
+        attempt: Option<&ManagedAttempt>,
     ) -> reducer::Result<af_connector::InferencePermit> {
         let mut deadline_unix_ms = super::now()
             .ok()
@@ -1296,7 +1408,8 @@ impl ProviderAdapter<'_> {
             &self.config.minisign_public_key,
         )?;
         if let Some(guard) = self.managed.clone() {
-            return Ok(permit.with_release_guard(move || guard.acquire())?);
+            let blocked = attempt.ok_or(Error::PermitDenied)?.blocked.clone();
+            return Ok(permit.with_release_guard_at(move |point| guard.acquire(point, &blocked))?);
         }
         Ok(permit)
     }
@@ -1308,6 +1421,7 @@ impl ProviderAdapter<'_> {
         deadline: Instant,
         max_output_tokens: u32,
         result_schema: Option<&Value>,
+        attempt: Option<&mut ManagedAttempt>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let https = self.https()?;
         call.with_local_worker_fence_usage(|fence| {
@@ -1319,6 +1433,7 @@ impl ProviderAdapter<'_> {
                 result_schema,
                 https,
                 fence,
+                attempt,
             )
         })
     }
@@ -1333,6 +1448,7 @@ impl ProviderAdapter<'_> {
         result_schema: Option<&Value>,
         mut https: HttpsInference,
         fence: Option<&af_connector::WorkerFence>,
+        attempt: Option<&mut ManagedAttempt>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         self.materialize_memory_context(call, &mut arguments)?;
         let derived_schema = match result_schema {
@@ -1421,7 +1537,8 @@ impl ProviderAdapter<'_> {
                 Ok(val)
             }
         };
-        let permit = self.inference_permit(&arguments, deadline, max_output_tokens)?;
+        let permit =
+            self.inference_permit(&arguments, deadline, max_output_tokens, attempt.as_deref())?;
         let invocation = Invocation {
             operation: AGENT,
             arguments,
@@ -1446,10 +1563,19 @@ impl ProviderAdapter<'_> {
                 expected_body,
                 usage: None,
                 managed_terminal: None,
+                #[cfg(test)]
+                fixture_sent: false,
             };
             let result = active_connector
                 .invoke_inference_fenced(invocation, vec![], permit, &mut transport, fence)
                 .and_then(normalize_if_derived);
+            if let Some(attempt) = attempt {
+                attempt.sent = transport.https.managed_request_sent();
+                #[cfg(test)]
+                {
+                    attempt.sent |= transport.fixture_sent;
+                }
+            }
             if let Some(status) = transport.managed_terminal
                 && (status != ProviderStatus::Completed
                     || transport.usage.is_none()
@@ -1579,6 +1705,8 @@ struct ModelTransport<'a> {
     expected_body: String,
     usage: Option<Allowance>,
     managed_terminal: Option<ProviderStatus>,
+    #[cfg(test)]
+    fixture_sent: bool,
 }
 
 impl InferenceTransport for ModelTransport<'_> {
@@ -1615,11 +1743,15 @@ impl InferenceTransport for ModelTransport<'_> {
         // The request and parser are the same for production HTTPS and the disposable fixture.
         #[cfg(test)]
         let bytes = if let Some(socket) = &self.adapter.config.fixture_socket {
-            FixtureTransport {
-                path: socket,
-                https: &self.https,
+            if self.adapter.managed.is_some() {
+                FixtureTransport::post(socket, context, &body, &mut self.fixture_sent)?
+            } else {
+                FixtureTransport {
+                    path: socket,
+                    https: &self.https,
+                }
+                .exchange(context, &body)?
             }
-            .exchange(context, &body)?
         } else {
             self.https.post_json(context, &body)?
         };
@@ -1746,6 +1878,15 @@ fn inference_request(arguments: &Value) -> std::result::Result<InferenceRequest,
     })
 }
 
+fn output_capacity(ceiling: Allowance, input: u64, max_output_tokens: u32) -> reducer::Result<u32> {
+    let remaining = ceiling
+        .tokens
+        .checked_sub(input)
+        .filter(|remaining| *remaining > 0)
+        .ok_or(afl_engine::storage::Error::Budget)?;
+    Ok(remaining.min(u64::from(max_output_tokens)) as u32)
+}
+
 fn check_worst_case_budget(
     pricing: &Pricing,
     body_bytes: u64,
@@ -1805,6 +1946,47 @@ fn bounded_model_body(
         return Err(afl_engine::storage::Error::Budget.into());
     }
     Ok(body)
+}
+
+#[cfg(test)]
+#[test]
+fn unsent_refusal_and_transient_block_never_replace_wire_evidence() {
+    use reducer::Error::ProviderTerminal;
+    let mut attempt = ManagedAttempt::default();
+    let refused = || reducer::Error::Connector(Error::PermitDenied);
+    assert!(matches!(
+        attempt.classify(afl_engine::storage::Error::Budget.into()),
+        ProviderTerminal {
+            status: ProviderStatus::NotSent,
+            usage: None
+        }
+    ));
+    attempt.blocked.store(true, Ordering::Release);
+    assert!(matches!(
+        attempt.classify(refused()),
+        ProviderTerminal {
+            status: ProviderStatus::Blocked,
+            usage: None
+        }
+    ));
+    // The same error after a positive request write goes to the reducer's
+    // unresolved dispatch path. A provider terminal always takes precedence.
+    attempt.sent = true;
+    assert!(matches!(
+        attempt.classify(refused()),
+        reducer::Error::Connector(Error::PermitDenied)
+    ));
+    let completed = ProviderTerminal {
+        status: ProviderStatus::Completed,
+        usage: None,
+    };
+    assert!(matches!(
+        attempt.classify(completed),
+        ProviderTerminal {
+            status: ProviderStatus::Completed,
+            usage: None
+        }
+    ));
 }
 
 #[cfg(test)]
@@ -2241,7 +2423,7 @@ impl FixtureTransport<'_> {
         body: &str,
     ) -> std::result::Result<Vec<u8>, InferenceTransportError> {
         let Some((identity, mode)) = self.https.invocation() else {
-            return Self::post(self.path, context, body);
+            return Self::post(self.path, context, body, &mut false);
         };
         let request = match mode {
             InvocationMode::Execute => {
@@ -2249,7 +2431,7 @@ impl FixtureTransport<'_> {
             }
             InvocationMode::Reconcile => serde_json::json!({"method":"GET", "identity":identity}),
         };
-        let bytes = Self::post(self.path, context, &request.to_string())?;
+        let bytes = Self::post(self.path, context, &request.to_string(), &mut false)?;
         match mode {
             InvocationMode::Execute => Ok(bytes),
             InvocationMode::Reconcile => af_connector::recovered_response(&bytes, identity),
@@ -2260,6 +2442,7 @@ impl FixtureTransport<'_> {
         path: &Path,
         context: InferenceContext<'_>,
         body: &str,
+        sent: &mut bool,
     ) -> std::result::Result<Vec<u8>, InferenceTransportError> {
         use std::{
             io::{self, Read, Write},
@@ -2279,13 +2462,18 @@ impl FixtureTransport<'_> {
         socket
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .map_err(|_| InferenceTransportError)?;
-        let guard = context
-            .acquire_release()
-            .map_err(|_| InferenceTransportError)?;
-        socket
-            .write_all(body.as_bytes())
-            .map_err(|_| InferenceTransportError)?;
-        drop(guard);
+        let mut bytes = body.as_bytes();
+        while !bytes.is_empty() {
+            let _guard = context
+                .acquire_release()
+                .map_err(|_| InferenceTransportError)?;
+            let n = socket.write(bytes).map_err(|_| InferenceTransportError)?;
+            if n == 0 {
+                return Err(InferenceTransportError);
+            }
+            *sent = true;
+            bytes = &bytes[n..];
+        }
         socket
             .shutdown(Shutdown::Write)
             .map_err(|_| InferenceTransportError)?;

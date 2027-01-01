@@ -12,7 +12,7 @@ fn withdrawal_while_connecting_suppresses_the_entire_post() {
     for outcome in ["withdrawn", "cancelled", "expired", "active"] {
         let active = Arc::new(AtomicBool::new(true));
         let grant = Arc::clone(&active);
-        let check = move || {
+        let check = move |_| {
             grant
                 .load(Ordering::Acquire)
                 .then_some(Box::new(()) as ReleaseGuard)
@@ -81,7 +81,7 @@ fn pinned_socket_rechecks_each_send_and_never_flushes_after_denial() {
     let grant = Arc::clone(&active);
     let held = Arc::new(AtomicBool::new(false));
     let probe = Arc::clone(&held);
-    let check = move || {
+    let check = move |_| {
         grant.load(Ordering::Acquire).then(|| {
             assert!(!probe.swap(true, Ordering::AcqRel));
             Box::new(Probe(Arc::clone(&probe))) as ReleaseGuard
@@ -117,6 +117,51 @@ fn pinned_socket_rechecks_each_send_and_never_flushes_after_denial() {
     let mut bytes = Vec::new();
     peer.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"setup");
+}
+
+#[test]
+fn only_a_positive_post_write_makes_a_failed_exchange_uncertain() {
+    for allow_prefix in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut binding = binding(b"fixture");
+        binding.endpoint.port = listener.local_addr().unwrap().port();
+        let cancelled = AtomicBool::new(false);
+        let allowed = AtomicBool::new(allow_prefix);
+        let release = move |point| {
+            (point != ReleasePoint::Provider || allowed.swap(false, Ordering::AcqRel))
+                .then_some(Box::new(()) as ReleaseGuard)
+        };
+        let mut sent = false;
+        let mut socket = Socket::connect(InferenceContext {
+            binding: &binding,
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancellation: &cancelled,
+            release_check: Some(&release),
+        })
+        .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        socket.write_all(b"setup").unwrap();
+        socket.request_sent = Some(&mut sent);
+        if allow_prefix {
+            socket.write_all(b"P").unwrap();
+        }
+        assert_eq!(
+            socket.write(b"OST").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        drop(socket);
+        assert_eq!(sent, allow_prefix);
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(
+            received.as_slice(),
+            if allow_prefix {
+                b"setupP".as_slice()
+            } else {
+                b"setup".as_slice()
+            }
+        );
+    }
 }
 
 #[test]

@@ -215,7 +215,7 @@ impl Configuration {
             arguments,
             deadline,
             adapter.config.max_request_bytes,
-            |arguments, schema| adapter.turn(call, arguments, deadline, output, schema),
+            |arguments, schema| adapter.turn(call, arguments, deadline, output, schema, None),
         )
     }
 

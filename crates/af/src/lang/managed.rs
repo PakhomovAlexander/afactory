@@ -281,9 +281,9 @@ impl Access {
     pub(super) fn release_guard(&self) -> Result<File> {
         let path = self.root.join("release.lock");
         let lock = control_file(&path)?;
-        fs2::FileExt::try_lock_shared(&lock).map_err(|_| DENIED)?;
+        fs2::FileExt::try_lock_shared(&lock).map_err(|_| UNAVAILABLE)?;
         if generation(&lock)? != generation(&control_file(&path)?)? {
-            return Err(DENIED);
+            return Err(UNAVAILABLE);
         }
         Ok(lock)
     }

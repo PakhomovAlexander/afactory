@@ -1,6 +1,6 @@
 //! One direct HTTP/1.1 POST on a fresh, authenticated connection. A subprocess
 //! accepting a request before it connects cannot enforce withdrawal during TLS.
-use super::InferenceContext;
+use super::{InferenceContext, ReleasePoint};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::{self, AddressFamily, SocketType};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
@@ -19,8 +19,9 @@ pub(super) fn post(
     bearer: &str,
     body: &str,
     limit: usize,
+    sent: &mut bool,
 ) -> io::Result<Vec<u8>> {
-    exchange(context, bearer, body, limit, || connect(context))
+    exchange(context, bearer, body, limit, || connect(context, sent))
 }
 
 fn exchange<S: Read + Write>(
@@ -51,7 +52,10 @@ fn exchange<S: Read + Write>(
     response(BufReader::new(stream), limit)
 }
 
-fn connect(context: InferenceContext<'_>) -> io::Result<StreamOwned<ClientConnection, Socket<'_>>> {
+fn connect<'a>(
+    context: InferenceContext<'a>,
+    sent: &'a mut bool,
+) -> io::Result<StreamOwned<ClientConnection, Socket<'a>>> {
     let endpoint = &context.binding.endpoint;
     let name =
         ServerName::try_from(endpoint.hostname.clone()).map_err(|_| ErrorKind::InvalidInput)?;
@@ -71,6 +75,9 @@ fn connect(context: InferenceContext<'_>) -> io::Result<StreamOwned<ClientConnec
             return Err(ErrorKind::UnexpectedEof.into());
         }
     }
+    // Early data is disabled. Finish all TLS setup traffic before recording
+    // possible delivery of a POST. A failed setup alone sends no request.
+    socket.request_sent = Some(sent);
     Ok(StreamOwned::new(tls, socket))
 }
 
@@ -78,6 +85,7 @@ struct Socket<'a> {
     stream: TcpStream,
     context: InferenceContext<'a>,
     failed: bool,
+    request_sent: Option<&'a mut bool>,
 }
 
 impl<'a> Socket<'a> {
@@ -103,6 +111,7 @@ impl<'a> Socket<'a> {
             stream,
             context,
             failed: false,
+            request_sent: None,
         };
         if !context.is_active() {
             return Err(ErrorKind::PermissionDenied.into());
@@ -157,7 +166,11 @@ impl<'a> Socket<'a> {
             // admission even if the TLS stream tries to flush buffered data.
             let _guard = if flags == PollFlags::OUT {
                 self.context
-                    .acquire_release()
+                    .acquire_at(if self.request_sent.is_some() {
+                        ReleasePoint::Provider
+                    } else {
+                        ReleasePoint::Check
+                    })
                     .map_err(|_| ErrorKind::PermissionDenied)?
             } else {
                 None
@@ -167,6 +180,12 @@ impl<'a> Socket<'a> {
                     if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
                 {
                     continue;
+                }
+                Ok(n) if n > 0 && flags == PollFlags::OUT => {
+                    if let Some(sent) = &mut self.request_sent {
+                        **sent = true;
+                    }
+                    return Ok(n);
                 }
                 result => return result,
             }

@@ -146,9 +146,9 @@ impl Access {
             self.recheck()?;
             return Err(reason.code());
         }
-        if let Some(ready) = ready {
+        if let Some(ready) = ready.as_deref() {
             let (id, expected, effects): (String, String, Vec<receipt::Effect>) =
-                serde_json::from_slice(&ready).map_err(|_| BAD_RECORD)?;
+                serde_json::from_slice(ready).map_err(|_| BAD_RECORD)?;
             if id != run_id || expected != digest(result.as_deref().ok_or(BAD_RECORD)?) {
                 return Err(BAD_RECORD);
             }
@@ -188,17 +188,34 @@ impl Access {
         } else if proof.is_some() {
             return Err(BAD_RECORD);
         }
-        if let Some(staged) = result {
-            serde_json::from_slice::<serde::de::IgnoredAny>(&staged).map_err(|_| BAD_RECORD)?;
-        } else if self.require_runner().is_ok()
-            && !self.launch_active(&run_id)?
-            && let Some(reason) = crate::lang::lifecycle::managed_terminal_rejection(self, &run_id)
-                .map_err(|_| UNAVAILABLE)?
-        {
-            // The runner can see a committed failure even if it crashed before
-            // sharing the marker. Only recovery may publish it for other UIDs.
-            self.recheck()?;
-            return Err(reason.code());
+        if let Some(staged) = result.as_deref() {
+            // Seal can only reuse the exact canonical bytes. No retry can
+            // replace a staged file with a different encoding of the value.
+            let value = serde_json::from_slice(staged).map_err(|_| BAD_RECORD)?;
+            if af_contracts::canonical_json::canonicalize(&value).map_err(|_| BAD_RECORD)? != staged
+            {
+                return Err(BAD_RECORD);
+            }
+        }
+        if self.require_runner().is_ok() && !self.launch_active(&run_id)? {
+            use crate::lang::lifecycle::{ManagedCompletion, stopped_completion};
+            // Only the runner can compare unissued records with the private
+            // Store. A concurrent sealer may still add the missing records.
+            let completion = stopped_completion(self, &run_id).map_err(|_| UNAVAILABLE)?;
+            if let Some(staged) = result {
+                let ManagedCompletion::Ready(seal) = completion else {
+                    return Err(BAD_RECORD);
+                };
+                if staged != seal.result || ready.is_some_and(|bytes| bytes != seal.ready) {
+                    return Err(BAD_RECORD);
+                }
+            } else if matches!(completion, ManagedCompletion::Blocked) {
+                self.recheck()?;
+                return Err(MISSING);
+            } else if let ManagedCompletion::Rejected(reason) = completion {
+                self.recheck()?;
+                return Err(reason.code());
+            }
         }
         self.recheck()?;
         Err(PENDING)

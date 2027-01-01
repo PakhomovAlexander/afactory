@@ -451,6 +451,12 @@ pub trait Host {
         Ok(())
     }
 
+    /// Only the protected local provider path records confirmed pre-send
+    /// refusals. Ordinary launch and reconciliation semantics are unchanged.
+    fn managed_provider(&self) -> bool {
+        false
+    }
+
     /// Admit a pinned pool placement against `afl-env/1` before launching the call/agent.
     /// The returned `PoolLease` (including `launch.lock`) is held for the dispatch lifecycle.
     fn admit_placement(

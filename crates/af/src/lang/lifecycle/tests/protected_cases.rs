@@ -3,6 +3,8 @@ use super::*;
 use crate::lang::managed::{CLAIM_SCHEMA, canonical_digest};
 use std::os::unix::fs::PermissionsExt;
 
+mod recovery;
+
 const RUN: &[&str] = &["run", "pipeline.afl", "--inputs", "inputs.json"];
 const VERIFY: &[&str] = &["execution", "verify", "--job", "job-1"];
 const INPUT: &str = r#"{"count":3}"#;
@@ -360,7 +362,7 @@ fn admitted_native_run_is_verifiable_once_and_can_be_rechecked() {
     assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
 }
 
-fn execution_files(f: &Fixture) -> usize {
+pub(super) fn execution_files(f: &Fixture) -> usize {
     fs::read_dir(f.dir.path().join("control/afl"))
         .unwrap()
         .filter_map(|entry| entry.unwrap().file_name().into_string().ok())
@@ -760,15 +762,21 @@ workflow example {
             }
         }
     }
-    assert!(!protected::supports_resolved_context(
-        &json!({"mounts":{"report":"bytes"},"max_tokens":2048})
-    ));
-    assert!(!protected::supports_resolved_context(
-        &json!({"mounts":{},"max_tokens":0})
-    ));
-    assert!(protected::supports_resolved_context(
-        &json!({"mounts":{},"include":["hi"],"max_tokens":2048})
-    ));
+    let valid = json!({"mounts":{},"include":["hi"],"max_tokens":2048,"on_overflow":"fail"});
+    assert!(protected::supports_resolved_context(&valid));
+    for (field, invalid) in [
+        ("mounts", json!({"report":"bytes"})),
+        ("max_tokens", json!(0)),
+        ("include", json!([false])),
+        (
+            "filesystem",
+            json!({"entries":{"report.md":{"source":"report","access":"read_only"}}}),
+        ),
+    ] {
+        let mut context = valid.clone();
+        context[field] = invalid;
+        assert!(!protected::supports_resolved_context(&context), "{field}");
+    }
 }
 
 #[test]

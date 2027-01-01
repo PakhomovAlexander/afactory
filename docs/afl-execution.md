@@ -64,6 +64,11 @@ exits, recovery treats a launched request with no durable provider reply
 as uncertain. It never resends the request. A recorded completion without
 usable metering gives `E_INCOMPLETE_EXECUTION`. A recorded failure retains
 any observed usage. An explicit zero is distinct from a missing measurement.
+When the runner confirms that a request was refused before any POST bytes
+left the host, it records a failure without provider usage. If it could
+not read the authority, the runner reports a block without publishing a
+permanent failure. Restoring access cannot restart the spent job. Once a
+partial POST may have reached the provider, a lost reply stays uncertain.
 An unsealable checkpoint gives `E_SIZE_LIMIT` for oversized evidence or
 `E_INCOMPLETE_EXECUTION` for missing or inconsistent native observations.
 Corrupt records give `E_INVALID_EXECUTION_PROOF`. No rejection releases output.
@@ -216,6 +221,12 @@ usage and is refused before a claim. Every turn requires a bounded context
 with room for output. Tools, workspace access, artifact mounts, filesystem
 access, memory declarations and delegation are excluded. The runner opens
 the selected adapters and checks required local files before claiming.
+It uses the native expression evaluator to size the rendered request with
+its result schema, then checks the byte limit, token reservation and worst
+case price. Literals, declared inputs and defaults, policy and environment
+bindings can supply fixed values. Expressions that require a previous step,
+a running frame or dispatch are ineligible. The adapter repeats the checks
+at dispatch.
 
 The protected provider connection uses the pinned IP, authenticates the
 hostname with rustls and bundled WebPKI roots, and disables TLS early data.

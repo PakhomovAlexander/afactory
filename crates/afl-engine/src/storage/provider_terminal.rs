@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderStatus {
+    /// The adapter confirmed no provider request bytes were sent.
+    NotSent,
+    /// Authority was unavailable before any request byte could leave.
+    Blocked,
     Completed,
     Failed,
     Incomplete,
@@ -78,6 +82,10 @@ fn read(conn: &Connection, key: &EffectKey) -> Result<Option<Failure>> {
             (charged(amount.cost_microusd), charged(amount.tokens))
         });
     if !local
+        || (matches!(
+            terminal.status,
+            ProviderStatus::NotSent | ProviderStatus::Blocked
+        ) && terminal.usage.is_some())
         || terminal.encode()? != raw
         || reported != terminal.usage.is_some()
         || (cost, tokens) != expected
@@ -127,7 +135,7 @@ impl Store {
         Ok(())
     }
 
-    /// A terminal response without a usable result. Missing usage is distinct
+    /// A terminal attempt without a usable result. Missing usage is distinct
     /// from an explicit zero and never releases the reservation.
     pub fn provider_terminal(
         &self,
@@ -202,6 +210,8 @@ mod tests {
     #[test]
     fn terminal_status_and_usage_are_atomic_and_cannot_be_settled_again() {
         for (status, usage) in [
+            (ProviderStatus::NotSent, None),
+            (ProviderStatus::Blocked, None),
             (ProviderStatus::Completed, None),
             (
                 ProviderStatus::Failed,
@@ -259,6 +269,27 @@ mod tests {
             );
             assert_eq!(store.provider_terminal(key).unwrap(), Some((status, usage)));
             assert_eq!(store.provider_failure_usage(key).unwrap(), usage);
+        }
+    }
+
+    #[test]
+    fn untransmitted_attempts_cannot_invent_a_meter() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, effect) = launch(&dir);
+        for status in [ProviderStatus::NotSent, ProviderStatus::Blocked] {
+            assert!(
+                store
+                    .record_provider_terminal(
+                        &effect.key,
+                        status,
+                        Some(Allowance {
+                            cost_microusd: 0,
+                            tokens: 0
+                        })
+                    )
+                    .is_err()
+            );
+            assert_eq!(store.provider_terminal(&effect.key).unwrap(), None);
         }
     }
 

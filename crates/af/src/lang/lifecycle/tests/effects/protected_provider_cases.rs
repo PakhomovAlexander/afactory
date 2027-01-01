@@ -85,11 +85,16 @@ fn managed_context_is_required_and_cannot_mount_artifact_inputs() {
             "context ctx { mounts: { report: in.report },",
         );
     let missing = PROVIDER_WORKFLOW.replace(", context: ctx", "");
+    let filesystem = PROVIDER_WORKFLOW
+        .replace("  limits", "  inputs { report: ArtifactRef }\n  limits")
+        .replace("read_only: true", "read_only: true\n    filesystem_access: read_only")
+        .replace("context ctx {", r#"context ctx { filesystem: { entries: { "report.md": { source: in.report, access: read_only } } },"#);
     let empty = PROVIDER_WORKFLOW.replace("[\"fixture prompt\"]", "[]");
     let boolean = PROVIDER_WORKFLOW.replace("[\"fixture prompt\"]", "[true]");
     let too_large = PROVIDER_WORKFLOW.replace("max_tokens: 100", "max_tokens: 99999999");
     for (source, input) in [
         (&mounted, r#"{"report":"absent"}"#),
+        (&filesystem, r#"{"report":"absent"}"#),
         (&missing, "{}"),
         (&empty, "{}"),
         (&boolean, "{}"),
@@ -98,6 +103,7 @@ fn managed_context_is_required_and_cannot_mount_artifact_inputs() {
         let (f, listener) = prepared_for("codex-personal", source, input);
         assert_eq!(f.checked(RUN, 3)["code"], "E_PROTECTED_ROUTE_UNAVAILABLE");
         f.assert_unclaimed();
+        assert_eq!(protected_cases::execution_files(&f), 0);
         assert!(!f.dir.path().join("control/afl/runs.sqlite").exists());
         assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     }
@@ -203,11 +209,155 @@ fn principal_revoked_during_setup_prevents_provider_release() {
         .env("AF_TEST_REPLACE_ADMISSION_AT", "fixture-provider-send")
         .output()
         .unwrap();
-    assert!(!output.status.success());
+    assert_eq!(
+        Fixture::json_output(RUN, 1, output)["code"],
+        "E_EXECUTION_FAILED"
+    );
     assert!(!root.join("replacement.toml").exists());
     assert_eq!(fs::read(root.join("active.json")).unwrap(), active);
+    assert_not_sent(&f);
     assert!(!root.join("issued/job-1").exists());
     assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn temporary_authority_loss_before_provider_send_stays_blocked_after_restore() {
+    use afl_engine::storage::{EffectKey, ProviderStatus};
+    if !can_confine() {
+        assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+        return;
+    }
+    let (f, listener) = prepared("codex-personal");
+    let root = f.dir.path().join("control");
+    let host = fs::read_to_string(f.dir.path().join("host.toml")).unwrap();
+    f.write("control/replacement.toml", "not valid [");
+    let output = f
+        .protected(RUN)
+        .env("AF_TEST_REPLACE_ADMISSION_AT", "fixture-provider-send")
+        .output()
+        .unwrap();
+    assert_eq!(
+        Fixture::json_output(RUN, 3, output)["code"],
+        "E_ADMISSION_REQUIRED"
+    );
+    assert!(!root.join("replacement.toml").exists());
+    f.write("host.toml", &host);
+    let dir = root.join("records/job-1");
+    let (_, id, _): (Value, String, Value) =
+        serde_json::from_slice(&fs::read(dir.join("claim")).unwrap()).unwrap();
+    let verify = &["execution", "verify", "--job", "job-1"][..];
+    for args in [verify, &["status", &id], &["resume", &id], verify] {
+        let response = f.checked(args, 3);
+        assert_eq!(response["code"], "E_ADMISSION_REQUIRED");
+        assert_eq!(response["publish"], false);
+    }
+    let store = State(root.join("afl")).store_readonly().unwrap();
+    let snapshot = store.inspect_run(&id).unwrap().unwrap();
+    assert_eq!(snapshot.effects.len(), 1);
+    let key = EffectKey {
+        authority_instance_id: snapshot.effects[0].authority_id.clone(),
+        effect_id: snapshot.effects[0].effect_id.clone(),
+    };
+    assert_eq!(
+        store.provider_terminal(&key).unwrap(),
+        Some((ProviderStatus::Blocked, None))
+    );
+    assert!(store.checkpoint(&id, &terminal_frame()).unwrap().is_none());
+    assert!(!dir.join("failed").exists());
+    assert!(!root.join("issued/job-1").exists());
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn withdrawal_during_the_last_harness_or_provider_read_withholds_the_request() {
+    if !can_confine() {
+        assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+        return;
+    }
+    for point in ["harness", "provider"] {
+        for principal in [false, true] {
+            let (f, listener) = prepared("codex-personal");
+            let root = f.dir.path().join("control");
+            let replacement = if principal {
+                let mut host: Value =
+                    toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
+                        .unwrap();
+                host["revoked_principals"] = json!([STARTER]);
+                f.write("control/replacement.toml", &toml::to_string(&host).unwrap());
+                "replacement.toml"
+            } else {
+                let mut job: Value =
+                    serde_json::from_slice(&fs::read(root.join("active.json")).unwrap()).unwrap();
+                job["admitted"] = json!(false);
+                f.write("control/replacement.json", &job.to_string());
+                "replacement.json"
+            };
+            // Replace the file *inside* the final guarded read, after parsing
+            // but before the path generations are compared. No earlier check
+            // (including connection setup) can consume the replacement.
+            let output = f
+                .protected(RUN)
+                .env("AF_TEST_REPLACE_ADMISSION_AT", point)
+                .output()
+                .unwrap();
+            assert!(!root.join(replacement).exists(), "{point} {replacement}");
+            if principal {
+                assert_eq!(
+                    Fixture::json_output(RUN, 1, output)["code"],
+                    "E_EXECUTION_FAILED"
+                );
+                assert_not_sent(&f);
+            } else {
+                assert_eq!(Fixture::json_output(RUN, 3, output)["publish"], false);
+                assert_eq!(
+                    f.checked(&["execution", "verify", "--job", "job-1"], 3)["code"],
+                    "E_OWNER_DENIED"
+                );
+            }
+            if point == "provider" {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                assert_eq!(
+                    std::io::Read::read_to_end(&mut stream, &mut bytes).unwrap(),
+                    0
+                );
+            }
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+            assert!(!root.join("issued/job-1").exists());
+        }
+    }
+}
+
+fn assert_not_sent(f: &Fixture) {
+    use afl_engine::storage::{EffectKey, ProviderStatus};
+    let root = f.dir.path().join("control");
+    let dir = root.join("records/job-1");
+    let (_, id, _): (Value, String, Value) =
+        serde_json::from_slice(&fs::read(dir.join("claim")).unwrap()).unwrap();
+    let marker = fs::read(dir.join("failed")).unwrap();
+    let verify = &["execution", "verify", "--job", "job-1"][..];
+    for args in [verify, &["status", &id], &["resume", &id], verify] {
+        let rejection = f.checked(args, 1);
+        assert_eq!(rejection["code"], "E_EXECUTION_FAILED");
+        assert_eq!(rejection["publish"], false);
+    }
+    let store = State(root.join("afl")).store_readonly().unwrap();
+    let snapshot = store.inspect_run(&id).unwrap().unwrap();
+    assert_eq!(snapshot.effects.len(), 1);
+    let key = EffectKey {
+        authority_instance_id: snapshot.effects[0].authority_id.clone(),
+        effect_id: snapshot.effects[0].effect_id.clone(),
+    };
+    assert_eq!(
+        store.provider_terminal(&key).unwrap(),
+        Some((ProviderStatus::NotSent, None))
+    );
+    assert_eq!(store.provider_failure_usage(&key).unwrap(), None);
+    assert_eq!(fs::read(dir.join("failed")).unwrap(), marker);
+    assert!(!root.join("issued/job-1").exists());
 }
 
 #[test]
@@ -304,7 +454,9 @@ fn lost_protected_provider_reply_stays_uncertain_without_a_retry() {
     assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 }
 
+mod preflight;
 mod provider_terminal;
+mod recovery;
 
 #[test]
 fn owner_death_after_send_is_uncertain_but_a_live_owner_remains_pending() {

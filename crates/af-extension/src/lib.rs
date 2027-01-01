@@ -44,7 +44,7 @@ pub use broker::ReadPermit;
 pub use inference::{
     HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext, InferenceEndpoint,
     InferenceGrant, InferencePermit, InferenceTransport, InferenceTransportError,
-    MAX_STREAM_RESPONSE_BYTES, recovered_response,
+    MAX_STREAM_RESPONSE_BYTES, ReleasePoint, recovered_response,
 };
 #[cfg(unix)]
 use protocol::{
@@ -846,7 +846,7 @@ impl Connector {
         };
         let signals = [invocation.cancellation, &abort];
         if let Some(acquire) = &release_check {
-            drop(acquire().ok_or(Error::PermitDenied)?);
+            drop(acquire(ReleasePoint::Check).ok_or(Error::PermitDenied)?);
         }
         check_active()?;
         let output = match transport {
@@ -874,18 +874,33 @@ impl Connector {
                     |socket| {
                         if let Some(acquire) = release_check.as_deref() {
                             let mut first = Some(hello_frame);
+                            let mut arguments = true;
                             loop {
+                                let hello = first.is_some();
                                 let result = match first.take().map_or_else(
                                     || receive.recv_timeout(Duration::from_millis(50)),
                                     Ok,
                                 ) {
-                                    Ok(frame) => rpc_fd::write_managed_frame(
-                                        socket, &frame, acquire, deadline, &signals,
-                                    ),
+                                    Ok(frame) => {
+                                        // The first queued frame, after the Hello handshake,
+                                        // contains the private arguments. Idle waits never
+                                        // advance this boundary.
+                                        let point = if !hello && arguments {
+                                            arguments = false;
+                                            ReleasePoint::Harness
+                                        } else {
+                                            ReleasePoint::Check
+                                        };
+                                        rpc_fd::write_managed_frame(
+                                            socket, &frame, acquire, point, deadline, &signals,
+                                        )
+                                    }
                                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                                    Err(mpsc::RecvTimeoutError::Timeout) => acquire()
-                                        .ok_or(Error::PermitDenied)
-                                        .and_then(|_| check_active()),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        acquire(ReleasePoint::Check)
+                                            .ok_or(Error::PermitDenied)
+                                            .and_then(|_| check_active())
+                                    }
                                 };
                                 if let Err(error) = result {
                                     failure.lock().expect("failure lock").get_or_insert(error);

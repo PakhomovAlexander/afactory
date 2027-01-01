@@ -76,7 +76,7 @@ pub enum Error {
         source: Box<Error>,
         usage: storage::Allowance,
     },
-    #[error("AFL provider returned {status:?} without a usable result")]
+    #[error("AFL provider attempt ended with {status:?} and no usable result")]
     ProviderTerminal {
         status: storage::ProviderStatus,
         usage: Option<storage::Allowance>,
@@ -95,6 +95,32 @@ pub enum Error {
     Pool(#[from] crate::pool::PoolError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+impl Error {
+    /// Apply the same admission policy before dispatch and during recovery.
+    pub fn managed_authority_block(&self) -> Option<&'static str> {
+        match self {
+            Self::ProviderTerminal {
+                status: storage::ProviderStatus::Blocked,
+                ..
+            } => Some("E_ADMISSION_REQUIRED"),
+            Self::Invalid(code) | Self::Approval(approval::Error::Trust(code))
+                if matches!(
+                    *code,
+                    "E_OWNER_DENIED"
+                        | "E_ADMISSION_EXPIRED"
+                        | "E_STALE_ADMISSION"
+                        | "E_ADMISSION_REQUIRED"
+                        | "E_INVALID_ADMISSION"
+                        | "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+                ) =>
+            {
+                Some(*code)
+            }
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -296,6 +322,16 @@ impl Program {
     }
 
     fn bind_ir(ir: &Ir, inputs: &Value, policy: &Value, env: &Value) -> Result<State> {
+        Self::bind_ir_with_reducer(ir, inputs, policy, env, &Reducer::default())
+    }
+
+    fn bind_ir_with_reducer(
+        ir: &Ir,
+        inputs: &Value,
+        policy: &Value,
+        env: &Value,
+        reducer: &Reducer<'_>,
+    ) -> Result<State> {
         let mut state = State::default();
         state.values.insert("env".into(), env.clone());
         state
@@ -315,7 +351,7 @@ impl Program {
             let value = match inputs.get(name) {
                 Some(value) => decode_input(&field["type"], value)?,
                 None if !field["default"].is_null() => {
-                    Reducer::default().eval(&field["default"]["expression"], &state)?
+                    reducer.eval(&field["default"]["expression"], &state)?
                 }
                 None => return Err(Error::Reference(format!("in.{name}"))),
             };
@@ -1471,6 +1507,8 @@ impl<'a> From<&'a afl_ir::Opcode> for Step<'a> {
 #[derive(Default)]
 struct Reducer<'a> {
     replay: Option<replay::BindingReplay<'a>>,
+    /// Size a fixed request using only bindings available before launch.
+    fixed_provider_only: bool,
 }
 
 impl Reducer<'_> {

@@ -3330,8 +3330,12 @@ impl Host for Runtime<'_> {
             access
                 .check_run(&self.root_run_id)
                 .map_err(reducer::Error::Invalid)?;
+            return self
+                .host
+                .current_revocations()
+                .map_err(|_| reducer::Error::Invalid("E_ADMISSION_REQUIRED"));
         }
-        if self.publication.is_some() || self.host.managed.is_some() {
+        if self.publication.is_some() {
             return self
                 .host
                 .current_revocations()
@@ -3446,6 +3450,10 @@ impl Host for Runtime<'_> {
             .filter(|_| call.provider.is_none())
             .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
         Ok((connector, declaration))
+    }
+
+    fn managed_provider(&self) -> bool {
+        self.host.managed.is_some()
     }
 
     fn authorize_dispatch(&self, effect: &EffectRequest) -> reducer::Result<()> {

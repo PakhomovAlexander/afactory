@@ -210,6 +210,15 @@ pub(super) fn checked_release(
     context: &RunContext,
     trust: &VerifiedTrust,
 ) -> approval::Result<fs::File> {
+    checked_release_at(access, context, trust, "release-read")
+}
+
+pub(super) fn checked_release_at(
+    access: &Access,
+    context: &RunContext,
+    trust: &VerifiedTrust,
+    _point: &'static str,
+) -> approval::Result<fs::File> {
     let lock = access.release_guard().map_err(approval::Error::Trust)?;
     let generation = host::Host::generation().map_err(|_| approval::Error::Trust(MISSING))?;
     let revoked = host::Host::live_revocations().map_err(|_| approval::Error::Trust(MISSING))?;
@@ -217,8 +226,22 @@ pub(super) fn checked_release(
         .check_run(&context.run_id)
         .map_err(approval::Error::Trust)?;
     #[cfg(test)]
-    tests::protected_cases::change_authority_at("release-read");
-    if host::Host::generation().ok() != Some(generation) {
+    tests::protected_cases::change_authority_at(_point);
+    if host::Host::generation().map_err(|_| approval::Error::Trust(MISSING))? != generation {
+        // A new valid revocation and a temporarily unreadable policy are
+        // different outcomes. Neither permits release on this attempt.
+        let current =
+            host::Host::live_revocations().map_err(|_| approval::Error::Trust(MISSING))?;
+        if approval::check_run(
+            context,
+            trust,
+            &current,
+            now().map_err(|_| approval::Error::Expired)?,
+        )
+        .is_ok()
+        {
+            return Err(approval::Error::Trust(MISSING));
+        }
         return Err(approval::Error::Trust("E_OWNER_DENIED"));
     }
     access.check_generation().map_err(approval::Error::Trust)?;
@@ -386,6 +409,18 @@ fn launch(
         {
             return Err(refused(UNAVAILABLE));
         }
+        let route = host
+            .execution
+            .as_ref()
+            .and_then(|config| config.provider_config(alias))
+            .ok_or_else(|| refused(UNAVAILABLE))?;
+        let arguments = pin
+            .program
+            .fixed_provider_arguments(&op.path, &inputs.values, &pin.policy, &pin.env)
+            .map_err(|_| refused(UNAVAILABLE))?;
+        route
+            .check_fixed_request(arguments, &op.operands["result_type"])
+            .map_err(|_| refused(UNAVAILABLE))?;
     }
     access
         .matches_policy(binding.policy(), &pin.program.ir().outputs)
@@ -468,9 +503,13 @@ fn recover(run: &str) -> Result<Value> {
     if access.launch_active(run).map_err(refused)? {
         return Err(refused("E_PROOF_PENDING"));
     }
-    if let Some(reason) = managed_terminal_rejection(&access, run)? {
-        access.record_failure(run, reason).map_err(refused)?;
-        return Err(refused(reason.code()));
+    match stopped_completion(&access, run)? {
+        ManagedCompletion::Blocked => return Err(refused(MISSING)),
+        ManagedCompletion::Rejected(reason) => {
+            access.record_failure(run, reason).map_err(refused)?;
+            return Err(refused(reason.code()));
+        }
+        ManagedCompletion::Pending | ManagedCompletion::Ready(_) => {}
     }
     let state = State(access.state_dir().map_err(refused)?);
     let mut store = state.store(false)?;
@@ -499,6 +538,7 @@ fn finish_committed(access: &Access, store: &Store, context: &RunContext) -> Res
         return Err(refused(MISMATCH));
     }
     let seal = match managed_completion(access, store, id)? {
+        ManagedCompletion::Blocked => return Err(refused(MISSING)),
         ManagedCompletion::Rejected(reason) => {
             access.record_failure(id, reason).map_err(refused)?;
             return Err(refused(reason.code()));

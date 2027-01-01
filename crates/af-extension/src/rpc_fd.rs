@@ -1,7 +1,7 @@
 //! Descriptor transfer on the private launch socket.
 
 use crate::{
-    Error, MAX_MOUNTS, hex,
+    Error, MAX_MOUNTS, ReleasePoint, hex,
     inference::ReleaseCheck,
     protocol::{MountHandle, MountTransport, VerifiedReadOnly, valid_digest},
 };
@@ -243,6 +243,7 @@ pub(crate) fn write_managed_frame(
     socket: &UnixStream,
     mut bytes: &[u8],
     acquire: &ReleaseCheck,
+    point: ReleasePoint,
     deadline: Instant,
     signals: &[&AtomicBool],
 ) -> Result<(), Error> {
@@ -267,7 +268,8 @@ pub(crate) fn write_managed_frame(
         };
         // Never hold the authority lock while waiting for a stalled harness.
         // On a poll timeout, also notice withdrawal without requiring a drain.
-        let _guard = acquire().ok_or(Error::PermitDenied)?;
+        let _guard = acquire(if writable { point } else { ReleasePoint::Check })
+            .ok_or(Error::PermitDenied)?;
         remaining()?;
         if !writable {
             continue;

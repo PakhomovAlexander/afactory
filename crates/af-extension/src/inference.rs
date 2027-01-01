@@ -159,24 +159,39 @@ impl InferenceChallenge {
 pub struct InferencePermit(InferenceGrant, Option<Arc<ReleaseCheck>>);
 
 pub(crate) type ReleaseGuard = Box<dyn Send + Sync>;
-pub(crate) type ReleaseCheck = dyn Fn() -> Option<ReleaseGuard> + Send + Sync;
+pub(crate) type ReleaseCheck = dyn Fn(ReleasePoint) -> Option<ReleaseGuard> + Send + Sync;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleasePoint {
+    Check,
+    Harness,
+    Provider,
+}
 
 impl InferencePermit {
     /// Acquire a host-side guard that excludes authority updates through one
     /// nonblocking send. Failure permanently closes this single-use permit.
     pub fn with_release_guard(
-        mut self,
+        self,
         acquire: impl Fn() -> Option<ReleaseGuard> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        self.with_release_guard_at(move |_| acquire())
+    }
+
+    /// Identify the protected write independently of setup and liveness checks.
+    pub fn with_release_guard_at(
+        mut self,
+        acquire: impl Fn(ReleasePoint) -> Option<ReleaseGuard> + Send + Sync + 'static,
     ) -> Result<Self, Error> {
         if self.1.is_some() {
             return Err(Error::PermitDenied);
         }
         let denied = AtomicBool::new(false);
-        self.1 = Some(Arc::new(move || {
+        self.1 = Some(Arc::new(move |point| {
             if denied.load(Ordering::Acquire) {
                 return None;
             }
-            let guard = acquire();
+            let guard = acquire(point);
             if guard.is_none() {
                 denied.store(true, Ordering::Release);
             }
@@ -329,9 +344,13 @@ impl InferenceContext<'_> {
     /// Retain the returned guard until the write completes. An unguarded
     /// ordinary invocation returns Ok(None). A missing live grant is an error.
     pub fn acquire_release(&self) -> Result<Option<ReleaseGuard>, Error> {
+        self.acquire_at(ReleasePoint::Provider)
+    }
+
+    fn acquire_at(&self, point: ReleasePoint) -> Result<Option<ReleaseGuard>, Error> {
         let guard = self
             .release_check
-            .map(|acquire| acquire().ok_or(Error::PermitDenied))
+            .map(|acquire| acquire(point).ok_or(Error::PermitDenied))
             .transpose()?;
         if self.cancellation.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -343,7 +362,7 @@ impl InferenceContext<'_> {
     }
 
     pub fn is_active(&self) -> bool {
-        self.acquire_release().is_ok()
+        self.acquire_at(ReleasePoint::Check).is_ok()
     }
 }
 
@@ -371,6 +390,7 @@ pub struct HttpsInference {
     environment_digest: String,
     bearer: String,
     invocation: Option<(InvocationIdentity, InvocationMode)>,
+    managed_request_sent: bool,
 }
 
 #[derive(Deserialize)]
@@ -416,11 +436,18 @@ impl HttpsInference {
             environment_digest,
             bearer,
             invocation: None,
+            managed_request_sent: false,
         })
     }
 }
 
 impl HttpsInference {
+    /// Sticky for this transport. The first positive wire write after the TLS
+    /// handshake counts, even if a later write or the response fails.
+    pub fn managed_request_sent(&self) -> bool {
+        self.managed_request_sent
+    }
+
     /// Bind worker-owned identity and choose dispatch or a read-only outcome lookup.
     pub fn with_invocation(
         mut self,
@@ -507,8 +534,14 @@ impl HttpsInference {
             if self.invocation.is_some() || !headers.is_empty() {
                 return Err(InferenceTransportError);
             }
-            let bytes = managed::post(context, &self.bearer, body, max_bytes)
-                .map_err(|_| InferenceTransportError)?;
+            let bytes = managed::post(
+                context,
+                &self.bearer,
+                body,
+                max_bytes,
+                &mut self.managed_request_sent,
+            )
+            .map_err(|_| InferenceTransportError)?;
             if String::from_utf8_lossy(&bytes).contains(&self.bearer) {
                 return Err(InferenceTransportError);
             }

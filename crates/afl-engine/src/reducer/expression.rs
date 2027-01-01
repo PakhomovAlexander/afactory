@@ -1,6 +1,52 @@
 use serde_json::{Value, json};
 
-use super::{Error, Reducer, Result, State, execution::Host};
+use super::{Error, Program, Reducer, Result, State, execution::Host};
+
+impl Program {
+    /// Size a pinned provider request from already authenticated bindings.
+    /// There is no host, journal or workflow step here. Reject references
+    /// that need a running frame, a prior result or a control-flow decision.
+    pub fn fixed_provider_arguments(
+        &self,
+        path: &str,
+        inputs: &Value,
+        policy: &Value,
+        env: &Value,
+    ) -> Result<Value> {
+        let ops = &self.ir.opcodes;
+        let call = ops
+            .iter()
+            .find(|op| {
+                op.path == path
+                    && op.op == "call"
+                    && op.operands["operation"] == "@std/agent@1.run@1"
+            })
+            .ok_or(Error::Invalid("fixed provider call"))?;
+        let args = &call.operands["args"];
+        let name = args["context"]["expression"]["ref"]
+            .as_str()
+            .ok_or(Error::Invalid("fixed provider context"))?;
+        let context = ops
+            .iter()
+            .find(|op| op.path == name && op.op == "context")
+            .ok_or(Error::Invalid("fixed provider context"))?;
+        if context.operands.get("filesystem").is_some()
+            || !context.operands["mounts"]["expression"]["record"]
+                .as_object()
+                .is_some_and(|m| m.is_empty())
+        {
+            return Err(Error::Invalid("dynamic provider context"));
+        }
+        let reducer = Reducer {
+            fixed_provider_only: true,
+            replay: None,
+        };
+        let mut state = Self::bind_ir_with_reducer(&self.ir, inputs, policy, env, &reducer)?;
+        let value = reducer.context(&context.operands, &state)?;
+        state.values.insert(name.to_owned(), value);
+        reducer.values(args, &state)
+    }
+}
 
 impl Reducer<'_> {
     pub(super) fn values(&self, members: &Value, state: &State) -> Result<Value> {
@@ -31,6 +77,13 @@ impl Reducer<'_> {
             .iter()
             .next()
             .ok_or(Error::Invalid("empty expression"))?;
+        // An empty binding state already rejects missing references, but these
+        // expressions could take a branch or synthesize a value in that state.
+        if self.fixed_provider_only
+            && (fields.contains_key("dispatch") || matches!(kind.as_str(), "frame_key" | "settled"))
+        {
+            return Err(Error::Invalid("dynamic provider context"));
+        }
         // Multi-field expressions use named operands rather than a positional tuple.
         if let Some(operator) = expression["binary"].as_str() {
             let lhs = self.eval_with_host(&expression["lhs"], state, host)?;
@@ -187,4 +240,71 @@ fn binary(operator: &str, lhs: &Value, rhs: &Value) -> Result<Value> {
         }
         _ => return Err(Error::Invalid("unsupported binary operator")),
     })
+}
+
+#[test]
+fn fixed_provider_arguments_resolve_bindings_and_distinguish_data_from_operations() {
+    let source = r#"afl 1
+workflow example {
+  inputs { prompt: Text }
+  limits { max_wall: 65m, max_active_wall: 4m, max_cost_usd: 1 }
+  agent worker {
+    provider: env.fixture
+    timeout: 1m
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context ctx { include: [in.prompt], max_tokens: 100, on_overflow: fail }
+  step response = agent.run(agent: worker, context: ctx)
+  outputs { value: response.blockers }
+}
+"#;
+    let mut program = Program {
+        ir: afl_ir::compile("preflight.afl", source).unwrap().ir,
+        closure_digest: String::new(),
+    };
+    let resolve = |program: &Program| {
+        program.fixed_provider_arguments(
+            "response",
+            &json!({"prompt":"hello"}),
+            &json!({}),
+            &json!({"fixture":"fixture"}),
+        )
+    };
+    assert_eq!(
+        resolve(&program).unwrap()["context"]["include"],
+        json!(["hello"])
+    );
+    let ctx = program
+        .ir
+        .opcodes
+        .iter()
+        .position(|op| op.op == "context")
+        .unwrap();
+    let expression = |program: &mut Program, value: Value| {
+        program.ir.opcodes[ctx].operands["include"][0]["expression"] = value;
+    };
+    expression(
+        &mut program,
+        json!({"record":{
+            "dispatch":{"literal":"x"}, "frame_key":{"literal":true}, "settled":{"ref":"in.prompt"}
+        }}),
+    );
+    assert_eq!(
+        resolve(&program).unwrap()["context"]["include"],
+        json!([{"dispatch":"x", "frame_key":true, "settled":"hello"}])
+    );
+    for op in [
+        json!({"dispatch":[]}),
+        json!({"frame_key":true}),
+        json!({"settled":"target"}),
+    ] {
+        expression(&mut program, json!({"record":{"note":op}}));
+        assert!(matches!(
+            resolve(&program),
+            Err(Error::Invalid("dynamic provider context"))
+        ));
+    }
+    expression(&mut program, json!({"ref":"previous.value"}));
+    assert!(matches!(resolve(&program), Err(Error::Reference(_))));
 }

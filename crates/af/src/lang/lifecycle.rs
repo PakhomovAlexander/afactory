@@ -1092,8 +1092,9 @@ fn terminal<'a>(store: &Store, context: &'a RunContext) -> Result<Option<Status<
         .transpose()
 }
 
-enum ManagedCompletion {
+pub(super) enum ManagedCompletion {
     Pending,
+    Blocked,
     Rejected(Rejection),
     Ready(PreparedSeal),
 }
@@ -1104,29 +1105,34 @@ fn stopped_dispatch(
     access: &managed::Access,
     store: &Store,
     run_id: &str,
-) -> Result<Option<Rejection>> {
+) -> Result<ManagedCompletion> {
     use afl_engine::storage::{EffectKey, EffectStateKind, ProviderStatus};
 
     let Some(run) = store.inspect_run(run_id).map_err(refused)? else {
-        return Ok(None);
+        return Ok(ManagedCompletion::Pending);
     };
     if run.pin_digest != access.job.pin_digest {
         return Err(refused("E_SUBJECT_MISMATCH"));
     }
     let mut rejection = None;
+    let mut completed = false;
+    let mut blocked = false;
     for effect in run.effects {
-        if !matches!(
-            effect.state,
-            EffectStateKind::Reserved | EffectStateKind::Ambiguous
-        ) {
-            continue;
+        match effect.state {
+            EffectStateKind::Completed => {
+                completed = true;
+                continue;
+            }
+            EffectStateKind::Absent => continue,
+            EffectStateKind::Reserved | EffectStateKind::Ambiguous => {}
         }
         let key = EffectKey {
             authority_instance_id: effect.authority_id,
             effect_id: effect.effect_id,
         };
         match store.provider_terminal(&key).map_err(refused)? {
-            Some((ProviderStatus::Failed, _)) => {
+            Some((ProviderStatus::Blocked, _)) => blocked = true,
+            Some((ProviderStatus::Failed | ProviderStatus::NotSent, _)) => {
                 rejection.get_or_insert(Rejection::Failed);
             }
             Some((ProviderStatus::Completed | ProviderStatus::Incomplete, _)) => {
@@ -1135,31 +1141,27 @@ fn stopped_dispatch(
             None if effect.state == EffectStateKind::Ambiguous
                 || store.launch_recorded(&key).map_err(refused)? =>
             {
-                return Ok(Some(Rejection::Uncertain));
+                return Ok(ManagedCompletion::Rejected(Rejection::Uncertain));
             }
             None => {}
         }
     }
-    Ok(rejection)
+    // The launcher may have stopped between committing provider usage and
+    // committing the workflow outcome. Only a live owner can close that gap.
+    // A later unresolved attempt or a confirmed rejection takes precedence.
+    Ok(if let Some(reason) = rejection {
+        ManagedCompletion::Rejected(reason)
+    } else if blocked {
+        ManagedCompletion::Blocked
+    } else if completed && !access.launch_active(run_id).map_err(refused)? {
+        ManagedCompletion::Rejected(Rejection::Incomplete)
+    } else {
+        ManagedCompletion::Pending
+    })
 }
 
 fn managed_authority_block(error: &reducer::Error) -> Option<&'static str> {
-    match error {
-        reducer::Error::Invalid(code) | reducer::Error::Approval(approval::Error::Trust(code))
-            if matches!(
-                *code,
-                "E_OWNER_DENIED"
-                    | "E_ADMISSION_EXPIRED"
-                    | "E_STALE_ADMISSION"
-                    | "E_ADMISSION_REQUIRED"
-                    | "E_INVALID_ADMISSION"
-                    | "E_EXECUTION_AUTHORITY_UNAVAILABLE"
-            ) =>
-        {
-            Some(*code)
-        }
-        _ => None,
-    }
+    error.managed_authority_block()
 }
 
 fn managed_terminal_error(error: &reducer::Error) -> bool {
@@ -1184,10 +1186,7 @@ fn managed_completion(
         .checkpoint(run_id, &terminal_frame())
         .map_err(refused)?
     else {
-        if let Some(reason) = stopped_dispatch(access, store, run_id)? {
-            return Ok(ManagedCompletion::Rejected(reason));
-        }
-        return Ok(ManagedCompletion::Pending);
+        return stopped_dispatch(access, store, run_id);
     };
     let TerminalOutcome::Succeeded { outputs } = decode_terminal(&bytes, run_id, pin)? else {
         return Ok(ManagedCompletion::Rejected(Rejection::Failed));
@@ -1202,18 +1201,15 @@ fn managed_completion(
 
 // The runner may have exited between committing the outcome and publishing
 // a rejection. The read-only path must neither advance nor settle effects.
-pub(super) fn managed_terminal_rejection(
+pub(super) fn stopped_completion(
     access: &managed::Access,
     run_id: &str,
-) -> Result<Option<Rejection>> {
+) -> Result<ManagedCompletion> {
     let state = State(access.state_dir().map_err(refused)?);
     if !state.store_path().try_exists().map_err(refused)? {
-        return Ok(None);
+        return Ok(ManagedCompletion::Pending);
     }
-    match managed_completion(access, &state.store_readonly()?, run_id)? {
-        ManagedCompletion::Rejected(reason) => Ok(Some(reason)),
-        _ => Ok(None),
-    }
+    managed_completion(access, &state.store_readonly()?, run_id)
 }
 
 fn decode_terminal(bytes: &[u8], run_id: &str, pin_digest: &str) -> Result<TerminalOutcome> {
@@ -1402,7 +1398,11 @@ fn advance_prepared<'a>(
             }
             // Protected recovery can only seal. Persist the distinct rejected
             // outcome without converting an unresolved call into a failure.
-            let reason = stopped_dispatch(access, store, run)?.unwrap_or(Rejection::Uncertain);
+            let reason = match stopped_dispatch(access, store, run)? {
+                ManagedCompletion::Rejected(reason) => reason,
+                ManagedCompletion::Blocked => return Err(refused("E_ADMISSION_REQUIRED")),
+                ManagedCompletion::Pending | ManagedCompletion::Ready(_) => Rejection::Uncertain,
+            };
             access.record_failure(run, reason).map_err(refused)?;
             return Err(refused(reason.code()));
         }
@@ -1441,8 +1441,12 @@ fn advance_prepared<'a>(
         .map_err(refused)?;
     // A principal may have been revoked while the grant itself is still
     // current. Publish the refusal before any success-only release checks.
+    #[cfg(test)]
+    if host.managed.is_some() {
+        tests::protected_cases::change_authority_at("terminal");
+    }
     if let Some(access) = &host.managed
-        && matches!(outcome, TerminalOutcome::Failed { .. })
+        && !matches!(outcome, TerminalOutcome::Succeeded { .. })
     {
         access
             .record_failure(run, Rejection::Failed)

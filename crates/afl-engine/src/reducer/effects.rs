@@ -26,7 +26,7 @@ use crate::{
     publication::{self, PublicationTiming},
     storage::{
         AttemptBudget, DecisionKey, EffectKey, EffectRequest, EffectState, FrameKey,
-        MemoryScopeKey, MigrationRecord, MonitorEpochState, Reservation, Store,
+        MemoryScopeKey, MigrationRecord, MonitorEpochState, ProviderStatus, Reservation, Store,
     },
 };
 
@@ -1710,8 +1710,23 @@ impl Reducer<'_> {
         }
         let (mut value, usage) = match (adapter, launch) {
             (Some(adapter), true) => {
+                // The durable launch claim precedes the final admission fences.
+                // A refusal here proves that the adapter was never invoked.
+                let before_send = |store: &mut Store, result: Result<()>| {
+                    if let Err(error) = &result
+                        && exec.host.managed_provider()
+                    {
+                        let status = if error.managed_authority_block().is_some() {
+                            ProviderStatus::Blocked
+                        } else {
+                            ProviderStatus::NotSent
+                        };
+                        store.record_provider_terminal(&effect.key, status, None)?;
+                    }
+                    result
+                };
                 if !has_grant {
-                    exec.with_admission(store, |store, admission, remaining| {
+                    let authorized = exec.with_admission(store, |store, admission, remaining| {
                         exec.authorize(&call)?;
                         call.timeout = call.timeout.min(remaining);
                         if let Some((key, response)) = &endorsement {
@@ -1736,12 +1751,13 @@ impl Reducer<'_> {
                             ));
                         }
                         Ok(())
-                    })?;
+                    });
+                    before_send(store, authorized)?;
                 }
                 call.local_launch_lock = pool_lease
                     .as_ref()
                     .and_then(|lease| lease.local_launch_lock());
-                exec.host.authorize_dispatch(&effect)?;
+                before_send(store, exec.host.authorize_dispatch(&effect))?;
                 match adapter.dispatch_with_usage(&call, &effect) {
                     Ok(value) => value,
                     Err(error @ Error::ProviderTerminal { status, usage }) => {

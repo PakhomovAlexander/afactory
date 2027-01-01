@@ -300,7 +300,7 @@ fn managed_frame_withholds_the_remainder_after_harness_backpressure() {
     frame.extend_from_slice(b"tail");
     let admitted = Arc::new(AtomicBool::new(true));
     let grant = Arc::clone(&admitted);
-    let acquire = move || {
+    let acquire = move |_| {
         grant
             .load(Ordering::Acquire)
             .then_some(Box::new(()) as inference::ReleaseGuard)
@@ -311,6 +311,7 @@ fn managed_frame_withholds_the_remainder_after_harness_backpressure() {
                 &writer,
                 &frame,
                 &acquire,
+                ReleasePoint::Harness,
                 Instant::now() + Duration::from_secs(5),
                 &[],
             );
@@ -346,7 +347,15 @@ fn managed_reader_handles_partial_frames_on_the_shared_nonblocking_socket() {
     let (writer, mut harness) = UnixStream::pair().unwrap();
     let reader = writer.try_clone().unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    rpc_fd::write_managed_frame(&writer, b"call", &|| Some(Box::new(())), deadline, &[]).unwrap();
+    rpc_fd::write_managed_frame(
+        &writer,
+        b"call",
+        &|_| Some(Box::new(())),
+        ReleasePoint::Harness,
+        deadline,
+        &[],
+    )
+    .unwrap();
     let cancelled = AtomicBool::new(false);
     let mut stream = rpc_fd::ManagedReader {
         socket: &reader,
@@ -392,7 +401,11 @@ fn managed_frame_guard_lives_through_send_and_cancellation_wins_after_acquisitio
     rpc_fd::write_managed_frame(
         &writer,
         b"call",
-        &move || Some(Box::new(Probe(Arc::clone(&probe)))),
+        &move |point| {
+            assert_eq!(point, ReleasePoint::Harness);
+            Some(Box::new(Probe(Arc::clone(&probe))))
+        },
+        ReleasePoint::Harness,
         deadline,
         &[],
     )
@@ -402,10 +415,11 @@ fn managed_frame_guard_lives_through_send_and_cancellation_wins_after_acquisitio
     let result = rpc_fd::write_managed_frame(
         &writer,
         b"more",
-        &move || {
+        &move |_| {
             signal.store(true, Ordering::Release);
             Some(Box::new(()))
         },
+        ReleasePoint::Harness,
         deadline,
         &[&cancelled],
     );
@@ -414,7 +428,8 @@ fn managed_frame_guard_lives_through_send_and_cancellation_wins_after_acquisitio
         rpc_fd::write_managed_frame(
             &writer,
             b"late",
-            &|| Some(Box::new(())),
+            &|_| Some(Box::new(())),
+            ReleasePoint::Harness,
             Instant::now(),
             &[]
         ),
@@ -435,11 +450,11 @@ fn a_refused_release_cannot_be_reopened_in_the_same_invocation() {
         .with_release_guard(move || grant.load(Ordering::Acquire).then_some(Box::new(())))
         .unwrap();
     let acquire = permit.release_check().unwrap();
-    assert!(acquire().is_some());
+    assert!(acquire(ReleasePoint::Check).is_some());
     active.store(false, Ordering::Release);
-    assert!(acquire().is_none());
+    assert!(acquire(ReleasePoint::Harness).is_none());
     active.store(true, Ordering::Release);
-    assert!(permit.release_check().unwrap()().is_none());
+    assert!(permit.release_check().unwrap()(ReleasePoint::Provider).is_none());
 }
 
 #[test]
@@ -472,6 +487,42 @@ fn live_grant_is_checked_at_launch_and_again_before_releasing_arguments() {
         assert_eq!(result, Err(Error::PermitDenied));
         assert_eq!(transport.calls, 0);
     }
+}
+
+#[test]
+fn harness_release_point_denies_the_call_after_hello() {
+    use std::sync::Arc;
+    let (_dir, binary) = native_harness();
+    let reached = Arc::new(AtomicBool::new(false));
+    let observer = Arc::clone(&reached);
+    let permit = issue(binding(&std::fs::read(&binary).unwrap()))
+        .with_release_guard_at(move |point| {
+            if point == ReleasePoint::Harness {
+                observer.store(true, Ordering::Release);
+                return None;
+            }
+            Some(Box::new(()))
+        })
+        .unwrap();
+    let mut transport = FixtureTransport {
+        socket: None,
+        calls: 0,
+        credential: String::new(),
+    };
+    let result = connector(binary).invoke_inner(
+        invocation(&AtomicBool::new(false)),
+        Transport::RpcFd(vec![]),
+        Some((permit, &mut transport)),
+        None,
+        |path| {
+            let mut command = Command::new(path);
+            command.env_clear();
+            Ok(command)
+        },
+    );
+    assert!(reached.load(Ordering::Acquire));
+    assert_eq!(result, Err(Error::PermitDenied));
+    assert_eq!(transport.calls, 0);
 }
 
 #[test]

@@ -293,7 +293,7 @@ impl Configuration {
             config.environment_digest.clone(),
             staged.bearer.clone(),
         )?;
-        let permit = adapter.inference_permit(&arguments, deadline, max_output_tokens)?;
+        let permit = adapter.inference_permit(&arguments, deadline, max_output_tokens, None)?;
         let invocation = Invocation {
             operation: AGENT,
             arguments,
@@ -316,7 +316,7 @@ impl Configuration {
                     .map(|(name, value)| (name.as_str(), value.as_str())).collect::<Vec<_>>();
                 #[cfg(test)]
                 let bytes = if let Some(socket) = &config.fixture_socket {
-                    super::FixtureTransport::post(socket, scope, &body)
+                    super::FixtureTransport::post(socket, scope, &body, &mut false)
                 } else {
                     https.post_kimi_cli(scope, &body, &headers)
                 };
