@@ -177,6 +177,9 @@ impl Configuration {
             op.op == "call"
                 && op.operands["harness"] == "afl-harness@1"
                 && super::alias(&op.operands["args"]["provider"]) == Some(id)
+                && op.operands["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
                 && op.operands.get("workspace_access").and_then(Value::as_str) == Some("readonly")
         });
         if requires_readonly_workspace && self.readonly_workspace.is_none() {
@@ -491,6 +494,7 @@ impl Antigravity<'_> {
         {
             return Err(Error::PermitDenied.into());
         }
+        super::require_mediated_tools(call)?;
         if !call.memory_bindings.iter().all(|binding| {
             binding.read_only
                 && MemoryScopeKey::parse(&binding.scope_key).is_ok()
@@ -508,10 +512,9 @@ impl Antigravity<'_> {
             )?;
         } else {
             let tools_ok = if call.workspace_access == Some("readonly") {
-                call.tools.iter().all(|tool| {
-                    tool.as_str()
-                        .is_some_and(super::readonly_workspace::is_supported_tool)
-                })
+                call.tools
+                    .iter()
+                    .all(super::readonly_workspace::is_supported_tool)
             } else {
                 call.tools.is_empty()
             };
@@ -1100,6 +1103,7 @@ impl Adapter for Antigravity<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
+        super::require_mediated_tools(call)?;
         let deadline = Instant::now()
             .checked_add(call.timeout)
             .ok_or(reducer::Error::Deadline)?;
@@ -1141,7 +1145,7 @@ impl Adapter for Antigravity<'_> {
             request_limit,
         )?;
         match call.workspace_access {
-            Some("readonly") => {
+            Some("readonly") if !call.tools.is_empty() => {
                 if arguments
                     .get("context")
                     .and_then(|ctx| ctx.get("filesystem"))
@@ -1207,7 +1211,7 @@ impl Adapter for Antigravity<'_> {
                     },
                 )
             }
-            None | Some("none") => {
+            None | Some("none" | "readonly") => {
                 self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
             }
             Some(_) => Err(Error::InvalidDeclaration.into()),
@@ -1764,9 +1768,10 @@ mod tests {
         }
 
         // 3. Readonly workspace tool allowlist: only read_file permitted -> list_files denied, read_file allowed.
-        let read_only_tools = vec![Value::String(
-            super::super::readonly_workspace::READ_FILE_TOOL.to_owned(),
-        )];
+        let read_only_tools = [json!({
+            "operation": super::super::readonly_workspace::READ_FILE_TOOL,
+            "path": "note.txt",
+        })];
         let ws_call = Call {
             tools: &read_only_tools,
             workspace_access: Some("readonly"),
@@ -1805,7 +1810,8 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             mixed_err,
-            reducer::Error::Connector(Error::InvalidDeclaration)
+            reducer::Error::Connector(Error::AgentDiagnostic(message))
+                if message.contains("filesystem mounts alone")
         ));
         assert!(
             !launch_log.exists(),
@@ -1976,7 +1982,9 @@ mod tests {
             },
         };
         let cancel = AtomicBool::new(false);
-        let tools = vec![json!(super::super::readonly_workspace::READ_FILE_TOOL)];
+        let tools = vec![
+            json!({"operation": super::super::readonly_workspace::READ_FILE_TOOL, "path": "note.txt"}),
+        ];
         let effect = EffectRequest {
             key: afl_engine::storage::EffectKey {
                 authority_instance_id: "a1".into(),

@@ -1,4 +1,5 @@
 afl 1
+tool_contract "afl.tools/1"
 
 import "@std/types@1" as std
 import "@std/notify@1" as notify
@@ -45,7 +46,7 @@ workflow produce_podcast_episode {
     provider: env.claude_sec
     model: "claude-opus-5-5-high"
     role: "Podcast showrunner and narrative editor"
-    tools: [podcast.script_outline]
+    accepts: [podcast.script_outline@1]
   }
 
   agent cover_artist {
@@ -53,7 +54,7 @@ workflow produce_podcast_episode {
     model: "gemini-4-neon-high"
     role: "Podcast cover art director"
     result_schema: "@af/media@1/ArtworkOutput"
-    tools: [media.generate_art]
+    accepts: [media.generate_art@1]
   }
 
   // Producer approves & endorses all caller inputs before triage, invites, recording, or fee branching.
@@ -164,6 +165,7 @@ workflow produce_podcast_episode {
 
   step outline = agent.run(
     agent: producer
+    tools: [podcast.script_outline@1]
     result_schema: "@af/podcast@1/EpisodeOutline"
     context: brief_ctx
     input: { event: booking, capture_summary: capture_phase.summary }
@@ -187,6 +189,7 @@ workflow produce_podcast_episode {
     )
     artwork: agent.run(
       agent: cover_artist
+      tools: [media.generate_art@1]
       input: { title: outline.title, episode_slug: sanitized_brief.episode_slug }
       timeout: 2h
       retries: 1
@@ -205,6 +208,7 @@ workflow produce_podcast_episode {
 
   step qc_summary = agent.run(
     agent: producer
+    tools: [podcast.script_outline@1]
     result_schema: "@af/podcast@1/QcSummary"
     context: review_ctx
     input: { slug: sanitized_brief.episode_slug, note_seq: record_note.seq }

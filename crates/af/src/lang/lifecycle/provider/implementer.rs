@@ -1,6 +1,6 @@
 //! The issue implementer owns one patch, one check and one typed reply.
 
-use std::{io::Read, path::PathBuf, time::Instant};
+use std::{ffi::OsStr, io::Read, path::PathBuf, time::Instant};
 
 use af_connector::Error;
 use afl_engine::{
@@ -278,7 +278,10 @@ impl Configuration {
                 // seal failures propagate immediately without burning another model turn.
                 Err(ImplementerPatchError::Rejected { diagnostic, .. }) => {
                     let mut corrective = arguments.clone();
-                    let feedback = format_apply_rejected_feedback(diagnostic.as_deref());
+                    let feedback = format_apply_rejected_feedback(
+                        diagnostic.as_deref(),
+                        std::env::var_os("HOME").as_deref(),
+                    );
                     corrective["context"]["include"]
                         .as_array_mut()
                         .ok_or(Error::InvalidDeclaration)?
@@ -375,7 +378,7 @@ fn check_action_schema(tree_ref: &str, profile: &str) -> Value {
     })
 }
 
-fn format_apply_rejected_feedback(diagnostic: Option<&str>) -> String {
+fn format_apply_rejected_feedback(diagnostic: Option<&str>, home: Option<&OsStr>) -> String {
     let Some(raw) = diagnostic.map(str::trim).filter(|s| !s.is_empty()) else {
         return APPLY_REJECTED.to_owned();
     };
@@ -385,7 +388,7 @@ fn format_apply_rejected_feedback(diagnostic: Option<&str>) -> String {
         );
     }
     let sanitized = af_connector::sanitize_diagnostic_text(raw);
-    let scrubbed = af_telemetry::redact::Redactor::for_this_process().replace(&sanitized);
+    let scrubbed = af_telemetry::redact::Redactor::with_home_variable(home).replace(&sanitized);
     let Some(bounded) =
         af_connector::bound_diagnostic_utf8(&scrubbed, af_connector::MAX_APPLY_DIAGNOSTIC_BYTES)
     else {
@@ -513,12 +516,12 @@ fn implementer_admits_non_sol_models_custom_aliases_and_profiles() {
 #[test]
 fn format_apply_rejected_feedback_includes_hunk_error_and_redacts_auth_markers() {
     let diag = "error: patch failed: DESIGN.md:412\nerror: DESIGN.md: patch does not apply";
-    let rendered = format_apply_rejected_feedback(Some(diag));
+    let rendered = format_apply_rejected_feedback(Some(diag), None);
     assert!(rendered.contains("git apply diagnostic:"));
     assert!(rendered.contains("DESIGN.md:412"));
 
     let secret = format!("error: patch failed near {}", "refresh_token=secret");
-    let redacted = format_apply_rejected_feedback(Some(&secret));
+    let redacted = format_apply_rejected_feedback(Some(&secret), None);
     assert!(!redacted.contains("refresh_token"));
     assert!(redacted.contains("omitted by auth-material redaction filter"));
 
@@ -538,7 +541,7 @@ fn format_apply_rejected_feedback_includes_hunk_error_and_redacts_auth_markers()
         cross_run.as_str(),
         cross_url.as_str(),
     ] {
-        let out = format_apply_rejected_feedback(Some(obfuscated));
+        let out = format_apply_rejected_feedback(Some(obfuscated), None);
         assert!(
             out.contains("omitted by auth-material redaction filter"),
             "expected credential redaction for {obfuscated:?}, got {out}"
@@ -547,35 +550,14 @@ fn format_apply_rejected_feedback_includes_hunk_error_and_redacts_auth_markers()
 
     // Benign ANSI escapes and control bytes are stripped before surfacing.
     let ansi = "\x1b[31merror:\x1b[0m patch failed: DESIGN.md:412\x07";
-    let cleaned = format_apply_rejected_feedback(Some(ansi));
+    let cleaned = format_apply_rejected_feedback(Some(ansi), None);
     assert!(cleaned.contains("error: patch failed: DESIGN.md:412"));
     assert!(!cleaned.contains('\x1b'));
     assert!(!cleaned.contains('\x07'));
 
-    // Host $HOME prefix is scrubbed when HOME is set to a usable absolute path (or withheld
-    // fail-closed when a sandboxed HOME contains a high-entropy token segment).
-    if let Some(home) = std::env::var_os("HOME")
-        && let Some(home_str) = home.to_str()
-        && home_str.starts_with('/')
-        && home_str.trim_end_matches('/').len() > 1
-    {
-        let trimmed_home = home_str.trim_end_matches('/');
-        let with_home = format!("error: failed in {trimmed_home}/work/repo");
-        let scrubbed = format_apply_rejected_feedback(Some(&with_home));
-        assert!(!scrubbed.contains(trimmed_home), "{scrubbed}");
-        if af_connector::diagnostic_has_credential_material(trimmed_home) {
-            assert!(
-                scrubbed.contains("omitted by auth-material redaction filter"),
-                "{scrubbed}"
-            );
-        } else {
-            assert!(scrubbed.contains("~/work/repo"), "{scrubbed}");
-        }
-    }
-
     // Both ASCII (>2048 bytes) and multibyte (>2048 bytes, <2048 chars) are strictly bounded to <= 2048 UTF-8 bytes.
     for long in ["x".repeat(2049), "é".repeat(1025)] {
-        let rendered = format_apply_rejected_feedback(Some(&long));
+        let rendered = format_apply_rejected_feedback(Some(&long), None);
         let (_, payload) = rendered
             .split_once("\n\ngit apply diagnostic:\n")
             .expect("diagnostic header");
@@ -588,7 +570,37 @@ fn format_apply_rejected_feedback_includes_hunk_error_and_redacts_auth_markers()
         assert!(payload.ends_with("\n<truncated>"));
     }
 
-    assert_eq!(format_apply_rejected_feedback(None), APPLY_REJECTED);
+    assert_eq!(format_apply_rejected_feedback(None, None), APPLY_REJECTED);
+}
+
+#[cfg(test)]
+#[test]
+fn format_apply_rejected_feedback_screens_full_paths_before_scrubbing_home() {
+    let home = "/fixture/worker";
+    let diagnostic = format!("error: failed in {home}/work/repo");
+    let scrubbed = format_apply_rejected_feedback(Some(&diagnostic), Some(OsStr::new(home)));
+    assert!(!scrubbed.contains(home), "{scrubbed}");
+    assert!(scrubbed.contains("~/work/repo"), "{scrubbed}");
+
+    // The suffix extends a mixed-case, digit-bearing path past the secret-run threshold.
+    let suffix_sensitive_home = "/fixture/Worker123456789";
+    assert!(!af_connector::diagnostic_has_credential_material(
+        suffix_sensitive_home
+    ));
+    let credential_shaped_home = "/fixture/Worker123456789/Worker987654321";
+    assert!(af_connector::diagnostic_has_credential_material(
+        credential_shaped_home
+    ));
+    for home in [suffix_sensitive_home, credential_shaped_home] {
+        let diagnostic = format!("error: failed in {home}/work/repo");
+        let withheld = format_apply_rejected_feedback(Some(&diagnostic), Some(OsStr::new(home)));
+        assert!(!withheld.contains(home), "{withheld}");
+        assert!(!withheld.contains("~/work/repo"), "{withheld}");
+        assert!(
+            withheld.contains("omitted by auth-material redaction filter"),
+            "{withheld}"
+        );
+    }
 }
 
 #[cfg(test)]

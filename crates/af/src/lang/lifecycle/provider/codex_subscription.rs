@@ -139,6 +139,9 @@ impl Configuration {
             op.op == "call"
                 && op.operands["harness"] == "afl-harness@1"
                 && super::alias(&op.operands["args"]["provider"]) == Some(id)
+                && op.operands["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty())
                 && op.operands.get("workspace_access").and_then(Value::as_str) == Some("readonly")
         });
         if requires_readonly_workspace && self.readonly_workspace.is_none() {
@@ -364,6 +367,7 @@ impl Subscription<'_> {
         {
             return Err(Error::PermitDenied.into());
         }
+        super::require_mediated_tools(call)?;
         if !call.memory_bindings.iter().all(|binding| {
             binding.read_only
                 && MemoryScopeKey::parse(&binding.scope_key).is_ok()
@@ -381,10 +385,9 @@ impl Subscription<'_> {
             )?;
         } else {
             let tools_ok = if call.workspace_access == Some("readonly") {
-                call.tools.iter().all(|tool| {
-                    tool.as_str()
-                        .is_some_and(super::readonly_workspace::is_supported_tool)
-                })
+                call.tools
+                    .iter()
+                    .all(super::readonly_workspace::is_supported_tool)
             } else {
                 call.tools.is_empty()
             };
@@ -1013,6 +1016,7 @@ impl Adapter for Subscription<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
+        super::require_mediated_tools(call)?;
         let deadline = Instant::now()
             .checked_add(call.timeout)
             .ok_or(reducer::Error::Deadline)?;
@@ -1054,7 +1058,7 @@ impl Adapter for Subscription<'_> {
             request_limit,
         )?;
         match call.workspace_access {
-            Some("readonly") => {
+            Some("readonly") if !call.tools.is_empty() => {
                 if arguments
                     .get("context")
                     .and_then(|ctx| ctx.get("filesystem"))
@@ -1120,7 +1124,7 @@ impl Adapter for Subscription<'_> {
                     },
                 )
             }
-            None | Some("none") => {
+            None | Some("none" | "readonly") => {
                 self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
             }
             Some(_) => Err(Error::InvalidDeclaration.into()),
@@ -1529,10 +1533,9 @@ pub(super) fn bounded_subscription_attempts(
             args["read_only"] == true
                 && args["tools"].as_array().is_some_and(|tools| {
                     if is_readonly_ws {
-                        tools.iter().all(|tool| {
-                            tool.as_str()
-                                .is_some_and(super::readonly_workspace::is_supported_tool)
-                        })
+                        tools
+                            .iter()
+                            .all(super::readonly_workspace::is_supported_tool)
                     } else {
                         tools.is_empty()
                     }
@@ -2088,9 +2091,10 @@ fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_re
     }
 
     // 3. Readonly workspace tool allowlist: only read_file permitted -> list_files denied, read_file allowed.
-    let read_only_tools = vec![Value::String(
-        super::readonly_workspace::READ_FILE_TOOL.to_owned(),
-    )];
+    let read_only_tools = [json!({
+        "operation": super::readonly_workspace::READ_FILE_TOOL,
+        "path": "note.txt",
+    })];
     let ws_call = Call {
         tools: &read_only_tools,
         workspace_access: Some("readonly"),
@@ -2129,7 +2133,8 @@ fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_re
         .unwrap_err();
     assert!(matches!(
         mixed_err,
-        reducer::Error::Connector(Error::InvalidDeclaration)
+        reducer::Error::Connector(Error::AgentDiagnostic(message))
+            if message.contains("filesystem mounts alone")
     ));
     assert!(
         !launch_log.exists(),
@@ -2470,8 +2475,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         },
     };
 
-    // 1. Filesystem-route call revoked during `codex login status` probe on turn 1:
-    //    must fail before reading host auth.json, starting broker, or launching `codex exec`.
+    // 1. A mounted filesystem cannot authorize native tools. An explicitly
+    //    selected mediated read reaches the login probe but must stop on revocation.
     fs::write(&revoke_on_count, "1").unwrap();
     crate::auth::test_issue_and_reserve_unlimited_grant(
         &auth_root,
@@ -2488,16 +2493,18 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
             "filesystem": {"mode": "read_only", "mounts": {}}
         }
     });
-    let empty_tools: Vec<Value> = Vec::new();
-    let fs_call = Call {
+    let args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
+    let tools =
+        [json!({"operation": super::readonly_workspace::READ_FILE_TOOL, "path": "note.txt"})];
+    let call = Call {
         frame: &frame,
         operation: AGENT,
         provider: Some("codex"),
-        arguments: &fs_args,
+        arguments: &args,
         result_type: &result_type,
         read_only: true,
-        tools: &empty_tools,
-        workspace_access: None,
+        tools: &tools,
+        workspace_access: Some("readonly"),
         memory_bindings: Vec::new(),
         memory_snapshots: Vec::new(),
         placement: None,
@@ -2507,7 +2514,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         pin: &pin,
         cancellation: &cancel,
     };
-    let fs_adapter = Subscription {
+    let first_turn_adapter = Subscription {
         id: "codex",
         config: config.clone(),
         local_git: None,
@@ -2520,28 +2527,49 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
             strict_token_ceiling: false,
         }),
     };
-    let fs_err = crate::auth::with_test_auth_dir(&auth_root, || {
-        fs_adapter.dispatch_with_usage(&fs_call, &effect)
+    let legacy_call = Call {
+        arguments: &fs_args,
+        tools: &[],
+        workspace_access: None,
+        memory_bindings: Vec::new(),
+        memory_snapshots: Vec::new(),
+        pool_target: None,
+        ..call
+    };
+    let legacy_err = crate::auth::with_test_auth_dir(&auth_root, || {
+        first_turn_adapter.dispatch_with_usage(&legacy_call, &effect)
     })
     .unwrap_err();
+    assert!(
+        legacy_err.to_string().contains("tools.contract_required"),
+        "{legacy_err}"
+    );
+    assert!(!probe_counter.exists() && !launch_log.exists());
+
+    let first_turn_err = crate::auth::with_test_auth_dir(&auth_root, || {
+        first_turn_adapter.dispatch_with_usage(&call, &effect)
+    })
+    .unwrap_err();
+    assert_eq!(fs::read_to_string(&probe_counter).unwrap().trim(), "1");
     assert!(
         !launch_log.exists(),
         "codex exec must not launch when grant is revoked during `codex login status`"
     );
-    match fs_err {
+    match first_turn_err {
         reducer::Error::ObservedProviderUsage { source, usage } => {
             assert!(
                 source.to_string().contains("has been revoked"),
                 "expected revoked grant refusal, got: {source}"
             );
             assert_eq!(usage.tokens, 0);
+            assert_eq!(usage.cost_microusd, 0);
         }
         other => panic!("expected ObservedProviderUsage(revoked, 0), got {other:?}"),
     }
 
     // 2. Multi-turn readonly_workspace call revoked during turn 2's `codex login status`:
     //    turn 2 `codex exec` must not launch AND turn 1's 25 observed tokens must be preserved.
-    let _ = fs::remove_file(&probe_counter);
+    fs::remove_file(&probe_counter).unwrap();
     fs::write(&revoke_on_count, "2").unwrap();
     let auth_root_ws = dir.path().join("auth-probe-ws");
     fs::create_dir(&auth_root_ws).unwrap();
@@ -2558,28 +2586,6 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         auth_root_ws.join("grants.json").to_str().unwrap(),
     )
     .unwrap();
-    let ws_args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
-    let tools = vec![Value::String(
-        super::readonly_workspace::READ_FILE_TOOL.to_owned(),
-    )];
-    let ws_call = Call {
-        frame: &frame,
-        operation: AGENT,
-        provider: Some("codex"),
-        arguments: &ws_args,
-        result_type: &result_type,
-        read_only: true,
-        tools: &tools,
-        workspace_access: Some("readonly"),
-        memory_bindings: Vec::new(),
-        memory_snapshots: Vec::new(),
-        placement: None,
-        pool_target: None,
-        local_launch_lock: None,
-        timeout: Duration::from_secs(10),
-        pin: &pin,
-        cancellation: &cancel,
-    };
     let ws_adapter = Subscription {
         id: "codex",
         config,
@@ -2594,9 +2600,10 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         }),
     };
     let ws_err = crate::auth::with_test_auth_dir(&auth_root_ws, || {
-        ws_adapter.dispatch_with_usage(&ws_call, &effect)
+        ws_adapter.dispatch_with_usage(&call, &effect)
     })
     .unwrap_err();
+    assert_eq!(fs::read_to_string(&probe_counter).unwrap().trim(), "2");
     let launches = fs::read_to_string(&launch_log).unwrap();
     assert_eq!(
         launches.lines().count(),
@@ -2610,6 +2617,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
                 "expected revoked grant refusal on turn 2, got: {source}"
             );
             assert_eq!(usage.tokens, 25);
+            assert_eq!(usage.cost_microusd, 0);
         }
         other => panic!("expected ObservedProviderUsage(revoked, 25), got {other:?}"),
     }
@@ -2915,7 +2923,9 @@ fn codex_readonly_workspace_near_limit_inspect_overflow_returns_e_prompt_too_lar
         },
     };
     let cancel = AtomicBool::new(false);
-    let tools = vec![serde_json::json!(super::readonly_workspace::READ_FILE_TOOL)];
+    let tools = vec![
+        serde_json::json!({"operation": super::readonly_workspace::READ_FILE_TOOL, "path": "note.txt"}),
+    ];
     let call = Call {
         frame: &frame,
         operation: AGENT,

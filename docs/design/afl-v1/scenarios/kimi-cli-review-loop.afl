@@ -1,9 +1,11 @@
 afl 1
+tool_contract "afl.tools/1"
 
 import "@af/git@1" as git
 import "@std/exec@1" as exec
 
 agent template kimi_worker {
+  accepts: [exec.run@1, git.apply_patch@1]
   timeout: 5m
   retries: 0
   provider: env.kimi_cli
@@ -25,6 +27,7 @@ workflow kimi_cli_review_loop {
   }
 
   agent reviewer from kimi_worker {
+    accepts: []
     read_only: true
     role: "Review the cumulative patch against the goal and report blockers."
     result_schema: "@std/agent@1/ReviewReport"
@@ -33,7 +36,7 @@ workflow kimi_cli_review_loop {
   agent repairer from kimi_worker {
     role: "Repair the blocking findings and failed checks in the isolated candidate."
     result_schema: "@af/git@1/PatchCandidate"
-    tools: [exec.run, git.apply_patch]
+    accepts: [exec.run@1, git.apply_patch@1]
   }
 
   step worktree = call git.checkout_worktree@1(
@@ -76,6 +79,7 @@ workflow kimi_cli_review_loop {
       }
       step patch = agent.run(
         agent: repairer
+        tools: [exec.run@1, git.apply_patch@1]
         context: fix_context
         input: { base_sha: worktree.base_sha, base_tree_ref: initial.tree_ref, prior_sha: initial.commit_sha }
       )

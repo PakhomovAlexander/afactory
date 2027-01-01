@@ -2328,6 +2328,9 @@ impl BoundExecution {
                         candidate.op == "call"
                             && candidate.operands["harness"] == "afl-harness@1"
                             && provider::alias(&candidate.operands["args"]["provider"]) == Some(id)
+                            && candidate.operands["tools"]
+                                .as_array()
+                                .is_some_and(|tools| !tools.is_empty())
                             && candidate
                                 .operands
                                 .get("workspace_access")
@@ -2383,6 +2386,9 @@ impl BoundExecution {
                         candidate.op == "call"
                             && candidate.operands["harness"] == "afl-harness@1"
                             && provider::alias(&candidate.operands["args"]["provider"]) == Some(id)
+                            && candidate.operands["tools"]
+                                .as_array()
+                                .is_some_and(|tools| !tools.is_empty())
                             && candidate
                                 .operands
                                 .get("workspace_access")
@@ -2843,6 +2849,9 @@ impl BoundExecution {
                 candidate.op == "call"
                     && candidate.operands["harness"] == "afl-harness@1"
                     && provider::alias(&candidate.operands["args"]["provider"]) == Some(id.as_str())
+                    && candidate.operands["tools"]
+                        .as_array()
+                        .is_some_and(|tools| !tools.is_empty())
                     && candidate
                         .operands
                         .get("workspace_access")

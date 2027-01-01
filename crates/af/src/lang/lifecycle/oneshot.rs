@@ -355,20 +355,6 @@ fn create_durable_inputs_dir(state: &State, id: &str) -> Result<DurableInputsGua
     Ok(DurableInputsGuard::new(dir))
 }
 
-fn lock_json_has_local_packages(raw: &[u8]) -> bool {
-    let Ok(doc) = serde_json::from_slice::<Value>(raw) else {
-        // Treat an unparseable existing lock as potentially protecting local packages; refuse to overwrite.
-        return true;
-    };
-    doc.pointer("/closure/packages")
-        .and_then(Value::as_array)
-        .is_none_or(|packages| {
-            packages
-                .iter()
-                .any(|pkg| pkg.get("path").is_some_and(|path| !path.is_null()))
-        })
-}
-
 fn ensure_lock_for_run(
     workflow: &Path,
     allow_unsafe_local: bool,
@@ -389,24 +375,6 @@ fn ensure_lock_for_run(
 
     let lock_path = workflow.with_file_name("afl.lock");
     if lock_path.exists() {
-        if require_lock().is_ok() {
-            return Ok(());
-        }
-        let existing = fs::read(&lock_path).map_err(refused)?;
-        let generated =
-            package::load(workflow, LockMode::Generate).map_err(|err| super::Failure {
-                exit: super::super::load_exit(&err),
-                message: err.to_string(),
-            })?;
-        let expected = generated.lock_bytes();
-        let closure_has_local_packages = lock_json_has_local_packages(&expected);
-        if closure_has_local_packages || lock_json_has_local_packages(&existing) {
-            return Err(refused(
-                "existing `afl.lock` does not match the resolved package closure; refusing to overwrite automatically — review package changes and run `af lang pkg lock` explicitly",
-            ));
-        }
-        super::super::scaffold::write_lock(workflow, &expected)
-            .map_err(|err| refused(format!("cannot write afl.lock: {err}")))?;
         require_lock()?;
         return Ok(());
     }
@@ -1461,9 +1429,9 @@ mod tests {
             LIST_FILES_TOOL, READ_FILE_TOOL, SEARCH_TOOL, required_grant_mode,
         };
         let supported = vec![
-            json!(LIST_FILES_TOOL),
-            json!(READ_FILE_TOOL),
-            json!(SEARCH_TOOL),
+            json!({"operation": LIST_FILES_TOOL, "path": "docs"}),
+            json!({"operation": READ_FILE_TOOL, "path": "docs/a.txt"}),
+            json!({"operation": SEARCH_TOOL, "path": "docs"}),
         ];
         assert_eq!(
             required_grant_mode(true, Some("readonly"), &supported),
@@ -1482,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_lock_for_run_preserves_strict_locks_and_refuses_local_package_drift() {
+    fn ensure_lock_for_run_preserves_existing_locks_on_package_or_tool_contract_drift() {
         let dir = tempfile::tempdir().unwrap();
         let wf = dir.path().join("demo.afl");
         let lock_path = dir.path().join("afl.lock");
@@ -1523,8 +1491,7 @@ mod tests {
         assert!(ensure_lock_for_run(&wf, true, true).is_err());
         assert_eq!(fs::read(&lock_path).unwrap(), original_lock);
 
-        // 5) Builtin-only workflow: strict run still refuses mismatched lock without rewriting,
-        //    while an authorized local run may refresh its lock after source edits.
+        // 5) A contract change requires an explicit re-lock even for an authorized local run.
         let simple_dir = tempfile::tempdir().unwrap();
         let simple_wf = simple_dir.path().join("simple.afl");
         let simple_lock = simple_dir.path().join("afl.lock");
@@ -1537,13 +1504,12 @@ mod tests {
         let v1_lock = fs::read(&simple_lock).unwrap();
         fs::write(
             &simple_wf,
-            "afl 1\nworkflow s {\n  outputs { ok: false }\n}\n",
+            "afl 1\ntool_contract \"afl.tools/1\"\nworkflow s {\n  outputs { ok: true }\n}\n",
         )
         .unwrap();
         assert!(ensure_lock_for_run(&simple_wf, false, false).is_err());
         assert_eq!(fs::read(&simple_lock).unwrap(), v1_lock);
-        ensure_lock_for_run(&simple_wf, true, true).unwrap();
-        assert_ne!(fs::read(&simple_lock).unwrap(), v1_lock);
-        assert!(package::load(&simple_wf, LockMode::Require).is_ok());
+        assert!(ensure_lock_for_run(&simple_wf, true, true).is_err());
+        assert_eq!(fs::read(&simple_lock).unwrap(), v1_lock);
     }
 }
