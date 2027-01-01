@@ -388,11 +388,13 @@ A template supplies a ceiling a derived agent may narrow. Every `agent.run` choo
 subset with `tools: [alias.operation@1]`, `tools: [binding]`, or `tools: list_name`.
 An omitted ceiling or a missing or empty choice gives zero permissions at that level.
 Memory-bearing agents require empty ceilings and choices. Source without a selector can run
-with zero callable tools.
+with zero callable tools. Agent and template declarations refuse the `tools` field,
+including an empty list.
 
-A binding declares `tool binding = alias.operation@1 {}` to use the operation's built-in
-defaults. The mediated workspace operations `list_files@1`, `read_file@1`, and `search@1`
-also accept a single restriction such as `{ path: "crates/afl-ir/README.md" }`. Use a
+A direct operation choice or an empty binding record requires locked defaults for every
+required binding field. The mediated workspace operations `list_files@1`, `read_file@1`,
+and `search@1` have no path defaults. Select a named binding with a single restriction
+such as `{ path: "crates/afl-ir/README.md" }`. Use a
 canonical, non-root workspace-relative string literal. At dispatch, the request must name
 that exact path. For listing and search, it is the starting point for the existing bounded
 walk. Paths still pass through descriptor-relative, symlink-refusing resolution under the

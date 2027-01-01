@@ -1293,14 +1293,14 @@ fn claude_tool_contract_keeps_subscription_modes_separate() {
             )
             .is_err()
     );
-    let readonly_tool = json!(["@af/workspace@1.read_file@1"]);
+    let readonly_tool = [json!({"operation": "@af/workspace@1.read_file@1", "path": "README.md"})];
     assert!(
         ordinary
             .authorize(
                 &allowed_trust,
                 &run,
                 &Call {
-                    tools: readonly_tool.as_array().unwrap(),
+                    tools: &readonly_tool,
                     workspace_access: Some("readonly"),
                     memory_bindings: Vec::new(),
                     memory_snapshots: Vec::new(),
@@ -1341,7 +1341,7 @@ fn claude_tool_contract_keeps_subscription_modes_separate() {
         (vec![apply], false),
         (vec![check], false),
         (vec![apply, apply], false),
-        (vec![apply, check, "@af/workspace@1.read_file@1"], false),
+        (vec![apply, check, "@af/podcast@1.script_outline@1"], false),
     ] {
         let tools: Vec<_> = tools.into_iter().map(Value::from).collect();
         let call = Call {

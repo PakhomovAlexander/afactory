@@ -1429,9 +1429,9 @@ mod tests {
             LIST_FILES_TOOL, READ_FILE_TOOL, SEARCH_TOOL, required_grant_mode,
         };
         let supported = vec![
-            json!(LIST_FILES_TOOL),
-            json!(READ_FILE_TOOL),
-            json!(SEARCH_TOOL),
+            json!({"operation": LIST_FILES_TOOL, "path": "docs"}),
+            json!({"operation": READ_FILE_TOOL, "path": "docs/a.txt"}),
+            json!({"operation": SEARCH_TOOL, "path": "docs"}),
         ];
         assert_eq!(
             required_grant_mode(true, Some("readonly"), &supported),

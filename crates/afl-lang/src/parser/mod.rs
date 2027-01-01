@@ -301,6 +301,14 @@ impl<'s> Parser<'s> {
         let properties = self.properties(LBrace, RBrace, false)?;
         for prop in &properties {
             self.require_tool_contract(&prop.kind)?;
+            if prop.kind.name.kind == "tools" {
+                return Err(Diagnostic {
+                    kind: DiagnosticKind::AgentToolDeclaration,
+                    span: prop.kind.name.span,
+                    message: "declare an agent ceiling with accepts, and choose tools at agent.run"
+                        .into(),
+                });
+            }
         }
         Ok(Agent {
             name,

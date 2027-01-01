@@ -6257,6 +6257,17 @@ workflow inspection {
         widened["ir"]["opcodes"][site]["operands"]["tools"],
         serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "README.md"}])
     );
+    widened["ir"]["opcodes"][site]["operands"]["tools"][0] = "@af/workspace@1.read_file@1".into();
+    assert!(!schema.is_valid(&widened));
+    rehash_ir(&mut widened);
+    write("inspection.ir.json", &widened.to_string());
+    refuses(
+        lang(root, &["check", "inspection.ir.json"]),
+        1,
+        "invalid call operands",
+    );
+    widened["ir"]["opcodes"][site]["operands"]["tools"][0] =
+        document["ir"]["opcodes"][site]["operands"]["tools"][0].clone();
     widened["ir"]["opcodes"][site]["operands"]["tools"][0]["path"] = "../README.md".into();
     assert!(!schema.is_valid(&widened));
     widened["ir"]["opcodes"][site]["operands"]["tools"][0]["path"] = "Cargo.toml".into();
@@ -6275,7 +6286,12 @@ workflow inspection {
         .find(|op| op["path"] == "independent")
         .unwrap();
     assert_eq!(call["operands"]["tools"], serde_json::json!([]));
-    call["operands"]["tools"] = serde_json::json!(["@af/workspace@1.read_file@1"]);
+    assert_eq!(
+        call["operands"]["accepts"],
+        serde_json::json!(["@af/workspace@1.read_file@1"])
+    );
+    call["operands"]["tools"] =
+        serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "README.md"}]);
     rehash_ir(&mut document);
     write("inspection.ir.json", &document.to_string());
     refuses(

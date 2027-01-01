@@ -3664,6 +3664,30 @@ fn tool_contract_is_explicit_at_each_expanded_call() {
     ] {
         reject(&source, "tools.contract_required");
     }
+    for declaration in ["agent reader from base {", "agent template base {"] {
+        reject(
+            &unselected.replace(declaration, &format!("{declaration}\n    tools: []")),
+            "E0407",
+        );
+    }
+}
+
+#[test]
+fn tool_contract_requires_explicit_workspace_paths_without_locked_defaults() {
+    for operation in ["list_files", "read_file", "search"] {
+        let id = format!("ws.{operation}@1");
+        let source = TOOL_WORKFLOW
+            .replace("[ws.read_file@1, ws.search@1]", "[ws.read_file@1]")
+            .replace("ws.read_file@1", &id);
+        for source in [
+            source.replace("tools: reader_tools", &format!("tools: [{id}]")),
+            source.replace("reader_tools = [read]", &format!("reader_tools = [{id}]")),
+            source.replace(r#"path: "README.md""#, ""),
+        ] {
+            let err = compile("workspace-tool.afl", &source).unwrap_err();
+            assert!(err.diagnostics[0].message.contains("requires a path"));
+        }
+    }
 }
 
 #[test]
@@ -3708,7 +3732,7 @@ fn tool_contract_refuses_invalid_source_before_execution() {
             "path: \"README.md\", path: \"Cargo.toml\"",
             "E0102",
         ),
-        ("[read]", "[read, ws.read_file@1]", "E0407"),
+        ("[read]", "[read, read]", "E0407"),
         ("[read]", "[reader_tools]", "E0407"),
         (
             "workflow tools_example",
@@ -3745,6 +3769,7 @@ fn tool_contract_ir_rejects_authority_tampering_before_digest_validation() {
     for (key, value) in [
         ("tools", serde_json::json!(["@af/workspace@1.search@1"])),
         ("tools", serde_json::json!(["@af/workspace@1.read_file@2"])),
+        ("tools", serde_json::json!(["@af/workspace@1.read_file@1"])),
         (
             "tools",
             serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "/README.md"}]),
@@ -3755,11 +3780,7 @@ fn tool_contract_ir_rejects_authority_tampering_before_digest_validation() {
         ),
         (
             "tools",
-            serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "README.md"}, "@af/workspace@1.read_file@1"]),
-        ),
-        (
-            "tools",
-            serde_json::json!(["@af/workspace@1.read_file@1", "@af/workspace@1.read_file@1"]),
+            serde_json::json!([{"operation": "@af/workspace@1.read_file@1", "path": "README.md"}, {"operation": "@af/workspace@1.read_file@1", "path": "Cargo.toml"}]),
         ),
         ("accepts", serde_json::json!([])),
         ("memory", serde_json::json!([{"path": "memory"}])),

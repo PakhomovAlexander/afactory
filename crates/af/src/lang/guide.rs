@@ -127,7 +127,8 @@ impl Construct {
                 ]);
                 entry["examples"] = json!([
                     r#"agent planner { provider: env.agy_neon, timeout: 6m, workspace_access: readonly, accepts: [ws.read_file@1], result_schema: ImplementationPlan }"#,
-                    r#"step plan = agent.run(agent: planner, tools: [ws.read_file@1])"#
+                    r#"tool read = ws.read_file@1 { path: "README.md" }"#,
+                    r#"step plan = agent.run(agent: planner, tools: [read])"#
                 ]);
             }
             "schema" => {

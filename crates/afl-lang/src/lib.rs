@@ -31,6 +31,7 @@ pub enum DiagnosticKind {
     NestingLimit,
     ToolContractRequired,
     ToolContractMismatch,
+    AgentToolDeclaration,
 }
 
 /// The first lexical or syntactic error, with its exact source range.

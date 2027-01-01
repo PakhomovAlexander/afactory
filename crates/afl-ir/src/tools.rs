@@ -69,15 +69,12 @@ fn restricted_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-/// Decode a mediated workspace tool and its exact workspace-relative target, if bound.
-pub fn workspace_tool(value: &Json) -> Option<(&str, Option<&str>)> {
-    if let Some(id) = value.as_str() {
-        return (operation_access(id) == Some(Access::WorkspaceRead)).then_some((id, None));
-    }
+/// Decode a mediated workspace tool and its required workspace-relative target.
+pub fn workspace_tool(value: &Json) -> Option<(&str, &str)> {
     let binding = WorkspaceBinding::deserialize(value).ok()?;
     (operation_access(binding.operation) == Some(Access::WorkspaceRead)
         && restricted_path(binding.path))
-    .then_some((binding.operation, Some(binding.path)))
+    .then_some((binding.operation, binding.path))
 }
 
 pub(crate) fn validate_ir_call(value: &Json, contract: Option<&str>) -> bool {
@@ -88,7 +85,11 @@ pub(crate) fn validate_ir_call(value: &Json, contract: Option<&str>) -> bool {
             let id = if bindings && entry.is_object() {
                 workspace_tool(entry).map(|(id, _)| id)?
             } else {
-                entry.as_str()?
+                let id = entry.as_str()?;
+                if bindings && operation_access(id) == Some(Access::WorkspaceRead) {
+                    return None;
+                }
+                id
             };
             if operation_access(id).is_none() || !ids.insert(id) {
                 return None;
@@ -136,6 +137,20 @@ impl ToolChoice {
 }
 
 impl<'s> Compiler<'s> {
+    fn bind_tool(&self, operation: String, path: Option<String>, span: Span) -> Result<ToolChoice> {
+        // The locked workspace operations have no default for their required path binding.
+        if path.is_none() && operation_access(&operation) == Some(Access::WorkspaceRead) {
+            return Err(error(
+                "E0407",
+                span,
+                format!(
+                    "agent tool `{operation}` requires a path; declare a named tool with {{ path: \"relative/path\" }} and select it at agent.run"
+                ),
+            ));
+        }
+        Ok(ToolChoice { operation, path })
+    }
+
     fn tool_operation(&self, operation: &OperationRef<'_>) -> Result<String> {
         let (package, name, version) = self.operation_ref(operation)?;
         let id = format!("{package}.{name}@{version}");
@@ -205,7 +220,10 @@ impl<'s> Compiler<'s> {
                         .ok_or_else(|| error("E0407", name.span, "expected a single path field with a canonical, non-root workspace-relative string literal"))?;
                     Some(path)
                 };
-                (name, ToolName::Binding(ToolChoice { operation, path }))
+                (
+                    name,
+                    ToolName::Binding(self.bind_tool(operation, path, name.span)?),
+                )
             }
             ToolDeclaration::List { name, entries } => {
                 (name, ToolName::List(self.tool_entries(prefix, entries)?))
@@ -251,10 +269,9 @@ impl<'s> Compiler<'s> {
         let mut choices: Vec<ToolChoice> = Vec::new();
         for entry in entries {
             let choice = match &entry.kind {
-                ExpressionKind::Operation(operation) => ToolChoice {
-                    operation: self.tool_operation(operation)?,
-                    path: None,
-                },
+                ExpressionKind::Operation(operation) => {
+                    self.bind_tool(self.tool_operation(operation)?, None, entry.span)?
+                }
                 ExpressionKind::Name(name) => match self.tool_name(prefix, name)? {
                     ToolName::Binding(id) => id.clone(),
                     ToolName::List(_) => {

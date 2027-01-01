@@ -1982,7 +1982,9 @@ mod tests {
             },
         };
         let cancel = AtomicBool::new(false);
-        let tools = vec![json!(super::super::readonly_workspace::READ_FILE_TOOL)];
+        let tools = vec![
+            json!({"operation": super::super::readonly_workspace::READ_FILE_TOOL, "path": "note.txt"}),
+        ];
         let effect = EffectRequest {
             key: afl_engine::storage::EffectKey {
                 authority_instance_id: "a1".into(),

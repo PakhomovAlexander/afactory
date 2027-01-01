@@ -50,8 +50,6 @@ pub(in crate::lang::lifecycle) fn effective_turns(
 pub(in crate::lang::lifecycle) const LIST_FILES_TOOL: &str = "@af/workspace@1.list_files@1";
 pub(in crate::lang::lifecycle) const READ_FILE_TOOL: &str = "@af/workspace@1.read_file@1";
 pub(in crate::lang::lifecycle) const SEARCH_TOOL: &str = "@af/workspace@1.search@1";
-#[cfg(test)]
-const SUPPORTED_TOOLS: &[&str] = &[LIST_FILES_TOOL, READ_FILE_TOOL, SEARCH_TOOL];
 
 pub(super) fn is_supported_tool(tool: &Value) -> bool {
     afl_ir::workspace_tool(tool).is_some()
@@ -101,7 +99,7 @@ matching the turn schema:\n\
 through AF-mediated JSON actions (do NOT invoke any CLI tools). Respond with a JSON object \
 matching the turn schema:\n\
 - To inspect the workspace, return {{\"action\":\"inspect\",\"tool\":{tools_list},\
-\"path\":\"<relative path or null>\",\"pattern\":\"<literal search string or null>\",\"result\":null}}.\n\
+\"path\":\"<bound relative path>\",\"pattern\":\"<literal search string or null>\",\"result\":null}}.\n\
 - When ready to conclude, return {{\"action\":\"finish\",\"tool\":null,\"path\":null,\"pattern\":null,\
 \"result\":<object matching the required result schema>}}.]"
     )
@@ -192,15 +190,13 @@ where
 
     append_include(&mut arguments, protocol_directive(&allowed_tools))?;
     for (action, path) in &bindings {
-        if let Some(path) = path {
-            append_include(
-                &mut arguments,
-                format!(
-                    "[AF INSPECT TARGET] For {action}, pass path: {}",
-                    json!(path)
-                ),
-            )?;
-        }
+        append_include(
+            &mut arguments,
+            format!(
+                "[AF INSPECT TARGET] For {action}, pass path: {}",
+                json!(path)
+            ),
+        )?;
     }
 
     let mut tracker = TurnUsageTracker::new(per_turn_ceiling);
@@ -265,7 +261,7 @@ where
                         .ok_or(Error::PermitDenied)?;
                     let target = bindings.get(tool).ok_or(Error::PermitDenied)?;
                     let rel_path = reply.get("path").and_then(Value::as_str);
-                    if target.is_some() && *target != rel_path {
+                    if Some(*target) != rel_path {
                         return Err(Error::PermitDenied.into());
                     }
                     let pattern = reply.get("pattern").and_then(Value::as_str);
@@ -1131,10 +1127,11 @@ mod tests {
     }
 
     fn all_readonly_tools() -> Vec<Value> {
-        SUPPORTED_TOOLS
-            .iter()
-            .map(|s| Value::String((*s).to_owned()))
-            .collect()
+        vec![
+            json!({"operation": LIST_FILES_TOOL, "path": "docs"}),
+            json!({"operation": READ_FILE_TOOL, "path": "docs/a.txt"}),
+            json!({"operation": SEARCH_TOOL, "path": "docs"}),
+        ]
     }
 
     #[test]
@@ -1353,7 +1350,8 @@ mod tests {
     #[test]
     fn dispatch_turns_enforces_remaining_ceiling_before_next_turn() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        fs::create_dir(dir.path().join("docs")).unwrap();
+        fs::write(dir.path().join("docs/a.txt"), "hello").unwrap();
         let frame = FrameKey::new("fk1:readonly").unwrap();
         let args = json!({"context": {"include": []}});
         let result_type =
@@ -1386,7 +1384,7 @@ mod tests {
                     json!({
                         "action": "inspect",
                         "tool": "list_files",
-                        "path": null,
+                        "path": "docs",
                         "pattern": null,
                         "result": null
                     }),
@@ -1415,7 +1413,8 @@ mod tests {
     #[test]
     fn dispatch_turns_rechecks_grant_before_subsequent_turn() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        fs::create_dir(dir.path().join("docs")).unwrap();
+        fs::write(dir.path().join("docs/a.txt"), "hello").unwrap();
         let frame = FrameKey::new("fk1:readonly").unwrap();
         let args = json!({"context": {"include": []}});
         let result_type =
@@ -1455,7 +1454,7 @@ mod tests {
                     json!({
                         "action": "inspect",
                         "tool": "list_files",
-                        "path": null,
+                        "path": "docs",
                         "pattern": null,
                         "result": null
                     }),
@@ -1482,7 +1481,8 @@ mod tests {
     #[test]
     fn dispatch_turns_preserves_unknown_usage_when_any_turn_lacks_usage() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        fs::create_dir(dir.path().join("docs")).unwrap();
+        fs::write(dir.path().join("docs/a.txt"), "hello").unwrap();
         let frame = FrameKey::new("fk1:readonly").unwrap();
         let args = json!({"context": {"include": []}});
         let result_type =
@@ -1515,7 +1515,7 @@ mod tests {
                         json!({
                             "action": "inspect",
                             "tool": "list_files",
-                            "path": null,
+                            "path": "docs",
                             "pattern": null,
                             "result": null
                         }),
@@ -1563,7 +1563,7 @@ mod tests {
                         json!({
                             "action": "inspect",
                             "tool": "list_files",
-                            "path": null,
+                            "path": "docs",
                             "pattern": null,
                             "result": null
                         }),
@@ -1651,7 +1651,10 @@ mod tests {
                     json!({"operation": READ_FILE_TOOL, "path": path}),
                     json!({"operation": SEARCH_TOOL, "path": scope}),
                 ];
-                assert_eq!(operands["accepts"], json!(all_readonly_tools()));
+                assert_eq!(
+                    operands["accepts"],
+                    json!([LIST_FILES_TOOL, READ_FILE_TOOL, SEARCH_TOOL])
+                );
                 let unauthorized = removed.is_some_and(|(removed, _)| removed == index);
                 let selected: &[Value] = if unauthorized { &[] } else { &expected_tools };
                 assert_eq!(tools, selected);
@@ -1775,7 +1778,7 @@ mod tests {
         ));
 
         // Subset tools list (only read_file) allows read_file but denies list_files and search.
-        let read_only_tool = vec![Value::String(READ_FILE_TOOL.to_owned())];
+        let read_only_tool = vec![json!({"operation": READ_FILE_TOOL, "path": "a.txt"})];
         let subset_call = test_call(&frame, &args, &result_type, &pin, &cancel, &read_only_tool);
         let turn = AtomicUsize::new(0);
         let (val, usage) = dispatch_turns(
@@ -1855,30 +1858,32 @@ mod tests {
                 if matches!(**source, reducer::Error::Connector(Error::PermitDenied))
         ));
 
-        // Unsupported tool in call.tools is denied before any turn launches.
-        let bad_tools = vec![Value::String("@std/exec@1.run@1".to_owned())];
-        let bad_call = test_call(&frame, &args, &result_type, &pin, &cancel, &bad_tools);
-        let launched = AtomicUsize::new(0);
-        let denied_bad = dispatch_turns(
-            dir.path(),
-            &bad_call,
-            args.clone(),
-            &result_schema,
-            Instant::now() + Duration::from_secs(30),
-            65_536,
-            100,
-            || Ok(()),
-            |_, _| {
-                launched.fetch_add(1, Ordering::SeqCst);
-                unreachable!()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(launched.load(Ordering::SeqCst), 0);
-        assert!(matches!(
-            denied_bad,
-            reducer::Error::Connector(Error::PermitDenied)
-        ));
+        // Unbound reads and unsupported tools are denied before any turn launches.
+        for tool in [READ_FILE_TOOL, "@std/exec@1.run@1"] {
+            let bad_tools = [json!(tool)];
+            let bad_call = test_call(&frame, &args, &result_type, &pin, &cancel, &bad_tools);
+            let launched = AtomicUsize::new(0);
+            let denied_bad = dispatch_turns(
+                dir.path(),
+                &bad_call,
+                args.clone(),
+                &result_schema,
+                Instant::now() + Duration::from_secs(30),
+                65_536,
+                100,
+                || Ok(()),
+                |_, _| {
+                    launched.fetch_add(1, Ordering::SeqCst);
+                    unreachable!()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(launched.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                denied_bad,
+                reducer::Error::Connector(Error::PermitDenied)
+            ));
+        }
     }
 
     #[test]
@@ -1900,7 +1905,7 @@ mod tests {
         });
         let pin = test_pin(800);
         let cancel = AtomicBool::new(false);
-        let tools = vec![Value::String(READ_FILE_TOOL.to_owned())];
+        let tools = vec![json!({"operation": READ_FILE_TOOL, "path": "big.txt"})];
         let call = test_call(&frame, &args, &result_type, &pin, &cancel, &tools);
 
         let turn = AtomicUsize::new(0);
@@ -1973,7 +1978,8 @@ mod tests {
     #[test]
     fn dispatch_turns_with_limit_enforces_configured_limit_above_and_below_default() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.txt"), "hello").unwrap();
+        fs::create_dir(dir.path().join("docs")).unwrap();
+        fs::write(dir.path().join("docs/a.txt"), "hello").unwrap();
         let frame = FrameKey::new("fk1:turn-limit").unwrap();
         let args = json!({"context": {"include": []}});
         let result_type =
@@ -2022,7 +2028,7 @@ mod tests {
                         json!({
                             "action": "inspect",
                             "tool": "list_files",
-                            "path": null,
+                            "path": "docs",
                             "pattern": null,
                             "result": null
                         }),
@@ -2087,7 +2093,7 @@ mod tests {
                         "tool": "read_file",
                         // On turn 10, pass an invalid absolute path: if execute_inspect ran it
                         // would return PermitDenied instead of E_READONLY_TURNS_EXHAUSTED.
-                        "path": if idx == 9 { "/etc/passwd" } else { "a.txt" },
+                        "path": if idx == 9 { "/etc/passwd" } else { "docs/a.txt" },
                         "pattern": null,
                         "result": null
                     }),
@@ -2189,7 +2195,7 @@ mod tests {
                     json!({
                         "action": "inspect",
                         "tool": "read_file",
-                        "path": if idx == 1 { "/etc/passwd" } else { "a.txt" },
+                        "path": if idx == 1 { "/etc/passwd" } else { "docs/a.txt" },
                         "pattern": null,
                         "result": null
                     }),

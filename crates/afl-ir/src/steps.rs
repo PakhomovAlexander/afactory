@@ -1343,13 +1343,11 @@ impl<'s> Compiler<'s> {
             {
                 return Err(crate::tools::contract_required(expr.span));
             }
-            if self.tools_selected {
-                return Err(error(
-                    "E0407",
-                    expr.span,
-                    "declare an agent ceiling with accepts, and choose tools at agent.run",
-                ));
-            }
+            return Err(error(
+                "E0407",
+                expr.span,
+                "declare an agent ceiling with accepts, and choose tools at agent.run",
+            ));
         }
         if let Some(expr) = specific.get("accepts") {
             if !self.tools_selected {

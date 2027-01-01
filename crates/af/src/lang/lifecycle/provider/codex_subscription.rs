@@ -2494,7 +2494,8 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":15,"output_tok
         }
     });
     let args = json!({"context": {"max_tokens": 2000, "include": ["inspect"], "mounts": {}}});
-    let tools = [json!(super::readonly_workspace::READ_FILE_TOOL)];
+    let tools =
+        [json!({"operation": super::readonly_workspace::READ_FILE_TOOL, "path": "note.txt"})];
     let call = Call {
         frame: &frame,
         operation: AGENT,
@@ -2922,7 +2923,9 @@ fn codex_readonly_workspace_near_limit_inspect_overflow_returns_e_prompt_too_lar
         },
     };
     let cancel = AtomicBool::new(false);
-    let tools = vec![serde_json::json!(super::readonly_workspace::READ_FILE_TOOL)];
+    let tools = vec![
+        serde_json::json!({"operation": super::readonly_workspace::READ_FILE_TOOL, "path": "note.txt"}),
+    ];
     let call = Call {
         frame: &frame,
         operation: AGENT,

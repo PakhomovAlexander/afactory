@@ -1634,9 +1634,9 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
             },
         };
         let cancel = AtomicBool::new(false);
-        let tools = vec![Value::String(
-            super::super::readonly_workspace::READ_FILE_TOOL.to_owned(),
-        )];
+        let tools = vec![
+            json!({"operation": super::super::readonly_workspace::READ_FILE_TOOL, "path": "note.txt"}),
+        ];
         let ws_call = Call {
             frame: &frame,
             operation: AGENT,

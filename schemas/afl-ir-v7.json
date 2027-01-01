@@ -304,7 +304,7 @@
                           "uniqueItems": true,
                           "items": {
                             "anyOf": [
-                              { "$ref": "#/$defs/AgentToolId" },
+                              { "$ref": "#/$defs/UnboundAgentToolId" },
                               { "$ref": "#/$defs/WorkspaceToolBinding" }
                             ]
                           }
@@ -362,10 +362,20 @@
       }
     },
     "AgentToolId": {
+      "anyOf": [
+        { "$ref": "#/$defs/WorkspaceToolId" },
+        { "$ref": "#/$defs/UnboundAgentToolId" }
+      ]
+    },
+    "WorkspaceToolId": {
       "enum": [
         "@af/workspace@1.list_files@1",
         "@af/workspace@1.read_file@1",
-        "@af/workspace@1.search@1",
+        "@af/workspace@1.search@1"
+      ]
+    },
+    "UnboundAgentToolId": {
+      "enum": [
         "@af/git@1.apply_patch@1",
         "@std/exec@1.run@1",
         "@af/podcast@1.script_outline@1",
@@ -378,11 +388,7 @@
       "required": ["operation", "path"],
       "properties": {
         "operation": {
-          "enum": [
-            "@af/workspace@1.list_files@1",
-            "@af/workspace@1.read_file@1",
-            "@af/workspace@1.search@1"
-          ]
+          "$ref": "#/$defs/WorkspaceToolId"
         },
         "path": {
           "type": "string",

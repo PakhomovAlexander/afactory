@@ -236,6 +236,7 @@ fn parse_error(e: afl_lang::Diagnostic) -> Error {
         afl_lang::DiagnosticKind::MissingReviseExit => "E0305",
         afl_lang::DiagnosticKind::ToolContractRequired => "tools.contract_required",
         afl_lang::DiagnosticKind::ToolContractMismatch => "tools.contract_mismatch",
+        afl_lang::DiagnosticKind::AgentToolDeclaration => "E0407",
         _ => "E0101",
     };
     error(code, e.span, e.message)
