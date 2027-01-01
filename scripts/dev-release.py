@@ -81,11 +81,15 @@ _VALIDATION_PLACEHOLDER_NAMES = frozenset({
     'validation / build-test-archive',
     'validation / classes',
     'validation / classes-sharded',
+    'validation / class ${{ matrix.class }} (${{ matrix.os }})',
     'validation / check',
 })
-_UNEXPANDED_SKIPPED_VALIDATION_JOBS = frozenset({
-    'validation / class ${{ matrix.class }} (${{ matrix.os }})',
+_NON_PR_SKIPPED_VALIDATION_JOBS = frozenset({
     'validation / build-release-bin ${{ matrix.target }}',
+})
+_SPLIT_BASE_MUTUALLY_EXCLUSIVE_LEGACY_JOBS = frozenset({
+    'validation / base',
+    'validation / class ${{ matrix.class }} (${{ matrix.os }})',
 })
 
 
@@ -93,15 +97,20 @@ def _is_mutually_exclusive_skipped_validation_job(job, *, has_split_base):
     if not (isinstance(job, dict) and job.get('status') == 'completed' and job.get('conclusion') == 'skipped'):
         return False
     name = job.get('name')
-    if name in _UNEXPANDED_SKIPPED_VALIDATION_JOBS:
+    if name in _NON_PR_SKIPPED_VALIDATION_JOBS:
         return True
-    return has_split_base and name == 'validation / base'
+    return has_split_base and name in _SPLIT_BASE_MUTUALLY_EXCLUSIVE_LEGACY_JOBS
 
 
-def _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted):
+def _resolve_release_pr_validation_topology(
+    observed_names, selected_classes, hosted, *, require_afl_gate=False
+):
     """Verify exact job roster for Linux-only (#1439), legacy/shadow, Linux-only-check, or split-base cutover."""
     afl_gate_jobs = observed_names & _AFL_NATIVE_REFERENCE_GATE_JOBS
-    if afl_gate_jobs and afl_gate_jobs != _AFL_NATIVE_REFERENCE_GATE_JOBS:
+    if require_afl_gate:
+        if afl_gate_jobs != _AFL_NATIVE_REFERENCE_GATE_JOBS:
+            return None
+    elif afl_gate_jobs and afl_gate_jobs != _AFL_NATIVE_REFERENCE_GATE_JOBS:
         return None
     afl_gate_deps = (
         {
@@ -133,6 +142,7 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
         placeholder_expansions = {
             'validation / base': linux_base,
             'validation / classes': linux_classes,
+            'validation / class ${{ matrix.class }} (${{ matrix.os }})': linux_classes,
             'validation / check': linux_check,
         }
         return observed_names, causal_dependencies, placeholder_expansions
@@ -164,6 +174,7 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
         placeholder_expansions = {
             'validation / base': base_jobs,
             'validation / classes': unsharded_classes,
+            'validation / class ${{ matrix.class }} (${{ matrix.os }})': unsharded_classes,
             'validation / check': check_jobs,
         }
         return observed_names, causal_dependencies, placeholder_expansions
@@ -267,9 +278,11 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
     return observed_names, causal_dependencies, placeholder_expansions
 
 
-def _matches_release_pr_validation_roster(observed_names, selected_classes, hosted):
+def _matches_release_pr_validation_roster(observed_names, selected_classes, hosted, *, require_afl_gate=False):
     """Verify exact job roster for legacy/shadow, Linux-only-check, or split-base cutover."""
-    return _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted) is not None
+    return _resolve_release_pr_validation_topology(
+        observed_names, selected_classes, hosted, require_afl_gate=require_afl_gate
+    ) is not None
 
 
 def _required_verdict_mode(checks):
@@ -1134,6 +1147,9 @@ class Controller:
         if (workflow.get('state') != 'active' or workflow.get('path') != '.github/workflows/ci.yml'
                 or not isinstance(workflow.get('id'), int)):
             raise Refusal('validation_policy: enable the declared CI workflow')
+        ci_workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        workflow = dict(workflow)
+        workflow['require_afl_gate'] = all(job in ci_workflow for job in _AFL_NATIVE_REFERENCE_GATE_JOBS)
         return workflow
 
     def _attempt_ledger(self):
@@ -1302,6 +1318,7 @@ class Controller:
         if evidence is None:
             return None
         hosted = resolver.catalog()['hosted_checks']
+        require_afl_gate = bool(workflow.get('require_afl_gate'))
         if attempt == 1:
             raw_jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
             for job in raw_jobs:
@@ -1328,7 +1345,7 @@ class Controller:
                 raise Refusal('checks_rejected: release CI failure')
             names = [j['name'] for j in jobs]
             if len(names) != len(set(names)) or not _matches_release_pr_validation_roster(
-                    set(names), plan['selected'], hosted):
+                    set(names), plan['selected'], hosted, require_afl_gate=require_afl_gate):
                 if not completed:
                     return None  # Some matrix jobs may not have started yet.
                 raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
@@ -1383,6 +1400,7 @@ class Controller:
                 observed_names - _VALIDATION_PLACEHOLDER_NAMES,
                 plan['selected'],
                 hosted,
+                require_afl_gate=require_afl_gate,
             )
             if topology is None:
                 if not completed:

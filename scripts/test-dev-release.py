@@ -378,7 +378,7 @@ if a[0]=='api':
    prior={**row,'id':10,'run_attempt':1}
    if d.get('ci_superseded'): prior.update(status='completed',conclusion='success')
    rows=[] if d.get('ci_missing') else ([prior] if d.get('ci_prior_run') else [])+[row];out({'total_count':len(rows)+(1 if d.get('ci_runs_partial_page') else 0),'workflow_runs':rows})
-  names=['validation / resolve','validation / lint']
+  names=['validation / resolve','validation / lint','classify AFL native reference scope','AFL native reference gate']
   names += ['validation / '+n+' (ubuntu-latest)' for n in ['base','check']+['class '+c for c in plan['selected']]]
   hosted=resolver.catalog()['hosted_checks'];names += ['validation / '+n for n in hosted]
   jobs=[{'id':i+1,'name':n,'head_sha':head,'run_id':observed_run_id,'run_attempt':(d.get('job_attempt') if d.get('job_attempt') is not None else attempt),'status':'completed','conclusion':'skipped' if n.removeprefix('validation / ') in hosted and hosted[n.removeprefix('validation / ')] not in plan['selected'] else 'success'} for i,n in enumerate(names)]
@@ -4676,7 +4676,10 @@ class B7JobNameConsumerTests(unittest.TestCase):
             sharded_zero_indexed | {
                 'classify AFL native reference scope',
                 'AFL native reference gate',
-            }, selected, hosted))
+            }, selected, hosted, require_afl_gate=True))
+        # Missing both AFL native reference gate jobs when required MUST fail closed.
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed, selected, hosted, require_afl_gate=True))
         # Having only one of the two AFL native reference gate jobs MUST fail closed.
         self.assertFalse(self.mod._matches_release_pr_validation_roster(
             sharded_zero_indexed | {'classify AFL native reference scope'}, selected, hosted))
@@ -4687,6 +4690,12 @@ class B7JobNameConsumerTests(unittest.TestCase):
             'status': 'completed',
             'conclusion': 'skipped',
         }, has_split_base=True))
+        # In legacy (non-split-base) mode, the unexpanded class matrix placeholder MUST stay in the ledger.
+        self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=False))
         self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
             'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
             'status': 'completed',
