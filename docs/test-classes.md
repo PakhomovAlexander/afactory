@@ -479,6 +479,14 @@ without truncating the selection or changing test inventory validation. Default 
 build variants have distinct JUnit identities for reporting. Base, container and Linux perf smoke timings are separate artifacts. The perf smoke commands
 contribute to the observed command envelope, with their cost reported separately from class shares. The gate-owner preflight is mandatory in both the base check and each selected class runner.
 
+Archive-mode validation audits the full default workspace inventory and its quarantine entries
+before handling optional perf feature inventories. When perf is selected, the trace archive
+contains the `af-contracts` library tests with `perf-trace` and `perf-calibration`. The
+calibration archive contains the `af-runtime` `perf_probe` integration test binary with
+`perf-calibration`. Each fixed selector must select at least one runnable perf-class test.
+The shard runner and aggregator verify the selected identities against the hashed variant
+inventories and JUnit evidence. The non-archive runner continues to use workspace builds.
+
 The supported-signal cancellation fixture disables core dumping only in its disposable Linux
 owner, through a test-only bootstrap. The command still receives real signals, exec restores
 its dumpability, and the owner still terminates by the exact original signal within the existing
