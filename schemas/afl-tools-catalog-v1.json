@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-tools-catalog:1",
+  "title": "Locked AFL agent tool catalog",
+  "description": "Offline output of af lang tools list --locked or af lang tools inspect with --json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "tool_contract",
+    "status",
+    "operations"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/tools-catalog@1"
+    },
+    "tool_contract": {
+      "const": "afl.tools/1"
+    },
+    "status": {
+      "enum": [
+        "locked",
+        "unknown"
+      ]
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operation",
+          "version",
+          "access",
+          "binding_schema",
+          "bundled_signature"
+        ],
+        "properties": {
+          "operation": {
+            "type": "string",
+            "pattern": "^@[a-z]+/.+@[0-9]+\\.[a-z_]+@[0-9]+$"
+          },
+          "version": {
+            "type": "string"
+          },
+          "access": {
+            "enum": [
+              "pure",
+              "workspace_read",
+              "write"
+            ]
+          },
+          "binding_schema": {
+            "type": "object"
+          },
+          "bundled_signature": {
+            "anyOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "arguments",
+                  "optional",
+                  "result"
+                ],
+                "properties": {
+                  "arguments": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 2,
+                      "maxItems": 2
+                    }
+                  },
+                  "optional": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "result": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "minItems": 2,
+                      "maxItems": 2
+                    }
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

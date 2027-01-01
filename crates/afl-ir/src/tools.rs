@@ -11,7 +11,13 @@ use crate::{
     error,
 };
 
-pub(crate) const CONTRACT: &str = "afl.tools/1";
+pub const CONTRACT: &str = "afl.tools/1";
+
+const MAX_WORKSPACE_PATH_BYTES: usize = 4096;
+// Rust's trim uses Unicode White_Space. List those characters explicitly so the schema
+// does not depend on the validator's interpretation of \s or Unicode property escapes.
+const EDGE_WHITESPACE: &str =
+    r"[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]";
 
 pub(crate) fn contract_required(span: Span) -> crate::Error {
     error(
@@ -28,17 +34,69 @@ enum Access {
     Write,
 }
 
+const OPERATIONS: &[(&str, Access)] = &[
+    ("@af/git@1.apply_patch@1", Access::Write),
+    ("@af/media@1.generate_art@1", Access::Write),
+    ("@af/podcast@1.script_outline@1", Access::Pure),
+    ("@af/workspace@1.list_files@1", Access::WorkspaceRead),
+    ("@af/workspace@1.read_file@1", Access::WorkspaceRead),
+    ("@af/workspace@1.search@1", Access::WorkspaceRead),
+    ("@std/exec@1.run@1", Access::Write),
+];
+
 fn operation_access(id: &str) -> Option<Access> {
-    match id {
-        "@af/workspace@1.list_files@1"
-        | "@af/workspace@1.read_file@1"
-        | "@af/workspace@1.search@1" => Some(Access::WorkspaceRead),
-        "@af/git@1.apply_patch@1" | "@std/exec@1.run@1" | "@af/media@1.generate_art@1" => {
-            Some(Access::Write)
-        }
-        "@af/podcast@1.script_outline@1" => Some(Access::Pure),
-        _ => None,
-    }
+    OPERATIONS
+        .iter()
+        .find_map(|(name, access)| (*name == id).then_some(*access))
+}
+
+pub(crate) fn is_locked_agent_tool(id: &str) -> bool {
+    operation_access(id).is_some()
+}
+
+/// Exact operation signatures recognized by the selected agent tool contract.
+pub fn locked_agent_tools() -> impl Iterator<Item = Json> {
+    OPERATIONS.iter().map(|(id, access)| {
+        let signature = crate::bundled_operation(id);
+        let version = id.rsplit_once('@').expect("versioned tool").1;
+        serde_json::json!({
+            "operation": id,
+            "version": version,
+            "binding_schema": if *access == Access::WorkspaceRead {
+                serde_json::json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["operation", "path"],
+                    "properties": {
+                        "operation": {"const": id},
+                        "path": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_WORKSPACE_PATH_BYTES,
+                            "x-maxUtf8Bytes": MAX_WORKSPACE_PATH_BYTES,
+                            "description": "Canonical workspace-relative path. Also enforce x-maxUtf8Bytes on the UTF-8 encoding.",
+                            "pattern": r"^[^/]+(?:/[^/]+)*$",
+                            "not": {"pattern": format!(
+                                r"(?:^|/)\.{{1,2}}(?:/|$)|[\\:\u0000-\u001f\u007f-\u009f]|^{EDGE_WHITESPACE}|{EDGE_WHITESPACE}$"
+                            )}
+                        }
+                    }
+                })
+            } else {
+                serde_json::json!({"const": id})
+            },
+            "bundled_signature": signature.map(|signature| serde_json::json!({
+                "arguments": signature.args,
+                "optional": signature.optional,
+                "result": signature.fields,
+            })),
+            "access": match access {
+                Access::Pure => "pure",
+                Access::WorkspaceRead => "workspace_read",
+                Access::Write => "write",
+            },
+        })
+    })
 }
 
 pub(crate) fn has_unknown_workspace_target(id: &str) -> bool {
@@ -62,7 +120,7 @@ struct WorkspaceBinding<'a> {
 }
 
 fn restricted_path(path: &str) -> bool {
-    path.len() <= 4096
+    path.len() <= MAX_WORKSPACE_PATH_BYTES
         && path.trim() == path
         && !path.contains(['\\', ':'])
         && !path.chars().any(char::is_control)

@@ -1,0 +1,653 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:af:schema:afl-tools-plan:3",
+  "title": "Offline AFL agent tool plan",
+  "description": "Read-only output of af lang tools plan --json, with an optional legacy source comparison when --migration-preview is supplied.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "workflow",
+    "tool_contract",
+    "lock_digest",
+    "ir_digest",
+    "budget",
+    "calls"
+  ],
+  "properties": {
+    "schema": {
+      "const": "afl/tools-plan@3"
+    },
+    "workflow": {
+      "type": "string"
+    },
+    "tool_contract": {
+      "anyOf": [
+        {
+          "const": "afl.tools/1"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "lock_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "ir_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "budget": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "max_wall_ms",
+            "max_active_wall_ms",
+            "max_cost_usd",
+            "max_cost_usd_static_upper_bound",
+            "agent_attempts"
+          ],
+          "properties": {
+            "max_wall_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_active_wall_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_cost_usd": {
+              "description": "Literal workflow cost ceiling in USD. Null when unset or when the ceiling must be evaluated with authenticated inputs.",
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "max_cost_usd_static_upper_bound": {
+              "description": "Compiled upper bound in USD when the ceiling is an expression. The actual ceiling is unresolved offline.",
+              "type": ["integer", "null"],
+              "minimum": 1
+            },
+            "agent_attempts": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "if": {
+            "properties": {
+              "max_cost_usd_static_upper_bound": { "type": "integer" }
+            }
+          },
+          "then": {
+            "properties": {
+              "max_cost_usd": { "type": "null" }
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "calls": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "site",
+          "source_span",
+          "provider_alias",
+          "workspace_access",
+          "filesystem_access",
+          "read_only",
+          "ceiling",
+          "tools",
+          "budget"
+        ],
+        "properties": {
+          "site": {
+            "type": "string"
+          },
+          "source_span": {
+            "$ref": "urn:af:schema:afl-sourcemap:1#/properties/spans/additionalProperties"
+          },
+          "provider_alias": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "workspace_access": {
+            "enum": [
+              null,
+              "readonly",
+              "readwrite"
+            ]
+          },
+          "filesystem_access": {
+            "enum": [
+              null,
+              "read_only",
+              "read_write"
+            ]
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "ceiling": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^@[a-z]+/.+@[0-9]+\\.[a-z_]+@[0-9]+$"
+            }
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/tool"
+            }
+          },
+          "budget": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "timeout_ms",
+              "retries",
+              "configured_attempt_cost_usd",
+              "cost_enforcement"
+            ],
+            "properties": {
+              "timeout_ms": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "retries": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "configured_attempt_cost_usd": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "cost_enforcement": {
+                "enum": [
+                  null,
+                  "hard",
+                  "soft_per_attempt"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "migration_preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "legacy_source_digest",
+        "legacy_workflow",
+        "comparison_basis",
+        "calls"
+      ],
+      "properties": {
+        "legacy_source_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "legacy_workflow": {
+          "type": "string"
+        },
+        "comparison_basis": {
+          "const": "source_only"
+        },
+        "calls": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "site",
+              "legacy",
+              "proposed_ceiling",
+              "explicit_bindings",
+              "excluded_effects",
+              "unresolved_differences",
+              "excluded_operations"
+            ],
+            "properties": {
+              "site": {
+                "type": "string"
+              },
+              "legacy": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "agent",
+                      "template",
+                      "tools_origin",
+                      "call_tools_present",
+                      "operations",
+                      "unresolved_tool_spans",
+                      "source_span",
+                      "provider",
+                      "workspace_access",
+                      "filesystem_access",
+                      "read_only",
+                      "memory",
+                      "mounts",
+                      "native_powers",
+                      "checks",
+                      "workspace_scope"
+                    ],
+                    "properties": {
+                      "agent": {
+                        "type": "string"
+                      },
+                      "template": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "name",
+                              "source_span"
+                            ],
+                            "properties": {
+                              "name": {
+                                "type": "string"
+                              },
+                              "source_span": {
+                                "$ref": "urn:af:schema:afl-sourcemap:1#/properties/spans/additionalProperties"
+                              }
+                            }
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "tools_origin": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "call",
+                              "agent",
+                              "template",
+                              "defaults"
+                            ]
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "call_tools_present": {
+                        "type": "boolean"
+                      },
+                      "operations": {
+                        "description": "Recognizable legacy operations in source order. This array can be partial.",
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "operation",
+                            "origin",
+                            "source_span",
+                            "current_identity"
+                          ],
+                          "properties": {
+                            "operation": {
+                              "type": "string"
+                            },
+                            "origin": {
+                              "enum": [
+                                "call",
+                                "agent",
+                                "template",
+                                "defaults"
+                              ]
+                            },
+                            "source_span": {
+                              "$ref": "urn:af:schema:afl-sourcemap:1#/properties/spans/additionalProperties"
+                            },
+                            "current_identity": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          }
+                        }
+                      },
+                      "unresolved_tool_spans": {
+                        "description": "Source spans of unrecognized entries, or of the entire declaration when it is not a list.",
+                        "type": "array",
+                        "items": {
+                          "$ref": "urn:af:schema:afl-sourcemap:1#/properties/spans/additionalProperties"
+                        }
+                      },
+                      "source_span": {
+                        "$ref": "urn:af:schema:afl-sourcemap:1#/properties/spans/additionalProperties"
+                      },
+                      "provider": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "workspace_access": {
+                        "enum": [
+                          null,
+                          "readonly",
+                          "readwrite"
+                        ]
+                      },
+                      "filesystem_access": {
+                        "enum": [
+                          null,
+                          "read_only",
+                          "read_write"
+                        ]
+                      },
+                      "read_only": {
+                        "type": "boolean"
+                      },
+                      "memory": {
+                        "anyOf": [
+                          {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "path",
+                                "name",
+                                "kind",
+                                "min_trust",
+                                "read_only"
+                              ],
+                              "properties": {
+                                "path": {
+                                  "type": "string"
+                                },
+                                "name": {
+                                  "type": "string"
+                                },
+                                "kind": {
+                                  "type": "string"
+                                },
+                                "min_trust": {
+                                  "type": "string"
+                                },
+                                "read_only": {
+                                  "type": "boolean"
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "mounts": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "artifacts",
+                              "filesystem"
+                            ],
+                            "properties": {
+                              "artifacts": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "filesystem": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "path",
+                                    "access",
+                                    "paths"
+                                  ],
+                                  "properties": {
+                                    "path": {
+                                      "type": "string"
+                                    },
+                                    "access": {
+                                      "type": "string"
+                                    },
+                                    "paths": {
+                                      "anyOf": [
+                                        {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "string"
+                                          }
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "native_powers": {
+                        "const": "unverified"
+                      },
+                      "checks": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "workspace_scope": {
+                        "enum": [
+                          null,
+                          "admitted_workspace"
+                        ]
+                      }
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "proposed_ceiling": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "pattern": "^@[a-z]+/.+@[0-9]+\\.[a-z_]+@[0-9]+$"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "explicit_bindings": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/$defs/tool"
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "excluded_effects": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "unresolved_differences": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "excluded_operations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "version",
+        "binding_schema",
+        "scope",
+        "route"
+      ],
+      "properties": {
+        "operation": {
+          "type": "string",
+          "pattern": "^@[a-z]+/.+@[0-9]+\\.[a-z_]+@[0-9]+$"
+        },
+        "version": {
+          "type": "string"
+        },
+        "binding_schema": {
+          "type": "object"
+        },
+        "scope": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "path"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "exact_workspace_path"
+                },
+                "path": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind"
+              ],
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "host_admitted_patch",
+                    "host_admitted_task_check",
+                    "binding_has_no_target"
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        "route": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "readiness",
+            "reason",
+            "approval_timing",
+            "executable"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "unknown",
+                "native_mediated",
+                "none",
+                "host_implementer"
+              ]
+            },
+            "readiness": {
+              "description": "Unavailable for a known unsupported backend or call scope, unknown when offline evidence is inconclusive, and unapproved for a supported route pending host and run approval.",
+              "enum": [
+                "unavailable",
+                "unknown",
+                "unapproved"
+              ]
+            },
+            "reason": {
+              "type": "string"
+            },
+            "approval_timing": {
+              "enum": [
+                "none",
+                "before_dispatch"
+              ]
+            },
+            "executable": {
+              "const": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

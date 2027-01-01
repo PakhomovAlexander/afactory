@@ -3809,3 +3809,118 @@ fn tool_contract_ir_rejects_authority_tampering_before_digest_validation() {
             .contains("tools.contract_required")
     );
 }
+
+#[test]
+fn legacy_tool_preview_preserves_merge_origins_and_explicit_empty_override() {
+    let legacy = r#"afl 1
+import "@af/workspace@1" as ws
+defaults @std/agent@1 {
+  provider: env.default_alias
+  tools: [ws.list_files]
+  timeout: 1s
+}
+agent template base {
+  provider: env.template_alias
+  tools: [ws.read_file]
+}
+workflow migration {
+  limits { max_wall: 10s, max_active_wall: 10s, max_cost_usd: 1 }
+  agent defaulted { result_schema: "@std/agent@1/ReviewReport" }
+  agent inherited from base { result_schema: "@std/agent@1/ReviewReport" }
+  agent overridden from base {
+    result_schema: "@std/agent@1/ReviewReport"
+    provider: env.agent_alias
+    tools: [ws.search]
+  }
+  step from_default = agent.run(agent: defaulted)
+  step from_template = agent.run(agent: inherited)
+  step from_agent = agent.run(agent: overridden)
+  step from_call = agent.run(agent: overridden, provider: env.call_alias, tools: [ws.list_files])
+  step unresolved = agent.run(agent: overridden, tools: "private fixture")
+  step empty = agent.run(agent: overridden, tools: [])
+  outputs { report: empty }
+}
+"#;
+    assert!(compile("legacy.afl", legacy).is_err());
+    let preview = afl_ir::legacy_tool_preview("legacy.afl", legacy).unwrap();
+    for (site, operation, origin, alias) in [
+        ("from_default", "ws.list_files", "defaults", "default_alias"),
+        (
+            "from_template",
+            "ws.read_file",
+            "template",
+            "template_alias",
+        ),
+        ("from_agent", "ws.search", "agent", "agent_alias"),
+        ("from_call", "ws.list_files", "call", "call_alias"),
+    ] {
+        let call = &preview["calls"][site];
+        assert_eq!(call["tools_origin"], origin);
+        assert_eq!(call["operations"][0]["operation"], operation);
+        assert_eq!(call["operations"][0]["origin"], origin);
+        assert_eq!(call["unresolved_tool_spans"], serde_json::json!([]));
+        assert_eq!(call["provider"], format!("env.{alias}"));
+        assert_eq!(call["call_tools_present"], origin == "call");
+    }
+    assert_eq!(preview["calls"]["from_call"]["template"]["name"], "base");
+    assert_eq!(
+        preview["calls"]["empty"]["operations"],
+        serde_json::json!([])
+    );
+    assert_eq!(preview["calls"]["empty"]["tools_origin"], "call");
+    assert_eq!(
+        preview["calls"]["empty"]["unresolved_tool_spans"],
+        serde_json::json!([])
+    );
+    let unresolved = &preview["calls"]["unresolved"];
+    assert_eq!(unresolved["operations"], serde_json::json!([]));
+    assert_eq!(unresolved["checks"], serde_json::json!([]));
+    assert_eq!(
+        unresolved["unresolved_tool_spans"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn tools_release_baseline_preserves_both_pinned_linux_diagnostics() {
+    const CONSUMER: &str = include_str!("fixtures/tools-release-0.16.0/consumer.afl");
+    const CONTROL: &str = include_str!("fixtures/tools-release-0.16.0/control-consumer.afl");
+    for (source, diagnostic, file, code, line, column, start, end) in [
+        (
+            CONSUMER,
+            include_str!("fixtures/tools-release-0.16.0/consumer.diagnostics.json"),
+            "consumer.afl",
+            "E0101",
+            5,
+            1,
+            46,
+            52,
+        ),
+        (
+            CONTROL,
+            include_str!("fixtures/tools-release-0.16.0/control-consumer.diagnostics.json"),
+            "control-consumer.afl",
+            "E0102",
+            3,
+            8,
+            14,
+            31,
+        ),
+    ] {
+        let released: serde_json::Value = serde_json::from_str(diagnostic).unwrap();
+        assert_eq!(released["source_digest"], afl_ir::source_digest(source));
+        assert_eq!(released["error_count"], 1);
+        assert_eq!(released["diagnostics"][0]["code"], code);
+        assert_eq!(
+            released["diagnostics"][0]["primary_span"],
+            serde_json::json!({
+                "file": file, "line": line, "col": column, "byte_start": start, "byte_end": end,
+            })
+        );
+        let current = serde_json::to_value(compile(file, source).unwrap_err()).unwrap();
+        assert_eq!(current["diagnostics"][0]["code"], "tools.contract_required");
+    }
+}

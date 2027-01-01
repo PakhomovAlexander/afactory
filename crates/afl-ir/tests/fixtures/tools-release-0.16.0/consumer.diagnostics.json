@@ -1,0 +1,21 @@
+{
+  "schema": "afl/diagnostics@1",
+  "source_digest": "sha256:1a3a229980526d5998e341bee8c605735502b6464bf5c3c7f8df4961180bedc3",
+  "error_count": 1,
+  "warning_count": 0,
+  "diagnostics": [
+    {
+      "code": "E0101",
+      "severity": "error",
+      "message": "expected a top-level declaration, found \"schema\"",
+      "primary_span": {
+        "file": "consumer.afl",
+        "line": 5,
+        "col": 1,
+        "byte_start": 46,
+        "byte_end": 52
+      },
+      "fixes": []
+    }
+  ]
+}

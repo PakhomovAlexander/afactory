@@ -118,6 +118,12 @@ fn package_error(message: impl Into<String>) -> LoadError {
     LoadError::Package(message.into())
 }
 
+fn lock_mismatch() -> LoadError {
+    package_error(format!(
+        "tools.contract_mismatch: {LOCK} does not match the resolved closure"
+    ))
+}
+
 pub struct LoadedSource {
     source: String,
     resolved_imports: BTreeMap<String, String>,
@@ -221,6 +227,27 @@ impl LoadedSource {
         bytes
     }
 
+    /// Check a portable source's closure against the required adjacent on-disk lock.
+    pub fn require_adjacent_lock(&self, file: &Path) -> Result<()> {
+        let (root, _) = descriptor::entry(file).map_err(LoadError::Source)?;
+        let bytes = root
+            .text(&Relative::name(LOCK))
+            .map_err(|error| package_error(format!("cannot read {LOCK}: {error}")))?;
+        self.verify_lock(&bytes)
+    }
+
+    fn verify_lock(&self, bytes: &str) -> Result<()> {
+        let lock: Lock = serde_json::from_str(bytes)
+            .map_err(|error| package_error(format!("invalid {LOCK}: {error}")))?;
+        // Refuse incomplete representations in addition to differing closures.
+        let document: serde_json::Value = serde_json::from_str(bytes)
+            .map_err(|error| package_error(format!("invalid {LOCK}: {error}")))?;
+        if document != serde_json::to_value(&lock).expect("lock serializes") || lock != self.lock {
+            return Err(lock_mismatch());
+        }
+        Ok(())
+    }
+
     pub fn closure_digest(&self) -> &str {
         &self.lock.closure_digest
     }
@@ -267,18 +294,11 @@ fn load_from_root(
             || matches!(mode, LockMode::Require | LockMode::Pinned(_));
         match lock {
             Ok(bytes) => {
-                let lock: Lock = serde_json::from_str(&bytes)
-                    .map_err(|error| package_error(format!("invalid {LOCK}: {error}")))?;
-                // Compare the reserialized closed shape as well as its digest.
-                let document: serde_json::Value = serde_json::from_str(&bytes)
-                    .map_err(|error| package_error(format!("invalid {LOCK}: {error}")))?;
-                if document != serde_json::to_value(&lock).expect("lock serializes")
-                    || lock != loaded.lock
-                    || matches!(mode, LockMode::Pinned(expected) if expected != lock.closure_digest)
+                loaded.verify_lock(&bytes)?;
+                if let LockMode::Pinned(expected) = mode
+                    && expected != loaded.closure_digest()
                 {
-                    return Err(package_error(format!(
-                        "tools.contract_mismatch: {LOCK} does not match the resolved closure"
-                    )));
+                    return Err(lock_mismatch());
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound && !required => {}

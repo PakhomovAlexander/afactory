@@ -41,7 +41,7 @@ mod codex;
 pub(super) mod codex_subscription;
 mod context;
 mod filesystem;
-mod implementer;
+pub(in crate::lang) mod implementer;
 pub(super) mod kimi_cli;
 mod pi;
 pub(super) mod readonly_workspace;

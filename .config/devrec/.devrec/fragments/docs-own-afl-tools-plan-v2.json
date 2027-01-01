@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "docs-own-afl-tools-plan-v2",
+  "name": "docs-own-afl-tools-plan-v2",
+  "kind": "docs",
+  "title": "Own the version 2 offline AFL tool plan",
+  "body": "{\"name\": \"afl-offline-compiler\", \"reader_writer\": [\"crates/af/src/lang.rs\", \"crates/af/src/lang/compiled.rs\", \"crates/afl-ir/src/decision_archive.rs\", \"crates/afl-ir/src/lib.rs\", \"crates/afl-ir/src/model.rs\", \"crates/af/src/lang/tools.rs\", \"crates/af/src/command_catalog.rs\"], \"semantic_owner\": [\"crates/afl-ir/src/authority.rs\", \"crates/afl-ir/src/compiler.rs\", \"crates/afl-ir/src/monitor.rs\", \"crates/afl-ir/src/steps.rs\", \"crates/afl-ir/src/tools.rs\", \"crates/afl-ir/src/trust.rs\", \"crates/afl-ir/src/package.rs\", \"crates/afl-ir/src/tool_preview.rs\"], \"tests\": [\"crates/afl-ir/tests/compiler.rs\", \"crates/af/tests/it/lang_cli.rs\", \"crates/af/tests/it/lang_cli/tool_cases.rs\"], \"schemas\": [\"schemas/afl-compilation-v8.json\", \"schemas/afl-diagnostics-v1.json\", \"schemas/afl-ir-v7.json\", \"schemas/afl-offline-decision-pin-v1.json\", \"schemas/afl-sourcemap-v1.json\", \"schemas/afl-tools-catalog-v1.json\", \"schemas/afl-tools-plan-v2.json\"]}",
+  "revision": 12,
+  "revises": "docs-own-afl-tool-cli-catalog",
+  "metadata": {
+    "family": "contract-families",
+    "key": "afl-offline-compiler"
+  }
+}

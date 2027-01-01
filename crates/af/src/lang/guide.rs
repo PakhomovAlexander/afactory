@@ -117,7 +117,7 @@ impl Construct {
                     {
                         "mode": "codebase_browsing_read_only",
                         "declaration": "Select afl.tools/1, declare workspace_access: readonly and accepts on the agent, and choose named workspace operations at agent.run.",
-                        "behavior": "AF mediates the explicitly chosen workspace read operations inside the admitted directory. The provider CLI runs with native tools disabled."
+                        "behavior": "AF mediates the explicitly chosen workspace read operations inside the admitted directory. The provider CLI runs with native tools disabled. Use af lang tools plan to inspect the locked choices offline."
                     },
                     {
                         "mode": "bounded_implementer",

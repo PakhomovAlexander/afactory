@@ -418,6 +418,65 @@ A configured Claude implementer requires a writable call with exactly
 configured task check only. Both operations must appear in the ceiling and at the call
 site. The route checks the pinned model, role, result schema, source tree, local Git
 configuration and signed trust before the implementer can act.
+### Offline tool inspection
+
+```sh
+af lang tools list --locked
+af lang tools inspect workspace.read_file@1 --json
+af lang pkg lock plan.afl
+af lang tools plan plan.afl --env afl.env.toml --json
+af lang tools plan plan.afl --migration-preview legacy.afl
+```
+
+The locked catalog lists built-in agent operations and their binding schemas for
+`afl.tools/1`. The list command requires `--locked`. Inspection accepts an exact operation
+ID or a versioned built-in shorthand such as `workspace.read_file@1`. For an unknown
+selector, inspection exits with status 1 and reports an unknown status in the
+[JSON catalog](../../../schemas/afl-tools-catalog-v1.json).
+
+Use `af help lang tools --json` to discover the three commands and their arguments.
+The generated catalog declares each command token-free with no writes or human requirements.
+Migration preview is an option of the plan command. Invalid command arguments exit with
+status 2 and include an `af/error@2` usage document when `--json` is present.
+
+Plan reads an existing adjacent `afl.lock`. It accepts AFL source or a portable
+`.ir.json` compilation, which it checks against its embedded source and the adjacent lock.
+Each expanded agent call reports its ceiling and explicit bindings. A workspace binding
+shows its exact relative target. Paths must be nonempty, with no leading or trailing
+whitespace, empty segments, `.` or `..` segments, backslashes, colons, or control
+characters. The binding schema includes these rules and reports the compiler's UTF-8
+byte limit as `x-maxUtf8Bytes`. Consumers must check that limit separately from JSON
+Schema's character-based `maxLength`.
+
+The workflow budget and per-call timeout, retries, and configured attempt cost are
+separate from any observed spend. A literal workflow cost ceiling appears as
+`budget.max_cost_usd`. When the compiler emits a cost expression, the plan leaves
+that field null and reports `budget.max_cost_usd_static_upper_bound`. The effective
+ceiling is resolved from authenticated inputs at run time.
+
+A supported route that still needs host and run approval is **unapproved**. A declared backend
+that cannot supply the operation for the compiled call is **unavailable**. Antigravity, Codex
+subscription, and Claude subscription calls with remote pool placement are unavailable. Host
+implementer calls require the exact `requirements`, `source_tree`, and `prior_diff` context mounts
+and the implementer input record. The input's `base_tree_ref` must agree with `source_tree`.
+Missing or incompatible bindings make the route unavailable. Missing offline metadata or a
+binding comparison that depends on runtime values leaves the route **unknown**.
+For Antigravity and Codex subscription read-only workspace routes, a literal call model
+that differs from the configured provider model makes the route unavailable. A model expression
+that cannot be resolved offline leaves the route unknown. An omitted model uses the configured
+provider model, and a matching literal leaves the route subject to host and run approval.
+Offline inspection does not resolve credentials, probe provider
+processes, enroll connectors, or grant execution authority. The optional environment supplies
+configuration evidence such as the attempt cost ceiling. Endpoint, model, and credential reference
+values stay out of the report. See the [JSON plan schema](../../../schemas/afl-tools-plan-v3.json).
+
+A migration preview compares a legacy source file with the verified candidate plan by expanded
+call path. It reports which property won the legacy merge and preserves the difference between
+omitting `tools` and writing `tools: []`. A partial list retains recognizable operations and
+checks. The `afl/tools-plan@3` preview reports source spans for unresolved expressions in
+`unresolved_tool_spans` and flags the incomplete selection in `unresolved_differences`.
+The original unresolved expressions are redacted. Use a candidate that explicitly restricts each workspace
+binding. Provider-native filesystem and shell powers require separate review.
 
 ## 6. Normative Schemas (`afl-env/1`, `afl-lock/1`, `afl-bundle/1`), Reference Package & Migration
 

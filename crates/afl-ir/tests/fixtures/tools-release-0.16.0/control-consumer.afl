@@ -1,0 +1,54 @@
+afl 1
+
+import "@af/workspace@1" as workspace
+
+workflow readonly_codebase_plan {
+  inputs {
+    goal: Text
+  }
+
+  limits {
+    max_wall: 20m
+    max_active_wall: 20m
+    max_cost_usd: 1
+  }
+
+  agent planner {
+    provider: env.agy_neon
+    timeout: 6m
+    read_only: true
+    workspace_access: readonly
+    tools: [workspace.list_files, workspace.read_file, workspace.search]
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+
+  agent evaluator {
+    provider: env.codex_astra
+    timeout: 6m
+    read_only: true
+    workspace_access: readonly
+    tools: [workspace.list_files, workspace.read_file, workspace.search]
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+
+  context goal_ctx {
+    include: [in.goal]
+    max_tokens: 16000
+    on_overflow: truncate_tail
+  }
+
+  step draft = agent.run(
+    agent: planner
+    context: goal_ctx
+    role: "Inspect the codebase in the read-only workspace and produce a concrete, file-referenced ImplementationPlan for the stated goal."
+  )
+
+  step audit = agent.run(
+    agent: evaluator
+    context: goal_ctx
+    role: "Independently inspect the same read-only workspace to verify every referenced file, symbol, and verification command in the proposed ImplementationPlan."
+    input: draft
+  )
+
+  outputs { report: audit }
+}

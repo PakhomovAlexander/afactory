@@ -40,19 +40,132 @@ pub(in crate::lang::lifecycle) struct Configuration {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Input<'a> {
-    round: u64,
-    base_sha: &'a str,
-    base_tree_ref: &'a str,
-    prior_sha: &'a str,
+struct Input<N, S> {
+    round: N,
+    base_sha: S,
+    base_tree_ref: S,
+    prior_sha: S,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Mounts<'a> {
-    requirements: &'a str,
-    source_tree: &'a str,
-    prior_diff: &'a str,
+struct Mounts<S> {
+    requirements: S,
+    source_tree: S,
+    prior_diff: S,
+}
+
+type Bindings<'a> = (Input<u64, &'a str>, Mounts<&'a str>);
+
+pub(in crate::lang) fn selects_tools(tools: &[Value]) -> bool {
+    tools.len() == 2
+        && [APPLY, CHECK]
+            .iter()
+            .all(|name| tools.iter().any(|tool| tool == *name))
+}
+
+pub(in crate::lang) fn patch_result(result: &Value) -> bool {
+    result["kind"] == "schema" && result["value"][0] == RESULT
+}
+
+pub(in crate::lang) enum BindingReadiness {
+    Compatible,
+    Incompatible,
+    Unresolved,
+}
+
+/// Inspect the verified lowering without evaluating workflow expressions or reading artifacts.
+pub(in crate::lang) fn offline_bindings(
+    args: &Value,
+    context: Option<&Value>,
+    expected_model: &str,
+) -> BindingReadiness {
+    use BindingReadiness::{Compatible, Incompatible, Unresolved};
+
+    let (Some(_), Some(input), Some(role), Some(model)) = (
+        args.get("context"),
+        args.get("input"),
+        args.get("role"),
+        args.get("model"),
+    ) else {
+        return Incompatible;
+    };
+    let role = role["expression"]["literal"].as_str();
+    let model = model["expression"]["literal"].as_str();
+    if role.is_some_and(|role| role.trim().is_empty())
+        || model.is_some_and(|model| model != expected_model)
+    {
+        return Incompatible;
+    }
+    let Some(context) = context else {
+        return Unresolved;
+    };
+    let Ok(mounts) = Mounts::<Value>::deserialize(&context["mounts"]["expression"]["record"])
+    else {
+        return Incompatible;
+    };
+    let include = context["include"]
+        .as_array()
+        .expect("compiled context include");
+    if include.is_empty() {
+        return Incompatible;
+    }
+
+    let fields = match input["ty"]["kind"].as_str() {
+        Some("record") => &input["ty"]["value"],
+        Some("schema") => &input["ty"]["value"][1],
+        Some("union" | "empty") => return Unresolved,
+        _ => return Incompatible,
+    };
+    let Ok(types) = Input::<Value, Value>::deserialize(fields) else {
+        return Incompatible;
+    };
+    let round_type_unresolved = match (types.round["kind"].as_str(), types.round["value"].as_str())
+    {
+        (Some("scalar"), Some("Int" | "Duration" | "Timestamp")) => false,
+        (Some("union" | "empty"), _) => true,
+        _ => return Incompatible,
+    };
+    let string_fields = [&types.base_sha, &types.base_tree_ref, &types.prior_sha]
+        .into_iter()
+        .chain(include.iter().map(|item| &item["ty"]));
+    let mut unresolved = round_type_unresolved || role.is_none() || model.is_none();
+    for ty in string_fields {
+        match (ty["kind"].as_str(), ty["value"].as_str()) {
+            (
+                Some("scalar"),
+                Some(
+                    "Text" | "Identifier" | "ArtifactRef" | "@af/git@1.Sha" | "@af/git@1.RepoTree",
+                ),
+            ) => {}
+            (Some("scalar"), Some("Int" | "Bool" | "Duration" | "Timestamp"))
+            | (Some("record" | "schema" | "list" | "tuple" | "optional"), _) => {
+                return Incompatible;
+            }
+            _ => unresolved = true,
+        }
+    }
+    let Ok(input) = Input::<Value, Value>::deserialize(&input["expression"]["record"]) else {
+        return Unresolved;
+    };
+    if input.round.get("literal").is_some_and(|v| !v.is_u64()) {
+        return Incompatible;
+    }
+    match (
+        input.base_tree_ref.get("literal"),
+        mounts.source_tree.get("literal"),
+    ) {
+        (Some(base), Some(tree)) if base != tree => return Incompatible,
+        (Some(_), Some(_)) => {}
+        _ if input.base_tree_ref.get("ref").is_some()
+            && input.base_tree_ref == mounts.source_tree => {}
+        _ => unresolved = true,
+    }
+    if unresolved || input.round.get("literal").is_none() {
+        Unresolved
+    } else {
+        Compatible
+    }
 }
 
 impl Configuration {
@@ -142,16 +255,12 @@ impl Configuration {
         let profile = self.profile();
         if call.read_only
             || !call.memory_bindings.is_empty()
-            || call.tools.len() != 2
-            || ![APPLY, CHECK]
-                .iter()
-                .all(|name| call.tools.iter().any(|tool| tool == *name))
+            || !selects_tools(call.tools)
             || call.arguments["role"]
                 .as_str()
                 .is_none_or(|role| role.trim().is_empty())
             || call.arguments["model"] != expected_model
-            || call.result_type["kind"] != "schema"
-            || call.result_type["value"][0] != RESULT
+            || !patch_result(call.result_type)
             || input.base_tree_ref != mounts.source_tree
             || !local_git.is_some_and(|git| git.admits_profile(profile))
         {
@@ -350,7 +459,7 @@ impl Configuration {
     }
 }
 
-fn bindings<'a>(call: &Call<'a>) -> reducer::Result<(Input<'a>, Mounts<'a>)> {
+fn bindings<'a>(call: &Call<'a>) -> reducer::Result<Bindings<'a>> {
     Ok((
         Input::deserialize(&call.arguments["input"]).map_err(|_| Error::InvalidDeclaration)?,
         Mounts::deserialize(&call.arguments["context"]["mounts"])

@@ -136,6 +136,7 @@ type TypeNode<'s> = afl_lang::ast::Type<'s>;
 
 pub(crate) struct Compiler<'s> {
     pub tools_selected: bool,
+    pub legacy_tools: Option<BTreeMap<String, Json>>,
     pub tool_names: crate::tools::ToolNames<'s>,
     pub imports: BTreeMap<&'s str, String>,
     pub defaults: BTreeMap<String, Props<'s>>,
@@ -192,9 +193,47 @@ pub(crate) fn compile<'s>(
     resolved_imports: &BTreeMap<String, String>,
     trust: Option<&'s crate::trust::VerifiedTrust>,
 ) -> Result<Compilation> {
+    compile_inner(
+        program,
+        file,
+        source,
+        source_digest,
+        owners,
+        resolved_imports,
+        Mode::Current(trust),
+    )
+    .map(|(compiled, _)| compiled)
+}
+
+pub(crate) enum Mode<'a> {
+    Current(Option<&'a crate::trust::VerifiedTrust>),
+    LegacyPreview,
+}
+
+pub(crate) fn compile_inner<'s>(
+    program: &'s Program<'s>,
+    file: &'s str,
+    source: &'s str,
+    source_digest: &str,
+    owners: Option<&'s OwnerGroups>,
+    resolved_imports: &BTreeMap<String, String>,
+    mode: Mode<'s>,
+) -> Result<(Compilation, Option<BTreeMap<String, Json>>)> {
+    let (trust, legacy_tools) = match mode {
+        Mode::Current(trust) => (trust, None),
+        Mode::LegacyPreview if program.tool_contract.is_none() => (None, Some(BTreeMap::new())),
+        Mode::LegacyPreview => {
+            return Err(error(
+                "tools.contract_mismatch",
+                program.span,
+                "migration preview expects legacy source without a tool contract",
+            ));
+        }
+    };
     check_rc1(program)?;
     let mut compiler = Compiler {
         tools_selected: program.tool_contract.is_some(),
+        legacy_tools,
         tool_names: BTreeMap::new(),
         imports: BTreeMap::new(),
         defaults: BTreeMap::new(),
@@ -294,7 +333,13 @@ pub(crate) fn compile<'s>(
                     return Err(error("E0102", package.span, "unknown defaults package"));
                 }
                 let props = properties(props)?;
-                if let Some(expr) = props.get("accepts").or_else(|| props.get("tools")) {
+                let legacy_agent_defaults =
+                    compiler.legacy_tools.is_some() && key == catalog::AGENT;
+                if let Some(expr) = props.get("accepts").or_else(|| {
+                    (!legacy_agent_defaults)
+                        .then(|| props.get("tools"))
+                        .flatten()
+                }) {
                     if !compiler.tools_selected && compiler.tool_choices("", Some(expr)).is_err() {
                         return Err(crate::tools::contract_required(expr.span));
                     }
@@ -304,16 +349,21 @@ pub(crate) fn compile<'s>(
                         "defaults cannot declare agent tools; use agent accepts and per-call tools",
                     ));
                 }
-                only(
-                    &props,
-                    &[
-                        "timeout",
-                        "retries",
-                        "retry_backoff",
-                        "cancel_grace",
-                        "reconcile_timeout",
-                    ],
-                )?;
+                let mut allowed = vec![
+                    "timeout",
+                    "retries",
+                    "retry_backoff",
+                    "cancel_grace",
+                    "reconcile_timeout",
+                ];
+                if legacy_agent_defaults {
+                    allowed.extend(
+                        super::steps::AGENT_PROPS.iter().copied().filter(|key| {
+                            !matches!(*key, "accepts" | "agent" | "context" | "input")
+                        }),
+                    );
+                }
+                only(&props, &allowed)?;
                 super::steps::validate_timing(&props)?;
                 if compiler.defaults.insert(key, props).is_some() {
                     return Err(error("E0102", package.span, "duplicate package defaults"));
@@ -383,7 +433,8 @@ pub(crate) fn compile<'s>(
     for agent in compiler.agents.values().copied().collect::<Vec<_>>() {
         compiler.agent_properties(agent)?;
     }
-    compiler.workflow(name, body, source_digest)
+    let compiled = compiler.workflow(name, body, source_digest)?;
+    Ok((compiled, compiler.legacy_tools))
 }
 
 impl<'s> Compiler<'s> {
@@ -595,7 +646,7 @@ impl<'s> Compiler<'s> {
     }
 
     fn workflow(
-        mut self,
+        &mut self,
         name: &'s str,
         body: &'s WorkflowBody<'s>,
         source_digest: &str,
@@ -677,8 +728,8 @@ impl<'s> Compiler<'s> {
             ir_digest: String::new(),
             inputs,
             outputs,
-            opcodes: self.opcodes,
-            edges: self.edges,
+            opcodes: std::mem::take(&mut self.opcodes),
+            edges: std::mem::take(&mut self.edges),
             opt_mode: "none".into(),
         };
         if let Some(trust) = self.trust {
@@ -693,7 +744,7 @@ impl<'s> Compiler<'s> {
                 schema: "afl/sourcemap@1".into(),
                 source_digest: source_digest.into(),
                 ir_digest: ir.ir_digest.clone(),
-                spans: self.spans,
+                spans: std::mem::take(&mut self.spans),
             },
             ir,
         })

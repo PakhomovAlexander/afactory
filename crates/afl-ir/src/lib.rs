@@ -19,6 +19,7 @@ mod model;
 mod monitor;
 pub mod package;
 mod steps;
+mod tool_preview;
 mod tools;
 pub mod trust;
 pub mod value;
@@ -28,7 +29,8 @@ pub use authority::{
 };
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 pub use steps::{is_nfc_path, unicode_case_fold};
-pub use tools::workspace_tool;
+pub use tool_preview::legacy_tool_preview;
+pub use tools::{CONTRACT as AGENT_TOOL_CONTRACT, locked_agent_tools, workspace_tool};
 
 /// Maximum nesting depth permitted for recursive `@std/control@1.spawn_subrun@1`
 /// invocations (depth tiers `0..=4`; depth `5` is always refused).

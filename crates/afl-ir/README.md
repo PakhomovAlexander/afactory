@@ -121,8 +121,11 @@ serialization of `closure` in writer field order. Imports and dependencies
 are sorted lexically. Packages are sorted by selector. Artifacts are sorted
 by path and targets by their tagged platform identity. Source file names and
 absolute host paths are excluded. Generate the lock again after an intentional
-source or package change. Source with built-in imports alone can be checked
-without a lock. Local imports require one. When one exists, `check`,
+source or package change. Changes to the compiler's bundled catalog, step
+signatures, or agent tool definitions also invalidate the bundled package
+digests. Use the compiler that will check the workflow to regenerate its
+adjacent lock with `af lang pkg lock workflow.afl`. Source with built-in imports
+alone can be checked without a lock. Local imports require one. When one exists, `check`,
 `validate`, `compile`, `test`, and `dev` verify it. Pin consumers can use the same loader
 with a required closure digest from authenticated Pin data.
 
