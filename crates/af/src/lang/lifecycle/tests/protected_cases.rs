@@ -742,6 +742,19 @@ workflow example {
             .unwrap();
         assert_eq!(protected::supports_call(call), !files);
         if !files {
+            for field in ["tools", "accepts"] {
+                let mut altered = afl_ir::Opcode {
+                    path: call.path.clone(),
+                    op: call.op.clone(),
+                    operands: call.operands.clone(),
+                };
+                altered.operands.as_object_mut().unwrap().remove(field);
+                assert!(!protected::supports_call(&altered), "missing {field}");
+                for invalid in [json!(false), json!(["shell"])] {
+                    altered.operands[field] = invalid;
+                    assert!(!protected::supports_call(&altered), "{field}");
+                }
+            }
             for (include, expected) in [
                 ("[]", Some((2048, false))),
                 ("[\"fixture prompt\"]", Some((2048, true))),

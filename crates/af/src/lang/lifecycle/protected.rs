@@ -163,7 +163,8 @@ pub(super) fn supports_call(op: &afl_ir::Opcode) -> bool {
         && args["operation"] == "@std/agent@1.run@1"
         && args["args"]["context"]["expression"]["ref"].is_string()
         && args["read_only"] == true
-        && args["tools"].as_array().is_none_or(Vec::is_empty)
+        && args["tools"].as_array().is_some_and(Vec::is_empty)
+        && args["accepts"].as_array().is_some_and(Vec::is_empty)
         && args["workspace_access"].is_null()
         && args["filesystem_access"].is_null()
         && args["memory"].is_null()
