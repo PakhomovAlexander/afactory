@@ -1,6 +1,14 @@
 afl 1
+tool_contract "afl.tools/1"
 
 import "@af/workspace@1" as workspace
+
+tool draft_list = workspace.list_files@1 { path: "crates/afl-ir" }
+tool draft_read = workspace.read_file@1 { path: "crates/afl-ir/README.md" }
+tool draft_search = workspace.search@1 { path: "crates/afl-ir" }
+tool audit_list = workspace.list_files@1 { path: "crates/af" }
+tool audit_read = workspace.read_file@1 { path: "crates/af/Cargo.toml" }
+tool audit_search = workspace.search@1 { path: "crates/af" }
 
 schema PlanStep {
   title: Text
@@ -21,12 +29,8 @@ schema PlanEvaluation {
   feedback: Text
 }
 
-// Canonical read-only codebase planning workflow:
-// - `planner` (Neon / agy-cli) browses the live repository in AF-mediated read-only mode
-//   (`workspace_access: readonly`) using the explicit read-only workspace tool allowlist
-//   (`workspace.list_files`, `workspace.read_file`, `workspace.search`).
-// - `evaluator` (Astra / codex-cli) independently audits the plan against the same
-//   read-only workspace using the same explicit read-only tool allowlist.
+// Read-only planning for changes spanning the AFL compiler and its CLI consumer.
+// The planner inspects the compiler, and the evaluator checks the CLI integration.
 // Run one-shot with:
 //   af lang run oneshot-readonly-codebase-plan.afl --workspace /path/to/repo --input goal="..."
 workflow readonly_codebase_plan {
@@ -45,7 +49,7 @@ workflow readonly_codebase_plan {
     timeout: 6m
     read_only: true
     workspace_access: readonly
-    tools: [workspace.list_files, workspace.read_file, workspace.search]
+    accepts: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]
     result_schema: ImplementationPlan
   }
 
@@ -54,7 +58,7 @@ workflow readonly_codebase_plan {
     timeout: 6m
     read_only: true
     workspace_access: readonly
-    tools: [workspace.list_files, workspace.read_file, workspace.search]
+    accepts: [workspace.list_files@1, workspace.read_file@1, workspace.search@1]
     result_schema: PlanEvaluation
   }
 
@@ -66,14 +70,16 @@ workflow readonly_codebase_plan {
 
   step draft = agent.run(
     agent: planner
+    tools: [draft_list, draft_read, draft_search]
     context: goal_ctx
-    role: "Inspect the codebase in the read-only workspace and produce a concrete, file-referenced ImplementationPlan for the stated goal."
+    role: "Inspect the AFL compiler using the admitted targets and produce a concrete, file-referenced ImplementationPlan for the stated goal."
   )
 
   step audit = agent.run(
     agent: evaluator
+    tools: [audit_list, audit_read, audit_search]
     context: goal_ctx
-    role: "Independently inspect the same read-only workspace to verify every referenced file, symbol, and verification command in the proposed ImplementationPlan."
+    role: "Independently audit the proposed ImplementationPlan against the admitted CLI targets. Report any files, symbols, or verification commands you cannot confirm."
     input: draft
   )
 

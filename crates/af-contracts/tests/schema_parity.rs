@@ -30,7 +30,12 @@ use af_contracts::{
 };
 use serde_json::{Value, json};
 
-const SCHEMAS: [&str; 295] = [
+const AFL_PACKAGE_V1: &str = "afl-package-v1.json";
+const AFL_PACKAGE_V2: &str = "afl-package-v2.json";
+
+const SCHEMAS: [&str; 297] = [
+    AFL_PACKAGE_V1,
+    AFL_PACKAGE_V2,
     "afl-sim-test-report-v1.json",
     "afl-sim-test-report-v2.json",
     "task-wake-traversal-v1.json",
@@ -1369,6 +1374,8 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     assert_eq!(
         versions,
         std::collections::BTreeMap::from([
+            // The AFL IR package reader admits v1 for unselected source and v2 for selected source.
+            ("afl-package", vec![1, 2]),
             // afl-sim-suite-v1.json was retired per ADR-0145 Clause 2 (v2 only).
             ("afl-sim-test-report", vec![1, 2]),
             // Provider-event containment and replay are covered by both wire generations below.
@@ -1383,6 +1390,8 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
         ]),
         "additional coexisting schema versions need a concrete current owner and proof"
     );
+
+    assert_current_afl_package_readers();
 
     const V1: &str = "afl-sim-test-report-v1.json";
     const V2: &str = "afl-sim-test-report-v2.json";
@@ -1427,6 +1436,138 @@ fn current_contract_owners_and_retained_observation_schemas_are_explicit() {
     current["schema"] = json!("afl/sim-test-report@2");
     current["paid_budget_verified"] = json!(true);
     assert_invalid(V2, &current, "local mocks cannot verify a paid budget");
+}
+
+fn assert_current_afl_package_readers() {
+    use afl_ir::package::{LockMode, load_stdin};
+
+    const CONTRACT: &str = "afl.tools/1";
+    const DESCRIPTOR: &str = "library.toml";
+    const ARTIFACT: &str = "package fixture\n";
+    const WORKFLOW: &str = r#"import "./library.toml" as library
+
+workflow inspection {
+  limits { max_wall: 1m, max_active_wall: 1m, max_cost_usd: 1 }
+  agent reviewer {
+    provider: env.reviewer
+    workspace_access: readonly
+    result_schema: "@std/agent@1/ReviewReport"
+    timeout: 5s
+  }
+  step inspection = agent.run(agent: reviewer)
+  outputs { report: inspection }
+}
+"#;
+    let unselected = format!("afl 1\n{WORKFLOW}");
+    let selected = format!("afl 1\ntool_contract \"{CONTRACT}\"\n{WORKFLOW}");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let lock = root.join("afl.lock");
+    std::fs::write(root.join("prompt.txt"), ARTIFACT).unwrap();
+    let v1 = json!({
+        "schema": "afl-package/1",
+        "package": "@ext/library@1",
+        "artifacts": [{"path": "prompt.txt", "digest": afl_ir::source_digest(ARTIFACT)}]
+    });
+    let mut v2 = v1.clone();
+    v2["schema"] = json!("afl-package/2");
+    v2["tool_contract"] = json!(CONTRACT);
+    let write = |manifest: &Value| {
+        std::fs::write(root.join(DESCRIPTOR), toml::to_string(manifest).unwrap()).unwrap();
+    };
+    let rejects = |source: &str, diagnostic: &str| match load_stdin(
+        root,
+        source.to_owned(),
+        LockMode::Generate,
+    ) {
+        Err(error) => assert!(error.to_string().contains(diagnostic), "{error}"),
+        Ok(_) => panic!("the package reader should reject with {diagnostic}"),
+    };
+    for (schema, other_schema, manifest, source, other_source, contract) in [
+        (
+            AFL_PACKAGE_V1,
+            AFL_PACKAGE_V2,
+            &v1,
+            &unselected,
+            &selected,
+            None,
+        ),
+        (
+            AFL_PACKAGE_V2,
+            AFL_PACKAGE_V1,
+            &v2,
+            &selected,
+            &unselected,
+            Some(CONTRACT),
+        ),
+    ] {
+        assert_valid(schema, manifest);
+        assert_invalid(other_schema, manifest, "the package schema version differs");
+        write(manifest);
+        let generated = load_stdin(root, source.clone(), LockMode::Generate).unwrap();
+        std::fs::write(&lock, generated.lock_bytes()).unwrap();
+        let loaded = load_stdin(root, source.clone(), LockMode::Compile).unwrap();
+        let ir = loaded.compile("inspection.afl", None).unwrap().ir;
+        assert_eq!(ir.tool_contract.as_deref(), contract);
+        let call = ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == "inspection")
+            .unwrap();
+        assert_eq!(call.operands["tools"], json!([]));
+        rejects(other_source, "tools.contract_mismatch");
+    }
+
+    let mut unexpected_contract = v1.clone();
+    unexpected_contract["tool_contract"] = json!(CONTRACT);
+    let mut missing_contract = v2.clone();
+    missing_contract
+        .as_object_mut()
+        .unwrap()
+        .remove("tool_contract");
+    let mut unknown_contract = v2.clone();
+    unknown_contract["tool_contract"] = json!("afl.tools/2");
+    for (schema, manifest, source, reason) in [
+        (
+            AFL_PACKAGE_V1,
+            unexpected_contract,
+            &unselected,
+            "v1 forbids a tool contract",
+        ),
+        (
+            AFL_PACKAGE_V2,
+            missing_contract,
+            &selected,
+            "v2 requires a tool contract",
+        ),
+        (
+            AFL_PACKAGE_V2,
+            unknown_contract,
+            &selected,
+            "v2 requires afl.tools/1",
+        ),
+    ] {
+        assert_invalid(schema, &manifest, reason);
+        write(&manifest);
+        rejects(source, "tools.contract_mismatch");
+    }
+
+    for (schema, manifest, source) in [
+        (AFL_PACKAGE_V1, v1, &unselected),
+        (AFL_PACKAGE_V2, v2, &selected),
+    ] {
+        let mut invalid_selector = manifest.clone();
+        invalid_selector["package"] = json!("@ext/library@0");
+        assert_invalid(schema, &invalid_selector, "package versions are positive");
+        write(&invalid_selector);
+        rejects(source, "invalid schema or local selector");
+
+        let mut extra_field = manifest;
+        extra_field["unknown"] = json!(true);
+        assert_invalid(schema, &extra_field, "descriptors are closed");
+        write(&extra_field);
+        rejects(source, "unknown field");
+    }
 }
 
 #[test]

@@ -52,6 +52,15 @@ pub(super) use pi::protocol as pi_protocol;
 
 pub(super) const AGENT: &str = "@std/agent@1.run@1";
 
+fn require_mediated_tools(call: &Call<'_>) -> reducer::Result<()> {
+    if call.arguments["context"].get("filesystem").is_some() {
+        return Err(Error::AgentDiagnostic(
+            "[tools.contract_required] filesystem mounts alone cannot authorize native provider tools; use explicit mediated workspace operations".into(),
+        ).into());
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(in crate::lang::lifecycle) struct LiveGrantBinding {
     pub(in crate::lang::lifecycle) grant_id: String,
@@ -983,6 +992,7 @@ impl ProviderAdapter<'_> {
         {
             return Err(reducer::Error::Invalid("AFL provider invocation scope"));
         }
+        require_mediated_tools(call)?;
         if let Some(implementer) = &self.config.codex_implementer {
             return implementer.authorize(self, trust, run, call);
         }

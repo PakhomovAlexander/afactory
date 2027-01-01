@@ -62,6 +62,15 @@ def _until(predicate, timeout: float = 6.0):
     raise AssertionError('condition timed out')
 
 
+def _read_launched_lease(lock_path: Path) -> dict | None:
+    # The supervisor rewrites metadata in place on the inode it keeps locked.
+    try:
+        lease = json.loads(lock_path.read_text())
+    except json.JSONDecodeError:
+        return None
+    return lease if lease['child_pid'] is not None else None
+
+
 def _spawn_patched_supervisor(
     slots_dir: Path,
     cmd: list[str],
@@ -301,6 +310,29 @@ class LongLivedSupervisorAndUnifiedLock(unittest.TestCase):
         self.root = Path(self.temp.name).resolve()
         self.slots = self.root / 'slots'
 
+    def test_lease_observation_waits_for_complete_child_metadata(self):
+        self.slots.mkdir(mode=0o700)
+        lease = wa.SlotLease.acquire(
+            self.slots, 1, job_id='fixture', ram_reserved_gib=8.0,
+            usable_ram_gib=16.0, vcpus=4, cargo_build_jobs=4,
+            max_link_slots=3, capabilities={},
+        )
+        self.addCleanup(lease.release)
+        self.assertIsNone(_read_launched_lease(lease.lock_path))
+        truncate = os.ftruncate
+
+        def observe_truncated_lease(fd, length):
+            truncate(fd, length)
+            with self.assertRaises(json.JSONDecodeError) as error:
+                json.loads(lease.lock_path.read_text())
+            self.assertEqual(error.exception.pos, 0)
+            self.assertIsNone(_read_launched_lease(lease.lock_path))
+
+        with patch.object(wa.os, 'ftruncate', side_effect=observe_truncated_lease) as observed:
+            lease.update(child_pid=os.getpid())
+        observed.assert_called_once()
+        self.assertEqual(_read_launched_lease(lease.lock_path)['child_pid'], os.getpid())
+
     def test_supervisor_holds_unified_slot_lock_updates_heartbeat_and_passes_env(self):
         ready = self.root / 'child.ready'
         release = self.root / 'child.release'
@@ -324,8 +356,8 @@ class LongLivedSupervisorAndUnifiedLock(unittest.TestCase):
             env=env,
         )
         try:
-            _until(lambda: ready.exists())
             lock_path = self.slots / 'slot-0' / '.af-slot.lock'
+            lease_before = _until(lambda: ready.exists() and _read_launched_lease(lock_path))
             self.assertTrue(lock_path.is_file())
 
             # 1. Verify flock on <slot_dir>/.af-slot.lock is HELD while child is alive.
@@ -337,7 +369,6 @@ class LongLivedSupervisorAndUnifiedLock(unittest.TestCase):
                 os.close(fd)
 
             # 2. Verify lease metadata and heartbeat update.
-            lease_before = json.loads(lock_path.read_text())
             self.assertEqual(lease_before['schema'], 'af.worker-slot-lease/1')
             self.assertEqual(lease_before['slot_id'], 0)
             self.assertEqual(lease_before['scratch_dir'], str(self.slots / 'slot-0'))

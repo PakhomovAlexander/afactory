@@ -90,6 +90,7 @@ impl<'s> Parser<'s> {
                     properties: self.properties(LBrace, RBrace, false)?,
                 }
             }
+            "tool" | "tool_list" => StatementKind::Tool(self.tool_declaration()?),
             "agent" => {
                 self.bump();
                 StatementKind::Agent(self.agent(false)?)
@@ -231,6 +232,19 @@ impl<'s> Parser<'s> {
                 self.bump();
                 let target = self.operation()?;
                 let args = self.arguments(false)?;
+                if target
+                    .kind
+                    .path
+                    .kind
+                    .last()
+                    .is_some_and(|name| name.kind == "run")
+                {
+                    for arg in &args {
+                        if let ArgumentKind::Named(prop) = &arg.kind {
+                            self.require_tool_contract(prop)?;
+                        }
+                    }
+                }
                 let approval = if self.word("with") {
                     let start = self.bump().span.start;
                     self.expect_word("approval")?;
@@ -249,7 +263,13 @@ impl<'s> Parser<'s> {
                 self.bump();
                 self.expect(Dot, "'.'")?;
                 self.expect_word("run")?;
-                StepKind::Run(self.arguments(false)?)
+                let args = self.arguments(false)?;
+                for arg in &args {
+                    if let ArgumentKind::Named(prop) = &arg.kind {
+                        self.require_tool_contract(prop)?;
+                    }
+                }
+                StepKind::Run(args)
             }
             "decide" => {
                 self.bump();

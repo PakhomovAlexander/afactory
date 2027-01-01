@@ -5,6 +5,10 @@ deterministic signals before the guardian considers starting a handoff subrun.
 The remediation prepares a checked local candidate for a signed human decision.
 It has no publication or merge step.
 
+The Guardian workflows select `afl.tools/1`. Remediation agents receive zero
+callable tools. The workflow seals the repair's returned patch and runs the
+configured `task` check in separate steps.
+
 ## Prepare the host
 
 1. Build `af` and `af-anomaly-observer` from this revision with

@@ -111,6 +111,7 @@ name = "af-contracts"
 version = "0.16.0"
 dependencies = [
  "af-provider-api",
+ "afl-ir",
  "base64",
  "jsonschema",
  "num-bigint 0.5.1",
@@ -120,7 +121,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.20",
+ "toml",
 ]
 
 [[package]]

@@ -108,6 +108,10 @@ impl<'s> Compiler<'s> {
                     let cost = self.monitor(scope, &path, monitor, stmt.span)?;
                     (path.clone(), path, cost)
                 }
+                StatementKind::Tool(tool) => {
+                    self.declare_tool(prefix, tool)?;
+                    continue;
+                }
                 StatementKind::Agent(agent) => {
                     self.register_agent(agent, prefix)?;
                     self.agent_properties(agent)?;

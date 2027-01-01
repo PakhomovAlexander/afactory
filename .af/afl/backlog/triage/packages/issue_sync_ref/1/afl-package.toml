@@ -1,5 +1,6 @@
-schema = "afl-package/1"
+schema = "afl-package/2"
 package = "@ext/issue_sync_ref@1"
+tool_contract = "afl.tools/1"
 
 [[artifacts]]
 path = "afl-ext.toml"

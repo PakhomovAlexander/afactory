@@ -13,6 +13,7 @@ pub(super) fn parse(tokens: Vec<Token<'_>>) -> Result<Program<'_>> {
         cursor: 0,
         depth: 0,
         deferred: Vec::new(),
+        tools_selected: false,
     }
     .program()
 }
@@ -22,6 +23,7 @@ struct Parser<'s> {
     cursor: usize,
     depth: usize,
     deferred: Vec<Node<DeferredFeature>>,
+    tools_selected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -44,13 +46,29 @@ impl<'s> Parser<'s> {
             );
         }
         let version = self.take_name();
+        let mut tool_contract = None;
+        if !self.at(Eof) {
+            self.separator()?;
+        }
+        if self.eat_word("tool_contract") {
+            if !self.at(StringLiteral) || self.current().text != r#""afl.tools/1""# {
+                return Err(self.diagnostic(
+                    DiagnosticKind::ToolContractMismatch,
+                    "expected tool_contract \"afl.tools/1\"",
+                ));
+            }
+            tool_contract = Some(self.take_name());
+            self.tools_selected = true;
+            if !self.at(Eof) {
+                self.separator()?;
+            }
+        }
         let mut declarations = Vec::new();
         while !self.at(Eof) {
-            self.separator()?;
-            if self.at(Eof) {
-                break;
-            }
             declarations.push(self.declaration()?);
+            if !self.at(Eof) {
+                self.separator()?;
+            }
         }
         Ok(Program {
             span: Span {
@@ -58,6 +76,7 @@ impl<'s> Parser<'s> {
                 end: self.current().span.end,
             },
             version,
+            tool_contract,
             declarations,
             deferred: self.deferred,
         })
@@ -66,6 +85,13 @@ impl<'s> Parser<'s> {
     fn declaration(&mut self) -> Result<Declaration<'s>> {
         let start = self.start();
         let decl = match self.current().text {
+            "tool_contract" => {
+                return Err(self.diagnostic(
+                    DiagnosticKind::ToolContractMismatch,
+                    "tool_contract must occur once, immediately after afl 1",
+                ));
+            }
+            "tool" | "tool_list" => DeclarationKind::Tool(self.tool_declaration()?),
             "import" => {
                 self.bump();
                 let specifier = self.spelling(StringLiteral, "a quoted package specifier")?;
@@ -77,9 +103,14 @@ impl<'s> Parser<'s> {
             }
             "defaults" => {
                 self.bump();
+                let package = self.package_ref()?;
+                let properties = self.properties(LBrace, RBrace, false)?;
+                for prop in &properties {
+                    self.require_tool_contract(&prop.kind)?;
+                }
                 DeclarationKind::Defaults {
-                    package: self.package_ref()?,
-                    properties: self.properties(LBrace, RBrace, false)?,
+                    package,
+                    properties,
                 }
             }
             "schema" => {
@@ -135,6 +166,46 @@ impl<'s> Parser<'s> {
             _ => return Err(self.expected("a top-level declaration")),
         };
         Ok(self.node(start, decl))
+    }
+
+    fn require_tool_contract(&self, prop: &PropertyKind<'_>) -> Result<()> {
+        if !self.tools_selected
+            && (prop.name.kind == "accepts"
+                || prop.name.kind == "tools"
+                    && !matches!(&prop.value.kind, ExpressionKind::List(entries) if entries.is_empty()))
+        {
+            return Err(Diagnostic {
+                kind: DiagnosticKind::ToolContractRequired,
+                span: prop.name.span,
+                message: "add tool_contract \"afl.tools/1\" immediately after afl 1 to use agent tool authority".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn tool_declaration(&mut self) -> Result<ToolDeclaration<'s>> {
+        if !self.tools_selected {
+            return Err(self.diagnostic(
+                DiagnosticKind::ToolContractRequired,
+                "add tool_contract \"afl.tools/1\" immediately after afl 1",
+            ));
+        }
+        let keyword = self.bump();
+        let name = self.identifier()?;
+        self.expect(Eq, "'='")?;
+        if keyword.text == "tool_list" {
+            self.expect(LBracket, "'['")?;
+            let entries = self.entries(RBracket, false, Self::expression)?;
+            Ok(ToolDeclaration::List { name, entries })
+        } else {
+            let operation = self.operation()?;
+            let properties = self.properties(LBrace, RBrace, false)?;
+            Ok(ToolDeclaration::Binding {
+                name,
+                operation,
+                properties,
+            })
+        }
     }
 
     fn workflow_body(&mut self, monitor: bool) -> Result<WorkflowBody<'s>> {
@@ -228,6 +299,17 @@ impl<'s> Parser<'s> {
             None
         };
         let properties = self.properties(LBrace, RBrace, false)?;
+        for prop in &properties {
+            self.require_tool_contract(&prop.kind)?;
+            if prop.kind.name.kind == "tools" {
+                return Err(Diagnostic {
+                    kind: DiagnosticKind::AgentToolDeclaration,
+                    span: prop.kind.name.span,
+                    message: "declare an agent ceiling with accepts, and choose tools at agent.run"
+                        .into(),
+                });
+            }
+        }
         Ok(Agent {
             name,
             template,
