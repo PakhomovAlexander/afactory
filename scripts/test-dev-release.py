@@ -3648,7 +3648,11 @@ class ReleaseCLI(unittest.TestCase):
         self.data(skip_job=None)
         self.cli('resume')
         jobs = self.state_value()['receipts']['checks']['checks'][0]['jobs']
-        self.assertTrue(all(j['name'].startswith('validation / ') for j in jobs))
+        self.assertTrue(all(
+            j['name'].startswith('validation / ')
+            or j['name'] in {'classify AFL native reference scope', 'AFL native reference gate'}
+            for j in jobs
+        ))
         self.assertEqual(self.data()['effects'].count('merge'), 1)
 
     def test_running_native_reference_does_not_delay_release_pr(self):
@@ -4119,6 +4123,24 @@ class ReleasePRReruns(unittest.TestCase):
         self.assertEqual(results['validation / lint']['id'], 100)
         self.assertEqual(results['validation / lint']['conclusion'], 'success')
         self.assertEqual(len(results), len(self.jobs[1]))
+
+    def test_stale_afl_gate_refused_when_native_reference_rerun_is_newer(self):
+        head = self.ci_run['head_sha']
+        self.jobs[1].extend([
+            {'id': 201, 'name': 'classify AFL native reference scope', 'run_id': 20, 'head_sha': head,
+             'status': 'completed', 'conclusion': 'success'},
+            {'id': 202, 'name': 'AFL native reference gate', 'run_id': 20, 'head_sha': head,
+             'status': 'completed', 'conclusion': 'success'},
+            {'id': 203, 'name': 'afl-native-reference / Qualify AFL native targets', 'run_id': 20, 'head_sha': head,
+             'status': 'completed', 'conclusion': 'success'},
+        ])
+        self.jobs[2].append({
+            'id': 204, 'name': 'afl-native-reference / Qualify AFL native targets', 'run_id': 20, 'head_sha': head,
+            'run_attempt': 2, 'status': 'completed', 'conclusion': 'failure',
+        })
+        self.ci_run['conclusion'] = 'failure'
+        with self.assertRaisesRegex(self.refusal, 'stale AFL native reference gate'):
+            self.controller.pr_checks(self.pr)
 
     def test_cancelled_or_skipped_rerun_with_retained_plan_blocks_prior_success(self):
         for conclusion in ('cancelled', 'skipped'):

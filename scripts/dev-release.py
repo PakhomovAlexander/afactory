@@ -1423,6 +1423,13 @@ class Controller:
                     return None  # Some matrix jobs may not have started yet.
                 raise Refusal('checks_rejected: ' + str(error)) from error
             latest_jobs = [effective[name] for name in sorted(effective)]
+            if 'AFL native reference gate' in effective and advisory_by_name:
+                gate_att, _ = effective['AFL native reference gate']
+                for adv_name, (adv_att, _) in sorted(advisory_by_name.items()):
+                    if adv_att > gate_att:
+                        raise Refusal(
+                            'checks_rejected: stale AFL native reference gate predates rerun ' + adv_name
+                        )
             jobs = [job for _, job in latest_jobs]
             if not completed and any(j.get('status') != 'completed' for j in jobs):
                 return None
