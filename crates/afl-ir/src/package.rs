@@ -45,6 +45,7 @@ struct Artifact {
 struct Manifest {
     schema: String,
     package: String,
+    tool_contract: Option<String>,
     #[serde(default)]
     imports: Vec<String>,
     #[serde(default)]
@@ -276,7 +277,7 @@ fn load_from_root(
                     || matches!(mode, LockMode::Pinned(expected) if expected != lock.closure_digest)
                 {
                     return Err(package_error(format!(
-                        "{LOCK} does not match the resolved closure"
+                        "tools.contract_mismatch: {LOCK} does not match the resolved closure"
                     )));
                 }
             }
@@ -375,11 +376,13 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
         packages: BTreeMap::new(),
         paths: BTreeMap::new(),
         visiting: BTreeSet::new(),
+        tools_selected: false,
     };
     let mut imports = BTreeMap::new();
     let mut resolved_imports = BTreeMap::new();
     match afl_lang::parse(&source) {
         Ok(program) => {
+            resolver.tools_selected = program.tool_contract.is_some();
             // Without a lock to verify, a deferred workflow needs no local
             // package descriptors. Configuration admission and compilation
             // still run, and compilation emits the Stage 1 diagnostic.
@@ -416,11 +419,12 @@ fn resolve(files: Files<'_>, source: String, mode: SourceMode<'_>) -> Result<Loa
                 // Built-in static diagnostics are owned by the compiler in Check mode.
             }
         }
-        Err(error) if generating => return Err(package_error(error.message)),
         Err(error) => {
+            let error = crate::parse_error(error);
             if let SourceMode::Verify { file, .. } = mode {
-                return Err(diagnose(file, crate::parse_error(error)));
+                return Err(diagnose(file, error));
             }
+            return Err(package_error(format!("{}: {}", error.code, error.message)));
         }
     }
     if matches!(&resolver.files, Files::Embedded { files, .. } if !files.is_empty()) {
@@ -452,6 +456,7 @@ struct Resolver<'a> {
     packages: BTreeMap<String, Package>,
     paths: BTreeMap<Relative, String>,
     visiting: BTreeSet<Relative>,
+    tools_selected: bool,
 }
 
 impl Resolver<'_> {
@@ -463,9 +468,10 @@ impl Resolver<'_> {
                 path: None,
                 source_digest: digest(
                     format!(
-                        "{selector}\n{}\n{}",
+                        "{selector}\n{}\n{}\n{}",
                         include_str!("catalog.rs"),
-                        include_str!("steps.rs")
+                        include_str!("steps.rs"),
+                        include_str!("tools.rs")
                     )
                     .as_bytes(),
                 ),
@@ -519,7 +525,18 @@ impl Resolver<'_> {
         let manifest: Manifest = toml::from_str(&text)
             .map_err(|error| package_error(format!("invalid package {path}: {error}")))?;
         let selector = manifest.package;
-        if manifest.schema != "afl-package/1" || local_selector(&selector).is_none() {
+        let manifest_matches = if self.tools_selected {
+            manifest.schema == "afl-package/2"
+                && manifest.tool_contract.as_deref() == Some(crate::tools::CONTRACT)
+        } else {
+            manifest.schema == "afl-package/1" && manifest.tool_contract.is_none()
+        };
+        if !manifest_matches {
+            return Err(package_error(format!(
+                "tools.contract_mismatch: local package {path} must declare the entry point's tool contract"
+            )));
+        }
+        if local_selector(&selector).is_none() {
             return Err(package_error(format!(
                 "invalid schema or local selector in {path}"
             )));

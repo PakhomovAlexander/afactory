@@ -19,6 +19,7 @@ mod model;
 mod monitor;
 pub mod package;
 mod steps;
+mod tools;
 pub mod trust;
 pub mod value;
 
@@ -27,6 +28,7 @@ pub use authority::{
 };
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 pub use steps::{is_nfc_path, unicode_case_fold};
+pub use tools::workspace_tool;
 
 /// Maximum nesting depth permitted for recursive `@std/control@1.spawn_subrun@1`
 /// invocations (depth tiers `0..=4`; depth `5` is always refused).
@@ -232,6 +234,9 @@ fn compile_resolved(
 fn parse_error(e: afl_lang::Diagnostic) -> Error {
     let code = match e.kind {
         afl_lang::DiagnosticKind::MissingReviseExit => "E0305",
+        afl_lang::DiagnosticKind::ToolContractRequired => "tools.contract_required",
+        afl_lang::DiagnosticKind::ToolContractMismatch => "tools.contract_mismatch",
+        afl_lang::DiagnosticKind::AgentToolDeclaration => "E0407",
         _ => "E0101",
     };
     error(code, e.span, e.message)

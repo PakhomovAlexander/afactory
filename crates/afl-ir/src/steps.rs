@@ -30,6 +30,7 @@ const AGENT_PROPS: &[&str] = &[
     "workspace_access",
     "filesystem_access",
     "tools",
+    "accepts",
     "memory",
     "result_schema",
     "timeout",
@@ -1336,6 +1337,34 @@ impl<'s> Compiler<'s> {
         };
         let specific = properties(&agent.properties)?;
         only(&specific, AGENT_PROPS)?;
+        if let Some(expr) = specific.get("tools") {
+            if !self.tools_selected
+                && !matches!(&expr.kind, ExpressionKind::List(items) if items.is_empty())
+            {
+                return Err(crate::tools::contract_required(expr.span));
+            }
+            return Err(error(
+                "E0407",
+                expr.span,
+                "declare an agent ceiling with accepts, and choose tools at agent.run",
+            ));
+        }
+        if let Some(expr) = specific.get("accepts") {
+            if !self.tools_selected {
+                return Err(crate::tools::contract_required(expr.span));
+            }
+            let ceiling = self.tool_ceiling(Some(expr), expr.span)?;
+            if agent.from.is_some() {
+                let inherited = self.tool_ceiling(props.get("accepts").copied(), expr.span)?;
+                if ceiling.iter().any(|id| !inherited.contains(id)) {
+                    return Err(error(
+                        "E0407",
+                        expr.span,
+                        "agent accepts cannot widen the template ceiling",
+                    ));
+                }
+            }
+        }
         for key in ["agent", "context", "input"] {
             if let Some(expr) = specific.get(key) {
                 return Err(error(
@@ -1346,6 +1375,17 @@ impl<'s> Compiler<'s> {
             }
         }
         props.extend(specific);
+        if props.contains_key("memory")
+            && !self
+                .tool_ceiling(props.get("accepts").copied(), agent.name.span)?
+                .is_empty()
+        {
+            return Err(error(
+                "E0407",
+                agent.name.span,
+                "agent memory requires an empty tool ceiling",
+            ));
+        }
         validate_timing(&props)?;
         if let Some(schema) = props.get("result_schema") {
             self.result_schema(schema)?;
@@ -1366,6 +1406,18 @@ impl<'s> Compiler<'s> {
             })
             .transpose()?
             .unwrap_or(false);
+        if (read_only || workspace_access == Some("readonly"))
+            && self
+                .tool_ceiling(props.get("accepts").copied(), agent.name.span)?
+                .iter()
+                .any(|id| !crate::tools::allowed_at_site(id, true, Some("readonly")))
+        {
+            return Err(error(
+                "E0407",
+                agent.name.span,
+                "read-only agents cannot accept writable tools",
+            ));
+        }
         if let Some(fs_expr) = props.get("filesystem_access") {
             let mode = parse_filesystem_access(fs_expr)?;
             if matches!(workspace_access, Some("readonly" | "readwrite")) && mode != "none" {
@@ -1401,6 +1453,17 @@ impl<'s> Compiler<'s> {
         span: Span,
     ) -> Result<(Value, Bound)> {
         only(&run, AGENT_PROPS)?;
+        if let Some(expr) = run.get("accepts") {
+            if !self.tools_selected {
+                return Err(crate::tools::contract_required(expr.span));
+            }
+            return Err(error(
+                "E0407",
+                expr.span,
+                "accepts belongs on the agent declaration",
+            ));
+        }
+        let tools = self.tool_choices(path, run.get("tools").copied())?;
         let agent_name = required(&run, "agent", span, "E0201")?;
         let name = name_value(agent_name)?;
         let mut prefix = path.rsplit_once('/').map_or("", |(prefix, _)| prefix);
@@ -1415,6 +1478,17 @@ impl<'s> Compiler<'s> {
         };
         let mut props = self.defaults.get(AGENT).cloned().unwrap_or_default();
         props.extend(self.agent_properties(agent)?);
+        let accepts = self.tool_ceiling(props.get("accepts").copied(), span)?;
+        if let Some(tool) = tools.iter().find(|tool| !accepts.contains(&tool.operation)) {
+            return Err(error(
+                "E0407",
+                span,
+                format!(
+                    "agent tool `{}` is outside its accepts ceiling",
+                    tool.operation
+                ),
+            ));
+        }
         props.extend(run);
         let schema = self.result_schema(required(&props, "result_schema", span, "E0201")?)?;
         let workspace_access = props
@@ -1455,7 +1529,7 @@ impl<'s> Compiler<'s> {
         let mut seen_memory_paths = std::collections::BTreeSet::new();
         let mut memory_trust = Trust::TaskOutput;
         if let Some(memory) = props.get("memory") {
-            if props.contains_key("tools") {
+            if !tools.is_empty() || !accepts.is_empty() {
                 return Err(error(
                     "E0407",
                     memory.span,
@@ -1504,66 +1578,28 @@ impl<'s> Compiler<'s> {
                 }));
             }
         }
-        let mut tools = Vec::new();
-        for tool in list(props.get("tools").copied(), span, "E0407")? {
-            let (package, operation, version) = match &tool.kind {
-                ExpressionKind::Operation(operation) => self.operation_ref(operation)?,
-                ExpressionKind::Postfix { base, suffixes } => {
-                    let (ExpressionKind::Name(alias), [member]) = (&base.kind, suffixes.as_slice())
-                    else {
-                        return Err(error(
-                            "E0407",
-                            tool.span,
-                            "expected a bundled tool reference",
-                        ));
-                    };
-                    let Postfix::Member(op) = &member.kind else {
-                        return Err(error(
-                            "E0407",
-                            tool.span,
-                            "expected a bundled tool reference",
-                        ));
-                    };
-                    let package = self
-                        .imports
-                        .get(alias.kind)
-                        .ok_or_else(|| error("E0407", tool.span, "unknown tool package"))?;
-                    (package.as_str(), op.kind.into(), "1".into())
-                }
-                _ => return Err(error("E0407", tool.span, "unknown tool reference")),
-            };
-            let is_readonly_ws_tool = matches!(
-                (package, operation.as_str()),
-                (catalog::WORKSPACE, "list_files" | "read_file" | "search")
-            );
-            if version != "1"
-                || !(matches!(
-                    (package, operation.as_str()),
-                    (catalog::EXEC, "run")
-                        | (catalog::GIT, "apply_patch")
-                        | (catalog::PODCAST, "script_outline")
-                        | (catalog::MEDIA, "generate_art")
-                ) || (is_readonly_ws_tool && workspace_access == Some("readonly")))
-                || read_only && package == catalog::GIT
-            {
+        for tool in &tools {
+            let tool = &tool.operation;
+            if !crate::tools::allowed_at_site(tool, read_only, workspace_access) {
                 return Err(error(
                     "E0407",
-                    tool.span,
-                    "tool is not available to this agent",
+                    span,
+                    format!(
+                        "agent tool `{tool}` is incompatible with this call's workspace access or read_only setting"
+                    ),
                 ));
             }
-            let id = format!("{package}.{operation}@{version}");
-            if tools.contains(&id) {
-                return Err(error("E0407", tool.span, "duplicate agent tool"));
-            }
-            tools.push(id);
         }
-        if workspace_access == Some("readonly") && !props.contains_key("tools") {
-            tools.extend([
-                format!("{}.list_files@1", catalog::WORKSPACE),
-                format!("{}.read_file@1", catalog::WORKSPACE),
-                format!("{}.search@1", catalog::WORKSPACE),
-            ]);
+        if scope.concurrent_depth != 0
+            && tools
+                .iter()
+                .any(|tool| crate::tools::has_unknown_workspace_target(&tool.operation))
+        {
+            return Err(error(
+                "E0407",
+                span,
+                "writable agent tools require a serialized call; overlapping targets cannot be ruled out",
+            ));
         }
         let fs_access_expr = props.get("filesystem_access").copied();
         let fs_access = fs_access_expr
@@ -1657,7 +1693,8 @@ impl<'s> Compiler<'s> {
         let mut operands = json!({
             "operation": "@std/agent@1.run@1", "harness": "afl-harness@1", "args": args,
             "timing": timing, "pc_entry": scope.pc, "completion": completion, "result_type": schema,
-            "read_only": read_only, "tools": tools,
+            "read_only": read_only, "accepts": accepts,
+            "tools": tools.iter().map(crate::tools::ToolChoice::operand).collect::<Vec<_>>(),
         });
         if fs_access != "none" {
             let invocation_fs_effective = completion.meet(scope.pc);

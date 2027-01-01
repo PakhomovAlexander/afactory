@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Replay independent AF DevRec changes with the installed, pinned CLI."""
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -43,6 +47,50 @@ def write(root, declaration):
     path = root / records.RECORDS / (declaration['id'] + '.json')
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(records.json_bytes(declaration))
+
+
+def run_fixture_build(args, root, env, timeout):
+    # The Linux gate owner tracks descendants that enter their own process
+    # group. Keep the build in the gate's group on other platforms.
+    if sys.platform != 'linux':
+        return subprocess.run(args, cwd=root, env=env, capture_output=True, timeout=timeout)
+    # Cargo can pipe compiler output through private pipes. Use a separate
+    # inherited writer to account for its descendants as well as the leader.
+    # Capture output in files so waiting for EOF cannot block a writing child.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        reader, writer = os.pipe()
+        try:
+            try:
+                child = subprocess.Popen(args, cwd=root, env=env, stdout=stdout, stderr=stderr,
+                                         process_group=0, pass_fds=(writer,))
+            finally:
+                os.close(writer)
+            with child:
+                deadline = time.monotonic() + timeout
+                try:
+                    # Keep the leader unreaped until EOF so its PID still identifies the group
+                    # if the drain times out after Cargo itself has exited.
+                    if not select.select([reader], [], [], timeout)[0] or os.read(reader, 1):
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    child.wait(timeout=max(0, deadline - time.monotonic()))
+                except BaseException as error:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    if not select.select([reader], [], [], 5)[0] or os.read(reader, 1):
+                        raise RuntimeError('Cargo fixture descendants did not close the lifetime pipe')
+                    if isinstance(error, subprocess.TimeoutExpired):
+                        stdout.seek(0)
+                        stderr.seek(0)
+                        error.output = stdout.read()
+                        error.stderr = stderr.read()
+                    raise
+            stdout.seek(0)
+            stderr.seek(0)
+            return subprocess.CompletedProcess(args, child.returncode, stdout.read(), stderr.read())
+        finally:
+            os.close(reader)
 
 
 class Bootstrap(unittest.TestCase):
@@ -106,6 +154,36 @@ class Bootstrap(unittest.TestCase):
 
 
 class PublicCli(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux gate ownership tracks nested groups')
+    def test_timed_out_build_stops_compiler_before_cleanup(self):
+        with tempfile.TemporaryDirectory(prefix='af-revised-help-timeout-') as temporary:
+            root = Path(temporary)
+            compiler = (
+                'import fcntl, pathlib, time\n'
+                'with open("compiler.lock", "w") as lock:\n'
+                '    fcntl.flock(lock, fcntl.LOCK_EX)\n'
+                '    pathlib.Path("compiler-started").touch()\n'
+                '    time.sleep(60)\n'
+            )
+            cargo = (
+                'import subprocess, sys, time\n'
+                'subprocess.Popen([sys.executable, "-c", sys.argv[1]], '
+                'stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=False)\n'
+                'print("fake cargo output", flush=True)\n'
+                'time.sleep(float(sys.argv[2]))\n'
+            )
+            for delay in ('0', '60'):
+                with self.subTest(cargo_exit_delay=delay):
+                    marker = root / 'compiler-started'
+                    marker.unlink(missing_ok=True)
+                    with self.assertRaises(subprocess.TimeoutExpired) as timeout:
+                        run_fixture_build([sys.executable, '-c', cargo, compiler, delay], root,
+                                          os.environ, timeout=2)
+                    self.assertEqual(timeout.exception.output, b'fake cargo output\n')
+                    self.assertTrue(marker.is_file())
+                    with (root / 'compiler.lock').open('r+') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     @mock.patch.dict(os.environ, {'CARGO_NET_OFFLINE': 'true'})
     def test_help_tracks_revised_shipped_schemas_in_rebuilt_af(self):
         with tempfile.TemporaryDirectory(prefix='af-revised-help-',
@@ -159,10 +237,14 @@ class PublicCli(unittest.TestCase):
             (repository / 'revision.json').unlink()
             print(records.run(repository, 'check'), flush=True)
 
-            def run(*args, timeout=60):
+            def run(*args, timeout=60, build_fixture=False):
                 print(f'$ {shlex.join(map(str, args))}', flush=True)
-                result = subprocess.run(args, cwd=root, capture_output=True, timeout=timeout,
-                                        env=dict(os.environ, NO_COLOR='1'))
+                env = dict(os.environ, NO_COLOR='1')
+                if build_fixture:
+                    result = run_fixture_build(args, root, env, timeout)
+                else:
+                    result = subprocess.run(args, cwd=root, capture_output=True, timeout=timeout,
+                                            env=env)
                 self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
                 return result
 
@@ -172,7 +254,7 @@ class PublicCli(unittest.TestCase):
             target = root / 'target'
             build = run(cargo, 'build', '--offline', '--locked', '--bin', 'af',
                         '--config', 'profile.dev.debug=0', '--target', host,
-                        '--target-dir', target, timeout=1200)
+                        '--target-dir', target, timeout=1200, build_fixture=True)
             print(build.stderr.decode().strip().splitlines()[-1], flush=True)
             af = target / host / 'debug/af'
 

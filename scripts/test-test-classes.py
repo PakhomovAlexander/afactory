@@ -2470,8 +2470,16 @@ class TaskGateConfig(unittest.TestCase):
             tools = root / 'bin'
             tools.mkdir()
             (tools / 'python3').symlink_to(sys.executable)
+            # Keep real DevRec validation, but resolve the pinned binary before the timed
+            # gate calls. A child rebuilding or rediscovering it can block on the shared
+            # DevRec workspace or Cargo target even when the binary is already warm.
+            shutil.copy2(tc.devrec_records.executable(), tools / 'devrec')
+            with (scripts / 'devrec_records.py').open('a', encoding='utf-8') as module:
+                module.write('\n\ndef executable():\n    return ROOT / "bin/devrec"\n')
             cargo = tools / 'cargo'
             cargo.write_text(f'#!{sys.executable}\nimport os, sys\n'
+                             'if sys.argv[1] == "-vV":\n'
+                             '    sys.exit("fixture must use its prebuilt DevRec binary")\n'
                              'sys.exit(96 if sys.argv[1] == "fmt" and os.getenv("FAIL_FMT") else 0)\n')
             cargo.chmod(0o755)
             hostile_skip = root / 'hostile-skip.txt'
@@ -2481,7 +2489,7 @@ class TaskGateConfig(unittest.TestCase):
             base_env = {k: v for k, v in os.environ.items()
                         if not k.startswith(('AF_', 'GH_', 'GITHUB_', 'CARGO_', 'RUST', 'MAKE', 'TEST_'))}
             base_env.update(PATH=str(tools) + os.pathsep + base_env['PATH'],
-                            AF_GATE_TARGET_DIR=str(root / 'output'), **devrec_env())
+                            CARGO=str(cargo), AF_GATE_TARGET_DIR=str(root / 'output'))
             hostile_flags = ('_ACTIVE_SKIP_RELEASE_STEPS=dev-release-tests '
                              'AF_GATE_SKIP_RELEASE_STEPS=dev-release-tests')
             commands = (

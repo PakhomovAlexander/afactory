@@ -10,7 +10,7 @@
       {
         "selector": "@af/bench@1",
         "path": null,
-        "source_digest": "sha256:cc3655a411e417b1c0e2deccf5d3aaa1f32d649000b90f523404a6bf3f0f8ec1",
+        "source_digest": "sha256:68a215b4f76b59aca48a5534b9a60aa0727a6012d1d0561b07b79d1edc5e628a",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -18,7 +18,7 @@
       {
         "selector": "@af/calendar@1",
         "path": null,
-        "source_digest": "sha256:fe55b6c7c539bc6d2997ce426ca79963fd643546d3158f7ef4129e5edc0818f6",
+        "source_digest": "sha256:d53d74c7c8eee9de2f3dac8a61b3056eb0154efcf817354a645c88785c4cdb00",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -26,7 +26,7 @@
       {
         "selector": "@af/git@1",
         "path": null,
-        "source_digest": "sha256:493d0b9c48f0833bcf36a05cd34cb68cd6350c8e9cb460fdf94a71d797335cb5",
+        "source_digest": "sha256:e13daeca406174105e345e042afdf313ab2ee7ecf307be0472c64bd8694aeb3d",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -34,7 +34,7 @@
       {
         "selector": "@af/github@2",
         "path": null,
-        "source_digest": "sha256:46dbf491c81e67637c4fbc280b2bb138132829c49cb4d3c0285db6213589f79a",
+        "source_digest": "sha256:e49bafbe1df38eb54909fff49ad96a3042d737ec0b67dad79aa280a04553002f",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -42,7 +42,7 @@
       {
         "selector": "@af/ledger@1",
         "path": null,
-        "source_digest": "sha256:fab3cce3d3173c710e83ade11e4b391cea86f3ed22ff6f1283390f782fc8f266",
+        "source_digest": "sha256:7afc4406b56c053eba79cab9e2bb062a33e1ee267cf4cbaf79d1438a9fa53ca7",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -50,7 +50,7 @@
       {
         "selector": "@af/media@1",
         "path": null,
-        "source_digest": "sha256:6d839966bb10dd0dadc369bca26e962440c3ae38640d4b8152ae5b94b164795a",
+        "source_digest": "sha256:5f54490c7c20b2e3a6c6d4aafd0dceeac90aa94e0795f8e338ab905b7530639a",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -58,7 +58,7 @@
       {
         "selector": "@af/podcast@1",
         "path": null,
-        "source_digest": "sha256:47b702b245782dbc990b3031bc5959a4131d6690f0c9e38a1ccec457ac2665a9",
+        "source_digest": "sha256:21503c9e7c5674c1d59126d71c458de1fdb2a67f01181af20312e7458e8957fd",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -66,7 +66,7 @@
       {
         "selector": "@af/release@1",
         "path": null,
-        "source_digest": "sha256:52e988a52c81c03ca937690b74ab073060ade44c194c858f44c9e68d218d5df1",
+        "source_digest": "sha256:1f8ef74e923ad510876c340549f114ad94fd76854405834d86ab147a97363b32",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -74,7 +74,7 @@
       {
         "selector": "@af/report@1",
         "path": null,
-        "source_digest": "sha256:8e04d80e635fe026fce6717abcf0b28cf5aef416cfae69aa1efde9c85da0029f",
+        "source_digest": "sha256:fa0af63df30ecbf17c96877026a42ec9696ce94eafa637325ed9b0a9d9656eb4",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -82,7 +82,7 @@
       {
         "selector": "@af/review@1",
         "path": null,
-        "source_digest": "sha256:f978af8d8619b8f3275c989d1c47c7f0a303d42c9a1d3f5f4b1392742370da3d",
+        "source_digest": "sha256:bbb059c13d3037b49bbc68b8c0e57608e4fd07550c32bcc538d2ffe9ca2675dd",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -90,7 +90,7 @@
       {
         "selector": "@af/workspace@1",
         "path": null,
-        "source_digest": "sha256:afdd043a47c537925d4b5713c8aaef1a4de7b27ea29c58885e89da203a2e1c90",
+        "source_digest": "sha256:00b3d5613ee53b062cc52dfbfc6e182d8b076130b9322d74684599d69d934afe",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -98,7 +98,7 @@
       {
         "selector": "@ext/issue_sync_ref@1",
         "path": null,
-        "source_digest": "sha256:2b46cfe5035bc2e0a51afa11c80e3761a2190cb898fbf9832ab0a0bd4bd4f3eb",
+        "source_digest": "sha256:85711f29fba380ed846a5332b2e163b63079518547d788d0fc5e4bdf5ad2f7de",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -106,7 +106,7 @@
       {
         "selector": "@std/agent@1",
         "path": null,
-        "source_digest": "sha256:47cdc3eeb6796da597bdf86c61b8fc4488153310f2866c6f19e47bc4428baf97",
+        "source_digest": "sha256:e887be82eadeffa52861bc1c21de165e577c79ccbbcb475c363121a4570ccc20",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -114,7 +114,7 @@
       {
         "selector": "@std/exec@1",
         "path": null,
-        "source_digest": "sha256:b92cf86974333c82c12bae23b592a79c45f2b9e9eaead45e2f86f46f4023502d",
+        "source_digest": "sha256:47eb06c8a5bb0f990ec0402e9658da14c9fbdc8ae69d86de956f17e4cbc6e5af",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -122,7 +122,7 @@
       {
         "selector": "@std/fs@1",
         "path": null,
-        "source_digest": "sha256:0f43e2ed6062a89c97887de93dc3dcd9e534bb7c8eb892a2d1114ba0d319d589",
+        "source_digest": "sha256:9698896f150909d1dbd1f986d3c0d2c823396e42af6876d5ee5962be11e0ff21",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -130,7 +130,7 @@
       {
         "selector": "@std/notify@1",
         "path": null,
-        "source_digest": "sha256:337c904524cfb8654e2db844f57e8b8be77a12f9a68d50dca02c21525ad40f56",
+        "source_digest": "sha256:0338666ec051868594f7a8c0fc29bb1c1631c331163585038a78227cac4041fe",
         "dependencies": [],
         "artifacts": [],
         "targets": []
@@ -138,12 +138,12 @@
       {
         "selector": "@std/types@1",
         "path": null,
-        "source_digest": "sha256:025b2bafed3ab951d47159d6e88998f70b327f8ec10b1a59e4d7af9c8c6f4b57",
+        "source_digest": "sha256:ec736ac00f9e66c1005598892008da5f763ca4c365f5ac46a5b32b5580c340b0",
         "dependencies": [],
         "artifacts": [],
         "targets": []
       }
     ]
   },
-  "closure_digest": "sha256:538ba6e615939307487bc4f6dab8bf6022abad89d1894aad5323f5d5d8310803"
+  "closure_digest": "sha256:0d9f278f6d4aff4a16a27bc35b1fb3f31f10e4b03d148f67ca36f9a2d4a3f8ef"
 }

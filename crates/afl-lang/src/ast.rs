@@ -25,6 +25,7 @@ pub type Type<'s> = Node<TypeKind<'s>>;
 pub struct Program<'s> {
     pub span: Span,
     pub version: Name<'s>,
+    pub tool_contract: Option<Name<'s>>,
     pub declarations: Vec<Declaration<'s>>,
     /// Unresolved package operations can carry additional availability constraints.
     pub deferred: Vec<Node<DeferredFeature>>,
@@ -56,6 +57,7 @@ pub enum DeclarationKind<'s> {
         fields: Vec<Node<Field<'s>>>,
     },
     Agent(Agent<'s>),
+    Tool(ToolDeclaration<'s>),
     Workflow {
         name: Name<'s>,
         body: WorkflowBody<'s>,
@@ -86,6 +88,19 @@ pub struct Agent<'s> {
     pub template: bool,
     pub from: Option<Name<'s>>,
     pub properties: Vec<Property<'s>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolDeclaration<'s> {
+    Binding {
+        name: Name<'s>,
+        operation: Node<OperationRef<'s>>,
+        properties: Vec<Property<'s>>,
+    },
+    List {
+        name: Name<'s>,
+        entries: Vec<Expression<'s>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,6 +190,7 @@ pub enum StatementKind<'s> {
         properties: Vec<Property<'s>>,
     },
     Agent(Agent<'s>),
+    Tool(ToolDeclaration<'s>),
     Hook {
         name: Name<'s>,
         event: Name<'s>,
