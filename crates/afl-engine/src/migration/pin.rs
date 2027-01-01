@@ -129,7 +129,7 @@ mod tests {
     fn a_pinned_program_with_a_misplaced_cleanup_is_refused() {
         for (container, refused) in [("branch", false), ("for_each", true)] {
             let mut ir: Ir = serde_json::from_value(json!({
-                "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "example",
+                "schema": "afl/ir@7", "afl_version": 1, "workflow_id": "example",
                 "ir_digest": "", "inputs": [], "outputs": [], "edges": [],
                 "opcodes": [
                     {"path": "outer", "op": container, "operands": {}},
@@ -171,7 +171,7 @@ mod tests {
             ),
         ] {
             let mut ir: Ir = serde_json::from_value(json!({
-                "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "example",
+                "schema": "afl/ir@7", "afl_version": 1, "workflow_id": "example",
                 "ir_digest": "", "inputs": [], "outputs": [], "edges": [],
                 "opcodes": [opcode],
                 "opt_mode": "none"

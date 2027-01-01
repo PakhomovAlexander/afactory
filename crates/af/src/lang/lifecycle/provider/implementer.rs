@@ -1,6 +1,6 @@
 //! The issue implementer owns one patch, one check and one typed reply.
 
-use std::{ffi::OsStr, io::Read, path::PathBuf, time::Instant};
+use std::{ffi::OsStr, path::PathBuf, time::Instant};
 
 use af_connector::Error;
 use afl_engine::{

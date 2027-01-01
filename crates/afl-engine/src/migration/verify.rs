@@ -1293,7 +1293,7 @@ mod tests {
 
     fn frame_ir(opcodes: Value) -> Ir {
         serde_json::from_value(json!({
-            "schema": "afl/ir@5", "afl_version": 1, "workflow_id": "issue",
+            "schema": "afl/ir@7", "afl_version": 1, "workflow_id": "issue",
             "inputs": [], "outputs": [], "edges": [], "ir_digest": "", "opt_mode": "none",
             "opcodes": opcodes
         }))

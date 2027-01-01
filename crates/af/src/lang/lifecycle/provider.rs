@@ -2074,7 +2074,7 @@ fn resolve_pinned_call_result_type_resolves_frames_loops_and_hooks_and_rejects_f
         "value": {"note": {"kind": "optional", "value": {"kind": "scalar", "value": "Text"}}}
     });
     let ir: afl_ir::Ir = serde_json::from_value(json!({
-        "schema": "afl/ir@5",
+        "schema": "afl/ir@7",
         "afl_version": 1,
         "workflow_id": "remote_test",
         "inputs": [],
