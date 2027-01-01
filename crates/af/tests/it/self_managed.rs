@@ -5194,3 +5194,312 @@ fn round6_unreadable_locks_scenario_target_state_and_enrolled_projects_fail_clos
         "unenrolled 0.8.1 Project Store must never receive any WAL frames"
     );
 }
+
+#[test]
+fn project_store_locks_wal_corrupt_db_and_pending_state_block_transitions_and_status() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let newer = next_release_version();
+    let rc_newer = format!("{newer}-rc.1");
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+    sandbox.publish(&rc_newer, true);
+    sandbox.sign(&rc_newer, &signer, None);
+    sandbox.publish("0.8.1", false);
+    sandbox.sign("0.8.1", &signer, None);
+
+    // Activate 0.8.1 first, then adopt & activate VERSION so rollback & remove/prune have a
+    // non-default installed release (0.8.1) to test release protection against.
+    let install_old = sandbox
+        .command(common::af_binary())
+        .args(["self", "install", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(install_old.status.success(), "{}", err(&install_old));
+    let real = sandbox.adopt_real_binary();
+    let activate_cur = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate_cur.status.success(), "{}", err(&activate_cur));
+    write(
+        &sandbox.path("config/af/config.toml"),
+        "[self]\nkeep_versions = 1\n",
+    );
+
+    // Create a git repository and register its Project Store with NO active Workspace Task Store.
+    let repo = sandbox.path("proj-store-guard-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init-proj-guard",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let init = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["project", "show"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{}", err(&init));
+
+    let checkout = af_project::require_checkout(&repo).unwrap();
+    let project_dir = af_project::store_directory(&sandbox.path("state"), &checkout.project_id);
+    let project_db = project_dir.join("events.sqlite");
+    assert!(project_db.is_file());
+    // Checkpoint and clear sidecars; confirm clean idle Project Store reports 0 active items.
+    {
+        let conn = rusqlite::Connection::open(&project_db).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(project_dir.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(project_dir.join("events.sqlite-shm"));
+    let clean_db_sha = sha256_path(&project_db);
+
+    let clean_status = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args(["self", "status", "--json"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(clean_status.status.success(), "{}", err(&clean_status));
+    let clean_doc: serde_json::Value = serde_json::from_slice(&clean_status.stdout).unwrap();
+    crate::schemas::valid(
+        &crate::schemas::validator("self-status-v3.json"),
+        &clean_doc,
+    );
+    assert!(
+        clean_doc["active_work"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "clean idle Project Store must not emit false positives: {clean_doc}"
+    );
+
+    let assert_all_blocked = |label: &str, expected_kind: &str, expected_id: &str| {
+        let status_text = sandbox
+            .command(&real)
+            .current_dir(sandbox.path("home"))
+            .args(["self", "status"])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            status_text.status.success(),
+            "{label}: {}",
+            err(&status_text)
+        );
+        assert!(
+            out(&status_text).contains("active work:"),
+            "{label}: human status must report active work: {}",
+            out(&status_text)
+        );
+
+        let status_json = sandbox
+            .command(&real)
+            .current_dir(sandbox.path("home"))
+            .args(["self", "status", "--json"])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            status_json.status.success(),
+            "{label}: {}",
+            err(&status_json)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&status_json.stdout).unwrap();
+        crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &doc);
+        assert!(
+            doc["active_work"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == expected_kind
+                    && item["id"] == expected_id
+                    && item["writer_release"].is_null()),
+            "{label}: expected ({expected_kind}, {expected_id}, null) in {doc}"
+        );
+
+        for (args, expected_err) in [
+            (
+                &["self", "update", "--version", newer.as_str()][..],
+                "refusing update",
+            ),
+            (&["self", "channel", "rc"][..], "refusing channel switch"),
+            (&["self", "rollback"][..], "refusing rollback"),
+            (
+                &["self", "remove", "0.8.1"][..],
+                "unproven writer ownership",
+            ),
+            (&["self", "uninstall", "--purge"][..], "purge refused:"),
+        ] {
+            let res = sandbox
+                .command(&real)
+                .current_dir(sandbox.path("home"))
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{label} {args:?}: {}",
+                out(&res)
+            );
+            assert!(
+                err(&res).contains(expected_err),
+                "{label} {args:?}: {}",
+                err(&res)
+            );
+        }
+
+        let prune = sandbox
+            .command(&real)
+            .current_dir(sandbox.path("home"))
+            .args(["self", "prune"])
+            .output()
+            .unwrap();
+        assert!(prune.status.success(), "{label}: {}", err(&prune));
+        assert!(
+            sandbox.versions().join("0.8.1/af").is_file(),
+            "{label}: prune must protect 0.8.1 while Project Store is blocked"
+        );
+        assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+        assert!(
+            !sandbox.versions().join(&newer).exists(),
+            "{label}: refused update must not download or install {newer}"
+        );
+    };
+
+    // (a) Held `project.lock` with NO active Workspace Task Store.
+    let lock_path = project_dir.join("project.lock");
+    {
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let _lock_guard =
+            nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+                .unwrap();
+        assert_all_blocked("held project.lock", "store_lock", "project.lock");
+    }
+    let _ = std::fs::remove_file(&lock_path);
+
+    // (b1) Symlinked `project.lock`.
+    let dummy = sandbox.path("dummy-proj-lock");
+    write(&dummy, "");
+    std::os::unix::fs::symlink(&dummy, &lock_path).unwrap();
+    assert_all_blocked("symlinked project.lock", "unreadable_store", "project-lock");
+    std::fs::remove_file(&lock_path).unwrap();
+
+    // (b2) Unreadable `chmod 000` `project.lock` (non-root).
+    if !nix::unistd::geteuid().is_root() {
+        write(&lock_path, "");
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_all_blocked("chmod 000 project.lock", "unreadable_store", "project-lock");
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&lock_path).unwrap();
+    }
+
+    // (c) Non-empty `events.sqlite-wal` (SHM-absent) MUST block WITHOUT creating `events.sqlite-shm`!
+    let wal_path = project_dir.join("events.sqlite-wal");
+    std::fs::write(&wal_path, b"uncheckpointed-project-wal-frames").unwrap();
+    assert_all_blocked(
+        "non-empty project WAL",
+        "unreadable_store",
+        "uncheckpointed-wal",
+    );
+    assert!(
+        !project_dir.join("events.sqlite-shm").exists(),
+        "status/transitions must never create events.sqlite-shm on WAL-present Project Store"
+    );
+    assert_eq!(sha256_path(&project_db), clean_db_sha);
+    std::fs::remove_file(&wal_path).unwrap();
+
+    // (d) Unfinished `removals/` and `pending-surveys/` entries.
+    let removals_dir = project_dir.join("removals");
+    std::fs::create_dir_all(&removals_dir).unwrap();
+    write(&removals_dir.join("ws-interrupted.toml"), "version = 2\n");
+    let rem_update = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args(["self", "update", "--version", &newer])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(rem_update.status.code(), Some(1), "{}", out(&rem_update));
+    assert!(
+        err(&rem_update).contains("pending-removal"),
+        "{}",
+        err(&rem_update)
+    );
+    std::fs::remove_dir_all(&removals_dir).unwrap();
+
+    // (e) Corrupt Project SQLite state (invalid payload + corrupt SQLite bytes).
+    let backup = std::fs::read(&project_db).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&project_db).unwrap();
+        conn.execute(
+            "UPDATE events SET payload = '{\"corrupt\":true}' WHERE run_id = 'project'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(project_dir.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(project_dir.join("events.sqlite-shm"));
+    assert_all_blocked("corrupt Project log", "unreadable_store", "events.sqlite");
+
+    std::fs::write(&project_db, b"not-a-valid-sqlite-database").unwrap();
+    assert_all_blocked(
+        "corrupt Project SQLite bytes",
+        "unreadable_store",
+        "events.sqlite",
+    );
+
+    // Restore valid DB -> status is clean again and update succeeds!
+    std::fs::write(&project_db, &backup).unwrap();
+    let ok_update = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args(["self", "update", "--version", &newer])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(ok_update.status.success(), "{}", err(&ok_update));
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+}

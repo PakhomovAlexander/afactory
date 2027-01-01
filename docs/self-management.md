@@ -82,42 +82,45 @@ release with a newer binary
 ([ADR-0145](adr/0145-read-only-what-this-release-writes-and-version-every-changed-shape.md)).
 Before mutating the installation or retargeting `~/.local/bin/af`, `af self update`,
 `af self channel` (without `--no-update`), `af self rollback`, `af self remove`, `af self prune`,
-and background `auto_update = "always"` inspect configured Task, Review, Scenario, and AFL Stores
-strictly read-only (without creating `-wal`/`-shm` sidecars or adding release markers) to detect
-unfinished work:
+and background `auto_update = "always"` inspect configured Task, Review, Project, Scenario, and
+AFL Stores strictly read-only (without creating `-wal`/`-shm` sidecars or adding release markers)
+to detect unfinished or blocked state:
 
 - In-flight AF Tasks (`submitted`, `ready`, `running`, `waiting` including pending plan or human
   approvals, or live writer leases) in default roots, registered Stores (`stores.toml`), and
   Project Workspaces (`workspaces.toml`).
+- Discovered Project Stores (`$XDG_STATE_HOME/af/project/*` and registered Project Stores in
+  `stores.toml`): held, unreadable, or symlinked `project.lock` files, uncheckpointed
+  `events.sqlite-wal` frames, corrupt or unreadable SQLite/log state, unproven/mixed release
+  ownership, and unfinished Workspace removals (`removals/`) or Survey publications
+  (`pending-surveys/`).
 - In-flight AFL runs (`$XDG_STATE_HOME/afl/runs.sqlite`) without a terminal checkpoint, including
   pending decision approvals, reserved or ambiguous effects, suspended waits, and active migrations.
 - Active Scenario runs (`$XDG_STATE_HOME/af/scenarios/runs/scenarios.sqlite` or registered Scenario
   Stores) in `ready`, `running`, or `waiting` state, including pending decision approvals.
-- Live Store locks (`*.lock`, plus AFL's `runs.sqlite-afl-subrun` execution lease) held by running
-  `af` processes, uncheckpointed WAL files (`*-wal`) detected strictly immutably (`?immutable=1`,
-  never creating `-shm` sidecars even under concurrent WAL writes), unreadable or corrupt Task,
-  Scenario, or AFL Stores, or Store discovery failures (`stores.toml` / Project `workspaces.toml`).
+- Live or unreadable/symlinked Store locks (`*.lock`, plus AFL's `runs.sqlite-afl-subrun`
+  execution lease), uncheckpointed WAL files (`*-wal`) detected strictly immutably
+  (`?immutable=1`, never creating `-shm` sidecars even under concurrent WAL writes), unreadable
+  or corrupt Task, Project, Scenario, or AFL Stores, or Store discovery failures (`stores.toml` /
+  Project `workspaces.toml`).
 
-When unfinished work exists for the outgoing release, an upgrade or channel switch does not
-download, install, or retarget the default binary silently:
+When unfinished work or any blocking Store condition exists for the outgoing release, an upgrade
+or channel switch **always refuses fail-closed before any mutation (exit 1)** — on both
+non-interactive runs and interactive terminals (never prompting to bypass the guard), leaving
+binaries, symlinks, configuration, and all Stores untouched. The refusal lists the blocking items
+and pending approvals and states the three safe choices:
 
-- **Non-interactive runs** refuse before any mutation (exit 1), list the unfinished items and
-  pending approvals, and state the three safe choices:
-  1. **Finish on the old version:** complete or cancel unfinished work on the current release
-     (`AF_VERSION=<old> af ...`), then rerun `af self update`.
-  2. **Install alongside without changing the default:** run `af self install <new>` to install and
-     verify the new release beside the current one while keeping the old binary, default symlink,
-     and all Stores untouched (invoke the new release explicitly with `AF_VERSION=<new> af ...`).
-     On the `nightly` channel, record the channel without switching the default yet via
-     `af self channel nightly --no-update`, or install a specific nightly semver alongside via
-     `af self install <core>-nightly.<YYYYMMDD>`.
-  3. **Start the new version with fresh state:** keep the old binary and Stores untouched and run
-     the new release against a separate `--state <new-dir>` or clean `XDG_STATE_HOME`.
-- **Interactive terminals** display the same unfinished-work summary and safe choices, then ask
-  for explicit confirmation (`[y/N]`) before installing alongside and switching the default.
-  Declining (`n`, empty Enter, or EOF) cancels with zero mutation to binaries, symlinks,
-  configuration, or Stores. Confirming keeps the previous binary and all existing Stores untouched
-  (no migration) so `AF_VERSION=<old>` or `af self rollback` can return to them.
+1. **Finish on the old version:** complete or cancel unfinished work on the current release
+   (`AF_VERSION=<old> af ...`), then rerun `af self update`.
+2. **Install alongside without changing the default:** run `af self install <new>` to install and
+   verify the new release beside the current one while keeping the old binary, default symlink,
+   and all Stores untouched (invoke the new release explicitly with `AF_VERSION=<new> af ...`).
+   On the `nightly` channel, record the channel without switching the default yet via
+   `af self channel nightly --no-update`, or install a specific nightly semver alongside via
+   `af self install <core>-nightly.<YYYYMMDD>`.
+3. **Start the new version with fresh state:** keep the old binary and Stores untouched and run
+   the new release against a separate `--state <new-dir>` or clean `XDG_STATE_HOME`.
+
 - **Same-version continuation:** targeting the already-active release
   (`af self update --version <current>`) is not a cross-version switch and leaves the running
   binary and its Stores usable.
@@ -132,9 +135,9 @@ download, install, or retarget the default binary silently:
   plain stable updates (matching `af/self-status@3`).
 - **`af self remove` and `af self prune`:** refuse to delete an installed release while unfinished
   work written by that release exists in configured Stores, and conservatively retain all installed
-  releases whenever unfinished work, held Store locks, unreadable Stores, or Store discovery
-  failures exist whose owning release cannot be proven from durable Store metadata (including
-  same-schema AFL runs).
+  releases whenever unfinished work, held or unreadable Store locks, unreadable Stores, or Store
+  discovery failures exist whose owning release cannot be proven from durable Store metadata
+  (including same-schema AFL runs).
 
 #### Project pin conflicts (`.af/af.lock`)
 
@@ -160,8 +163,9 @@ single-writer checkpointed Task Store or a canonically validated Scenario Store)
 original runtime cleanly so its Stores remain usable without migration. Rolling back *away* from
 unfinished work owned by the current release, or work whose owning release cannot be proven from
 durable validated Store metadata (such as AFL Stores without unique durable writer provenance,
-foreign-schema or unvalidated Scenario Stores, multi-writer Stores, or uncheckpointed WALs),
-follows the same refusal / interactive confirmation guard before mutating the default symlink.
+foreign-schema or unvalidated Scenario Stores, multi-writer Stores, held/unreadable locks, or
+uncheckpointed WALs), always refuses fail-closed before mutating the default symlink — even on an
+interactive terminal — until that work finishes or is handled via one of the safe choices.
 
 ## Channels
 

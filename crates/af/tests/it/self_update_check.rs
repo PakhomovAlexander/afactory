@@ -217,8 +217,21 @@ impl OnTerminal {
         program: &Path,
         args: &[S],
     ) -> Self {
+        Self::start_with_input(sandbox, cwd, stdout, program, args, None)
+    }
+
+    /// Like [`Self::start`], optionally pre-queueing `stdin_bytes` into the PTY before `program`
+    /// executes so tests can assert fail-closed commands never accept interactive `"yes\n"`.
+    fn start_with_input<S: AsRef<OsStr>>(
+        sandbox: &Sandbox,
+        cwd: &Path,
+        stdout: &Path,
+        program: &Path,
+        args: &[S],
+        stdin_bytes: Option<&str>,
+    ) -> Self {
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-        use std::io::Read as _;
+        use std::io::{Read as _, Write as _};
 
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -228,6 +241,11 @@ impl OnTerminal {
                 pixel_height: 0,
             })
             .unwrap();
+        if let Some(input) = stdin_bytes {
+            let mut writer = pair.master.take_writer().unwrap();
+            writer.write_all(input.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
         // The shell redirects stdout and execs `program` in its place, which keeps its process id
         // and leaves stdin and stderr on the terminal.
         let mut command = CommandBuilder::new("/bin/sh");
@@ -2028,10 +2046,10 @@ fn the_anonymous_route_needs_no_gh_and_says_its_real_reason() {
     assert!(stderr.contains("GitHub CLI is not installed"), "{stderr}");
 }
 
-/// GA 21: interactive `af self update` refuses/cancels with zero mutation when unfinished work
-/// exists, explicit confirmation preserves the old binary and Stores untouched (no migration),
-/// rollback restores the original runtime so the unfinished fixture completes cleanly, and
-/// background `auto_update = "always"` never silently retargets over unfinished work.
+/// GA 21: `af self update`, `af self channel`, and `af self rollback` always fail closed on
+/// unfinished work or unproven Store ownership — even on an interactive terminal supplying
+/// `"yes\n"` — leaving binaries and Stores untouched, while safe alongside `af self install`
+/// preserves the old default and Stores and clean completion enables upgrade & rollback.
 #[test]
 fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_back_cleanly() {
     let newer = newer_release();
@@ -2070,7 +2088,7 @@ fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_b
     let opened_doc: serde_json::Value = serde_json::from_slice(&opened.stdout).unwrap();
     let plan_id = opened_doc["plan_id"].as_str().unwrap().to_string();
 
-    // Also place an unfinished AFL run with a pending decision in the sandbox's AFL Store.
+    // Also place an unfinished AFL run in the sandbox's AFL Store.
     let afl_dir = sandbox.path("state/afl");
     std::fs::create_dir_all(&afl_dir).unwrap();
     {
@@ -2118,32 +2136,36 @@ fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_b
     write(&config_file(&sandbox), "[self]\nauto_update = \"notify\"\n");
     let self_state_after_bg = std::fs::read(sandbox.path("state/af/self.toml")).unwrap();
 
+    // Step 2: Interactive PTY `af self update` MUST ALWAYS fail closed — even when interactive
+    // stdin supplies `"yes\n"` or `"y\n"` (and `"n\n"` / `""`) — with ZERO prompt and ZERO mutation!
     let streams = tempfile::tempdir().unwrap();
     let stdout = streams.path().join("stdout");
-    let run_pty_update = |answer: &str| {
-        let mut terminal = OnTerminal::start(&sandbox, &home, &stdout, &real, &["self", "update"]);
-        let prompt = terminal.wait_for("[y/N]");
-        terminal.type_line(answer);
-        let (code, shown) = terminal.finish();
+    for input in ["yes\n", "y\n", "n\n", "\n"] {
+        let _ = std::fs::remove_file(&stdout);
+        let (code, shown) = OnTerminal::start_with_input(
+            &sandbox,
+            &home,
+            &stdout,
+            &real,
+            &["self", "update"],
+            Some(input),
+        )
+        .finish();
         let written = String::from_utf8_lossy(&std::fs::read(&stdout).unwrap()).into_owned();
-        (prompt, code, shown, written)
-    };
-
-    // Step 2: Interactive cancellation (`"n"` and empty Enter `""`) causes ZERO mutation.
-    for answer in ["n", ""] {
-        let (prompt, code, shown, written) = run_pty_update(answer);
+        assert_eq!(code, 1, "input {input:?}: {shown}");
         assert!(
-            prompt.contains("gc-older")
-                && prompt.contains("interactive-afl-1")
-                && prompt.contains("Safe choices:")
-                && prompt.contains(&format!("af self install {newer}"))
-                && prompt.contains("No implicit Store migration"),
-            "{prompt}"
+            !shown.contains("[y/N]"),
+            "blocked transition must never prompt for interactive bypass: {shown}"
         );
-        assert_eq!(code, 1, "cancel with {answer:?}: {shown}");
         assert!(
-            shown.contains("update cancelled — nothing was changed"),
-            "{shown}"
+            shown.contains("refusing update")
+                && shown.contains("gc-older")
+                && shown.contains("interactive-afl-1")
+                && shown.contains("Safe choices:")
+                && shown.contains(&format!("af self install {newer}"))
+                && shown.contains("No implicit Store migration")
+                && shown.contains("nothing was changed"),
+            "input {input:?}: {shown}"
         );
         assert!(written.is_empty(), "{written}");
         assert!(!sandbox.versions().join(&newer).exists());
@@ -2166,17 +2188,12 @@ fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_b
         "initial activation history existed"
     );
 
-    // Step 3: Explicit confirmation (`"y"`) installs `<newer>` verified alongside `VERSION`, moves
-    // default to `<newer>`, and preserves `VERSION` binary + all Stores byte-for-byte untouched.
-    let (_, code, shown, written) = run_pty_update("y");
-    assert_eq!(code, 0, "{shown}\n{written}");
-    assert!(
-        written.contains(&format!("af {newer} is now the default"))
-            && written.contains(&format!("kept af {VERSION} and its Store(s) untouched"))
-            && written.contains("af self rollback"),
-        "{written}"
-    );
-    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+    // Step 3: Safe Choice #2 (`af self install <newer>`) installs and verifies `<newer>`
+    // alongside `VERSION` while keeping `VERSION` as default and all Stores untouched.
+    let alongside = headless(&sandbox, &real, &home, &["self", "install", &newer]);
+    assert!(alongside.status.success(), "{}", err(&alongside));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(sandbox.versions().join(&newer).join("af").is_file());
     assert!(sandbox.versions().join(VERSION).join("af").is_file());
     let receipt =
         std::fs::read_to_string(sandbox.versions().join(&newer).join("receipt.toml")).unwrap();
@@ -2190,58 +2207,8 @@ fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_b
         afl_before
     );
 
-    // Step 4: Same-schema AFL runs (`afl/store@38`) carry no durable release-writer provenance,
-    // so headless rollback from `<newer>` MUST refuse rather than guessing ownership from
-    // activation history; interactive confirmation (`y`) restores `VERSION` cleanly while keeping
-    // both binaries and Stores untouched, and `VERSION` completes `gc-older` cleanly!
-    let refused_rollback = sandbox
-        .command(&real)
-        .args(["self", "rollback"])
-        .current_dir(&home)
-        .env("AF_TEST_RUNNING_VERSION", &newer)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(
-        refused_rollback.status.code(),
-        Some(1),
-        "{}",
-        out(&refused_rollback)
-    );
-    assert!(
-        err(&refused_rollback).contains("refusing rollback")
-            && err(&refused_rollback).contains("interactive-afl-1")
-            && err(&refused_rollback).contains("nothing was changed"),
-        "{}",
-        err(&refused_rollback)
-    );
-    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
-
-    let rollback_stdout = streams.path().join("rollback-stdout");
-    let mut rb_term = OnTerminal::start(
-        &sandbox,
-        &home,
-        &rollback_stdout,
-        &real,
-        &["self", "rollback"],
-    );
-    let rb_prompt = rb_term.wait_for("[y/N]");
-    assert!(
-        rb_prompt.contains("interactive-afl-1") && rb_prompt.contains("Safe choices:"),
-        "{rb_prompt}"
-    );
-    rb_term.type_line("y");
-    let (rb_code, rb_shown) = rb_term.finish();
-    let rb_written =
-        String::from_utf8_lossy(&std::fs::read(&rollback_stdout).unwrap()).into_owned();
-    assert_eq!(rb_code, 0, "{rb_shown}\n{rb_written}");
-    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
-    assert!(
-        rb_written.contains(&format!("af {VERSION} is the default again"))
-            && rb_written.contains("can now continue its 1 unfinished item(s)"),
-        "{rb_written}"
-    );
-
+    // Step 4: Finish `gc-older` cleanly on `VERSION` and clear the AFL fixture; now `af self update`
+    // succeeds cleanly (zero blocking work) and switches default to `<newer>`.
     let finished = sandbox
         .command(&real)
         .current_dir(&repo)
@@ -2261,8 +2228,91 @@ fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_b
     assert!(finished.status.success(), "{}", err(&finished));
     let finished_doc: serde_json::Value = serde_json::from_slice(&finished.stdout).unwrap();
     assert_eq!(finished_doc["result"]["acceptance"], "satisfied");
+
+    std::fs::remove_dir_all(&afl_dir).unwrap();
+    let clean_update = headless(&sandbox, &real, &home, &["self", "update"]);
+    assert!(clean_update.status.success(), "{}", err(&clean_update));
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+
+    // Step 5: Re-introduce an unproven-writer AFL run (`afl/store@38`); BOTH headless AND
+    // interactive PTY `af self rollback` supplying `"yes\n"` MUST refuse fail-closed with ZERO
+    // mutation!
+    std::fs::create_dir_all(&afl_dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&afl_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    {
+        let mut store = afl_engine::storage::Store::create(&afl_db).unwrap();
+        store
+            .record_run(
+                "interactive-afl-2",
+                &afl_engine::storage::RunHeader {
+                    pin_digest: "sha256:fixture".into(),
+                    bytes: b"{}".to_vec(),
+                },
+            )
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-wal"));
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-shm"));
+    let afl2_before = common::sha256_hex(&std::fs::read(&afl_db).unwrap());
+
+    let refused_rollback = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(&home)
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_rollback.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_rollback)
+    );
+    assert!(
+        err(&refused_rollback).contains("refusing rollback")
+            && err(&refused_rollback).contains("interactive-afl-2")
+            && err(&refused_rollback).contains("nothing was changed"),
+        "{}",
+        err(&refused_rollback)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+
+    let rollback_stdout = streams.path().join("rollback-stdout");
+    let (rb_code, rb_shown) = OnTerminal::start_with_input(
+        &sandbox,
+        &home,
+        &rollback_stdout,
+        &real,
+        &["self", "rollback"],
+        Some("yes\n"),
+    )
+    .finish();
+    assert_eq!(rb_code, 1, "{rb_shown}");
+    assert!(
+        !rb_shown.contains("[y/N]")
+            && rb_shown.contains("refusing rollback")
+            && rb_shown.contains("interactive-afl-2")
+            && rb_shown.contains("nothing was changed"),
+        "{rb_shown}"
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
     assert_eq!(
         common::sha256_hex(&std::fs::read(&afl_db).unwrap()),
-        afl_before
+        afl2_before
+    );
+
+    // Step 6: Once the unproven AFL Store is cleared, clean `af self rollback` restores `VERSION`!
+    std::fs::remove_dir_all(&afl_dir).unwrap();
+    let ok_rollback = headless(&sandbox, &real, &home, &["self", "rollback"]);
+    assert!(ok_rollback.status.success(), "{}", err(&ok_rollback));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(
+        out(&ok_rollback).contains(&format!("af {VERSION} is the default again")),
+        "{}",
+        out(&ok_rollback)
     );
 }

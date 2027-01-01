@@ -8,7 +8,6 @@
 //! release, and never migrates or deletes any Store.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead as _, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -342,6 +341,14 @@ fn scan_active_work_with_outgoing(
             outgoing_versions,
             include_all_foreign,
             now_ms,
+            &mut report.items,
+        );
+    }
+    for project_dir in &stores.project_stores {
+        inspect_project_store(
+            project_dir,
+            outgoing_versions,
+            include_all_foreign,
             &mut report.items,
         );
     }
@@ -818,41 +825,22 @@ pub(crate) fn inspect_afl_store_for_pin(afl_dir: &Path) -> Option<String> {
 
 /// Guard a default-version transition BEFORE downloading, installing, or mutating symlinks/config.
 ///
-/// Returns `Ok(true)` when the user interactively confirmed proceeding with active work preserved,
-/// `Ok(false)` when no active work blocked the transition, and `Err(...)` when refused or
-/// cancelled (with zero mutation).
+/// Always fails closed whenever blocking preflight conditions exist (unfinished work, held or
+/// unreadable/symlinked locks, uncheckpointed WALs, corrupt Stores/journals, unreadable
+/// registries/workspace indexes, or unproven Store ownership), regardless of whether stdin/stderr
+/// are attached to an interactive terminal.
 pub(crate) fn guard_transition(
     paths: &Paths,
     current: &str,
     target: &str,
     kind: TransitionKind,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let preflight = evaluate_preflight(paths, current, target, kind);
     if !preflight.blocked {
-        return Ok(false);
+        return Ok(());
     }
     let blocking = preflight.active_work.blocking_for_target(target);
     let summary = format_refusal(current, target, kind, &blocking);
-    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-        eprintln!("{summary}");
-        eprint!(
-            "af self: keep af {current} and its Store(s) untouched and switch the default to af {target} anyway? \
-             (no implicit migration; old Stores stay for af {current} only) [y/N] "
-        );
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        let mut answer = String::new();
-        std::io::stdin()
-            .lock()
-            .read_line(&mut answer)
-            .map_err(|error| format!("reading confirmation: {error}"))?;
-        if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            return Ok(true);
-        }
-        return Err(format!(
-            "{} cancelled — nothing was changed; af {current} remains the default and all Stores are untouched",
-            kind.verb()
-        ));
-    }
     Err(format!(
         "{summary}\nnothing was changed; af {current} remains the default and all Stores are untouched"
     ))
@@ -1086,7 +1074,20 @@ fn discover_stores(
             for entry in registered {
                 match entry.kind {
                     StoreKind::Task | StoreKind::Review => {
-                        task_stores.insert(config::canonical_root(&entry.path));
+                        if std::fs::symlink_metadata(&entry.path)
+                            .is_ok_and(|meta| meta.file_type().is_symlink())
+                        {
+                            failures.push(ActiveWorkItem {
+                                kind: ActiveWorkKind::UnreadableStore,
+                                store: entry.path,
+                                id: "stores.toml".to_string(),
+                                state: "registered Store path is a symlink".to_string(),
+                                pending_approval: false,
+                                writer_release: None,
+                            });
+                        } else {
+                            task_stores.insert(config::canonical_root(&entry.path));
+                        }
                     }
                     StoreKind::ReviewRoot => match child_dirs(&entry.path) {
                         Ok(dirs) => {
@@ -1104,7 +1105,20 @@ fn discover_stores(
                         }),
                     },
                     StoreKind::Project => {
-                        project_stores.insert(config::canonical_root(&entry.path));
+                        if std::fs::symlink_metadata(&entry.path)
+                            .is_ok_and(|meta| meta.file_type().is_symlink())
+                        {
+                            failures.push(ActiveWorkItem {
+                                kind: ActiveWorkKind::UnreadableStore,
+                                store: entry.path,
+                                id: "stores.toml".to_string(),
+                                state: "registered Project Store path is a symlink".to_string(),
+                                pending_approval: false,
+                                writer_release: None,
+                            });
+                        } else {
+                            project_stores.insert(config::canonical_root(&entry.path));
+                        }
                     }
                 }
             }
@@ -1268,6 +1282,17 @@ fn discover_stores(
 }
 
 fn child_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "refusing symlink or non-directory {}",
+                root.display()
+            ));
+        }
+        Ok(_) => {}
+    }
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1277,7 +1302,13 @@ fn child_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         let kind = entry.file_type().map_err(|error| error.to_string())?;
-        if kind.is_dir() && !kind.is_symlink() {
+        if kind.is_symlink() {
+            return Err(format!(
+                "refusing symlink Store entry {}",
+                entry.path().display()
+            ));
+        }
+        if kind.is_dir() {
             dirs.push(entry.path());
         }
     }
@@ -2085,6 +2116,480 @@ fn inspect_task_store_with_after_read(
             TaskPhaseV1::Finished { .. } => {}
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------
+// Project Store inspection (strictly immutable; probes locks, WAL, layout, log, pending dirs)
+
+/// Inspect a Project Store's pending-operation directory (`removals/` or `pending-surveys/`)
+/// strictly read-only without following symlinks. Absent or empty directories produce no items;
+/// symlinks, non-directories, read errors, or any unfinished record emit blocking items.
+fn inspect_project_pending_dir(
+    project_dir: &Path,
+    subdir_name: &str,
+    item_id: &str,
+    label: &str,
+    writer_release: Option<String>,
+    out: &mut Vec<ActiveWorkItem>,
+) {
+    let dir = project_dir.join(subdir_name);
+    match std::fs::symlink_metadata(&dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: item_id.to_string(),
+                state: format!("cannot inspect Project Store {subdir_name}/: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: item_id.to_string(),
+                state: format!(
+                    "corrupt Project Store: {subdir_name} is a symlink or not a directory"
+                ),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        Ok(_) => {}
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: item_id.to_string(),
+                state: format!("cannot read Project Store {subdir_name}/: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+    };
+    let mut pending_count = 0usize;
+    for entry in entries {
+        match entry {
+            Ok(_) => pending_count += 1,
+            Err(error) => {
+                out.push(ActiveWorkItem {
+                    kind: ActiveWorkKind::UnreadableStore,
+                    store: project_dir.to_path_buf(),
+                    id: item_id.to_string(),
+                    state: format!("cannot read Project Store {subdir_name}/ entry: {error}"),
+                    pending_approval: false,
+                    writer_release: None,
+                });
+                return;
+            }
+        }
+    }
+    if pending_count > 0 {
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: project_dir.to_path_buf(),
+            id: item_id.to_string(),
+            state: format!("unfinished {label} ({pending_count} entry(s) in {subdir_name}/)"),
+            pending_approval: false,
+            writer_release,
+        });
+    }
+}
+
+/// Inspect a discovered Project Store strictly read-only/immutably across its lock files
+/// (`project.lock` / `*.lock`), SQLite header & WAL (`events.sqlite` / `events.sqlite-wal`),
+/// canonical EventStore + `af_project::Log` replay, and pending-operation directories
+/// (`removals/`, `pending-surveys/`).
+fn inspect_project_store(
+    project_dir: &Path,
+    outgoing_versions: &BTreeSet<String>,
+    include_all_foreign: bool,
+    out: &mut Vec<ActiveWorkItem>,
+) {
+    match std::fs::symlink_metadata(project_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "project-store".to_string(),
+                state: format!("cannot inspect Project Store directory: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "project-store".to_string(),
+                state: "corrupt Project Store: path is a symlink or not a directory".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        Ok(_) => {}
+    }
+
+    match scan_standard_locks_in(project_dir) {
+        LockScan::None => {}
+        LockScan::Held(lock_name) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::StoreLock,
+                store: project_dir.to_path_buf(),
+                id: lock_name,
+                state: "live Project Store lock held by a running process".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
+        LockScan::Unreadable(reason) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "project-lock".to_string(),
+                state: format!("unreadable Project Store lock: {reason}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
+    }
+
+    let events_db = project_dir.join("events.sqlite");
+    let header = match std::fs::symlink_metadata(&events_db) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            read_task_store_header_with_after_read(&events_db, || {})
+        }
+        Ok(_) => Err("events.sqlite is a symlink or not a regular file".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match inspect_wal(&events_db)
+        {
+            WalState::AbsentOrEmpty => {
+                Err("incomplete Project Store: missing events.sqlite".into())
+            }
+            WalState::NonEmpty => Err(
+                "dangling uncheckpointed WAL frames (events.sqlite-wal) without events.sqlite"
+                    .to_string(),
+            ),
+            WalState::Unreadable(error) => Err(error),
+        },
+        Err(error) => Err(format!(
+            "cannot inspect Project Store events.sqlite: {error}"
+        )),
+    };
+
+    let header = match header {
+        Ok(header) => header,
+        Err(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("unreadable Project Store: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+    };
+
+    match header.wal_state {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            let distinct: BTreeSet<&str> = header.writers.iter().map(String::as_str).collect();
+            let writer_note = if distinct.is_empty() {
+                String::new()
+            } else {
+                let list = distinct
+                    .into_iter()
+                    .map(|w| format!("af {w}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(" (checkpointed writer(s): {list})")
+            };
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "uncheckpointed-wal".to_string(),
+                state: format!(
+                    "Project Store has uncheckpointed WAL frames (events.sqlite-wal){writer_note}; finish or checkpoint active work before changing versions"
+                ),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        WalState::Unreadable(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("unreadable Project Store WAL: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+    }
+
+    if !header.has_events && header.writers.is_empty() {
+        if let Err(layout_error) = header.current_layout {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("invalid Project Store layout: {layout_error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        inspect_project_pending_dir(
+            project_dir,
+            "removals",
+            "pending-removal",
+            "Project Workspace removal",
+            None,
+            out,
+        );
+        inspect_project_pending_dir(
+            project_dir,
+            af_project::survey::pending::DIRECTORY,
+            "pending-survey",
+            "Project Survey publication",
+            None,
+            out,
+        );
+        return;
+    }
+
+    let writers = header.writers;
+    let unique_writer = sole_durable_writer(&writers, false);
+    let written_by_this = writers.iter().any(|writer| writer == VERSION);
+
+    if writers.is_empty() {
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: project_dir.to_path_buf(),
+            id: "foreign-project-store".to_string(),
+            state: format!(
+                "Project Store written by an older af release (no version marker; not opened by af {VERSION})"
+            ),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    }
+
+    if !written_by_this {
+        if let Some(writer) = unique_writer {
+            if include_all_foreign || outgoing_versions.contains(&writer) {
+                out.push(ActiveWorkItem {
+                    kind: ActiveWorkKind::UnreadableStore,
+                    store: project_dir.to_path_buf(),
+                    id: "foreign-project-store".to_string(),
+                    state: format!(
+                        "Project Store written by af {writer} (not opened by af {VERSION}; finish under af {writer} or retain untouched)"
+                    ),
+                    pending_approval: false,
+                    writer_release: Some(writer.clone()),
+                });
+            }
+            inspect_project_pending_dir(
+                project_dir,
+                "removals",
+                "pending-removal",
+                "Project Workspace removal",
+                Some(writer.clone()),
+                out,
+            );
+            inspect_project_pending_dir(
+                project_dir,
+                af_project::survey::pending::DIRECTORY,
+                "pending-survey",
+                "Project Survey publication",
+                Some(writer),
+                out,
+            );
+        } else {
+            let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
+            let list = distinct
+                .into_iter()
+                .map(|w| format!("af {w}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "foreign-project-store".to_string(),
+                state: format!(
+                    "Project Store written by multiple releases ({list}; not opened by af {VERSION}; owner is unproven)"
+                ),
+                pending_approval: false,
+                writer_release: None,
+            });
+        }
+        return;
+    }
+
+    if unique_writer.is_none() {
+        let distinct: BTreeSet<&str> = writers.iter().map(String::as_str).collect();
+        let list = distinct
+            .into_iter()
+            .map(|w| format!("af {w}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: project_dir.to_path_buf(),
+            id: "foreign-project-store".to_string(),
+            state: format!(
+                "Project Store written by multiple releases ({list}; unproven mixed-release ownership)"
+            ),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    }
+
+    if let Err(layout_error) = header.current_layout {
+        out.push(ActiveWorkItem {
+            kind: ActiveWorkKind::UnreadableStore,
+            store: project_dir.to_path_buf(),
+            id: "events.sqlite".to_string(),
+            state: format!("invalid Project Store layout: {layout_error}"),
+            pending_approval: false,
+            writer_release: None,
+        });
+        return;
+    }
+
+    // Validate canonical EventStore & Project log strictly immutably (`?immutable=1` only —
+    // never creating `-shm`), then verify `-wal` remained absent/empty after the read.
+    let store = match EventStore::open_immutable(&events_db) {
+        Ok(store) => store,
+        Err(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("corrupt Project Store: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+    };
+    let run_ids: Vec<String> = match open_sqlite_immutable(&events_db).and_then(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT run_id FROM events ORDER BY run_id ASC")
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(|error| error.to_string())?);
+        }
+        Ok(ids)
+    }) {
+        Ok(ids) => ids,
+        Err(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("corrupt Project Store events index: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+    };
+    for run_id in &run_ids {
+        match store.replay(run_id) {
+            Ok(events) => {
+                if run_id == "project"
+                    && let Err(error) = af_project::Log::fold(&events)
+                {
+                    out.push(ActiveWorkItem {
+                        kind: ActiveWorkKind::UnreadableStore,
+                        store: project_dir.to_path_buf(),
+                        id: "events.sqlite".to_string(),
+                        state: format!("corrupt Project Store log: {error}"),
+                        pending_approval: false,
+                        writer_release: None,
+                    });
+                    return;
+                }
+            }
+            Err(error) => {
+                out.push(ActiveWorkItem {
+                    kind: ActiveWorkKind::UnreadableStore,
+                    store: project_dir.to_path_buf(),
+                    id: "events.sqlite".to_string(),
+                    state: format!("corrupt Project Store stream `{run_id}`: {error}"),
+                    pending_approval: false,
+                    writer_release: None,
+                });
+                return;
+            }
+        }
+    }
+    drop(store);
+
+    match inspect_wal(&events_db) {
+        WalState::AbsentOrEmpty => {}
+        WalState::NonEmpty => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "uncheckpointed-wal".to_string(),
+                state: "Project Store gained uncheckpointed WAL frames (events.sqlite-wal) during inspection; finish or checkpoint active work before changing versions".to_string(),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+        WalState::Unreadable(error) => {
+            out.push(ActiveWorkItem {
+                kind: ActiveWorkKind::UnreadableStore,
+                store: project_dir.to_path_buf(),
+                id: "events.sqlite".to_string(),
+                state: format!("unreadable Project Store WAL during inspection: {error}"),
+                pending_approval: false,
+                writer_release: None,
+            });
+            return;
+        }
+    }
+
+    inspect_project_pending_dir(
+        project_dir,
+        "removals",
+        "pending-removal",
+        "Project Workspace removal",
+        unique_writer.clone(),
+        out,
+    );
+    inspect_project_pending_dir(
+        project_dir,
+        af_project::survey::pending::DIRECTORY,
+        "pending-survey",
+        "Project Survey publication",
+        unique_writer,
+        out,
+    );
 }
 
 // ------------------------------------------------------------------------------------------
@@ -4374,5 +4879,215 @@ mod tests {
                 "{afl_dir_items:?}"
             );
         }
+    }
+
+    #[test]
+    fn project_store_inspection_catches_locks_wal_corrupt_db_and_pending_ops_without_shm() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let non_root = !nix::unistd::geteuid().is_root();
+        let af_state = root.path().join("state/af");
+        let paths = Paths {
+            versions: root.path().join("data/af/versions"),
+            bin: root.path().join("bin/af"),
+            state_file: af_state.join("self.toml"),
+            cache_file: af_state.join("self-check.toml"),
+        };
+        let project_dir = af_state
+            .join("project/0000000000000000000000000000000000000000000000000000000000000001");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let events_db = project_dir.join("events.sqlite");
+        drop(EventStore::open(&events_db).unwrap());
+        {
+            let conn = Connection::open(&events_db).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(project_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(project_dir.join("events.sqlite-shm"));
+        let clean_sha = sha256(&events_db);
+
+        // Clean idle Project Store with no workspaces produces zero blocking items.
+        assert!(scan_active_work(&paths, true).is_empty());
+        assert_eq!(
+            guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update),
+            Ok(())
+        );
+        assert!(!project_dir.join("events.sqlite-shm").exists());
+
+        // (a) Held `project.lock` blocks transitions, status, and purge/release protection.
+        let lock_path = project_dir.join("project.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        let lock_guard =
+            nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+                .unwrap();
+        let held_report = scan_active_work(&paths, false);
+        assert!(
+            held_report
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::StoreLock
+                    && item.id == "project.lock"
+                    && item.writer_release.is_none()),
+            "{held_report:?}"
+        );
+        let guard_err =
+            guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).unwrap_err();
+        assert!(
+            guard_err.contains("project.lock") && guard_err.contains("nothing was changed"),
+            "{guard_err}"
+        );
+        assert!(active_release_protection(&paths).has_unknown_owner);
+        drop(lock_guard);
+        std::fs::remove_file(&lock_path).unwrap();
+
+        // (b) Symlinked and chmod 000 `project.lock` fail closed.
+        let dummy = root.path().join("dummy-target");
+        std::fs::write(&dummy, b"").unwrap();
+        std::os::unix::fs::symlink(&dummy, &lock_path).unwrap();
+        let sym_report = scan_active_work(&paths, false);
+        assert!(
+            sym_report
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                    && item.id == "project-lock"
+                    && item.writer_release.is_none()),
+            "{sym_report:?}"
+        );
+        assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
+        std::fs::remove_file(&lock_path).unwrap();
+
+        if non_root {
+            std::fs::write(&lock_path, b"").unwrap();
+            std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable_report = scan_active_work(&paths, false);
+            let unreadable_err =
+                guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).unwrap_err();
+            std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&lock_path).unwrap();
+            assert!(
+                unreadable_report
+                    .items
+                    .iter()
+                    .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                        && item.id == "project-lock"
+                        && item.writer_release.is_none()),
+                "{unreadable_report:?}"
+            );
+            assert!(
+                unreadable_err.contains("unreadable Project Store lock"),
+                "{unreadable_err}"
+            );
+        }
+
+        // (c) Non-empty `events.sqlite-wal` (SHM-absent) blocks WITHOUT creating `-shm` even on 0500 dir.
+        let wal_path = project_dir.join("events.sqlite-wal");
+        std::fs::write(&wal_path, b"non-empty-project-wal-frames").unwrap();
+        if non_root {
+            std::fs::set_permissions(&project_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        let wal_report = scan_active_work(&paths, false);
+        let wal_err =
+            guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).unwrap_err();
+        if non_root {
+            std::fs::set_permissions(&project_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(
+            !project_dir.join("events.sqlite-shm").exists(),
+            "immutable Project Store scan must never create events.sqlite-shm"
+        );
+        assert_eq!(sha256(&events_db), clean_sha);
+        assert!(
+            wal_report
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                    && item.id == "uncheckpointed-wal"
+                    && item.writer_release.is_none()),
+            "{wal_report:?}"
+        );
+        assert!(wal_err.contains("uncheckpointed WAL frames"), "{wal_err}");
+        std::fs::remove_file(&wal_path).unwrap();
+
+        // (d) Unfinished `removals/` and `pending-surveys/` entries block transitions.
+        let removals_dir = project_dir.join("removals");
+        std::fs::create_dir_all(&removals_dir).unwrap();
+        std::fs::write(removals_dir.join("ws-1.toml"), "version = 2\n").unwrap();
+        let rem_report = scan_active_work(&paths, false);
+        assert!(
+            rem_report
+                .items
+                .iter()
+                .any(|item| item.id == "pending-removal"
+                    && item.state.contains("Project Workspace removal")),
+            "{rem_report:?}"
+        );
+        std::fs::remove_dir_all(&removals_dir).unwrap();
+
+        let pending_surveys = project_dir.join(af_project::survey::pending::DIRECTORY);
+        std::fs::create_dir_all(&pending_surveys).unwrap();
+        std::fs::write(pending_surveys.join("abc.json"), "{}").unwrap();
+        let surv_report = scan_active_work(&paths, false);
+        assert!(
+            surv_report
+                .items
+                .iter()
+                .any(|item| item.id == "pending-survey"
+                    && item.state.contains("Project Survey publication")),
+            "{surv_report:?}"
+        );
+        std::fs::remove_dir_all(&pending_surveys).unwrap();
+
+        // (e) Corrupt Project SQLite payload failing `af_project::Log::fold` and corrupt SQLite bytes.
+        {
+            let conn = Connection::open(&events_db).unwrap();
+            conn.execute(
+                "INSERT INTO store_writers (af_version, record) VALUES (?1, '{}')",
+                [VERSION],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (envelope, run_id, sequence, event_id, type, occurred_at, artifact_refs, payload) \
+                 VALUES ('review.kernel/RunEvent@7', 'project', 1, 'evt-corrupt-1', 'ProjectRegistered@1', '2026-12-30T00:00:00Z', '[]', '{\"broken\":true}')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(project_dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(project_dir.join("events.sqlite-shm"));
+        let bad_log_report = scan_active_work(&paths, false);
+        assert!(
+            bad_log_report
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                    && item.id == "events.sqlite"
+                    && item.writer_release.is_none()
+                    && item.state.contains("corrupt Project Store")),
+            "{bad_log_report:?}"
+        );
+
+        std::fs::write(&events_db, b"not-a-sqlite-database").unwrap();
+        let corrupt_db_report = scan_active_work(&paths, false);
+        assert!(
+            corrupt_db_report
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                    && item.id == "events.sqlite"
+                    && item.writer_release.is_none()),
+            "{corrupt_db_report:?}"
+        );
+        assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
     }
 }

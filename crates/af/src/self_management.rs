@@ -4907,7 +4907,7 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
     require_receipt(&paths)?;
     let pinned_here = check_project_pin_conflict(&paths, &target)?;
     let current = default_version(&paths).unwrap_or_else(|| running_version().to_string());
-    let confirmed_with_active_work = active_work::guard_transition(
+    active_work::guard_transition(
         &paths,
         &current,
         &target,
@@ -4919,11 +4919,6 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
     }
     set_default(&paths, &target)?;
     println!("af {target} is now the default ({})", paths.bin.display());
-    if confirmed_with_active_work {
-        println!(
-            "kept af {current} and its Store(s) untouched (no implicit migration); use `AF_VERSION={current} af ...` or `af self rollback` to continue old work, and use fresh state for af {target}"
-        );
-    }
     note_pinned_project_retained(pinned_here.as_ref(), &target);
     Ok(())
 }
@@ -4992,7 +4987,7 @@ pub(crate) fn channel(choice: Option<Channel>, no_update: bool) -> Result<(), St
     let (latest, prerelease) =
         resolve_channel_latest(&paths, &policy, channel).map_err(unchanged)?;
     let pinned_here = check_project_pin_conflict(&paths, &latest)?;
-    let confirmed_with_active_work = active_work::guard_transition(
+    active_work::guard_transition(
         &paths,
         &current,
         &latest,
@@ -5060,12 +5055,6 @@ pub(crate) fn channel(choice: Option<Channel>, no_update: bool) -> Result<(), St
             "moved back from af {from} to af {}: the {} channel's newest is older",
             staged.version,
             channel.name()
-        );
-    }
-    if confirmed_with_active_work {
-        println!(
-            "kept af {current} and its Store(s) untouched (no implicit migration); use `AF_VERSION={current} af ...` or `af self rollback` to continue old work, and use fresh state for af {}",
-            staged.version
         );
     }
     note_pinned_project_retained(pinned_here.as_ref(), &staged.version);
@@ -5183,8 +5172,7 @@ fn update_nightly(paths: &Paths, policy: &SelfPolicy, check: bool) -> Result<(),
     }
     let current = default_version(paths).unwrap_or_else(|| running.to_string());
     let pinned_here = check_project_pin_conflict(paths, &tag)?;
-    let confirmed_with_active_work =
-        active_work::guard_transition(paths, &current, &tag, active_work::TransitionKind::Update)?;
+    active_work::guard_transition(paths, &current, &tag, active_work::TransitionKind::Update)?;
     let (version, _) = install_nightly(paths, policy, &tag, None)
         .map_err(|error| update_failed(&error.to_string(), &tag))?;
     if !Version::parse(&version).is_ok_and(|version| version > running) {
@@ -5197,11 +5185,6 @@ fn update_nightly(paths: &Paths, policy: &SelfPolicy, check: bool) -> Result<(),
         "af {version} ({tag}) is now the default ({})",
         paths.bin.display()
     );
-    if confirmed_with_active_work {
-        println!(
-            "kept af {current} and its Store(s) untouched (no implicit migration); use `AF_VERSION={current} af ...` or `af self rollback` to continue old work, and use fresh state for af {version}"
-        );
-    }
     note_pinned_project_retained(pinned_here.as_ref(), &version);
     Ok(())
 }
@@ -5279,7 +5262,7 @@ pub(crate) fn rollback() -> Result<(), String> {
         ));
     }
     let from = current.unwrap_or_else(|| running_version().to_string());
-    let confirmed_with_active_work = active_work::guard_transition(
+    active_work::guard_transition(
         &paths,
         &from,
         &previous,
@@ -5295,10 +5278,6 @@ pub(crate) fn rollback() -> Result<(), String> {
     if restored_count > 0 {
         println!(
             "af {previous} can now continue its {restored_count} unfinished item(s) in existing Store(s) untouched"
-        );
-    } else if confirmed_with_active_work {
-        println!(
-            "kept af {from} and its Store(s) untouched (no implicit migration); use `AF_VERSION={from} af ...` to return to af {from}'s work"
         );
     }
     Ok(())
