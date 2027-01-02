@@ -707,6 +707,51 @@ impl EventStore {
         })
     }
 
+    /// Open an existing database strictly immutably (`?immutable=1`), never falling back to a
+    /// `-shm`-creating WAL reader even if a `-wal` sidecar appears or becomes non-empty before or
+    /// during the open.
+    ///
+    /// Takes no SQLite or OS locks, creates or modifies no `-wal`/`-shm` sidecars, refuses a
+    /// symlink at the final path component, sets `PRAGMA trusted_schema = OFF` and
+    /// `PRAGMA query_only = ON`, and verifies the event layout. Callers inspecting potentially
+    /// active Stores can safely pair this with pre/post WAL checks without any TOCTOU window that
+    /// mutates the Store directory.
+    pub fn open_immutable(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| StoreError::Conflict(format!("no database file at {}", path.display())))?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(StoreError::Conflict(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        // Resolve ancestor symlinks (for example macOS `/var` -> `/private/var`) while keeping
+        // the final filename unfollowed (`SQLITE_OPEN_NOFOLLOW`).
+        let resolved = match (
+            path.parent().and_then(|p| std::fs::canonicalize(p).ok()),
+            path.file_name(),
+        ) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => path.to_path_buf(),
+        };
+        let conn = Connection::open_with_flags(
+            immutable_uri(&resolved),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.pragma_update(None, "trusted_schema", false)?;
+        conn.pragma_update(None, "query_only", true)?;
+        require_event_layout(&conn)?;
+        Ok(Self {
+            conn,
+            task_cache: std::cell::RefCell::new(None),
+            commit_observer: None,
+            observation_snapshot: false,
+        })
+    }
+
     /// Open a second connection to this Store's database file, with the same durability. A
     /// Task writer's heartbeat uses it to observe and renew its own lease while the caller's
     /// connection is busy (ADR-0128). It grants nothing by itself: every append through it
@@ -1745,6 +1790,63 @@ mod tests {
         assert_eq!(files(&directory), before);
         assert!(EventStore::open_unchanged(directory.join("absent.sqlite")).is_err());
         assert_eq!(files(&directory), before);
+    }
+
+    #[test]
+    fn open_immutable_never_creates_shm_even_with_non_empty_wal_and_read_only_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("store");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("events.sqlite");
+        {
+            let mut store = EventStore::open(&path).unwrap();
+            let cas = Cas::open(root.path().join("cas")).unwrap();
+            store
+                .append(
+                    "run",
+                    &cas,
+                    NewEvent::new(EventType::SourceCapturedV1, json!({ "i": 1 })),
+                )
+                .unwrap();
+        }
+        // Simulate a non-empty `-wal` appearing without `-shm` (exact TOCTOU condition where
+        // `open_unchanged` would fall back to `open_read_only` and create `-shm`).
+        let wal = directory.join("events.sqlite-wal");
+        let shm = directory.join("events.sqlite-shm");
+        std::fs::write(&wal, vec![0x37u8; 4096]).unwrap();
+        let _ = std::fs::remove_file(&shm);
+        assert!(wal.is_file() && !shm.exists());
+
+        let db_bytes_before = std::fs::read(&path).unwrap();
+        let wal_bytes_before = std::fs::read(&wal).unwrap();
+        let before = files(&directory);
+
+        // Both writable and read-only (`0500`) directories must succeed with zero `-shm` created.
+        {
+            let reader = EventStore::open_immutable(&path).unwrap();
+            assert_eq!(reader.replay("run").unwrap().len(), 1);
+        }
+        assert!(!shm.exists(), "open_immutable must never create -shm");
+        assert_eq!(files(&directory), before);
+
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_read = EventStore::open_immutable(&path).and_then(|reader| reader.replay("run"));
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(ro_read.unwrap().len(), 1);
+        assert!(
+            !shm.exists(),
+            "open_immutable must never create -shm on 0500 dir"
+        );
+        assert_eq!(files(&directory), before);
+        assert_eq!(std::fs::read(&path).unwrap(), db_bytes_before);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes_before);
+
+        // Symlinks are refused.
+        let link = directory.join("link.sqlite");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(EventStore::open_immutable(&link).is_err());
     }
 
     #[test]

@@ -78,7 +78,7 @@ pub(super) fn run(args: &Decide) -> Result<()> {
             serde_json::from_str::<SignedDecision>(&text(io::stdin().lock())?).map_err(refused)
         })
         .transpose()?;
-    let state = State::locate(false)?;
+    let (state, _admission) = State::locate_writable(false)?;
     let mut store = state.store(false)?;
     let mut host = host::Host::load()?;
     let root = approval::recorded_root_id(&store, &args.run.run_id).map_err(refused)?;

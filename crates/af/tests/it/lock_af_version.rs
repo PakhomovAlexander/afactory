@@ -141,6 +141,8 @@ fn a_receipted_release_pins_itself_with_every_published_digest() {
     let digest = sandbox.publish(VERSION, false);
     sandbox.sign(VERSION, &signer, None);
     let real = sandbox.adopt_real_binary_with(&digest);
+    std::fs::create_dir_all(sandbox.path("bin")).unwrap();
+    std::os::unix::fs::symlink(&real, sandbox.path("bin/af")).unwrap();
     let repo = sandbox.path("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     // A `.git` the kernel accepts as a repository holds a HEAD.
@@ -238,6 +240,8 @@ fn a_release_whose_published_digest_disagrees_with_the_receipt_is_not_pinned() {
     sandbox.sign(VERSION, &signer, None);
     // Installed from bytes the release no longer lists (a re-uploaded asset, or a mirror).
     let real = sandbox.adopt_real_binary_with(&"f".repeat(64));
+    std::fs::create_dir_all(sandbox.path("bin")).unwrap();
+    std::os::unix::fs::symlink(&real, sandbox.path("bin/af")).unwrap();
     let repo = sandbox.path("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     // A `.git` the kernel accepts as a repository holds a HEAD.

@@ -150,8 +150,15 @@ pub const NIGHTLY_COMMIT: &str = "0123456789ab";
 /// private ones.
 pub fn af() -> Command {
     let mut command = Command::new(af_binary());
-    for (name, value) in private_home_env() {
+    let home_env = private_home_env();
+    for (name, value) in &home_env {
         command.env(name, value);
+    }
+    // Start outside the host afactory checkout so tests that do not choose a working directory
+    // never inherit this repository's `.af/af.lock` or `.af/af.toml`. Any test that calls
+    // `.current_dir(...)` afterwards overrides this default.
+    if let Some((_, home)) = home_env.first() {
+        command.current_dir(home);
     }
     command.env(PROBE_TIMEOUT_SETTING, LOAD_SAFE_PROBE_TIMEOUT_MS);
     command.env(DETECT_SYSTEM_DIRS_SETTING, "");
@@ -420,6 +427,7 @@ impl Sandbox {
     pub fn command(&self, binary: &Path) -> Command {
         let mut command = Command::new(binary);
         command
+            .current_dir(self.path("home"))
             .env("HOME", self.path("home"))
             .env("AF_TEST_WAKE_ACCOUNT_HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))

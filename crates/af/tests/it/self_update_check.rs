@@ -217,8 +217,21 @@ impl OnTerminal {
         program: &Path,
         args: &[S],
     ) -> Self {
+        Self::start_with_input(sandbox, cwd, stdout, program, args, None)
+    }
+
+    /// Like [`Self::start`], optionally pre-queueing `stdin_bytes` into the PTY before `program`
+    /// executes so tests can assert fail-closed commands never accept interactive `"yes\n"`.
+    fn start_with_input<S: AsRef<OsStr>>(
+        sandbox: &Sandbox,
+        cwd: &Path,
+        stdout: &Path,
+        program: &Path,
+        args: &[S],
+        stdin_bytes: Option<&str>,
+    ) -> Self {
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-        use std::io::Read as _;
+        use std::io::{Read as _, Write as _};
 
         let pair = native_pty_system()
             .openpty(PtySize {
@@ -228,6 +241,11 @@ impl OnTerminal {
                 pixel_height: 0,
             })
             .unwrap();
+        if let Some(input) = stdin_bytes {
+            let mut writer = pair.master.take_writer().unwrap();
+            writer.write_all(input.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
         // The shell redirects stdout and execs `program` in its place, which keeps its process id
         // and leaves stdin and stderr on the terminal.
         let mut command = CommandBuilder::new("/bin/sh");
@@ -1707,7 +1725,7 @@ fn a_release_check_stalled_for_over_an_hour_is_reported_and_is_no_check() {
     assert!(out(&status).contains(&expected), "{}", out(&status));
     let json = headless(&sandbox, af_binary(), &home, &["self", "status", "--json"]);
     let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &document);
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &document);
     assert_eq!(document["check_stalled_since"], iso(since));
     // The lock and the command that clears it are fields, the same as the text's fix.
     let canonical = std::fs::canonicalize(&lock_path).unwrap();
@@ -1805,8 +1823,8 @@ fn status_shows_a_failed_attempt_and_schedules_or_refreshes_the_check() {
     let status = headless(&sandbox, af_binary(), &home, &["self", "status", "--json"]);
     assert!(status.status.success(), "{}", err(&status));
     let document: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &document);
-    assert_eq!(document["schema"], "af/self-status@2");
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &document);
+    assert_eq!(document["schema"], "af/self-status@3");
     assert_eq!(scheduled(&sandbox), 1, "a due check is scheduled by status");
     // Offline, neither.
     let offline = sandbox
@@ -1899,7 +1917,7 @@ fn a_failed_explicit_check_is_recorded_as_the_last_attempt() {
     let status = headless(&sandbox, af_binary(), &home, &["self", "status", "--json"]);
     assert!(status.status.success(), "{}", err(&status));
     let document: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    crate::schemas::valid(&crate::schemas::validator("self-status-v2.json"), &document);
+    crate::schemas::valid(&crate::schemas::validator("self-status-v3.json"), &document);
     assert!(document["last_attempt"].is_string(), "{document}");
     let cause = document["last_error"].as_str().unwrap_or_default();
     assert!(cause.starts_with("reading "), "{document}");
@@ -2026,4 +2044,275 @@ fn the_anonymous_route_needs_no_gh_and_says_its_real_reason() {
     let hint = stderr.find("gh auth login").expect(&stderr);
     assert!(status < hint, "{stderr}");
     assert!(stderr.contains("GitHub CLI is not installed"), "{stderr}");
+}
+
+/// GA 21: `af self update`, `af self channel`, and `af self rollback` always fail closed on
+/// unfinished work or unproven Store ownership — even on an interactive terminal supplying
+/// `"yes\n"` — leaving binaries and Stores untouched, while safe alongside `af self install`
+/// preserves the old default and Stores and clean completion enables upgrade & rollback.
+#[test]
+fn interactive_update_cancellation_mutates_nothing_and_confirmed_upgrade_rolls_back_cleanly() {
+    let newer = newer_release();
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+    let real = sandbox.adopt_real_binary();
+    let home = sandbox.path("home");
+
+    // Set VERSION as the initial managed default.
+    let activate = headless(
+        &sandbox,
+        &real,
+        &home,
+        &["self", "update", "--version", VERSION],
+    );
+    assert!(activate.status.success(), "{}", err(&activate));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    // Create a real unfinished Task under VERSION using an isolated fixture repo & Store.
+    let fixture_root = sandbox.path("task-fixture");
+    std::fs::create_dir_all(&fixture_root).unwrap();
+    let (repo, task_state) = crate::task_gc::fixture(&fixture_root);
+    let opened = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["task", "start", "--file", "gc-older.json", "--state"])
+        .arg(&task_state)
+        .arg("--json")
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(opened.status.success(), "{}", err(&opened));
+    let opened_doc: serde_json::Value = serde_json::from_slice(&opened.stdout).unwrap();
+    let plan_id = opened_doc["plan_id"].as_str().unwrap().to_string();
+
+    // Also place an unfinished AFL run in the sandbox's AFL Store.
+    let afl_dir = sandbox.path("state/afl");
+    std::fs::create_dir_all(&afl_dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&afl_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let afl_db = afl_dir.join("runs.sqlite");
+    {
+        let mut store = afl_engine::storage::Store::create(&afl_db).unwrap();
+        store
+            .record_run(
+                "interactive-afl-1",
+                &afl_engine::storage::RunHeader {
+                    pin_digest: "sha256:fixture".into(),
+                    bytes: b"{}".to_vec(),
+                },
+            )
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-wal"));
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-shm"));
+
+    let task_db = task_state.join("events.sqlite");
+    let task_before = common::sha256_hex(&std::fs::read(&task_db).unwrap());
+    let afl_before = common::sha256_hex(&std::fs::read(&afl_db).unwrap());
+    let self_state_before = std::fs::read(sandbox.path("state/af/self.toml")).unwrap();
+
+    // Step 1: Background `auto_update = "always"` caches `latest` but MUST NOT silently switch
+    // the default while unfinished work exists.
+    write(
+        &config_file(&sandbox),
+        "[self]\nauto_update = \"always\"\ncheck_every = \"1s\"\n",
+    );
+    let bg = sandbox.refresh_check(&real).output().unwrap();
+    assert!(bg.status.success(), "{}", err(&bg));
+    let cache = std::fs::read_to_string(cache_file(&sandbox)).unwrap();
+    assert!(cache.contains(&format!("latest = \"{newer}\"")), "{cache}");
+    assert!(
+        !cache.contains("[auto_updated]"),
+        "background auto_update must not activate over unfinished work: {cache}"
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(!sandbox.versions().join(&newer).exists());
+    // Restore default notify policy so only explicit update runs below.
+    write(&config_file(&sandbox), "[self]\nauto_update = \"notify\"\n");
+    let self_state_after_bg = std::fs::read(sandbox.path("state/af/self.toml")).unwrap();
+
+    // Step 2: Interactive PTY `af self update` MUST ALWAYS fail closed — even when interactive
+    // stdin supplies `"yes\n"` or `"y\n"` (and `"n\n"` / `""`) — with ZERO prompt and ZERO mutation!
+    let streams = tempfile::tempdir().unwrap();
+    let stdout = streams.path().join("stdout");
+    for input in ["yes\n", "y\n", "n\n", "\n"] {
+        let _ = std::fs::remove_file(&stdout);
+        let (code, shown) = OnTerminal::start_with_input(
+            &sandbox,
+            &home,
+            &stdout,
+            &real,
+            &["self", "update"],
+            Some(input),
+        )
+        .finish();
+        let written = String::from_utf8_lossy(&std::fs::read(&stdout).unwrap()).into_owned();
+        assert_eq!(code, 1, "input {input:?}: {shown}");
+        assert!(
+            !shown.contains("[y/N]"),
+            "blocked transition must never prompt for interactive bypass: {shown}"
+        );
+        assert!(
+            shown.contains("refusing update")
+                && shown.contains("gc-older")
+                && shown.contains("interactive-afl-1")
+                && shown.contains("Safe choices:")
+                && shown.contains(&format!("af self install {newer}"))
+                && shown.contains("No implicit Store migration")
+                && shown.contains("nothing was changed"),
+            "input {input:?}: {shown}"
+        );
+        assert!(written.is_empty(), "{written}");
+        assert!(!sandbox.versions().join(&newer).exists());
+        assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+        assert_eq!(
+            std::fs::read(sandbox.path("state/af/self.toml")).unwrap(),
+            self_state_after_bg
+        );
+        assert_eq!(
+            common::sha256_hex(&std::fs::read(&task_db).unwrap()),
+            task_before
+        );
+        assert_eq!(
+            common::sha256_hex(&std::fs::read(&afl_db).unwrap()),
+            afl_before
+        );
+    }
+    assert!(
+        !self_state_before.is_empty(),
+        "initial activation history existed"
+    );
+
+    // Step 3: Safe Choice #2 (`af self install <newer>`) installs and verifies `<newer>`
+    // alongside `VERSION` while keeping `VERSION` as default and all Stores untouched.
+    let alongside = headless(&sandbox, &real, &home, &["self", "install", &newer]);
+    assert!(alongside.status.success(), "{}", err(&alongside));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(sandbox.versions().join(&newer).join("af").is_file());
+    assert!(sandbox.versions().join(VERSION).join("af").is_file());
+    let receipt =
+        std::fs::read_to_string(sandbox.versions().join(&newer).join("receipt.toml")).unwrap();
+    assert!(receipt.contains("verified_by = \"minisign\""), "{receipt}");
+    assert_eq!(
+        common::sha256_hex(&std::fs::read(&task_db).unwrap()),
+        task_before
+    );
+    assert_eq!(
+        common::sha256_hex(&std::fs::read(&afl_db).unwrap()),
+        afl_before
+    );
+
+    // Step 4: Finish `gc-older` cleanly on `VERSION` and clear the AFL fixture; now `af self update`
+    // succeeds cleanly (zero blocking work) and switches default to `<newer>`.
+    let finished = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args([
+            "task",
+            "run",
+            "gc-older",
+            "--confirm-plan",
+            &plan_id,
+            "--state",
+        ])
+        .arg(&task_state)
+        .arg("--json")
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(finished.status.success(), "{}", err(&finished));
+    let finished_doc: serde_json::Value = serde_json::from_slice(&finished.stdout).unwrap();
+    assert_eq!(finished_doc["result"]["acceptance"], "satisfied");
+
+    std::fs::remove_dir_all(&afl_dir).unwrap();
+    let clean_update = headless(&sandbox, &real, &home, &["self", "update"]);
+    assert!(clean_update.status.success(), "{}", err(&clean_update));
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+
+    // Step 5: Re-introduce an unproven-writer AFL run (`afl/store@38`); BOTH headless AND
+    // interactive PTY `af self rollback` supplying `"yes\n"` MUST refuse fail-closed with ZERO
+    // mutation!
+    std::fs::create_dir_all(&afl_dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&afl_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    {
+        let mut store = afl_engine::storage::Store::create(&afl_db).unwrap();
+        store
+            .record_run(
+                "interactive-afl-2",
+                &afl_engine::storage::RunHeader {
+                    pin_digest: "sha256:fixture".into(),
+                    bytes: b"{}".to_vec(),
+                },
+            )
+            .unwrap();
+    }
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-wal"));
+    let _ = std::fs::remove_file(afl_dir.join("runs.sqlite-shm"));
+    let afl2_before = common::sha256_hex(&std::fs::read(&afl_db).unwrap());
+
+    let refused_rollback = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(&home)
+        .env("AF_TEST_RUNNING_VERSION", &newer)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_rollback.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_rollback)
+    );
+    assert!(
+        err(&refused_rollback).contains("refusing rollback")
+            && err(&refused_rollback).contains("interactive-afl-2")
+            && err(&refused_rollback).contains("nothing was changed"),
+        "{}",
+        err(&refused_rollback)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+
+    let rollback_stdout = streams.path().join("rollback-stdout");
+    let (rb_code, rb_shown) = OnTerminal::start_with_input(
+        &sandbox,
+        &home,
+        &rollback_stdout,
+        &real,
+        &["self", "rollback"],
+        Some("yes\n"),
+    )
+    .finish();
+    assert_eq!(rb_code, 1, "{rb_shown}");
+    assert!(
+        !rb_shown.contains("[y/N]")
+            && rb_shown.contains("refusing rollback")
+            && rb_shown.contains("interactive-afl-2")
+            && rb_shown.contains("nothing was changed"),
+        "{rb_shown}"
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+    assert_eq!(
+        common::sha256_hex(&std::fs::read(&afl_db).unwrap()),
+        afl2_before
+    );
+
+    // Step 6: Once the unproven AFL Store is cleared, clean `af self rollback` restores `VERSION`!
+    std::fs::remove_dir_all(&afl_dir).unwrap();
+    let ok_rollback = headless(&sandbox, &real, &home, &["self", "rollback"]);
+    assert!(ok_rollback.status.success(), "{}", err(&ok_rollback));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert!(
+        out(&ok_rollback).contains(&format!("af {VERSION} is the default again")),
+        "{}",
+        out(&ok_rollback)
+    );
 }

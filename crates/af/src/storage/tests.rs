@@ -2893,3 +2893,271 @@ fn floor_workspace_eviction_uses_registered_workspace_root_from_entry_path() {
     );
     assert!(!ws_dir.exists(), "registered workspace should be removed");
 }
+
+#[test]
+fn version_eviction_refuses_unrelated_release_when_foreign_store_exists_and_succeeds_once_idle() {
+    let layout = layout();
+    let _owner = version(&layout, "0.8.1", 6 * DAY);
+    let unrelated = version(&layout, "0.8.2", 5 * DAY);
+    let default = version(&layout, "0.9.0", 4 * DAY);
+    std::fs::create_dir_all(layout.roots.installs.bin.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(default.join("af"), &layout.roots.installs.bin).unwrap();
+
+    // Create a foreign-writer Task Store solely written by `0.8.1`.
+    let foreign_store = layout.roots.tasks.join("foreign-owner-081");
+    std::fs::create_dir_all(&foreign_store).unwrap();
+    {
+        let conn = rusqlite::Connection::open(foreign_store.join("events.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE store_writers (
+                af_version TEXT PRIMARY KEY NOT NULL,
+                first_seen_unix_ms INTEGER NOT NULL,
+                last_seen_unix_ms INTEGER NOT NULL
+            );
+            CREATE TABLE events (id INTEGER PRIMARY KEY);
+            INSERT INTO store_writers (af_version, first_seen_unix_ms, last_seen_unix_ms)
+            VALUES ('0.8.1', 1000, 1000);
+            INSERT INTO events (id) VALUES (1);",
+        )
+        .unwrap();
+    }
+
+    // Inventory marks `0.8.2` protected even though `0.8.1` (not `0.8.2`) owns the Store.
+    let stock = inventory(&layout.roots, Detail::Tasks);
+    let entry = stock
+        .entries
+        .iter()
+        .find(|entry| entry.path == unrelated)
+        .unwrap()
+        .clone();
+    assert!(
+        entry.in_use.is_some(),
+        "0.8.2 must be protected in inventory while blocking Store exists: {entry:?}"
+    );
+
+    // Even if `0.8.2` were attempted for eviction (e.g. a Store appeared after inventory),
+    // `evict` rechecks `protected_now` under `transition.lock` + `versions/.lock` and refuses!
+    let mut forced = entry.clone();
+    forced.in_use = None;
+    let error = evict(&layout.roots, &policy(1), &stock, &forced)
+        .unwrap_err()
+        .reason;
+    assert!(
+        error.contains("unfinished work, foreign-writer state, or unreadable Store"),
+        "{error}"
+    );
+    assert!(unrelated.join("af").is_file(), "0.8.2 must remain intact");
+
+    // Once the foreign Store is resolved/idle, evicting `0.8.2` succeeds cleanly.
+    std::fs::remove_dir_all(&foreign_store).unwrap();
+    let clean_stock = inventory(&layout.roots, Detail::Tasks);
+    let clean_entry = clean_stock
+        .entries
+        .iter()
+        .find(|entry| entry.path == unrelated)
+        .unwrap();
+    assert_eq!(clean_entry.in_use, None);
+    evict(&layout.roots, &policy(1), &clean_stock, clean_entry).unwrap();
+    assert!(!unrelated.exists(), "0.8.2 should be evicted once idle");
+}
+
+#[test]
+fn record_on_task_waits_for_exclusive_transition_lock_and_refuses_superseded_default() {
+    let layout = layout();
+    let current = crate::self_management::VERSION;
+    let current_dir = version(&layout, current, 2 * DAY);
+    let newer_dir = version(&layout, "9.9.9", DAY);
+    std::fs::create_dir_all(layout.roots.installs.bin.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(current_dir.join("af"), &layout.roots.installs.bin).unwrap();
+    let managed_exe = current_dir.join("af");
+
+    // Create a real Task Store with one Task so `record_on_task_in_store` exercises the full
+    // `EventStore::open` -> `take_task_lease` -> `record_task_storage_sweep` path.
+    let task_store = layout.roots.tasks.join("sweep-task-store");
+    std::fs::create_dir_all(&task_store).unwrap();
+    let cas = Cas::open(task_store.join("cas")).unwrap();
+    let mut store = EventStore::open(task_store.join("events.sqlite")).unwrap();
+    let mut task: af_contracts::task::TaskRevisionV1 = serde_json::from_str(include_str!(
+        "../../../../fixtures/task-contracts/v1/task-revision.json"
+    ))
+    .unwrap();
+    let policy_id = cas
+        .put_json(&serde_json::json!({"fixture":"storage sweep transition lock"}))
+        .unwrap();
+    task.inputs.clear();
+    task.provenance.input_artifact_ids.clear();
+    task.provenance.adapter_id = policy_id.clone();
+    task.authority.policy_id = policy_id.clone();
+    task.acceptance.get_mut("checked").unwrap().verifier_policy = policy_id;
+    let revision = cas
+        .put_artifact(
+            af_contracts::task::TASK_REVISION_V1,
+            af_contracts::Producer::KernelOperation {
+                run_id: "fixture".into(),
+                node_id: None,
+                operation_id: "capture".into(),
+            },
+            vec![],
+            None,
+            serde_json::to_value(&task).unwrap(),
+        )
+        .unwrap()
+        .0;
+    let lease = store.open_task(&cas, &revision, "setup", 60_000).unwrap();
+    store.release_task_lease(&cas, &lease).unwrap();
+    let task_id = task.task_id.clone();
+    let run_id = af_store::store::task::task_run_id(&task_id).unwrap();
+    let events_before = store.replay(&run_id).unwrap().len();
+    drop(store);
+
+    let sweep_report = SweepReport {
+        applied: true,
+        collection: false,
+        max_bytes: 1024,
+        total_before: 2048,
+        total_after: Some(1024),
+        stop: Stop::Fits,
+        removals: vec![Removal {
+            kind: Kind::WarmKey,
+            path: layout.root.join("cache/af/task-build-cache/p/k"),
+            task_id: None,
+            rule: Rule::Budget,
+            bytes: 1024,
+            total_after: Some(1024),
+            outcome: None,
+            unreadable: None,
+            directory: None,
+            segment_id: None,
+            left: Vec::new(),
+        }],
+        left: Vec::new(),
+        gate_cleanups: Vec::new(),
+        registry_dropped: Vec::new(),
+        failures: Vec::new(),
+        telemetry: TelemetrySweep {
+            max_bytes: None,
+            total_before: 0,
+            total_after: 0,
+            stop: Stop::Fits,
+            reclaimed: Vec::new(),
+            notes: Vec::new(),
+            registry_dropped: Vec::new(),
+            changed: Vec::new(),
+            problems: Vec::new(),
+        },
+        warm_fit: None,
+    };
+
+    // Hold exclusive `transition.lock` (simulating an `af self update` in its critical section).
+    let exclusive = crate::self_management::try_lock_transition_for_storage(&layout.roots.installs)
+        .expect("exclusive transition lock must succeed when idle");
+
+    // While exclusive lock is held, `collect_tasks` must fail closed without touching the Store.
+    let stock = inventory(&layout.roots, Detail::Tasks);
+    let collected = collect_tasks(
+        &layout.roots,
+        &stock,
+        &policy(1),
+        &task_store,
+        std::slice::from_ref(&task_id),
+        &[],
+    );
+    assert!(
+        collected
+            .get(&task_id)
+            .and_then(|res| res.as_ref().err())
+            .is_some_and(|err| err.contains("transition lock")),
+        "collect_tasks must refuse while exclusive transition lock is held: {collected:?}"
+    );
+
+    // Spawn `record_on_task_in_store` on a background thread using the managed `current` binary:
+    // it must block behind `exclusive`, and after `exclusive` switches the default to `9.9.9` and
+    // drops, it must unblock, fail closed, and append ZERO events to `events.sqlite`!
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let thread_store = task_store.clone();
+    let thread_task_id = task_id.clone();
+    let thread_paths = crate::self_management::Paths {
+        versions: layout.roots.installs.versions.clone(),
+        bin: layout.roots.installs.bin.clone(),
+        state_file: layout.roots.installs.state_file.clone(),
+        cache_file: layout.roots.installs.cache_file.clone(),
+    };
+    let thread_exe = managed_exe.clone();
+    let thread_report = sweep_report.clone();
+    let unpinned_repo = layout.root.join("unpinned-repo");
+    std::fs::create_dir_all(&unpinned_repo).unwrap();
+    let thread_repo = unpinned_repo.clone();
+    let handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let argv = vec![
+            "af".to_string(),
+            "task".to_string(),
+            "run".to_string(),
+            "--repo".to_string(),
+            thread_repo.display().to_string(),
+        ];
+        let res = record_on_task_in_store(&thread_store, &thread_task_id, &thread_report, || {
+            crate::self_management::acquire_shared_admission_for_exe(
+                &thread_paths,
+                &argv,
+                &thread_exe,
+            )
+        });
+        let _ = done_tx.send(res.is_ok());
+        res
+    });
+    started_rx.recv().unwrap();
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+        "record_on_task must block while exclusive transition.lock is held"
+    );
+    // Switch the default symlink to `9.9.9` while holding exclusive `transition.lock`, then drop.
+    std::fs::remove_file(&layout.roots.installs.bin).unwrap();
+    std::os::unix::fs::symlink(newer_dir.join("af"), &layout.roots.installs.bin).unwrap();
+    drop(exclusive);
+
+    let refused = handle
+        .join()
+        .unwrap()
+        .expect_err("record_on_task must fail closed when default switched away");
+    assert!(refused.contains("changed to af 9.9.9"), "{refused}");
+    let events_after_refusal = EventStore::open_read_only(task_store.join("events.sqlite"))
+        .unwrap()
+        .replay(&run_id)
+        .unwrap()
+        .len();
+    assert_eq!(
+        events_after_refusal, events_before,
+        "refused record_on_task must append ZERO events to events.sqlite"
+    );
+
+    // Positive control: restore default to `current` -> `record_on_task_in_store` succeeds and
+    // records the sweep observation!
+    std::fs::remove_file(&layout.roots.installs.bin).unwrap();
+    std::os::unix::fs::symlink(current_dir.join("af"), &layout.roots.installs.bin).unwrap();
+    let argv = vec![
+        "af".to_string(),
+        "task".to_string(),
+        "run".to_string(),
+        "--repo".to_string(),
+        unpinned_repo.display().to_string(),
+    ];
+    record_on_task_in_store(&task_store, &task_id, &sweep_report, || {
+        crate::self_management::acquire_shared_admission_for_exe(
+            &layout.roots.installs,
+            &argv,
+            &managed_exe,
+        )
+    })
+    .expect("record_on_task must succeed when default still matches running binary");
+    let events_after_ok = EventStore::open_read_only(task_store.join("events.sqlite"))
+        .unwrap()
+        .replay(&run_id)
+        .unwrap()
+        .len();
+    assert!(
+        events_after_ok > events_before,
+        "authorized record_on_task must record sweep event"
+    );
+}

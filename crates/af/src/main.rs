@@ -304,6 +304,16 @@ fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
         ..
     }) = &parsed
     {
+        let _transition_admission = match self_management::acquire_shared_admission(&argv) {
+            Ok(guard) => guard,
+            Err(error) => {
+                if argv.iter().skip(1).any(|word| word == "--json") {
+                    println!("{}", error_document::document("af fleet", &error, 1, None));
+                }
+                eprintln!("{}", error_text("af fleet", &error, None));
+                std::process::exit(1);
+            }
+        };
         if let Err(error) = interrupt::install() {
             eprintln!("af: {}", terminal_lines(&error));
             std::process::exit(1);
@@ -496,15 +506,37 @@ fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
     // Registered best effort (ADR-0158): `af task plan|start` before `--workspace` resolves,
     // every other command once it ran.
     let registers = project::lazy_target(&command);
-    if let Some(lazy) = registers.as_ref().filter(|lazy| lazy.first) {
-        project::register_lazily(lazy);
-    }
     let delivered = project::delivered_target(&command);
     // `af onboard --apply` records the first Survey once it registered (ADR-0159).
     let surveyed = match &command {
         cli::Command::Onboard(args) if args.apply => Some((args.repo.clone(), args.json)),
         _ => None,
     };
+    // Coordinate Store-mutating / work-admitting commands with `af self` transitions through
+    // the shared machine-level transition lock BEFORE lazy Project registration or Store opening.
+    let transition_admission = if registers.is_some()
+        || delivered.is_some()
+        || surveyed.is_some()
+        || self_management::command_mutates_store(&command)
+    {
+        match self_management::acquire_shared_admission(&argv) {
+            Ok(guard) => Some(guard),
+            Err(error) => {
+                let chain = telemetry::command_chain(&argv).join(" ");
+                let prefix = format!("af {chain}");
+                if argv.iter().skip(1).any(|word| word == "--json") {
+                    println!("{}", error_document::document(&prefix, &error, 1, None));
+                }
+                eprintln!("{}", error_text(&prefix, &error, None));
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(lazy) = registers.as_ref().filter(|lazy| lazy.first) {
+        project::register_lazily(lazy);
+    }
     // `af task events` prints JSON lines with no --json: its refusal is an `af/error@2` line too.
     let json_lines = matches!(
         &command,
@@ -848,6 +880,9 @@ fn cli_main(args: impl Iterator<Item = std::ffi::OsString>) {
     if let (Some((worktree, task_id)), Ok(0)) = (&delivered, &outcome) {
         project::register_delivered(worktree, task_id);
     }
+    // Release the shared admission lock once all command Store writes/registrations have
+    // committed and before post-run storage sweeps (which may evict versions) or detached checks.
+    drop(transition_admission);
     if collects_after {
         // Whatever the run's outcome; a failure here is a warning, never the exit status.
         storage::after_run();

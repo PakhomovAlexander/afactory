@@ -2023,6 +2023,18 @@ pub(crate) fn sweep(
                 report.failures.push(format!("{}: {why}", state.display()));
                 continue;
             }
+            if !gate::has_pending(state) {
+                continue;
+            }
+            let _transition = match crate::self_management::try_lock_transition_shared_for_storage(
+                &roots.installs,
+            ) {
+                Ok(guard) => guard,
+                Err(why) => {
+                    report.failures.push(format!("{}: {why}", state.display()));
+                    continue;
+                }
+            };
             let tried = gate::retry_in_store(state);
             report.gate_cleanups.extend(tried.iter().cloned());
             retried.insert(state.clone(), tried);
@@ -2440,6 +2452,9 @@ fn execute_planned(
                 Rule::Collection | Rule::KeepSurveys => "collecting",
             };
             let failed = |why: String| format!("{verb} {}: {why}", removal.path.display());
+            let _transition =
+                crate::self_management::try_lock_transition_shared_for_storage(&roots.installs)
+                    .map_err(failed)?;
             stock.still_the_store(job.store()).map_err(failed)?;
             crate::project::survey::collect::execute(job)
                 .map(|done| plan::Ran {
@@ -2492,7 +2507,7 @@ fn execute_planned(
                     .map(|pick| pick.task_id.clone())
                     .collect();
                 let tried = retried.get(state).cloned().unwrap_or_default();
-                let outcome = collect_tasks(stock, policy, state, &ids, &tried);
+                let outcome = collect_tasks(roots, stock, policy, state, &ids, &tried);
                 collected.insert(state.clone(), outcome);
             }
             collected
@@ -2515,6 +2530,7 @@ fn execute_planned(
 /// this sweep already tried and failed is not tried twice); then exactly the Tasks whose
 /// leftovers are gone, through the Store's own collection, each with the bytes only it reached.
 fn collect_tasks(
+    roots: &Roots,
     stock: &Inventory,
     policy: &StoragePolicy,
     state: &Path,
@@ -2523,6 +2539,16 @@ fn collect_tasks(
 ) -> BTreeMap<String, Result<u64, String>> {
     let failed = |why: String| format!("collecting {}: {why}", state.display());
     let mut outcome = BTreeMap::new();
+    let _transition =
+        match crate::self_management::try_lock_transition_shared_for_storage(&roots.installs) {
+            Ok(guard) => guard,
+            Err(why) => {
+                for task_id in task_ids {
+                    outcome.insert(task_id.clone(), Err(failed(why.clone())));
+                }
+                return outcome;
+            }
+        };
     if let Err(why) = stock.still_the_store(state) {
         for task_id in task_ids {
             outcome.insert(task_id.clone(), Err(failed(why.clone())));
@@ -2798,6 +2824,8 @@ fn drop_registrations(roots: &Roots, planned: &[PathBuf]) -> Result<Vec<PathBuf>
     if planned.is_empty() || !roots.registry.exists() {
         return Ok(Vec::new());
     }
+    let _transition =
+        crate::self_management::try_lock_transition_shared_for_storage(&roots.installs)?;
     Ok(registry::retain(&roots.registry, |entry| {
         !planned.contains(&entry.path) || holds_store(entry)
     })?
@@ -3047,12 +3075,18 @@ fn evict_with_recency(
                 .map_err(partly)
         }
         Kind::Campaign => {
+            let _transition =
+                crate::self_management::try_lock_transition_shared_for_storage(&roots.installs)
+                    .map_err(failed)?;
             still_measured(entry).map_err(failed)?;
             // Held exclusively until it is gone: no `af review run` starts on it in between.
             let _held = hold_campaign_for_removal(&entry.path).map_err(failed)?;
             remove_entry(roots, entry).map_err(partly)
         }
         Kind::UnreadableStore => {
+            let _transition =
+                crate::self_management::try_lock_transition_shared_for_storage(&roots.installs)
+                    .map_err(failed)?;
             if let Some(why) = unreadable_in_use(&entry.path) {
                 return Err(failed(why).into());
             }
@@ -3064,9 +3098,12 @@ fn evict_with_recency(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| failed("names no version".into()))?;
-            // Under the lock `af self` holds while it changes the default or a pin, the
-            // protection is read again: what became the default, a pin or the running binary
-            // since inventory stays.
+            // Under the machine transition lock and versions lock `af self` holds while changing
+            // the default or a pin, protection is read again: what became the default, a pin,
+            // the running binary, or an active-work owner since inventory stays.
+            let _transition =
+                crate::self_management::try_lock_transition_for_storage(&roots.installs)
+                    .map_err(failed)?;
             let _versions =
                 crate::self_management::try_lock_versions(&roots.installs).map_err(failed)?;
             if let Some(why) = crate::self_management::protected_now(&roots.installs, version) {
@@ -3078,6 +3115,9 @@ fn evict_with_recency(
             remove_entry(roots, entry).map_err(partly)
         }
         Kind::Task => {
+            let _transition =
+                crate::self_management::try_lock_transition_shared_for_storage(&roots.installs)
+                    .map_err(failed)?;
             let task_id = entry
                 .task_id
                 .clone()
@@ -3595,9 +3635,24 @@ pub(crate) fn observation(
     sweep.validate().is_ok().then_some(sweep)
 }
 
-/// Record the sweep that ended a Task's run as an observation of that Task, under a short lease
-/// of its own. A warning when it cannot be: the sweep is housekeeping, never the run's outcome.
-fn record_on_task(report: &SweepReport) {
+/// Record the sweep that ended a Task's run as an observation of that Task, under a fresh
+/// shared machine-level transition admission guard and a short Task lease of its own (keeping
+/// `transition.lock -> per-Store lock` global lock order so `after_run()` never races a release
+/// transition or writes on a superseded managed binary). A warning when it cannot be: the sweep
+/// is housekeeping, never the run's outcome.
+fn record_on_task(roots: &Roots, report: &SweepReport) {
+    let argv: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    record_on_task_with_admission(report, || {
+        crate::self_management::acquire_shared_admission_with_paths(&roots.installs, &argv)
+    });
+}
+
+fn record_on_task_with_admission(
+    report: &SweepReport,
+    acquire_admission: impl FnOnce() -> Result<crate::self_management::TransitionGuard, String>,
+) {
     let Some((state, task_id)) = RUN_TASK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3605,37 +3660,45 @@ fn record_on_task(report: &SweepReport) {
     else {
         return;
     };
-    let Some(sweep) = observation(report) else {
-        return;
-    };
-    let recorded = (|| -> Result<(), String> {
-        let cas = crate::providers::open_existing_task_cas(state.join("cas"))
-            .map_err(|e| e.to_string())?;
-        let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
-        let lease = store
-            .take_task_lease(
-                &cas,
-                &task_id,
-                &format!("af-storage-sweep-{}", std::process::id()),
-                30_000,
-            )
-            .map_err(|e| e.to_string())?;
-        let recorded = store
-            .record_task_storage_sweep(&cas, &lease, sweep)
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-        let released = store
-            .release_task_lease(&cas, &lease)
-            .map(|_| ())
-            .map_err(|e| e.to_string());
-        recorded.and(released)
-    })();
-    if let Err(error) = recorded {
+    if let Err(error) = record_on_task_in_store(&state, &task_id, report, acquire_admission) {
         eprintln!(
             "af storage: warning: the sweep after the run was not recorded on Task {task_id}: \
              {error}"
         );
     }
+}
+
+fn record_on_task_in_store(
+    state: &Path,
+    task_id: &str,
+    report: &SweepReport,
+    acquire_admission: impl FnOnce() -> Result<crate::self_management::TransitionGuard, String>,
+) -> Result<(), String> {
+    let Some(sweep) = observation(report) else {
+        return Ok(());
+    };
+    let _transition = acquire_admission()?;
+    let cas =
+        crate::providers::open_existing_task_cas(state.join("cas")).map_err(|e| e.to_string())?;
+    let mut store = EventStore::open(state.join("events.sqlite")).map_err(|e| e.to_string())?;
+    let lease = store
+        .take_task_lease(
+            &cas,
+            task_id,
+            &format!("af-storage-sweep-{}", std::process::id()),
+            30_000,
+        )
+        .map_err(|e| e.to_string())?;
+    let recorded = store
+        .record_task_storage_sweep(&cas, &lease, sweep)
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    let released = store
+        .release_task_lease(&cas, &lease)
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    drop(store);
+    recorded.and(released)
 }
 
 /// The end of `af task run` and `af review run`, whatever the outcome of the work they started:
@@ -3654,11 +3717,14 @@ pub(crate) fn after_run() {
         af.status = tracing::field::Empty,
     );
     let entered = span.enter();
-    let outcome =
-        policy().and_then(|policy| Ok(sweep(&Roots::current()?, &policy, policy.auto_gc, true)));
+    let outcome = policy().and_then(|policy| {
+        let roots = Roots::current()?;
+        let report = sweep(&roots, &policy, policy.auto_gc, true);
+        Ok((roots, report))
+    });
     if !span.is_disabled() {
         match &outcome {
-            Ok(report) => {
+            Ok((_, report)) => {
                 span.record("af.sweep.bytes_before", report.total_before);
                 span.record("af.sweep.bytes_after", report.total_after);
                 span.record("af.sweep.evicted", report.removals.len() as u64);
@@ -3687,9 +3753,9 @@ pub(crate) fn after_run() {
     drop(entered);
     drop(span);
     match outcome {
-        Ok(report) => {
+        Ok((roots, report)) => {
             report_to_stderr(&report);
-            record_on_task(&report);
+            record_on_task(&roots, &report);
         }
         Err(error) => {
             eprintln!("af storage: warning: the sweep after the run did not run: {error}")
@@ -3867,7 +3933,7 @@ fn reclaim_warm_caches_for_floor(roots: &Roots, policy: &StoragePolicy) {
             warm_fit: None,
         };
         report_to_stderr(&report);
-        record_on_task(&report);
+        record_on_task(roots, &report);
     }
 }
 

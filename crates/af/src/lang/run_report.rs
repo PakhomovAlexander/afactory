@@ -297,6 +297,7 @@ fn execute_merge(args: &Merge) -> Result<String> {
     let report = evidence.verify(&args.evidence, &BTreeSet::new())?;
     let prepared: PreparedDecision = serde_json::from_slice(&read(&args.prepared)?)?;
     let signed: SignedDecision = serde_json::from_slice(&read(&args.signed)?)?;
+    let _admission = crate::self_management::acquire_shared_admission_current()?;
     let mut store = Store::open(&args.store)?;
     let mut io = super::github::HostGitHub {
         login: &args.merge_login,
@@ -359,6 +360,7 @@ fn execute_open(args: &OpenPr) -> Result<String> {
         return Err(Error::Invalid("GitHub publisher also signed the approval").into());
     }
     let sign = |bytes: &[u8]| sign_report(&args.publisher_secret, bytes);
+    let _admission = crate::self_management::acquire_shared_admission_current()?;
     let mut store = Store::open(&args.store)?;
     let mut io = super::github::HostGitHub {
         login: &inputs.publisher_login,

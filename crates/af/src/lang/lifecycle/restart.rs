@@ -104,7 +104,7 @@ fn execute(args: &Restart) -> Result<()> {
         None => (args.from.as_str(), args.step.as_deref()),
     };
 
-    let state = State::locate(false)?;
+    let (state, _admission) = State::locate_writable(false)?;
     let mut store = match &args.store {
         Some(path) => Store::open(path).map_err(refused)?,
         None => state.store(false)?,

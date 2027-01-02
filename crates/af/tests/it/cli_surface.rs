@@ -454,7 +454,7 @@ fn self_status_and_update_help_describe_the_release_check() {
             "last attempt <time> failed: <reason>",
             "af self update --rc",
             "status schedules the detached check",
-            "af/self-status@2",
+            "af/self-status@3",
         ] {
             assert!(flat.contains(needle), "`{needle}` missing:\n{flat}");
         }

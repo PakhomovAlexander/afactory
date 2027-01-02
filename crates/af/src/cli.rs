@@ -3074,7 +3074,7 @@ skips it).",
         /// Run the release check now, before printing, instead of scheduling it when due
         #[arg(long)]
         refresh: bool,
-        /// One JSON document on stdout (af/self-status@2)
+        /// One JSON document on stdout (af/self-status@3)
         #[arg(long)]
         json: bool,
     },

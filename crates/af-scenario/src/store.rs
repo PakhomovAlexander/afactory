@@ -429,6 +429,13 @@ impl Store {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(value)
     }
+    /// Derive the exact keyed `result_views` projection for `world`, matching the transactional
+    /// table maintained by [`Self::update`]. Exposed for strictly read-only Store integrity checks.
+    pub fn expected_result_views(
+        world: &World,
+    ) -> BTreeMap<(String, String), crate::presentation::Recorded> {
+        Self::views(world)
+    }
     fn views(world: &World) -> BTreeMap<(String, String), crate::presentation::Recorded> {
         use crate::presentation::Recorded;
         let mut views = BTreeMap::new();
