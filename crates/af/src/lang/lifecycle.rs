@@ -780,9 +780,9 @@ struct ChallengeDocument<'a> {
 pub(super) fn auth_challenge(args: &Challenge) -> i32 {
     let run = || {
         let host = host::Host::load()?;
-        let inputs = Inputs::parse(read_text(&args.inputs)?)?;
         let (state, _admission) = State::locate_writable(false)?;
         let pin = LoadedPin::reopen(&state, &args.pin, &host, false)?;
+        let inputs = Inputs::parse(read_text(&args.inputs)?)?;
         let mut context = pin.context(&args.pin, &inputs, &host, Some(&args.on_behalf_of))?;
         execution::BoundExecution::bind(&state, &mut context, &pin, &host)?;
         let mut store = state.store(true)?;
