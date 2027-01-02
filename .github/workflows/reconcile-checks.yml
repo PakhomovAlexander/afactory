@@ -15,6 +15,7 @@
 # or `vars.AF_RECONCILER_APP_ID`, never `github-actions`), and state-marker HMAC secret
 # (`secrets.AF_RECONCILER_STATE_KEY`) are configured. It never falls back to the default Actions
 # token, preventing candidate workflows from forging `ci / gate-verdict` or its generation marker.
+# Both invocations share the configuration guard in scripts/attempt-ledger.py.
 # All updates for a candidate SHA are serialized (`cancel-in-progress: false`) and
 # fenced by a single monotonic `candidate_generation` covering both CI and PR report.
 name: Reconcile Checks
@@ -70,18 +71,6 @@ jobs:
           INPUT_HEAD_SHA: ${{ inputs.head_sha }}
         run: |
           set -eu
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo 'reconcile-checks: secrets.AF_RECONCILER_TOKEN is required (no default Actions token fallback)' >&2
-            exit 1
-          fi
-          if [ -z "${AF_RECONCILER_STATE_KEY:-}" ]; then
-            echo 'reconcile-checks: secrets.AF_RECONCILER_STATE_KEY is required' >&2
-            exit 1
-          fi
-          if [ -z "${AF_RECONCILER_APP_SLUG:-}" ] && [ -z "${AF_RECONCILER_APP_ID:-}" ]; then
-            echo 'reconcile-checks: vars.AF_RECONCILER_APP_SLUG or vars.AF_RECONCILER_APP_ID is required' >&2
-            exit 1
-          fi
           args=(
             python3 -I scripts/attempt-ledger.py reconcile
             --repo "$GITHUB_REPOSITORY"
@@ -109,18 +98,6 @@ jobs:
           INPUT_HEAD_SHA: ${{ inputs.head_sha }}
         run: |
           set -eu
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo 'reconcile-checks: secrets.AF_RECONCILER_TOKEN is required (no default Actions token fallback)' >&2
-            exit 1
-          fi
-          if [ -z "${AF_RECONCILER_STATE_KEY:-}" ]; then
-            echo 'reconcile-checks: secrets.AF_RECONCILER_STATE_KEY is required' >&2
-            exit 1
-          fi
-          if [ -z "${AF_RECONCILER_APP_SLUG:-}" ] && [ -z "${AF_RECONCILER_APP_ID:-}" ]; then
-            echo 'reconcile-checks: vars.AF_RECONCILER_APP_SLUG or vars.AF_RECONCILER_APP_ID is required' >&2
-            exit 1
-          fi
           args=(
             python3 -I scripts/attempt-ledger.py reconcile
             --repo "$GITHUB_REPOSITORY"

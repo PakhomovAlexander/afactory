@@ -2099,7 +2099,7 @@ def require_reconciler_trust_config(*, hmac_key=None, trusted_app_slug=None, tru
     """Fail closed unless a dedicated publisher identity and HMAC state key are configured."""
     if not isinstance(hmac_key, str) or not hmac_key.strip():
         raise LedgerError(
-            'reconciler requires AF_RECONCILER_STATE_KEY (--state-hmac-key) '
+            'reconciler requires secrets.AF_RECONCILER_STATE_KEY (--state-hmac-key locally) '
             'to authenticate ci / gate-verdict state markers'
         )
     has_slug = isinstance(trusted_app_slug, str) and bool(trusted_app_slug.strip())
@@ -2107,8 +2107,8 @@ def require_reconciler_trust_config(*, hmac_key=None, trusted_app_slug=None, tru
     if not has_slug and not has_id:
         raise LedgerError(
             'reconciler requires a dedicated publisher identity '
-            '(AF_RECONCILER_APP_SLUG / --trusted-app-slug or '
-            'AF_RECONCILER_APP_ID / --trusted-app-id)'
+            '(vars.AF_RECONCILER_APP_SLUG or vars.AF_RECONCILER_APP_ID; '
+            '--trusted-app-slug or --trusted-app-id locally)'
         )
     if has_slug and trusted_app_slug.strip().lower() == GITHUB_ACTIONS_APP_SLUG:
         raise LedgerError(
@@ -3457,7 +3457,10 @@ def _trust_args(args):
     app_slug = getattr(args, 'trusted_app_slug', None) or os.getenv('AF_RECONCILER_APP_SLUG') or None
     app_id = getattr(args, 'trusted_app_id', None)
     if app_id is None:
-        app_id = _read_optional_int_env('AF_RECONCILER_APP_ID')
+        try:
+            app_id = _read_optional_int_env('AF_RECONCILER_APP_ID')
+        except (ValueError, LedgerError):
+            raise LedgerError('vars.AF_RECONCILER_APP_ID must be a positive integer') from None
     return hmac_key, app_slug, app_id
 
 

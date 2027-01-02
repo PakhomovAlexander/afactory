@@ -526,9 +526,7 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
     let mut probe_summary = "skipped".to_string();
     if !args.skip_probe {
         if backend == ANTIGRAVITY_BACKEND {
-            let out = Command::new(&executable)
-                .arg("--help")
-                .output()
+            let out = af_process::reap::output(Command::new(&executable).arg("--help"))
                 .map_err(|err| format!("probing `{}` --help: {err}", executable.display()))?;
             if !out.status.success() {
                 return Err(format!(
@@ -539,18 +537,17 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
             }
             probe_summary = "agy --help verified".into();
         } else {
-            let out = Command::new(&executable)
-                .env("CODEX_HOME", &home)
-                .args([
+            let out = af_process::reap::output(
+                Command::new(&executable).env("CODEX_HOME", &home).args([
                     "-c",
                     "cli_auth_credentials_store=\"file\"",
                     "-c",
                     "forced_login_method=\"chatgpt\"",
                     "login",
                     "status",
-                ])
-                .output()
-                .map_err(|err| format!("probing `{}` login status: {err}", executable.display()))?;
+                ]),
+            )
+            .map_err(|err| format!("probing `{}` login status: {err}", executable.display()))?;
             let combined = format!(
                 "{}{}",
                 String::from_utf8_lossy(&out.stdout),

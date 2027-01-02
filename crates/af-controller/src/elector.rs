@@ -1065,11 +1065,9 @@ mod tests {
         fs::remove_file(&loose_lock).unwrap();
 
         let fifo_path = priv_dir.join(CONTROLLER_LOCK_FILENAME);
-        let mkfifo_status = Command::new("mkfifo")
-            .args(["-m", "0600"])
-            .arg(&fifo_path)
-            .status()
-            .unwrap();
+        let mkfifo_status =
+            af_process::reap::status(Command::new("mkfifo").args(["-m", "0600"]).arg(&fifo_path))
+                .unwrap();
         assert!(mkfifo_status.success());
         assert!(matches!(
             SingleNodeElector::new(&priv_dir).acquire().unwrap_err(),
@@ -1295,7 +1293,7 @@ mod tests {
             fn drop(&mut self) {
                 if let Some(mut child) = self.0.take() {
                     let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = af_process::reap::wait(&mut child);
                 }
             }
         }
@@ -1348,7 +1346,7 @@ mod tests {
 
         let mut child = child_guard.0.take().unwrap();
         child.kill().unwrap();
-        let status = child.wait().unwrap();
+        let status = af_process::reap::wait(&mut child).unwrap();
         let _ = reader_thread.join();
         assert!(!status.success());
 

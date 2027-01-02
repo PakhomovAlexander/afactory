@@ -740,6 +740,8 @@ fn a_hanging_cli_is_cut_at_the_probe_timeout() {
     );
     let acme = machine.dir(".codex-acme", &["auth.json"]);
     let work = machine.dir(".config/claude-work", &[".claude.json"]);
+    // Resolve and verify the test binary before measuring the command.
+    crate::common::af_binary();
     let started = std::time::Instant::now();
     let output = machine
         .command(&["provider", "detect"])

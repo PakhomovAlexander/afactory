@@ -54,7 +54,7 @@ class Workflow(unittest.TestCase):
         self.assertIn('timeout-minutes: 9', body)
         self.assertIn('ghcr.io/pakhomovalexander/afactory-perf-gnu@sha256:'
                       '26b0c708b9cdffdeb4731da33161f148b419af3c9e656ae9dc51d318215ae8b2', body)
-        self.assertIn('validation-telemetry-runtime-smoke-${{ github.run_attempt }}', body)
+        text.assert_smoke_artifact_names(self, jobs)
         self.assertIn('persist-credentials: false', body)
         self.assertIn('telemetry-contained-build', body)
         self.assertIn('--source-sha "$GITHUB_SHA"', body)

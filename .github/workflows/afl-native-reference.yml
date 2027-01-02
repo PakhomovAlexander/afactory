@@ -180,8 +180,15 @@ jobs:
           AF_REFERENCE_NATIVE_RESULT: ${{ needs.native.result }}
           AF_REFERENCE_APPROVED_LOCK: ${{ vars.AFL_REFERENCE_APPROVED_LOCK }}
         run: |
+          set -eu
+          if [ "$AF_REFERENCE_NATIVE_RESULT" != success ]; then
+            echo 'Native reference matrix failed; inspect the failing Offline reference target jobs and their stage5e evidence.' >&2
+          fi
+          if [ -z "$AF_REFERENCE_APPROVED_LOCK" ]; then
+            echo 'Missing AFL_REFERENCE_APPROVED_LOCK; a maintainer must review and approve the exact reference lock (see the issue-sync-ref README).' >&2
+            exit 1
+          fi
           test "$AF_REFERENCE_NATIVE_RESULT" = success
-          test -n "$AF_REFERENCE_APPROVED_LOCK"
           printf '%s' "$AF_REFERENCE_APPROVED_LOCK" > approved-afl.lock
           cargo build --locked -p af-connector --bin issue-sync-ref-verify
           python -I scripts/issue-sync-ref.py aggregate receipts "$GITHUB_SHA" ext-test-report.json \

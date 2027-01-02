@@ -666,6 +666,8 @@ print(json.dumps({'type':'turn.failed','error':{'message':'fixture failed after 
             .output()
             .unwrap()
     };
+    // Resolve and verify the test binary before measuring the command.
+    crate::common::af_binary();
     let started = std::time::Instant::now();
     let plan = run(&["review", "plan", "--file", "review.json"]);
     if matches!(

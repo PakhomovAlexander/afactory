@@ -331,8 +331,10 @@ older PR runs. Removing `nobuild` restores ordinary class selection.
 
 Outside the PR exemption, fmt, ordinary and diagnostic-feature clippy, source/catalog/selection
 validation, release-resolution, change-note, quarantine scan and pin policy checks, and the binary
-version smoke are always-on base work. Their costs are retained separately. A perf-only plan still
-performs this work. Release archive, signature, architecture and actual packaged-binary
+version smoke are always-on base work. Linux policy also checks telemetry smoke artifact names
+and scans production Rust for direct child reaps without waiting for the test archive. Both checks
+run even if either fails. A perf-only plan still performs all base work. Base validation retains
+its costs separately. Release archive, signature, architecture and actual packaged-binary
 onboarding/planning smoke always run for every shipped target.
 
 `validation / lint` and `validation / check (ubuntu-latest)` retain their exact branch-protection and
@@ -343,8 +345,10 @@ perf is selected. The smoke job uses the same resolver output; fast/no-perf skip
 and cancellation fail. Class exclusion appears as **NOT RUN**, with its reason, never as a passed test.
 An empty or invalid plan cannot form a self-approving green gate. Releases also aggregate macOS.
 On a `nobuild` PR, the same required names report builds, tests and smoke as **NOT RUN**.
-The `lint` job still runs the direct pin metadata check and can fail on an invalid pin. The
-PR report remains active. Performance reports an exemption and skips all measurement work.
+The `lint` job still runs the direct pin metadata check and can fail on an invalid pin. It writes
+the reviewed-base checker archive to a private temporary directory before extracting and running
+the checker. The PR report remains active. Performance reports an exemption and skips all
+measurement work.
 
 ## Release binding
 
@@ -438,6 +442,29 @@ heartbeat lease (above the 180-minute class timeout). All current `validate.yml`
 producers are wired in Phase 2 (`B2`/`B7`). Disposable Git remotes and offline API fixtures
 exercise these paths; tests strip runner identity/credentials and always install a fake `gh`.
 
+### Reconciler readiness
+
+The repository operator verifies that `secrets.AF_RECONCILER_TOKEN` comes from the dedicated
+GitHub App installation for this repository and that `secrets.AF_RECONCILER_STATE_KEY` is
+available to the trusted workflow. Set `vars.AF_RECONCILER_APP_SLUG` or a positive numeric
+`vars.AF_RECONCILER_APP_ID` to that same App. If both are configured, both must match.
+`github-actions` is refused. Use the shared configuration diagnostic from
+`scripts/attempt-ledger.py reconcile` to identify which setting needs attention.
+
+Once those settings are available, an authorized operator can manually dispatch **Reconcile
+Checks** from the default branch with the exact head SHA of a controlled open PR. This invocation
+can reconcile that PR's checks. Confirm the configuration and ledger preflight passes, then confirm
+the reconciliation result and inspect `ci / gate-verdict` on that SHA for the dedicated App
+publisher and the expected conclusion. A successful sweep with zero candidates only shows that
+the sweep ran. Keep cutover pending if the App, token, state key or authenticated verdict is
+unavailable.
+
+Offline tests exercise both workflow steps with synthetic settings and a fixture `gh`. They cover
+missing token, key and identity, invalid and built-in App IDs, the built-in App slug, and success
+with either identity field. The operator's live check establishes repository readiness.
+
+### Release selection evidence
+
 The retained `release-test-selection` plan, check summary and release notes record the selection
 and its reasons. Release notes also name the exact version/SHA and link to workflow evidence.
 Publication joins all selected OS gates and all build/smoke/signature jobs.
@@ -478,6 +505,14 @@ selection. This keeps generated filters out of the report's bounded printable co
 without truncating the selection or changing test inventory validation. Default and feature
 build variants have distinct JUnit identities for reporting. Base, container and Linux perf smoke timings are separate artifacts. The perf smoke commands
 contribute to the observed command envelope, with their cost reported separately from class shares. The gate-owner preflight is mandatory in both the base check and each selected class runner.
+
+Archive-mode validation audits the full default workspace inventory and its quarantine entries
+before handling optional perf feature inventories. When perf is selected, the trace archive
+contains the `af-contracts` library tests with `perf-trace` and `perf-calibration`. The
+calibration archive contains the `af-runtime` `perf_probe` integration test binary with
+`perf-calibration`. Each fixed selector must select at least one runnable perf-class test.
+The shard runner and aggregator verify the selected identities against the hashed variant
+inventories and JUnit evidence. The non-archive runner continues to use workspace builds.
 
 The supported-signal cancellation fixture disables core dumping only in its disposable Linux
 owner, through a test-only bootstrap. The command still receives real signals, exec restores
