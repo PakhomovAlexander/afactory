@@ -1849,11 +1849,22 @@ impl Reducer<'_> {
             Ok((bytes, result(step, &call, value)?))
         });
         drop(pool_lease);
+        // A managed turn returned a definitive reply. Rejecting that reply
+        // locally must not erase the completion or its meter on owner death.
+        let managed = exec.host.managed_provider();
+        let unusable_reply = |store: &mut Store| {
+            let status = ProviderStatus::Completed;
+            store.record_provider_terminal(&effect.key, status, usage)?;
+            Err(Error::ProviderTerminal { status, usage })
+        };
         match outcome {
-            Ok((bytes, transition)) => {
-                store.complete_operation(&effect, bytes, usage)?;
-                Ok(transition)
-            }
+            Ok(_) if managed && usage.is_none() => unusable_reply(store),
+            Ok((bytes, transition)) => match store.complete_operation(&effect, bytes, usage) {
+                Ok(()) => Ok(transition),
+                Err(crate::storage::Error::Budget) if managed => unusable_reply(store),
+                Err(error) => Err(error.into()),
+            },
+            Err(_) if managed => unusable_reply(store),
             Err(err) => {
                 if let Some(usage) = usage {
                     store.record_provider_failure(&effect.key, usage)?;
@@ -1932,6 +1943,64 @@ pub(super) fn inline_approval<'a>(ops: &[Step<'a>], step: Step<'_>) -> Option<St
     ops.iter()
         .copied()
         .find(|op| op.opcode == "decide" && op.path.strip_suffix("/approval") == Some(step.path))
+}
+
+impl super::Program {
+    /// Bind a fixed turn exactly as the live reducer would, without opening
+    /// a Store, running the workflow or consulting an adapter.
+    pub fn fixed_provider_request(
+        &self,
+        path: &str,
+        admitted: super::execution::AdmittedExecution<'_>,
+    ) -> Result<(Value, crate::execution_receipt::Requirement)> {
+        let mut step = None;
+        for op in &self.ir.opcodes {
+            if op.path == path {
+                step = Some(Step::from(op));
+            } else if path
+                .strip_prefix(&op.path)
+                .is_some_and(|s| s.starts_with('/'))
+                && matches!(
+                    op.op.as_str(),
+                    "branch" | "match" | "for" | "for_each" | "revise" | "hook" | "cleanup"
+                )
+            {
+                // A selected branch, iteration or hook needs a running frame.
+                return Err(Error::Invalid("dynamic provider frame"));
+            }
+        }
+        let step = step.ok_or(Error::Invalid("fixed provider step"))?;
+        let arguments =
+            self.fixed_provider_arguments(path, admitted.inputs, admitted.policy, admitted.env)?;
+        let state = State::default();
+        let frame = state.frame(path)?;
+        let cancellation = AtomicBool::new(false);
+        let call = make_call(
+            admitted.execution,
+            &cancellation,
+            step,
+            &state,
+            &frame,
+            &arguments,
+        )?;
+        if call.provider.is_none() || !call.memory_bindings.is_empty() {
+            return Err(Error::Invalid("fixed provider binding"));
+        }
+        let bound: crate::storage::ConsumerBinding =
+            (&consumer(&call, &step.operands["args"], || {
+                Err(Error::Invalid("fixed provider Git subject"))
+            })?
+            .binding(admitted.run)?)
+                .into();
+        Ok((
+            arguments,
+            crate::execution_receipt::Requirement {
+                frame: frame.as_str().to_owned(),
+                operation: bound.op_id,
+                request_digest: hash(&bound.args_jcs),
+            },
+        ))
+    }
 }
 
 fn make_call<'a>(

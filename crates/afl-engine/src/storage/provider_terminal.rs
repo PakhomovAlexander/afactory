@@ -214,6 +214,20 @@ mod tests {
             (ProviderStatus::Blocked, None),
             (ProviderStatus::Completed, None),
             (
+                ProviderStatus::Completed,
+                Some(Allowance {
+                    cost_microusd: 148,
+                    tokens: 52,
+                }),
+            ),
+            (
+                ProviderStatus::Completed,
+                Some(Allowance {
+                    cost_microusd: 0,
+                    tokens: 0,
+                }),
+            ),
+            (
                 ProviderStatus::Failed,
                 Some(Allowance {
                     cost_microusd: 148,

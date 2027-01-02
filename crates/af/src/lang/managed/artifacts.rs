@@ -50,6 +50,19 @@ fn rejection(marker: &[u8], claim: &[u8]) -> Result<Rejection> {
 }
 
 impl Access {
+    /// The exact bytes signed and exported must also be the canonical bytes
+    /// produced by the reducer. A matching digest alone cannot establish that.
+    pub(in crate::lang) fn validate_result(bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_RESULT_BYTES {
+            return Err("E_SIZE_LIMIT");
+        }
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| BAD_RECORD)?;
+        if af_contracts::canonical_json::canonicalize(&value).map_err(|_| BAD_RECORD)? != bytes {
+            return Err(BAD_RECORD);
+        }
+        Ok(())
+    }
+
     /// No second launch can claim this job. Once a shared probe succeeds on
     /// its immutable claim, the exclusive launch owner has exited for good.
     /// Shared probes never mistake another verifier for the original runner.
@@ -146,6 +159,9 @@ impl Access {
             self.recheck()?;
             return Err(reason.code());
         }
+        if let Some(staged) = result.as_deref() {
+            Self::validate_result(staged)?;
+        }
         if let Some(ready) = ready.as_deref() {
             let (id, expected, effects): (String, String, Vec<receipt::Effect>) =
                 serde_json::from_slice(ready).map_err(|_| BAD_RECORD)?;
@@ -187,15 +203,6 @@ impl Access {
             .map_err(|_| BAD_RECORD)?;
         } else if proof.is_some() {
             return Err(BAD_RECORD);
-        }
-        if let Some(staged) = result.as_deref() {
-            // Seal can only reuse the exact canonical bytes. No retry can
-            // replace a staged file with a different encoding of the value.
-            let value = serde_json::from_slice(staged).map_err(|_| BAD_RECORD)?;
-            if af_contracts::canonical_json::canonicalize(&value).map_err(|_| BAD_RECORD)? != staged
-            {
-                return Err(BAD_RECORD);
-            }
         }
         if self.require_runner().is_ok() && !self.launch_active(&run_id)? {
             use crate::lang::lifecycle::{ManagedCompletion, stopped_completion};

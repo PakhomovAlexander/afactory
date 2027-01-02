@@ -612,6 +612,7 @@ impl Configuration {
     /// one-use job. The adapter repeats these checks on the live invocation.
     pub(super) fn check_fixed_request(
         &self,
+        id: &str,
         mut arguments: Value,
         result_type: &Value,
     ) -> reducer::Result<()> {
@@ -652,7 +653,48 @@ impl Configuration {
             1,
             ceiling,
             Some(self.hard_cost_cap_microusd),
-        )
+        )?;
+        // The RPC retains role/input alongside their rendered messages.
+        // Validate both frames with the real static binding. A live deadline
+        // and challenge are created only when the adapter actually dispatches.
+        self.inference_binding(id, &arguments, &route.model, &route.effort, output, 0)?
+            .check_managed_call(arguments, request)?;
+        Ok(())
+    }
+
+    pub(super) fn check_managed_confinement(&self) -> std::result::Result<(), Error> {
+        #[cfg(test)]
+        if std::env::var_os("AF_TEST_MISSING_CONFINEMENT_LAUNCHER").is_some() {
+            return Err(Error::ConfinementUnavailable);
+        }
+        af_connector::check_inference_confinement(&self.harness.executable)
+    }
+
+    fn inference_binding(
+        &self,
+        id: &str,
+        arguments: &Value,
+        model: &str,
+        effort: &str,
+        max_output_tokens: u32,
+        deadline_unix_ms: u64,
+    ) -> reducer::Result<InferenceBinding> {
+        Ok(InferenceBinding {
+            operation: AGENT.into(),
+            resource: id.into(),
+            arguments_digest: schema_digest(arguments)?,
+            harness_digest: self.harness.executable_digest.clone(),
+            provider: id.into(),
+            endpoint: self.endpoint.clone(),
+            environment_digest: self.environment_digest.clone(),
+            model: model.into(),
+            effort: effort.into(),
+            max_request_bytes: self.max_request_bytes,
+            max_response_bytes: self.max_response_bytes,
+            max_output_tokens,
+            deadline_unix_ms,
+            attempts: 1,
+        })
     }
 
     pub(super) fn declaration(
@@ -1387,22 +1429,14 @@ impl ProviderAdapter<'_> {
                     .map_err(|_| reducer::Error::Deadline)?,
             );
         }
-        let challenge = InferenceChallenge::new(InferenceBinding {
-            operation: AGENT.into(),
-            resource: self.id.into(),
-            arguments_digest: schema_digest(arguments)?,
-            harness_digest: self.config.harness.executable_digest.clone(),
-            provider: self.id.into(),
-            endpoint: self.config.endpoint.clone(),
-            environment_digest: self.config.environment_digest.clone(),
-            model: self.settings.model.clone(),
-            effort: self.settings.reasoning_effort.clone(),
-            max_request_bytes: self.config.max_request_bytes,
-            max_response_bytes: self.config.max_response_bytes,
+        let challenge = InferenceChallenge::new(self.config.inference_binding(
+            self.id,
+            arguments,
+            &self.settings.model,
+            &self.settings.reasoning_effort,
             max_output_tokens,
             deadline_unix_ms,
-            attempts: 1,
-        })?;
+        )?)?;
         let grant = challenge.grant().clone();
         let signature = minisign::sign(
             None,

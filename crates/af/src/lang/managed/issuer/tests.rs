@@ -4,7 +4,7 @@ use std::{
     process::Command,
 };
 
-pub(super) fn connected_pair(issuer: u32) -> Result<(UnixStream, UnixStream)> {
+pub(super) fn connected_pair(issuer: u32) -> Result<(Channel, UnixStream)> {
     // Exercise the same peer-credential APIs as a socket-activated service.
     // Some platforms do not attach those credentials to socketpair(2).
     let dir = tempfile::tempdir().map_err(|_| UNAVAILABLE)?;
@@ -34,7 +34,7 @@ fn service_identities_and_listener_are_restricted() {
     }
     let client = connect_listener(&path, uid).unwrap();
     let (accepted, _) = listener.accept().unwrap();
-    assert_eq!(peer_uid(&client), Ok(uid));
+    assert_eq!(peer_uid(&client.socket), Ok(uid));
     assert_eq!(peer_uid(&accepted), Ok(uid));
 }
 
@@ -132,9 +132,8 @@ fn activated_issuer_authenticates_runner_on_stdin() {
     for runner in [uid, uid + 1] {
         let dir = tempfile::tempdir().unwrap();
         let request = fixture(dir.path(), runner);
-        let (mut client, socket) = connected_pair(uid).unwrap();
-        timeout(&client).unwrap();
-        client.write_all(&request).unwrap();
+        let (client, socket) = connected_pair(uid).unwrap();
+        client.send(&request).unwrap();
         let status = child(dir.path(), "activated_issuer_authenticates_runner_on_stdin")
             .stdin(OwnedFd::from(socket))
             .status()
@@ -142,21 +141,20 @@ fn activated_issuer_authenticates_runner_on_stdin() {
         assert_eq!(status.code(), Some(i32::from(uid != runner)));
         let mut ack = [0u8];
         if uid == runner {
-            client.read_exact(&mut ack).unwrap();
+            client.receive(&mut ack).unwrap();
             assert_eq!(ack, [PREFLIGHT]);
         } else {
-            assert!(client.read_exact(&mut ack).is_err());
+            assert!(client.receive(&mut ack).is_err());
         }
     }
 }
 
 fn seal(access: &Access, issue_time: impl FnOnce() -> Result<i64>) -> Result<()> {
-    let (mut runner, issuer) = connected_pair(access.issuer_uid)?;
-    timeout(&runner)?;
-    runner.write_all(&access.wake(SEAL)?).unwrap();
+    let (runner, issuer) = connected_pair(access.issuer_uid)?;
+    runner.send(&access.wake(SEAL)?).unwrap();
     serve(issuer, issue_time)?;
     let mut ack = [0u8];
-    runner.read_exact(&mut ack).unwrap();
+    runner.receive(&mut ack).unwrap();
     assert_eq!(ack, [SEAL]);
     Ok(())
 }
@@ -168,6 +166,55 @@ fn stage(access: &Access, run: &str, result: &[u8], effects: &[receipt::Effect])
     publish(&dir, "result", result).unwrap();
     let ready = serde_json::to_vec(&(run, digest(result), effects)).unwrap();
     publish(&dir, "ready", &ready).unwrap();
+}
+
+#[test]
+fn matching_manifest_cannot_authorize_noncanonical_or_invalid_json() {
+    if fixture_child("matching_manifest_cannot_authorize_noncanonical_or_invalid_json").is_some() {
+        return;
+    }
+    let access = active().unwrap();
+    let key = access.issuer_key().unwrap();
+    let run = "run-example";
+    let dir = access.directory().unwrap();
+    let issued = access.issued().unwrap();
+    let path = issued.join(&access.job.job_id);
+    stage(&access, run, b"42", &[]);
+    for (index, bytes) in [
+        &b"{\"value\":4}\n"[..],
+        br#"{ "value": 4 }"#,
+        br#"{"a":1,"a":2}"#,
+        br#"{"z":1,"a":2}"#,
+        b"not JSON",
+        b"\xff",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ready =
+            serde_json::to_vec(&(run, digest(bytes), Vec::<receipt::Effect>::new())).unwrap();
+        fs::write(dir.join("result"), bytes).unwrap();
+        fs::write(dir.join("ready"), ready).unwrap();
+        assert_eq!(access.read_artifacts().unwrap_err(), BAD_RECORD);
+        assert_eq!(
+            seal(&access, || panic!("must refuse before signing")),
+            Err(BAD_RECORD)
+        );
+        assert!(!path.exists());
+        // Reproduce a previously issued, correctly signed proof of exactly
+        // these malformed bytes. Both recovery and reading must refuse it.
+        let bundle =
+            receipt::issue(&access.job, run, vec![], bytes, clock().unwrap(), &key).unwrap();
+        publish(&issued, &access.job.job_id, &bundle).unwrap();
+        assert_eq!(access.read_artifacts().unwrap_err(), BAD_RECORD);
+        assert_eq!(seal(&access, clock), Err(BAD_RECORD));
+        assert_eq!(fs::read(&path).unwrap(), bundle);
+        fs::rename(&path, issued.join(format!("withheld-{index}"))).unwrap();
+    }
+    assert_eq!(
+        Access::validate_result(&vec![0; MAX_RESULT_BYTES + 1]),
+        Err("E_SIZE_LIMIT")
+    );
 }
 
 #[test]

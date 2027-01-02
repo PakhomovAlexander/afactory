@@ -153,7 +153,10 @@ a shared account or untrusted processes under either UID is ineligible.
   can still exhaust the remaining budget, which permanently ends the run.
   Each required effect specifies a unique frame, operation and digest of the
   canonical bound consumer arguments. Empty means zero expected calls.
-  The runtime checks each request at dispatch. The verifier compares the
+  Before claiming the job, the reducer binds the entire list of fixed
+  requests and checks it against the grant. Even a mismatch on the last
+  turn stops the first turn. The runtime checks each request again at
+  dispatch. The verifier compares the
   exact set without depending on parallel completion order. Unknown
   data-dependent requests cannot be admitted through a wildcard.
 - The runner owns the private `afl/` directory containing the Pin and Store.
@@ -221,12 +224,14 @@ usage and is refused before a claim. Every turn requires a bounded context
 with room for output. Tools, workspace access, artifact mounts, filesystem
 access, memory declarations and delegation are excluded. The runner opens
 the selected adapters and checks required local files before claiming.
-It uses the native expression evaluator to size the rendered request with
-its result schema, then checks the byte limit, token reservation and worst
-case price. Literals, declared inputs and defaults, policy and environment
+It uses the native expression evaluator to bind each request, checks the
+inference permit and sizes both the encoded harness call and the provider
+request with its result schema. It checks the byte limits, token reservation
+and worst case price. Literals, declared inputs and defaults, policy and environment
 bindings can supply fixed values. Expressions that require a previous step,
-a running frame or dispatch are ineligible. The adapter repeats the checks
-at dispatch.
+a running frame or dispatch are ineligible. Provider calls in conditional
+branches, loops, hooks and cleanup blocks depend on runtime control flow and
+are ineligible. The adapter repeats the checks at dispatch.
 
 The protected provider connection uses the pinned IP, authenticates the
 hostname with rustls and bundled WebPKI roots, and disables TLS early data.

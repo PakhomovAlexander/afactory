@@ -8,6 +8,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const OPERATION: &str = "fixture.infer@1";
 
+#[test]
+fn managed_call_preflight_matches_the_live_permit_frame_boundary() {
+    let mut binding = binding(b"program");
+    let envelope = HostMessage::Call(Call {
+        operation: OPERATION.into(),
+        arguments: json!({"role":""}),
+        mounts: vec![],
+        permits: vec![nonce().unwrap()],
+    });
+    let available = MAX_FRAME_BYTES - serde_json::to_vec(&envelope).unwrap().len();
+    for (len, expected) in [(available, Ok(())), (available + 1, Err(Error::Frame))] {
+        let arguments = json!({"role":"x".repeat(len)});
+        binding.arguments_digest = schema_digest(&arguments).unwrap();
+        let request = InferenceRequest {
+            model: binding.model.clone(),
+            effort: binding.effort.clone(),
+            max_output_tokens: binding.max_output_tokens,
+            messages: vec![protocol::InferenceMessage {
+                role: protocol::InferenceRole::User,
+                content: "prompt".into(),
+            }],
+        };
+        assert_eq!(binding.check_managed_call(arguments, request), expected);
+    }
+}
+
 fn signed_parts(challenge: &InferenceChallenge) -> (InferenceGrant, String, String) {
     let signer = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let grant = challenge.grant().clone();

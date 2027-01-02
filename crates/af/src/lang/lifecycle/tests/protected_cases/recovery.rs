@@ -93,6 +93,157 @@ fn noncanonical_result_without_manifest_cannot_resume_or_stay_pending() {
 }
 
 #[test]
+fn signed_noncanonical_results_cannot_be_verified_exported_or_resumed() {
+    use afl_engine::execution_receipt::{self, Job};
+
+    let (f, mut doc) = prepared();
+    f.activate(&doc);
+    let completed = f.checked(RUN, 0);
+    let id = completed["run_id"].as_str().unwrap();
+    let issued_at = f.checked(VERIFY, 0)["issued_at_ms"].as_i64().unwrap();
+    let root = f.dir.path().join("control");
+    let dir = root.join("records/job-1");
+    let job: Job = serde_json::from_value(doc["job"].clone()).unwrap();
+    // The existing public test vector can reproduce a correctly signed,
+    // noncanonical result without going through the repaired issuer.
+    let key = SigningKey::from_bytes(&[1; 32]);
+    doc["checkpoint_ms"] = json!(issued_at);
+    fs::create_dir(root.join("history")).unwrap();
+    f.write("control/history/job-1.json", &doc.to_string());
+    let mut offline = VERIFY.to_vec();
+    offline.extend([
+        "--offline",
+        "--bundle",
+        "control/issued/job-1",
+        "--result",
+        "control/records/job-1/result",
+    ]);
+    assert_eq!(f.checked(&offline, 4)["verdict"], "historical");
+    let export = &[
+        "execution",
+        "export",
+        "--job",
+        "job-1",
+        "--out",
+        "proof.json",
+    ][..];
+    for bytes in [&b"{\"value\":4}\n"[..], b"not JSON"] {
+        let bundle = execution_receipt::issue(&job, id, vec![], bytes, issued_at, &key).unwrap();
+        let ready =
+            serde_json::to_vec(&(id, digest(bytes), Vec::<execution_receipt::Effect>::new()))
+                .unwrap();
+        fs::write(dir.join("result"), bytes).unwrap();
+        fs::write(dir.join("ready"), ready).unwrap();
+        fs::write(root.join("issued/job-1"), &bundle).unwrap();
+        for args in [
+            VERIFY,
+            &offline,
+            export,
+            &["status", id],
+            &["wait", id],
+            &["trace", id],
+            &["resume", id],
+        ] {
+            let rejected = f.checked(args, 1);
+            assert_eq!(rejected["code"], "E_INVALID_EXECUTION_PROOF", "{args:?}");
+            assert_eq!(rejected["publish"], false);
+            assert!(rejected.get("outputs").is_none());
+        }
+        assert!(!f.dir.path().join("proof.json").exists());
+        assert_eq!(fs::read(root.join("issued/job-1")).unwrap(), bundle);
+        assert_eq!(fs::read(dir.join("result")).unwrap(), bytes);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fill_queue(
+    listener: &std::os::unix::net::UnixListener,
+    path: &Path,
+) -> Vec<rustix::fd::OwnedFd> {
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    net::listen(listener, 1).unwrap();
+    let address = SocketAddrUnix::new(path).unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..8 {
+        let fd = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        match net::connect(&fd, &address) {
+            Ok(()) => queued.push(fd),
+            Err(rustix::io::Errno::AGAIN) if !queued.is_empty() => return queued,
+            other => panic!("unexpected listener state: {other:?}"),
+        }
+    }
+    panic!("fixture did not saturate the Unix accept queue");
+}
+
+#[test]
+fn stalled_issuer_releases_launch_lock_and_resume_seals_the_original_run() {
+    use std::{
+        os::unix::net::UnixListener,
+        time::{Duration, Instant},
+    };
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let sockets = tempfile::tempdir().unwrap();
+    let path = sockets.path().join("i");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+    // Only stall SEAL. On Linux connect would block before the old read and
+    // write timeouts took effect. Elsewhere leave the acknowledgement idle.
+    #[cfg(target_os = "linux")]
+    let _queued = fill_queue(&listener, &path);
+    let mut child = f
+        .protected(RUN)
+        .env("AF_TEST_SEAL_SOCKET", &path)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("issuer contact held the launch lock beyond its deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let blocked = Fixture::json_output(RUN, 3, child.wait_with_output().unwrap());
+    assert_eq!(blocked["code"], "E_EXECUTION_AUTHORITY_UNAVAILABLE");
+    assert_eq!(blocked["publish"], false);
+    drop(listener);
+    let root = f.dir.path().join("control");
+    let dir = root.join("records/job-1");
+    let id = claim_run(&dir);
+    let claim = fs::File::open(dir.join("claim")).unwrap();
+    fs2::FileExt::try_lock_shared(&claim).unwrap();
+    drop(claim);
+    let state = State(root.join("afl"));
+    let terminal = || {
+        state
+            .store_readonly()
+            .unwrap()
+            .checkpoint(&id, &terminal_frame())
+            .unwrap()
+            .unwrap()
+    };
+    let committed = terminal();
+    let ready = fs::read(dir.join("ready")).unwrap();
+    assert!(!root.join("issued/job-1").exists());
+    assert_eq!(f.checked(VERIFY, 3)["code"], "E_PROOF_PENDING");
+    let recovered = f.checked(&["resume", &id], 0);
+    assert_eq!(recovered["run_id"], id);
+    assert_eq!(recovered["outputs"], json!({"value":4}));
+    assert_eq!(f.checked(VERIFY, 0)["run_id"], id);
+    assert_eq!(fs::read(dir.join("ready")).unwrap(), ready);
+    assert_eq!(terminal(), committed);
+    assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+}
+
+#[test]
 fn stopped_runner_checks_staged_bytes_against_committed_outputs() {
     for result_only in [true, false] {
         let (f, doc) = prepared();

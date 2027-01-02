@@ -418,8 +418,37 @@ fn a_signature_never_substitutes_for_missing_required_work() {
     let (f, mut doc) = prepared();
     doc["job"]["required_effects"] = json!([{"frame":"fk1:report","operation":"@std/agent@1.run@1","request_digest":digest(b"review this")}]);
     f.activate(&doc);
-    assert_eq!(f.checked(RUN, 1)["code"], "E_REQUIRED_WORK_MISSING");
-    let check = f.checked(VERIFY, 1);
+    // A pure workflow cannot meet this job. Reject it before spending the
+    // grant, even if an older issuer could have signed an incomplete run.
+    assert_eq!(f.checked(RUN, 1)["code"], "E_SUBJECT_MISMATCH");
+    f.assert_unclaimed();
+    assert!(!f.dir.path().join("control/afl/runs.sqlite").exists());
+    let time = 1_700_000_000_000_i64;
+    doc["checkpoint_ms"] = json!(time);
+    fs::create_dir(f.dir.path().join("control/history")).unwrap();
+    f.write("control/history/job-1.json", &doc.to_string());
+    let result = r#"{"value":4}"#;
+    let bundle = afl_engine::execution_receipt::issue(
+        &serde_json::from_value(doc["job"].clone()).unwrap(),
+        "run-incomplete",
+        vec![],
+        result.as_bytes(),
+        time,
+        &SigningKey::from_bytes(&[1; 32]),
+    )
+    .unwrap();
+    fs::write(f.dir.path().join("proof.json"), bundle).unwrap();
+    f.write("result.json", result);
+    let mut offline = VERIFY.to_vec();
+    offline.extend([
+        "--offline",
+        "--bundle",
+        "proof.json",
+        "--result",
+        "result.json",
+    ]);
+    let check = f.checked(&offline, 1);
+    assert_eq!(check["code"], "E_REQUIRED_WORK_MISSING");
     assert_eq!(check["execution_verified"], true);
     assert_eq!(check["requirements_met"], false);
     assert_eq!(check["publish"], false);

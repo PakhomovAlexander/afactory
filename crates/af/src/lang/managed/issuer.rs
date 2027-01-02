@@ -2,16 +2,15 @@
 //! belong to the service manager. Neither a key nor data to sign crosses the
 //! socket. The only request is a wake-up for a specific active job.
 use super::*;
+use channel::Channel;
 use ed25519_dalek::SigningKey;
-use std::{
-    os::{
-        fd::AsFd,
-        unix::{fs::FileTypeExt, net::UnixStream},
-    },
-    time::Duration,
+use std::os::{
+    fd::AsFd,
+    unix::{fs::FileTypeExt, net::UnixStream},
 };
 use zeroize::Zeroizing;
 
+mod channel;
 #[cfg(test)]
 mod tests;
 
@@ -39,7 +38,7 @@ fn peer_uid(_: &UnixStream) -> Result<u32> {
 
 // A root service manager can own the listening socket and hand off the
 // accepted descriptor. Only the assigned runner may use it to wake the issuer.
-fn connect_listener(path: &Path, issuer: u32) -> Result<UnixStream> {
+fn connect_listener(path: &Path, issuer: u32) -> Result<Channel> {
     let meta = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
     if !meta.file_type().is_socket()
         || (meta.uid() != 0 && meta.uid() != issuer)
@@ -47,18 +46,12 @@ fn connect_listener(path: &Path, issuer: u32) -> Result<UnixStream> {
     {
         return Err(UNAVAILABLE);
     }
-    let socket = UnixStream::connect(path).map_err(|_| UNAVAILABLE)?;
-    let peer = peer_uid(&socket)?;
+    let channel = Channel::connect(path)?;
+    let peer = peer_uid(&channel.socket)?;
     if peer != 0 && peer != issuer {
         return Err(DENIED);
     }
-    Ok(socket)
-}
-
-fn timeout(socket: &UnixStream) -> Result<()> {
-    let bound = Some(Duration::from_secs(5));
-    socket.set_read_timeout(bound).map_err(|_| UNAVAILABLE)?;
-    socket.set_write_timeout(bound).map_err(|_| UNAVAILABLE)
+    Ok(channel)
 }
 
 impl Access {
@@ -75,9 +68,14 @@ impl Access {
         Ok(request)
     }
 
-    fn connect(&self) -> Result<UnixStream> {
+    fn connect(&self, _op: u8) -> Result<Channel> {
         #[cfg(test)]
         if std::env::var_os("AF_TEST_EXECUTION_ROOT").is_some() {
+            if _op == SEAL
+                && let Some(path) = std::env::var_os("AF_TEST_SEAL_SOCKET")
+            {
+                return connect_listener(Path::new(&path), self.issuer_uid);
+            }
             let (runner, issuer) = tests::connected_pair(self.issuer_uid)?;
             std::thread::spawn(move || {
                 let _ = serve(issuer, clock);
@@ -89,11 +87,10 @@ impl Access {
 
     pub(super) fn contact_issuer(&self, op: u8) -> Result<()> {
         self.require_runner()?;
-        let mut socket = self.connect()?;
-        timeout(&socket)?;
-        socket.write_all(&self.wake(op)?).map_err(|_| UNAVAILABLE)?;
+        let channel = self.connect(op)?;
+        channel.send(&self.wake(op)?)?;
         let mut ack = [0u8];
-        socket.read_exact(&mut ack).map_err(|_| UNAVAILABLE)?;
+        channel.receive(&mut ack)?;
         if ack != [op] {
             return Err(UNAVAILABLE);
         }
@@ -136,6 +133,7 @@ impl Access {
             serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
         self.check_claim(&run_id)?;
         let result = record(&dir.join("result"), self.runner_uid, MAX_RESULT_BYTES)?;
+        Self::validate_result(&result)?;
         if expected != digest(&result) {
             return Err(MISMATCH);
         }
@@ -171,12 +169,12 @@ impl Access {
     }
 }
 
-fn serve(mut socket: UnixStream, issue_time: impl FnOnce() -> Result<i64>) -> Result<()> {
-    timeout(&socket)?;
+fn serve(socket: UnixStream, issue_time: impl FnOnce() -> Result<i64>) -> Result<()> {
+    let channel = Channel::new(socket)?;
     let access = active()?;
-    access.authenticate(peer_uid(&socket)?, nix::unistd::geteuid().as_raw())?;
+    access.authenticate(peer_uid(&channel.socket)?, nix::unistd::geteuid().as_raw())?;
     let mut request = [0u8; 1 + 7 + 64]; // operation and sha256:<hex>
-    socket.read_exact(&mut request).map_err(|_| UNAVAILABLE)?;
+    channel.receive(&mut request)?;
     let op = request[0];
     if !matches!(op, PREFLIGHT | SEAL) || request.as_slice() != access.wake(op)? {
         return Err(INVALID);
@@ -188,7 +186,7 @@ fn serve(mut socket: UnixStream, issue_time: impl FnOnce() -> Result<i64>) -> Re
         access.issue_committed(&key, issue_time)?;
     }
     access.recheck()?;
-    socket.write_all(&[op]).map_err(|_| UNAVAILABLE)
+    channel.send(&[op])
 }
 
 pub(crate) fn issuer_main() -> i32 {

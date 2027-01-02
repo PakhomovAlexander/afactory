@@ -28,7 +28,7 @@ fn prepared_with(
         .join("\n");
     let mut host: Value =
         toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap()).unwrap();
-    let tokens = if backend == "codex-personal" {
+    if backend == "codex-personal" {
         source = model_workflow(&source);
         let env = fs::read_to_string(f.dir.path().join("env.toml"))
             .unwrap()
@@ -38,10 +38,7 @@ fn prepared_with(
         route["hard_cost_cap_microusd"] = json!(250000);
         route["environment_digest"] = json!(digest(env.as_bytes()));
         f.write("host.toml", &toml::to_string(&host).unwrap());
-        MODEL_CONTEXT_TOKENS
-    } else {
-        100
-    };
+    }
     let mut doc = protected_cases::enroll(&f, &source, "unavailable", input);
     let state = State(f.dir.path().join("control/afl"));
     let configured: host::Host =
@@ -63,15 +60,27 @@ fn prepared_with(
     doc["policy"]["providers"]["fixture"] = json!(declaration);
     doc["policy"]["run_ceiling"] = host["execution"]["run_ceiling"].clone();
     doc["job"]["policy_digest"] = json!(canonical_digest(&doc["policy"]).unwrap());
-    let context =
-        json!({"include":["fixture prompt"],"mounts":{},"max_tokens":tokens,"on_overflow":"fail"});
-    let consumer = json!({
-        "business_args":{"provider":{"$ident":"fixture"},"context":{"$digest":canonical_digest(&context).unwrap()}},
-        "consumer_frame":"fk1:response","git":null,"repository":"local/example","workflow":"unavailable",
-    });
-    doc["job"]["required_effects"] = json!([{
-        "frame":"fk1:response","operation":PROVIDER,"request_digest":canonical_digest(&consumer).unwrap(),
-    }]);
+    // Build expected bytes independently of the reducer's consumer encoder.
+    // Unsupported contexts have no admissible request in the negative fixtures.
+    let inputs = serde_json::from_str(input).unwrap();
+    for op in pin.program.ir().opcodes.iter().filter(|op| op.op == "call") {
+        let Ok(mut args) =
+            pin.program
+                .fixed_provider_arguments(&op.path, &inputs, &pin.policy, &pin.env)
+        else {
+            continue;
+        };
+        args["provider"] = json!({"$ident":"fixture"});
+        args["context"] = json!({"$digest":canonical_digest(&args["context"]).unwrap()});
+        let frame = format!("fk1:{}", op.path);
+        let consumer = json!({
+            "business_args":args,
+            "consumer_frame":frame,"git":null,"repository":"local/example","workflow":"unavailable",
+        });
+        doc["job"]["required_effects"].as_array_mut().unwrap().push(json!({
+            "frame":frame,"operation":PROVIDER,"request_digest":canonical_digest(&consumer).unwrap(),
+        }));
+    }
     f.activate(&doc);
     (f, listener)
 }
@@ -506,6 +515,54 @@ fn owner_death_after_send_is_uncertain_but_a_live_owner_remains_pending() {
     assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
 }
 
+fn two_turns() -> (Fixture, UnixListener) {
+    let source = PROVIDER_WORKFLOW.replace(
+        "  outputs { value: response.blockers }",
+        "  step second = agent.run(agent: worker, context: ctx)\n  outputs { value: response.blockers, other: second.blockers }",
+    );
+    prepared_for("codex-personal", &source, "{}")
+}
+
+#[test]
+fn every_fixed_request_must_match_before_the_first_claim_or_send() {
+    let (f, listener) = two_turns();
+    let root = f.dir.path().join("control");
+    let doc: Value = serde_json::from_slice(&fs::read(root.join("active.json")).unwrap()).unwrap();
+    let first = &doc["job"]["required_effects"][0];
+    let second = &doc["job"]["required_effects"][1];
+    assert_eq!(first["frame"], "fk1:response");
+    assert_eq!(second["frame"], "fk1:second");
+    assert_ne!(first["request_digest"], second["request_digest"]);
+    let mut stale = second.clone();
+    stale["request_digest"] = first["request_digest"].clone();
+    let mut other = second.clone();
+    other["operation"] = json!("@std/exec@1.run@1");
+    let mut extra = second.clone();
+    extra["frame"] = json!("fk1:third");
+    for effects in [
+        json!([first, stale]),
+        json!([first]),
+        json!([first, other]),
+        json!([first, second, extra]),
+    ] {
+        let mut wrong = doc.clone();
+        wrong["job"]["required_effects"] = effects;
+        f.activate(&wrong);
+        for args in [
+            RUN,
+            &[
+                "start",
+                doc["job"]["pin_digest"].as_str().unwrap(),
+                "--inputs",
+                "inputs.json",
+            ],
+        ] {
+            assert_eq!(f.checked(args, 1)["code"], "E_SUBJECT_MISMATCH");
+            preflight::untouched(&f, &listener);
+        }
+    }
+}
+
 #[test]
 fn second_attempt_exhausting_the_remaining_budget_is_terminal() {
     if !can_confine() {
@@ -514,23 +571,15 @@ fn second_attempt_exhausting_the_remaining_budget_is_terminal() {
     }
     // Each call fits by itself. The first response consumes part of the
     // ceiling, so the next full reservation cannot be made.
-    let source = PROVIDER_WORKFLOW.replace(
-        "  outputs { value: response.blockers }",
-        "  step second = agent.run(agent: worker, context: ctx)\n  outputs { value: response.blockers, other: second.blockers }",
-    );
-    let (f, listener) = prepared_for("codex-personal", &source, "{}");
+    let (f, listener) = two_turns();
     let root = f.dir.path().join("control");
     let mut doc: Value =
         serde_json::from_slice(&fs::read(root.join("active.json")).unwrap()).unwrap();
-    let context = json!({"include":["fixture prompt"],"mounts":{},
-        "max_tokens":MODEL_CONTEXT_TOKENS,"on_overflow":"fail"});
-    let consumer = json!({
-        "business_args":{"provider":{"$ident":"fixture"},"context":{"$digest":canonical_digest(&context).unwrap()}},
-        "consumer_frame":"fk1:second","git":null,"repository":"local/example","workflow":"unavailable",
-    });
-    doc["job"]["required_effects"].as_array_mut().unwrap().push(json!({
-        "frame":"fk1:second","operation":PROVIDER,"request_digest":canonical_digest(&consumer).unwrap(),
-    }));
+    // The exact set is independent of the order in the grant.
+    doc["job"]["required_effects"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
     f.activate(&doc);
     let socket = listener.try_clone().unwrap();
     let service = std::thread::spawn(move || fixture_reply(socket, |_| Some(codex_completion())));

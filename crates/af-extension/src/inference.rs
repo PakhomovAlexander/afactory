@@ -63,6 +63,38 @@ pub struct InferenceBinding {
 }
 
 impl InferenceBinding {
+    /// Validate a mount-free, single-inference exchange before a job is spent.
+    /// Deadlines, fresh nonces, signatures and authorization stay at dispatch.
+    pub fn check_managed_call(
+        &self,
+        arguments: serde_json::Value,
+        request: InferenceRequest,
+    ) -> Result<(), Error> {
+        use crate::protocol::{AgentMessage, HostMessage, InferenceCall, write_frame};
+
+        if !self.valid() || !self.allows(&request) {
+            return Err(Error::PermitDenied);
+        }
+        // An opaque permit handle is always hex with this fixed encoded
+        // width. The sizing value is never issued, stored or sent.
+        let permit = hex(&[0; crate::NONCE_BYTES]);
+        let call =
+            crate::connector_call(&self.operation, arguments, Vec::new(), None, Some(&permit));
+        write_frame(&mut std::io::sink(), &HostMessage::Call(call))?;
+        write_frame(
+            &mut std::io::sink(),
+            &AgentMessage::Inference(InferenceCall { permit, request }),
+        )
+    }
+
+    fn allows(&self, request: &InferenceRequest) -> bool {
+        request.model == self.model
+            && request.effort == self.effort
+            && !request.messages.is_empty()
+            && (1..=self.max_output_tokens).contains(&request.max_output_tokens)
+            && serde_json::to_vec(request).is_ok_and(|bytes| bytes.len() <= self.max_request_bytes)
+    }
+
     fn valid(&self) -> bool {
         [
             &self.operation,
@@ -284,13 +316,7 @@ impl InferencePermit {
     }
 
     pub(crate) fn allows(&self, request: &InferenceRequest) -> bool {
-        let binding = &self.0.binding;
-        request.model == binding.model
-            && request.effort == binding.effort
-            && !request.messages.is_empty()
-            && (1..=binding.max_output_tokens).contains(&request.max_output_tokens)
-            && serde_json::to_vec(request)
-                .is_ok_and(|bytes| bytes.len() <= binding.max_request_bytes)
+        self.0.binding.allows(request)
     }
 
     pub(crate) fn consume(

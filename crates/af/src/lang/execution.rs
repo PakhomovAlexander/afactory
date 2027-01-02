@@ -183,9 +183,11 @@ fn resolve(cmd: &Command) -> Result<Resolved, Failure> {
     }
     if offline {
         let (bundle, result) = files.ok_or(Usage("E_BUNDLE_AND_RESULT_REQUIRED"))?;
+        let pair = delivered(bundle, result)?;
+        managed::Access::validate_result(&pair.1).map_err(Rejected)?;
         return Ok(Resolved {
             access,
-            pair: delivered(bundle, result)?,
+            pair,
             live: None,
         });
     }

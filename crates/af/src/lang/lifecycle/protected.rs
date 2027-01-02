@@ -391,6 +391,12 @@ fn launch(
     host.managed = Some(access.clone());
     let binding = execution::BoundExecution::prepare(&state, &mut context, &pin, &host, None)?
         .ok_or_else(|| refused(MISSING))?;
+    let mut required: BTreeMap<_, _> = job
+        .required_effects
+        .iter()
+        .map(|r| (r.frame.as_str(), r))
+        .collect();
+    let mut routes = BTreeMap::new();
     // One missing adapter must block the complete panel before its first call.
     for op in pin.program.ir().opcodes.iter().filter(|op| op.op == "call") {
         let alias = provider::alias(&op.operands["args"]["provider"])
@@ -415,17 +421,38 @@ fn launch(
             .as_ref()
             .and_then(|config| config.provider_config(alias))
             .ok_or_else(|| refused(UNAVAILABLE))?;
-        let arguments = pin
+        let (arguments, request) = pin
             .program
-            .fixed_provider_arguments(&op.path, &inputs.values, &pin.policy, &pin.env)
+            .fixed_provider_request(
+                &op.path,
+                AdmittedExecution {
+                    run: &context,
+                    inputs: &inputs.values,
+                    policy: &pin.policy,
+                    env: &pin.env,
+                    execution: policy,
+                },
+            )
             .map_err(|_| refused(UNAVAILABLE))?;
+        if required.remove(request.frame.as_str()) != Some(&request) {
+            return Err(refused(MISMATCH));
+        }
         route
-            .check_fixed_request(arguments, &op.operands["result_type"])
+            .check_fixed_request(alias, arguments, &op.operands["result_type"])
             .map_err(|_| refused(UNAVAILABLE))?;
+        routes.insert(alias, route);
+    }
+    if !required.is_empty() {
+        return Err(refused(MISMATCH));
     }
     access
         .matches_policy(binding.policy(), &pin.program.ir().outputs)
         .map_err(refused)?;
+    for route in routes.values() {
+        route
+            .check_managed_confinement()
+            .map_err(|_| refused(UNAVAILABLE))?;
+    }
     // Open every local prerequisite now. A missing credential or adapter
     // must be repairable without asking for another one-use job.
     host.revoked_principals = host.current_revocations()?;

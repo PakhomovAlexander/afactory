@@ -20,8 +20,8 @@ pub use af_extension::{
     InferenceTransport, InferenceTransportError, Invocation,
     MAX_OVERLAY_STDERR_BYTES as MAX_APPLY_DIAGNOSTIC_BYTES, MAX_STREAM_RESPONSE_BYTES,
     ReadOnlyMount, ReadPermit, ReadWriteMount, ReleasePoint, UnixMount, bound_diagnostic_utf8,
-    diagnostic_has_credential_material, node_prompt, receive_descriptors, recovered_response,
-    sanitize_diagnostic_text, screen_overlay_stderr,
+    check_inference_confinement, diagnostic_has_credential_material, node_prompt,
+    receive_descriptors, recovered_response, sanitize_diagnostic_text, screen_overlay_stderr,
 };
 #[cfg(all(unix, not(test)))]
 mod overlay;

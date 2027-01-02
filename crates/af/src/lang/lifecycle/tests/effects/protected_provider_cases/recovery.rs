@@ -1,4 +1,5 @@
 use super::*;
+use afl_engine::storage::{Allowance, EffectKey, EffectStateKind, FrameKey, ProviderStatus};
 
 #[test]
 fn owner_death_after_metered_provider_completion_preserves_usage_and_rejects_replay() {
@@ -18,6 +19,63 @@ fn owner_death_after_metered_provider_completion_preserves_usage_and_rejects_rep
         .unwrap();
     assert_eq!(output.status.code(), Some(86));
     assert!(service.join().unwrap().is_some());
+    assert_incomplete(&f, &listener, EffectStateKind::Completed, true);
+}
+
+#[test]
+fn metered_reply_rejected_by_afl_type_survives_restart_without_redispatch() {
+    if !can_confine() {
+        assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+        return;
+    }
+    for crash in [true, false] {
+        // The connector permits a string, but the pinned ReviewReport
+        // requires an integer. The reducer is the first to reject this value.
+        let value = json!({"blockers":"seven","summary":"private reply"});
+        let (f, listener) = prepared_with("codex-personal", PROVIDER_WORKFLOW, "{}", |f| {
+            let mut host: Value =
+                toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
+                    .unwrap();
+            let harness = &mut host["execution"]["providers"]["fixture"]["harness"];
+            harness["result_schema"]["properties"]["blockers"]["type"] =
+                json!(["integer", "string"]);
+            af_connector::Operation::new(
+                serde_json::from_value(harness["operation"].clone()).unwrap(),
+                &harness["result_schema"],
+            )
+            .unwrap()
+            .validate_result(&value)
+            .unwrap();
+            f.write("host.toml", &toml::to_string(&host).unwrap());
+        });
+        let socket = listener.try_clone().unwrap();
+        let reply = codex_completion_with("fixture-model", value);
+        let service = std::thread::spawn(move || fixture_reply(socket, |_| Some(reply)));
+        if crash {
+            let output = f
+                .protected(RUN)
+                .env("AF_TEST_INTERRUPT_AFTER_PROVIDER_TERMINAL", "1")
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(86));
+        } else {
+            assert_eq!(f.checked(RUN, 1)["code"], "E_INCOMPLETE_EXECUTION");
+        }
+        let request = service.join().unwrap().unwrap();
+        assert_eq!(
+            request["text"]["format"]["schema"]["properties"]["blockers"]["type"],
+            json!(["integer", "string"])
+        );
+        assert_incomplete(&f, &listener, EffectStateKind::Ambiguous, crash);
+    }
+}
+
+fn assert_incomplete(
+    f: &Fixture,
+    listener: &UnixListener,
+    expected_state: EffectStateKind,
+    crash: bool,
+) {
     let root = f.dir.path().join("control");
     let dir = root.join("records/job-1");
     let (_, id, _): (Value, String, Value) =
@@ -28,10 +86,26 @@ fn owner_death_after_metered_provider_completion_preserves_usage_and_rejects_rep
         assert!(store.checkpoint(&id, &terminal_frame()).unwrap().is_none());
         let snapshot = store.inspect_run(&id).unwrap().unwrap();
         assert_eq!(snapshot.effects.len(), 1);
-        assert_eq!(
-            snapshot.effects[0].state,
-            afl_engine::storage::EffectStateKind::Completed
-        );
+        let effect = &snapshot.effects[0];
+        assert_eq!(effect.state, expected_state);
+        if expected_state == EffectStateKind::Ambiguous {
+            let key = EffectKey {
+                authority_instance_id: effect.authority_id.clone(),
+                effect_id: effect.effect_id.clone(),
+            };
+            let usage = Some(Allowance {
+                cost_microusd: 148,
+                tokens: 52,
+            });
+            assert_eq!(
+                store.provider_terminal(&key).unwrap(),
+                Some((ProviderStatus::Completed, usage))
+            );
+            assert_eq!(store.provider_failure_usage(&key).unwrap(), usage);
+            assert!(store.execution_evidence(&id).is_err());
+            let frame = FrameKey::new("fk1:response").unwrap();
+            assert!(store.checkpoint(&id, &frame).unwrap().is_none());
+        }
         let db = rusqlite::Connection::open_with_flags(
             state.store_path(),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -52,12 +126,15 @@ fn owner_death_after_metered_provider_completion_preserves_usage_and_rejects_rep
         let rejection = f.checked(args, 1);
         assert_eq!(rejection["code"], "E_INCOMPLETE_EXECUTION");
         assert_eq!(rejection["publish"], false);
+        assert!(!rejection.to_string().contains("private reply"));
     }
-    assert!(!dir.join("failed").exists());
+    assert_eq!(dir.join("failed").exists(), !crash);
     for args in [&["resume", &id][..], verify] {
         assert_eq!(f.checked(args, 1)["code"], "E_INCOMPLETE_EXECUTION");
     }
     assert!(dir.join("failed").is_file());
+    assert!(!dir.join("result").exists());
+    assert!(!dir.join("ready").exists());
     assert!(!root.join("issued/job-1").exists());
     assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
     check_usage();

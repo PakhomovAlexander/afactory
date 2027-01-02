@@ -71,6 +71,15 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 const MAX_MOUNTS: usize = 8;
+#[cfg(unix)]
+const NONCE_BYTES: usize = 32;
+
+/// Check the same local prerequisites as an inference launch, without
+/// spawning a process or delivering any input.
+#[cfg(unix)]
+pub fn check_inference_confinement(program: &Path) -> Result<(), Error> {
+    confinement::command(program).map(drop)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -645,16 +654,13 @@ impl Connector {
                 handles.push(mount.handle(index, check_active)?);
             }
         }
-        let call = Call {
-            operation: invocation.operation.into(),
-            arguments: invocation.arguments,
-            mounts: handles,
-            permits: permit_token
-                .iter()
-                .chain(&inference_token)
-                .cloned()
-                .collect(),
-        };
+        let call = connector_call(
+            invocation.operation,
+            invocation.arguments,
+            handles,
+            permit_token.as_deref(),
+            inference_token.as_deref(),
+        );
         // Serialize before launch: invalid or oversized input never reaches an agent.
         let mut call_frame = Vec::new();
         let message = match (wait, durable) {
@@ -1010,8 +1016,28 @@ fn write_remaining(
 }
 
 #[cfg(unix)]
+fn connector_call(
+    operation: &str,
+    arguments: Value,
+    mounts: Vec<MountHandle>,
+    permit_token: Option<&str>,
+    inference_token: Option<&str>,
+) -> Call {
+    Call {
+        operation: operation.into(),
+        arguments,
+        mounts,
+        permits: permit_token
+            .into_iter()
+            .chain(inference_token)
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+#[cfg(unix)]
 fn nonce() -> Result<String, Error> {
-    let mut bytes = [0; 32];
+    let mut bytes = [0; NONCE_BYTES];
     getrandom::fill(&mut bytes).map_err(|_| Error::AgentFailed)?;
     Ok(hex(&bytes))
 }
