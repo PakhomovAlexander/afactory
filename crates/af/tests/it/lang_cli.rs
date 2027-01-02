@@ -422,6 +422,12 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ("af lang run-report preimage", Some(json!([]))),
         ("af lang run-report attach", Some(json!([]))),
         ("af lang run-report verify", Some(json!([]))),
+        ("af lang execution", None),
+        ("af lang execution verify", Some(json!([]))),
+        (
+            "af lang execution export",
+            Some(json!([{"state":"files","when":null}])),
+        ),
         (
             "af lang worker",
             Some(json!([{"state": "files", "when": null}])),
@@ -432,7 +438,7 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
     for (command, (name, writes)) in commands.iter().zip(expected) {
         assert_eq!(command["command"], name);
         assert_eq!(command["runnable"], writes.is_some());
-        let tokens = if name == "af lang run" {
+        let tokens = if matches!(name, "af lang run" | "af lang start") {
             "charges"
         } else {
             "free"
@@ -448,6 +454,47 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
             json!({"tokens": tokens, "charges_when": null, "writes": writes, "human": human})
         });
         assert_eq!(command["effects"], effects, "{name}");
+    }
+}
+
+#[test]
+fn installed_managed_job_cannot_choose_authority_or_prompt_for_a_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::fs::write(path.join("active.json"), r#"{"admitted":true}"#).unwrap();
+    for args in [
+        &[
+            "run",
+            "missing.afl",
+            "--job",
+            "expected-test-job",
+            "--approve-once",
+            "--json",
+        ][..],
+        &[
+            "execution",
+            "verify",
+            "--job",
+            "expected-test-job",
+            "--json",
+        ],
+    ] {
+        let output = af()
+            .current_dir(path)
+            .env("HOME", path)
+            .env("AF_TEST_EXECUTION_ROOT", path)
+            .env("XDG_STATE_HOME", path)
+            .args(["lang"])
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        let verdict: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(verdict["execution_verified"], false);
+        assert_eq!(verdict["publish"], false);
+        assert_ne!(verdict["code"], "E_INVALID_ADMISSION");
+        assert!(!path.join("afl").exists());
     }
 }
 

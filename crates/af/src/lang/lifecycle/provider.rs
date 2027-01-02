@@ -3,14 +3,17 @@
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use af_connector::protocol::InvocationMode;
 use af_connector::{
     Connector, Error, HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext,
-    InferenceEndpoint, InferenceTransport, InferenceTransportError, Invocation,
+    InferenceEndpoint, InferenceTransport, InferenceTransportError, Invocation, ReleasePoint,
     protocol::{
         AgentMessage, EffectClass, HostMessage, InferenceCall, InferenceMessage, InferenceRequest,
         InferenceResponse, InferenceResult, InferenceRole, InferenceUsage, read_frame, write_frame,
@@ -25,7 +28,7 @@ use afl_engine::{
         self,
         execution::{Adapter, Allowance, Call, DispatchKind, OperationPin},
     },
-    storage::{EffectRequest, FrameKey, MemoryScopeKey},
+    storage::{EffectRequest, FrameKey, MemoryScopeKey, ProviderStatus},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -34,6 +37,7 @@ use super::{
     LoadedPin, Result, digest, execution::ConnectorConfiguration, local_git::LocalGit, refused,
 };
 use crate::lang::config::{BudgetEnforcement, Provider};
+use crate::lang::managed::Access;
 
 pub(super) mod antigravity;
 pub(super) mod claude_subscription;
@@ -46,7 +50,7 @@ pub(super) mod kimi_cli;
 mod pi;
 pub(super) mod readonly_workspace;
 #[cfg(all(test, target_os = "linux"))]
-pub(super) use codex::protocol as codex_protocol;
+pub(super) use codex::{completion_bytes as codex_completion_bytes, protocol as codex_protocol};
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use pi::protocol as pi_protocol;
 
@@ -174,6 +178,56 @@ pub(super) fn json_schema_from_ir_type(ty: &Value) -> std::result::Result<Value,
         other => Err(format!(
             "AFL IR type kind `{other}` is not representable in provider JSON Schema"
         )),
+    }
+}
+
+/// A lower bound for the encoded result, including every mandatory AFL
+/// field. Domain strings may require more bytes, as may the configured
+/// JSON Schema. These placeholders are only for sizing and never returned.
+fn minimum_result_shape(ty: &Value, bare_nullable: bool) -> Value {
+    let spec = &ty["value"];
+    match ty["kind"].as_str() {
+        Some("schema" | "record") => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            Value::Object(
+                fields
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, field)| (key.clone(), minimum_result_shape(field, bare_nullable)))
+                    .collect(),
+            )
+        }
+        Some("tuple") => Value::Array(
+            spec.as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| minimum_result_shape(item, bare_nullable))
+                .collect(),
+        ),
+        Some("list") => Value::Array(Vec::new()),
+        Some("optional") => {
+            // A bare value (e.g. 0) can be shorter than null on the wire.
+            // A normalized {"some":...} cannot. Prefer null on ties so
+            // escaping the embedded JSON never overstates the lower bound.
+            if bare_nullable {
+                let inner = minimum_result_shape(spec, true);
+                if inner.to_string().len() < 4 {
+                    return inner;
+                }
+            }
+            Value::Null
+        }
+        Some("scalar") => match spec.as_str() {
+            Some("Bool") => Value::Bool(true),
+            Some("Int" | "Duration" | "Timestamp") => Value::from(0),
+            _ => Value::String(String::new()),
+        },
+        _ => Value::from(0),
     }
 }
 
@@ -581,6 +635,131 @@ impl Configuration {
         self.harness.repositories.contains(repository)
     }
 
+    /// A protected effect needs a single direct turn with observed usage.
+    /// The generic HTTPS broker returns no usage even with a hard reservation.
+    pub(super) fn supports_managed(&self, provider: &Provider) -> bool {
+        provider.backend == "codex-personal"
+            && matches!(provider.budget_enforcement, BudgetEnforcement::Hard)
+            && self.hard_cost_cap_microusd > 0
+            && self.codex.is_some()
+            && self.codex_implementer.is_none()
+            && self.pi.is_none()
+            && self.kimi_cli.is_none()
+    }
+
+    pub(super) fn supports_context_budget(&self, tokens: u64) -> bool {
+        let remaining = self.harness.ceiling.tokens.saturating_sub(tokens);
+        let output = remaining.min(u64::from(self.max_output_tokens));
+        tokens > 0
+            && output > 0
+            && self
+                .model_route()
+                .and_then(|route| route.pricing.maximum(tokens, output))
+                .is_some_and(|amount| amount <= self.hard_cost_cap_microusd)
+    }
+
+    /// Check the actual serialized single-turn request before spending the
+    /// one-use job. The adapter repeats these checks on the live invocation.
+    pub(super) fn check_fixed_request(
+        &self,
+        id: &str,
+        mut arguments: Value,
+        result_type: &Value,
+    ) -> reducer::Result<()> {
+        let route = self.codex.as_ref().ok_or(Error::InvalidDeclaration)?;
+        if !super::protected::supports_resolved_context(&arguments["context"]) {
+            return Err(Error::InvalidArguments.into());
+        }
+        let input = arguments["context"]["max_tokens"]
+            .as_u64()
+            .ok_or(afl_engine::storage::Error::Budget)?;
+        let ceiling = self.harness.ceiling;
+        let output = output_capacity(ceiling, input, self.max_output_tokens)?;
+        arguments["model"] = Value::String(route.model.clone());
+        arguments["effort"] = Value::String(route.effort.clone());
+        arguments["max_output_tokens"] = Value::from(output);
+        if self.has_declared_context(&arguments) {
+            // Protected contexts cannot have mounts or workspace access.
+            context::prepare(None, &mut arguments, self.max_request_bytes, None)?;
+        }
+        let derived;
+        let schema = match self.harness.result_schema.as_ref() {
+            Some(schema) => schema,
+            None => {
+                derived =
+                    json_schema_from_ir_type(result_type).map_err(|_| Error::InvalidDeclaration)?;
+                &derived
+            }
+        };
+        af_connector::Operation::new(self.harness.operation.clone(), schema)?
+            .validate_arguments(&arguments)?;
+        // Independent limits cover the raw result and the broker envelope.
+        // Derived schemas additionally bound the normalized AFL result.
+        // The permit's response cap already reserves framing overhead for
+        // every byte encoded as a JSON integer in the return RPC.
+        let minimum = minimum_result_shape(result_type, true);
+        let result_limit = self.harness.operation.max_result_bytes;
+        if minimum.to_string().len() > result_limit
+            || codex::completion_bytes(&minimum).len() > self.max_response_bytes
+            || (self.harness.result_schema.is_none()
+                && minimum_result_shape(result_type, false).to_string().len() > result_limit)
+        {
+            return Err(Error::InvalidDeclaration.into());
+        }
+        let request = inference_request(&arguments)?;
+        let body = bounded_model_body(&request, schema, false, self.max_request_bytes, input)?;
+        check_worst_case_budget(
+            &route.pricing,
+            body.len() as u64,
+            input,
+            u64::from(output),
+            1,
+            ceiling,
+            Some(self.hard_cost_cap_microusd),
+        )?;
+        // The RPC retains role/input alongside their rendered messages.
+        // Validate both frames with the real static binding. A live deadline
+        // and challenge are created only when the adapter actually dispatches.
+        self.inference_binding(id, &arguments, &route.model, &route.effort, output, 0)?
+            .check_managed_call(arguments, request)?;
+        Ok(())
+    }
+
+    pub(super) fn check_managed_confinement(&self) -> std::result::Result<(), Error> {
+        #[cfg(test)]
+        if std::env::var_os("AF_TEST_MISSING_CONFINEMENT_LAUNCHER").is_some() {
+            return Err(Error::ConfinementUnavailable);
+        }
+        af_connector::check_inference_confinement(&self.harness.executable)
+    }
+
+    fn inference_binding(
+        &self,
+        id: &str,
+        arguments: &Value,
+        model: &str,
+        effort: &str,
+        max_output_tokens: u32,
+        deadline_unix_ms: u64,
+    ) -> reducer::Result<InferenceBinding> {
+        Ok(InferenceBinding {
+            operation: AGENT.into(),
+            resource: id.into(),
+            arguments_digest: schema_digest(arguments)?,
+            harness_digest: self.harness.executable_digest.clone(),
+            provider: id.into(),
+            endpoint: self.endpoint.clone(),
+            environment_digest: self.environment_digest.clone(),
+            model: model.into(),
+            effort: effort.into(),
+            max_request_bytes: self.max_request_bytes,
+            max_response_bytes: self.max_response_bytes,
+            max_output_tokens,
+            deadline_unix_ms,
+            attempts: 1,
+        })
+    }
+
     pub(super) fn declaration(
         &self,
         id: &str,
@@ -794,6 +973,7 @@ impl Configuration {
             connector,
             bearer,
             signer,
+            managed: None,
         };
         if let Some(cli) = &self.kimi_cli {
             cli.verify(settings)?;
@@ -836,6 +1016,67 @@ pub(super) struct ProviderAdapter<'a> {
     connector: Option<Connector>,
     bearer: String,
     signer: minisign::SecretKey,
+    managed: Option<Arc<ManagedInvocation>>,
+}
+
+struct ManagedInvocation {
+    access: Access,
+    run: RunContext,
+    trust: VerifiedTrust,
+}
+
+impl ManagedInvocation {
+    fn acquire(&self, point: ReleasePoint, blocked: &AtomicBool) -> Option<Box<dyn Send + Sync>> {
+        let point = match point {
+            ReleasePoint::Check => "check",
+            ReleasePoint::Harness => "harness",
+            ReleasePoint::Provider => "provider",
+        };
+        match super::protected::checked_release_at(&self.access, &self.run, &self.trust, point) {
+            Ok(lock) => Some(Box::new(lock)),
+            Err(afl_engine::approval::Error::Trust("E_OWNER_DENIED")) => None,
+            Err(_) => {
+                blocked.store(true, Ordering::Release);
+                None
+            }
+        }
+    }
+}
+
+// Never share a delivery observation across calls on the same provider.
+#[derive(Default)]
+struct ManagedAttempt {
+    sent: bool,
+    blocked: Arc<AtomicBool>,
+}
+
+impl ManagedAttempt {
+    fn classify(&self, cause: reducer::Error) -> reducer::Error {
+        if self.sent
+            || matches!(
+                cause,
+                reducer::Error::ProviderTerminal { .. }
+                    | reducer::Error::ObservedProviderUsage { .. }
+            )
+        {
+            return cause;
+        }
+        // A confirmed denial is a refusal. A withdrawn job still blocks
+        // publication of that refusal at the claim-bound release check.
+        let status = if self.blocked.load(Ordering::Acquire)
+            || cause
+                .managed_authority_block()
+                .is_some_and(|code| code != "E_OWNER_DENIED")
+        {
+            ProviderStatus::Blocked
+        } else {
+            ProviderStatus::NotSent
+        };
+        reducer::Error::ProviderTerminal {
+            status,
+            usage: None,
+        }
+    }
 }
 
 struct ProviderWorkerHandler<'a> {
@@ -959,6 +1200,7 @@ impl ProviderWorkerHandler<'_> {
                     .and_then(|transport| transport.with_invocation(identity, mode))
                     .map_err(|error| error.to_string())?,
                 fence,
+                None,
             )
             .map(|(value, usage)| (value, usage.map(Into::into)))
             .map_err(|error| match error {
@@ -1042,12 +1284,10 @@ impl ProviderAdapter<'_> {
     }
 
     fn output_tokens(&self, call: &Call<'_>) -> reducer::Result<u32> {
-        let remaining = call.arguments["context"]["max_tokens"]
+        let input = call.arguments["context"]["max_tokens"]
             .as_u64()
-            .and_then(|tokens| call.pin.ceiling.tokens.checked_sub(tokens))
-            .filter(|remaining| *remaining > 0)
             .ok_or(afl_engine::storage::Error::Budget)?;
-        Ok(remaining.min(u64::from(self.config.max_output_tokens)) as u32)
+        output_capacity(call.pin.ceiling, input, self.config.max_output_tokens)
     }
 
     fn https(&self) -> std::result::Result<HttpsInference, Error> {
@@ -1060,17 +1300,25 @@ impl ProviderAdapter<'_> {
     }
 }
 
-impl Adapter for ProviderAdapter<'_> {
-    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
-        self.dispatch_with_usage(call, effect)
-            .map(|(value, _)| value)
-    }
-
-    fn dispatch_with_usage(
+impl ProviderAdapter<'_> {
+    fn dispatch_attempt(
         &self,
         call: &Call<'_>,
         effect: &EffectRequest,
+        attempt: Option<&mut ManagedAttempt>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
+        if let Some(guard) = &self.managed {
+            if effect.run_id != guard.run.run_id
+                || call.pool_target.is_some()
+                || !super::protected::supports_resolved_context(&call.arguments["context"])
+            {
+                return Err(reducer::Error::Invalid("E_PROTECTED_ROUTE_UNAVAILABLE"));
+            }
+            guard
+                .access
+                .check_effect(effect)
+                .map_err(reducer::Error::Invalid)?;
+        }
         let start = Instant::now();
         let mut arguments = call.arguments.clone();
         arguments["model"] = Value::String(self.settings.model.clone());
@@ -1136,7 +1384,27 @@ impl Adapter for ProviderAdapter<'_> {
         if self.config.model_route().is_some() {
             arguments["max_output_tokens"] = Value::from(output);
         }
-        self.turn(call, arguments, deadline, output, None)
+        self.turn(call, arguments, deadline, output, None, attempt)
+    }
+}
+
+impl Adapter for ProviderAdapter<'_> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        self.dispatch_with_usage(call, effect)
+            .map(|(value, _)| value)
+    }
+
+    fn dispatch_with_usage(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+    ) -> reducer::Result<(Value, Option<Allowance>)> {
+        if self.managed.is_none() {
+            return self.dispatch_attempt(call, effect, None);
+        }
+        let mut attempt = ManagedAttempt::default();
+        self.dispatch_attempt(call, effect, Some(&mut attempt))
+            .map_err(|cause| attempt.classify(cause))
     }
 
     fn reconcile(
@@ -1168,6 +1436,25 @@ impl Adapter for ProviderAdapter<'_> {
 }
 
 impl ProviderAdapter<'_> {
+    pub(super) fn with_managed(
+        mut self,
+        access: Option<&Access>,
+        run: &RunContext,
+        trust: &VerifiedTrust,
+    ) -> Result<Self> {
+        if let Some(access) = access {
+            if !self.config.supports_managed(self.settings) {
+                return Err(refused("E_PROTECTED_ROUTE_UNAVAILABLE"));
+            }
+            self.managed = Some(Arc::new(ManagedInvocation {
+                access: access.clone(),
+                run: run.clone(),
+                trust: trust.clone(),
+            }));
+        }
+        Ok(self)
+    }
+
     pub(super) fn materialize_memory_context(
         &self,
         call: &Call<'_>,
@@ -1187,8 +1474,9 @@ impl ProviderAdapter<'_> {
         arguments: &Value,
         deadline: Instant,
         max_output_tokens: u32,
+        attempt: Option<&ManagedAttempt>,
     ) -> reducer::Result<af_connector::InferencePermit> {
-        let deadline_unix_ms = super::now()
+        let mut deadline_unix_ms = super::now()
             .ok()
             .and_then(|ms| u64::try_from(ms).ok())
             .and_then(|ms| {
@@ -1198,22 +1486,20 @@ impl ProviderAdapter<'_> {
                 )
             })
             .ok_or(reducer::Error::Deadline)?;
-        let challenge = InferenceChallenge::new(InferenceBinding {
-            operation: AGENT.into(),
-            resource: self.id.into(),
-            arguments_digest: schema_digest(arguments)?,
-            harness_digest: self.config.harness.executable_digest.clone(),
-            provider: self.id.into(),
-            endpoint: self.config.endpoint.clone(),
-            environment_digest: self.config.environment_digest.clone(),
-            model: self.settings.model.clone(),
-            effort: self.settings.reasoning_effort.clone(),
-            max_request_bytes: self.config.max_request_bytes,
-            max_response_bytes: self.config.max_response_bytes,
+        if let Some(guard) = &self.managed {
+            deadline_unix_ms = deadline_unix_ms.min(
+                u64::try_from(guard.access.job.expires_at_ms)
+                    .map_err(|_| reducer::Error::Deadline)?,
+            );
+        }
+        let challenge = InferenceChallenge::new(self.config.inference_binding(
+            self.id,
+            arguments,
+            &self.settings.model,
+            &self.settings.reasoning_effort,
             max_output_tokens,
             deadline_unix_ms,
-            attempts: 1,
-        })?;
+        )?)?;
         let grant = challenge.grant().clone();
         let signature = minisign::sign(
             None,
@@ -1223,11 +1509,16 @@ impl ProviderAdapter<'_> {
             None,
         )
         .map_err(|_| Error::PermitDenied)?;
-        Ok(challenge.authorize(
+        let permit = challenge.authorize(
             &grant,
             &signature.into_string(),
             &self.config.minisign_public_key,
-        )?)
+        )?;
+        if let Some(guard) = self.managed.clone() {
+            let blocked = attempt.ok_or(Error::PermitDenied)?.blocked.clone();
+            return Ok(permit.with_release_guard_at(move |point| guard.acquire(point, &blocked))?);
+        }
+        Ok(permit)
     }
 
     fn turn(
@@ -1237,6 +1528,7 @@ impl ProviderAdapter<'_> {
         deadline: Instant,
         max_output_tokens: u32,
         result_schema: Option<&Value>,
+        attempt: Option<&mut ManagedAttempt>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let https = self.https()?;
         call.with_local_worker_fence_usage(|fence| {
@@ -1248,6 +1540,7 @@ impl ProviderAdapter<'_> {
                 result_schema,
                 https,
                 fence,
+                attempt,
             )
         })
     }
@@ -1262,6 +1555,7 @@ impl ProviderAdapter<'_> {
         result_schema: Option<&Value>,
         mut https: HttpsInference,
         fence: Option<&af_connector::WorkerFence>,
+        attempt: Option<&mut ManagedAttempt>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         self.materialize_memory_context(call, &mut arguments)?;
         let derived_schema = match result_schema {
@@ -1350,7 +1644,8 @@ impl ProviderAdapter<'_> {
                 Ok(val)
             }
         };
-        let permit = self.inference_permit(&arguments, deadline, max_output_tokens)?;
+        let permit =
+            self.inference_permit(&arguments, deadline, max_output_tokens, attempt.as_deref())?;
         let invocation = Invocation {
             operation: AGENT,
             arguments,
@@ -1374,10 +1669,30 @@ impl ProviderAdapter<'_> {
                 hard_cost_cap_microusd: hard_cap,
                 expected_body,
                 usage: None,
+                managed_terminal: None,
+                #[cfg(test)]
+                fixture_sent: false,
             };
             let result = active_connector
                 .invoke_inference_fenced(invocation, vec![], permit, &mut transport, fence)
                 .and_then(normalize_if_derived);
+            if let Some(attempt) = attempt {
+                attempt.sent = transport.https.managed_request_sent();
+                #[cfg(test)]
+                {
+                    attempt.sent |= transport.fixture_sent;
+                }
+            }
+            if let Some(status) = transport.managed_terminal
+                && (status != ProviderStatus::Completed
+                    || transport.usage.is_none()
+                    || result.is_err())
+            {
+                return Err(reducer::Error::ProviderTerminal {
+                    status,
+                    usage: transport.usage,
+                });
+            }
             return with_observed_usage(result.map_err(Into::into), transport.usage);
         }
         #[cfg(test)]
@@ -1496,6 +1811,56 @@ struct ModelTransport<'a> {
     hard_cost_cap_microusd: Option<u64>,
     expected_body: String,
     usage: Option<Allowance>,
+    managed_terminal: Option<ProviderStatus>,
+    #[cfg(test)]
+    fixture_sent: bool,
+}
+
+fn discarded_turn(
+    bytes: &[u8],
+    model: &str,
+    pricing: &Pricing,
+) -> Option<(ProviderStatus, Option<Allowance>)> {
+    let observed = codex::observe(bytes, model, pricing).ok()?;
+    Some((observed.status, observed.meter.map(|(_, charge)| charge)))
+}
+
+impl ModelTransport<'_> {
+    fn post(
+        &mut self,
+        context: InferenceContext<'_>,
+        body: &str,
+        model: &str,
+    ) -> std::result::Result<Vec<u8>, InferenceTransportError> {
+        // A screened reply can still settle the turn. Use the ordinary
+        // authenticated-stream parser and retain only typed observations.
+        let observe_discard = |bytes: &[u8]| {
+            if self.adapter.managed.is_some()
+                && let Some((status, usage)) = discarded_turn(bytes, model, self.pricing)
+            {
+                self.managed_terminal = Some(status);
+                self.usage = usage;
+            }
+        };
+        #[cfg(test)]
+        if let Some(socket) = &self.adapter.config.fixture_socket {
+            if self.adapter.managed.is_some() {
+                let bytes = FixtureTransport::post(socket, context, body, &mut self.fixture_sent)?;
+                return self.https.screen_managed_response(bytes, observe_discard);
+            }
+            return FixtureTransport {
+                path: socket,
+                https: &self.https,
+            }
+            .exchange(context, body);
+        }
+        self.https.post_json_stream_observed(
+            context,
+            body,
+            af_connector::MAX_STREAM_RESPONSE_BYTES,
+            observe_discard,
+        )
+    }
 }
 
 impl InferenceTransport for ModelTransport<'_> {
@@ -1529,21 +1894,7 @@ impl InferenceTransport for ModelTransport<'_> {
             self.hard_cost_cap_microusd,
         )
         .map_err(|_| InferenceTransportError)?;
-        // The request and parser are the same for production HTTPS and the disposable fixture.
-        #[cfg(test)]
-        let bytes = if let Some(socket) = &self.adapter.config.fixture_socket {
-            FixtureTransport {
-                path: socket,
-                https: &self.https,
-            }
-            .exchange(context, &body)?
-        } else {
-            self.https.post_json(context, &body)?
-        };
-        #[cfg(not(test))]
-        let bytes =
-            self.https
-                .post_json_stream(context, &body, af_connector::MAX_STREAM_RESPONSE_BYTES)?;
+        let bytes = self.post(context, &body, &request.model)?;
         if pi {
             // Screen the public value, including escapes decoded by the native parser.
             let (value, usage) =
@@ -1563,15 +1914,15 @@ impl InferenceTransport for ModelTransport<'_> {
             }
             return Ok(response);
         }
-        let response = codex::terminal(&bytes)?;
-        let usage: codex::Usage = serde_json::from_value(response["usage"].clone())
-            .map_err(|_| InferenceTransportError)?;
-        if response["service_tier"] == "default" && response["model"] == request.model {
-            self.usage = usage.allowance(self.pricing);
+        let observed = codex::observe(&bytes, &request.model, self.pricing)?;
+        if self.adapter.managed.is_some() {
+            self.managed_terminal = Some(observed.status);
         }
+        let (usage, charge) = observed.meter.ok_or(InferenceTransportError)?;
+        self.usage = Some(charge);
+        let response = observed.response;
         if !context.is_active()
-            || self.usage.is_none()
-            || response["status"] != "completed"
+            || observed.status != ProviderStatus::Completed
             || serde_json::to_string(&response)
                 .map_err(|_| InferenceTransportError)?
                 .contains(&self.adapter.bearer)
@@ -1663,6 +2014,15 @@ fn inference_request(arguments: &Value) -> std::result::Result<InferenceRequest,
     })
 }
 
+fn output_capacity(ceiling: Allowance, input: u64, max_output_tokens: u32) -> reducer::Result<u32> {
+    let remaining = ceiling
+        .tokens
+        .checked_sub(input)
+        .filter(|remaining| *remaining > 0)
+        .ok_or(afl_engine::storage::Error::Budget)?;
+    Ok(remaining.min(u64::from(max_output_tokens)) as u32)
+}
+
 fn check_worst_case_budget(
     pricing: &Pricing,
     body_bytes: u64,
@@ -1722,6 +2082,146 @@ fn bounded_model_body(
         return Err(afl_engine::storage::Error::Budget.into());
     }
     Ok(body)
+}
+
+#[test]
+fn screening_withholds_the_stream_and_keeps_only_valid_terminal_observations() {
+    use serde_json::json;
+    let transport = HttpsInference::new(
+        "fixture".into(),
+        InferenceEndpoint {
+            hostname: "fixture.invalid".into(),
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 443,
+            path: "/inference".into(),
+        },
+        digest(b"fixture"),
+        "fixture-bearer".into(),
+    )
+    .unwrap();
+    let pricing = Pricing {
+        input: 2_000_000,
+        cached_input: 1_000_000,
+        output: 5_000_000,
+    };
+    let screen = |event: &str| {
+        let bytes = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"fixture-bearer\"}}\n\n{event}"
+        );
+        let mut observation = None;
+        let result = transport.screen_managed_response(bytes.into_bytes(), |discarded| {
+            observation = discarded_turn(discarded, "fixture-model", &pricing);
+        });
+        assert!(result.is_err());
+        observation
+    };
+    let terminal = |status: &str, model: &str, total: u64| {
+        let event = json!({
+            "type": format!("response.{status}"),
+            "response": {
+                "status": status, "model": model, "service_tier":"default",
+                "usage": {"input_tokens":36,"input_tokens_details":{"cached_tokens":4},
+                    "output_tokens":16,"total_tokens":total}
+            }
+        });
+        format!("data: {event}\n\n")
+    };
+    let charge = Some(Allowance {
+        cost_microusd: 148,
+        tokens: 52,
+    });
+    for (status, expected) in [
+        ("completed", ProviderStatus::Completed),
+        ("failed", ProviderStatus::Failed),
+        ("incomplete", ProviderStatus::Incomplete),
+    ] {
+        let event = terminal(status, "fixture-model", 52);
+        assert_eq!(screen(&event), Some((expected, charge)));
+        assert_eq!(
+            screen(&terminal(status, "other-model", 52)),
+            Some((expected, None))
+        );
+        assert_eq!(
+            screen(&terminal(status, "fixture-model", 51)),
+            Some((expected, None))
+        );
+        assert_eq!(screen(&event.repeat(2)), None);
+    }
+    assert_eq!(screen(""), None);
+    assert_eq!(screen("data: {\n\n"), None);
+    assert_eq!(
+        transport
+            .screen_managed_response(b"clean".to_vec(), |_| panic!())
+            .unwrap(),
+        b"clean"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn minimum_result_shape_counts_required_keys_and_nullable_wire_values() {
+    use serde_json::json;
+    let integer = json!({"kind":"scalar","value":"Int"});
+    let text = json!({"kind":"scalar","value":"Text"});
+    let ty = json!({"kind":"schema","value":["fixture",{
+        "fields":{"kind":"tuple","value":[
+            {"kind":"optional","value":integer},
+            {"kind":"optional","value":{"kind":"tuple","value":[text]}},
+            {"kind":"list","value":text},
+            {"kind":"record","value":{"ok":{"kind":"scalar","value":"Bool"}}}
+        ]}
+    }]});
+    let wire = minimum_result_shape(&ty, true);
+    assert_eq!(wire, json!({"fields":[0,null,[],{"ok":true}]}));
+    assert_eq!(
+        minimum_result_shape(&ty, false),
+        json!({"fields":[null,null,[],{"ok":true}]})
+    );
+    // [""] and null tie in raw JSON, but quoting the former takes more space.
+    let alternative = json!({"fields":[0,[""],[],{"ok":true}]});
+    assert_eq!(wire.to_string().len(), alternative.to_string().len());
+    assert!(codex::completion_bytes(&wire).len() < codex::completion_bytes(&alternative).len());
+}
+
+#[cfg(test)]
+#[test]
+fn unsent_refusal_and_transient_block_never_replace_wire_evidence() {
+    use reducer::Error::ProviderTerminal;
+    let mut attempt = ManagedAttempt::default();
+    let refused = || reducer::Error::Connector(Error::PermitDenied);
+    assert!(matches!(
+        attempt.classify(afl_engine::storage::Error::Budget.into()),
+        ProviderTerminal {
+            status: ProviderStatus::NotSent,
+            usage: None
+        }
+    ));
+    attempt.blocked.store(true, Ordering::Release);
+    assert!(matches!(
+        attempt.classify(refused()),
+        ProviderTerminal {
+            status: ProviderStatus::Blocked,
+            usage: None
+        }
+    ));
+    // The same error after a positive request write goes to the reducer's
+    // unresolved dispatch path. A provider terminal always takes precedence.
+    attempt.sent = true;
+    assert!(matches!(
+        attempt.classify(refused()),
+        reducer::Error::Connector(Error::PermitDenied)
+    ));
+    let completed = ProviderTerminal {
+        status: ProviderStatus::Completed,
+        usage: None,
+    };
+    assert!(matches!(
+        attempt.classify(completed),
+        ProviderTerminal {
+            status: ProviderStatus::Completed,
+            usage: None
+        }
+    ));
 }
 
 #[cfg(test)]
@@ -2158,7 +2658,7 @@ impl FixtureTransport<'_> {
         body: &str,
     ) -> std::result::Result<Vec<u8>, InferenceTransportError> {
         let Some((identity, mode)) = self.https.invocation() else {
-            return Self::post(self.path, context, body);
+            return Self::post(self.path, context, body, &mut false);
         };
         let request = match mode {
             InvocationMode::Execute => {
@@ -2166,7 +2666,7 @@ impl FixtureTransport<'_> {
             }
             InvocationMode::Reconcile => serde_json::json!({"method":"GET", "identity":identity}),
         };
-        let bytes = Self::post(self.path, context, &request.to_string())?;
+        let bytes = Self::post(self.path, context, &request.to_string(), &mut false)?;
         match mode {
             InvocationMode::Execute => Ok(bytes),
             InvocationMode::Reconcile => af_connector::recovered_response(&bytes, identity),
@@ -2177,6 +2677,7 @@ impl FixtureTransport<'_> {
         path: &Path,
         context: InferenceContext<'_>,
         body: &str,
+        sent: &mut bool,
     ) -> std::result::Result<Vec<u8>, InferenceTransportError> {
         use std::{
             io::{self, Read, Write},
@@ -2184,6 +2685,7 @@ impl FixtureTransport<'_> {
             os::unix::net::UnixStream,
         };
 
+        super::tests::protected_cases::change_authority_at("fixture-provider-send");
         if !context.is_active() || !context.binding.endpoint.address.is_loopback() {
             return Err(InferenceTransportError);
         }
@@ -2195,9 +2697,18 @@ impl FixtureTransport<'_> {
         socket
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .map_err(|_| InferenceTransportError)?;
-        socket
-            .write_all(body.as_bytes())
-            .map_err(|_| InferenceTransportError)?;
+        let mut bytes = body.as_bytes();
+        while !bytes.is_empty() {
+            let _guard = context
+                .acquire_release()
+                .map_err(|_| InferenceTransportError)?;
+            let n = socket.write(bytes).map_err(|_| InferenceTransportError)?;
+            if n == 0 {
+                return Err(InferenceTransportError);
+            }
+            *sent = true;
+            bytes = &bytes[n..];
+        }
         socket
             .shutdown(Shutdown::Write)
             .map_err(|_| InferenceTransportError)?;

@@ -21,6 +21,8 @@ const DEV_PRINCIPAL: &str = "principal:afl-local-dev";
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Host {
+    #[serde(skip)]
+    pub(super) managed: Option<crate::lang::managed::Access>,
     #[serde(default)]
     pub(super) allow_unsafe_local_trust: bool,
     anchor: Option<TrustAnchor>,
@@ -213,12 +215,26 @@ impl Host {
             .map(|p| p.to_codex_subscription(env_provider, system_ws(&p.readonly_workspace), false))
     }
 
-    pub(super) fn publication_revocations(&self) -> Result<BTreeSet<String>> {
-        let mut current = Self::read()?
-            .ok_or_else(|| refused("publication host admission is unavailable"))?
-            .revoked_principals;
+    pub(super) fn current_revocations(&self) -> Result<BTreeSet<String>> {
+        let mut current = Self::live_revocations()?;
         current.extend(self.revoked_principals.iter().cloned());
         Ok(current)
+    }
+
+    pub(super) fn live_revocations() -> Result<BTreeSet<String>> {
+        Ok(Self::read()?
+            .ok_or_else(|| refused("host admission is unavailable"))?
+            .revoked_principals)
+    }
+
+    pub(super) fn generation() -> Result<super::managed::Generation> {
+        #[cfg(test)]
+        if let Some(path) = std::env::var_os("AF_TEST_AFL_HOST_FILE") {
+            return super::managed::generation(&File::open(path).map_err(refused)?)
+                .map_err(refused);
+        }
+        let path = fs::canonicalize(HOST_ADMISSION).map_err(refused)?;
+        super::managed::generation(&root_file(&path)?).map_err(refused)
     }
 
     fn read() -> Result<Option<Self>> {
@@ -532,6 +548,11 @@ protected_paths = []
 }
 
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let file = stage_new(path, bytes)?;
+    publish_new(path, file)
+}
+
+pub(super) fn stage_new(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -539,6 +560,14 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent).map_err(refused)?;
     file.write_all(bytes).map_err(refused)?;
     file.as_file().sync_all().map_err(refused)?;
+    Ok(file)
+}
+
+pub(super) fn publish_new(path: &Path, file: tempfile::NamedTempFile) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     file.persist_noclobber(path).map_err(refused)?;
     File::open(parent)
         .and_then(|directory| directory.sync_all())

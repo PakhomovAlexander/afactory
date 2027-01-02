@@ -110,6 +110,7 @@ fn fleet_run(args: &FleetRunArgs) -> i32 {
 
     if target == "local" {
         let local_args = RunArgs {
+            job: None,
             file: args.file.clone(),
             env: args.env.clone(),
             inputs: args.inputs.clone(),
@@ -126,6 +127,10 @@ fn fleet_run(args: &FleetRunArgs) -> i32 {
             json: args.json,
         };
         return crate::lang::run(&crate::lang::Command::Run(local_args));
+    }
+    // Check before copying any workflow, environment or input bytes to SSH.
+    if crate::lang::managed::enrolled() {
+        return crate::lang::managed::blocked("E_PROTECTED_ROUTE_UNAVAILABLE", args.json);
     }
 
     match run_remote(&target, args) {

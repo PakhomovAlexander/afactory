@@ -8,6 +8,8 @@ use ed25519_dalek::{Signer, SigningKey};
 
 use super::*;
 
+pub(super) mod protected_cases;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod kimi_cli_cases;
 
@@ -2768,6 +2770,7 @@ mod effects {
     #[cfg(target_os = "linux")]
     mod installed_suspend_wait;
     mod local_git_cases;
+    mod protected_provider_cases;
     mod subrun_cases;
 
     const LOCAL: &str = "@std/notify@1.send@1";
@@ -9660,7 +9663,8 @@ workflow simple {
         );
     }
 
-    let sock_path = f.dir.path().join("export.sock");
+    // Leave room for the physical macOS temporary path and AF's check directory.
+    let sock_path = f.dir.path().join("s");
     let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
     let refuse_socket = f.run(
         &[

@@ -564,6 +564,8 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang run-report attach", READS),
     ("af lang run-report preimage", READS),
     ("af lang run-report verify", READS),
+    ("af lang execution verify", READS),
+    ("af lang execution export", writes(&[(Files, None)])),
     // The offline AFL commands dispatch before AF's self-management and Store setup.
     ("af lang init", writes(&[(Files, None)])),
     ("af lang pkg lock", writes(&[(Files, None)])),
@@ -582,7 +584,14 @@ pub(crate) const EFFECTS: &[(&str, Effects)] = &[
     ("af lang trust-preimage", READS),
     ("af lang auth-challenge", writes(&[(Store, None)])),
     ("af lang pin", writes(&[(Store, None)])),
-    ("af lang start", writes(&[(Store, None)])),
+    (
+        "af lang start",
+        Effects {
+            tokens: Tokens::Charges(None),
+            writes: &[(Store, None)],
+            human: &[],
+        },
+    ),
     ("af lang status", READS),
     ("af lang wait", READS),
     ("af lang watch", READS),

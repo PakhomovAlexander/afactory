@@ -14,7 +14,10 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod managed;
 
 pub const MAX_STREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -60,6 +63,38 @@ pub struct InferenceBinding {
 }
 
 impl InferenceBinding {
+    /// Validate a mount-free, single-inference exchange before a job is spent.
+    /// Deadlines, fresh nonces, signatures and authorization stay at dispatch.
+    pub fn check_managed_call(
+        &self,
+        arguments: serde_json::Value,
+        request: InferenceRequest,
+    ) -> Result<(), Error> {
+        use crate::protocol::{AgentMessage, HostMessage, InferenceCall, write_frame};
+
+        if !self.valid() || !self.allows(&request) {
+            return Err(Error::PermitDenied);
+        }
+        // An opaque permit handle is always hex with this fixed encoded
+        // width. The sizing value is never issued, stored or sent.
+        let permit = hex(&[0; crate::NONCE_BYTES]);
+        let call =
+            crate::connector_call(&self.operation, arguments, Vec::new(), None, Some(&permit));
+        write_frame(&mut std::io::sink(), &HostMessage::Call(call))?;
+        write_frame(
+            &mut std::io::sink(),
+            &AgentMessage::Inference(InferenceCall { permit, request }),
+        )
+    }
+
+    fn allows(&self, request: &InferenceRequest) -> bool {
+        request.model == self.model
+            && request.effort == self.effort
+            && !request.messages.is_empty()
+            && (1..=self.max_output_tokens).contains(&request.max_output_tokens)
+            && serde_json::to_vec(request).is_ok_and(|bytes| bytes.len() <= self.max_request_bytes)
+    }
+
     fn valid(&self) -> bool {
         [
             &self.operation,
@@ -148,14 +183,99 @@ impl InferenceChallenge {
             minisign_verify::Signature::decode(signature).map_err(|_| Error::PermitDenied)?;
         key.verify(&signed.signing_bytes()?, &signature, false)
             .map_err(|_| Error::PermitDenied)?;
-        Ok(InferencePermit(self.0))
+        Ok(InferencePermit(self.0, None))
     }
 }
 
 /// Verified, in-memory, single-use authority. Only an opaque handle crosses the RPC boundary.
-pub struct InferencePermit(InferenceGrant);
+pub struct InferencePermit(InferenceGrant, Option<Arc<ReleaseCheck>>);
+
+pub(crate) type ReleaseGuard = Box<dyn Send + Sync>;
+
+/// One shared denial latch for both halves of the managed connector.
+pub struct ReleaseCheck {
+    acquire: Box<dyn Fn(ReleasePoint) -> Option<ReleaseGuard> + Send + Sync>,
+    closed: Mutex<bool>,
+}
+
+/// Hold both the local release boundary and the host's authority guard
+/// through one nonblocking write. Release the mutex before dropping the
+/// externally supplied guard.
+pub struct ReleaseLease<'a> {
+    _boundary: MutexGuard<'a, bool>,
+    _authority: ReleaseGuard,
+}
+
+impl ReleaseCheck {
+    fn new(acquire: impl Fn(ReleasePoint) -> Option<ReleaseGuard> + Send + Sync + 'static) -> Self {
+        Self {
+            acquire: Box::new(acquire),
+            closed: Mutex::new(false),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.lock().map_or(true, |closed| *closed)
+    }
+
+    pub(crate) fn acquire(&self, point: ReleasePoint) -> Option<ReleaseLease<'_>> {
+        if self.is_closed() {
+            return None;
+        }
+        // Reading authority can stall. Do that outside the mutex so another
+        // thread can refuse the invocation while this lookup is in progress.
+        let authority = (self.acquire)(point);
+        let mut closed = self.closed.lock().ok()?;
+        if *closed || authority.is_none() {
+            *closed = true;
+            return None;
+        }
+        Some(ReleaseLease {
+            _boundary: closed,
+            _authority: authority?,
+        })
+    }
+
+    pub(crate) fn close(&self) {
+        if let Ok(mut closed) = self.closed.lock() {
+            *closed = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleasePoint {
+    Check,
+    Harness,
+    Provider,
+}
 
 impl InferencePermit {
+    /// Acquire a host-side guard that excludes authority updates through one
+    /// nonblocking send. Failure permanently closes this single-use permit.
+    pub fn with_release_guard(
+        self,
+        acquire: impl Fn() -> Option<ReleaseGuard> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        self.with_release_guard_at(move |_| acquire())
+    }
+
+    /// Identify the protected write independently of setup and liveness checks.
+    pub fn with_release_guard_at(
+        mut self,
+        acquire: impl Fn(ReleasePoint) -> Option<ReleaseGuard> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        if self.1.is_some() {
+            return Err(Error::PermitDenied);
+        }
+        self.1 = Some(Arc::new(ReleaseCheck::new(acquire)));
+        Ok(self)
+    }
+
+    pub(crate) fn release_check(&self) -> Option<Arc<ReleaseCheck>> {
+        self.1.clone()
+    }
+
     /// Run a single native request relay using the same signed invocation and program binding.
     #[cfg(unix)]
     pub fn native<T>(
@@ -182,11 +302,16 @@ impl InferencePermit {
             }
         };
         self.verify_program(program, active)?;
-        let response = run(InferenceContext {
+        let context = InferenceContext {
             binding: &self.0.binding,
             deadline,
             cancellation: invocation.cancellation,
-        })?;
+            release_check: self.1.as_deref(),
+        };
+        if !context.is_active() {
+            return Err(Error::PermitDenied);
+        }
+        let response = run(context)?;
         active()?;
         Ok(response)
     }
@@ -231,13 +356,7 @@ impl InferencePermit {
     }
 
     pub(crate) fn allows(&self, request: &InferenceRequest) -> bool {
-        let binding = &self.0.binding;
-        request.model == binding.model
-            && request.effort == binding.effort
-            && !request.messages.is_empty()
-            && (1..=binding.max_output_tokens).contains(&request.max_output_tokens)
-            && serde_json::to_vec(request)
-                .is_ok_and(|bytes| bytes.len() <= binding.max_request_bytes)
+        self.0.binding.allows(request)
     }
 
     pub(crate) fn consume(
@@ -251,6 +370,7 @@ impl InferencePermit {
             binding: &self.0.binding,
             deadline,
             cancellation,
+            release_check: self.1.as_deref(),
         };
         if !context.is_active() {
             return InferenceResult::Denied {};
@@ -283,11 +403,32 @@ pub struct InferenceContext<'a> {
     pub binding: &'a InferenceBinding,
     pub deadline: Instant,
     pub cancellation: &'a AtomicBool,
+    pub release_check: Option<&'a ReleaseCheck>,
 }
 
 impl InferenceContext<'_> {
+    /// Retain the returned guard until the write completes. An unguarded
+    /// ordinary invocation returns Ok(None). A missing live grant is an error.
+    pub fn acquire_release(&self) -> Result<Option<ReleaseLease<'_>>, Error> {
+        self.acquire_at(ReleasePoint::Provider)
+    }
+
+    fn acquire_at(&self, point: ReleasePoint) -> Result<Option<ReleaseLease<'_>>, Error> {
+        let guard = self
+            .release_check
+            .map(|check| check.acquire(point).ok_or(Error::PermitDenied))
+            .transpose()?;
+        if self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(Error::TimedOut);
+        }
+        Ok(guard)
+    }
+
     pub fn is_active(&self) -> bool {
-        !self.cancellation.load(Ordering::Acquire) && Instant::now() < self.deadline
+        self.acquire_at(ReleasePoint::Check).is_ok()
     }
 }
 
@@ -315,6 +456,7 @@ pub struct HttpsInference {
     environment_digest: String,
     bearer: String,
     invocation: Option<(InvocationIdentity, InvocationMode)>,
+    managed_request_sent: bool,
 }
 
 #[derive(Deserialize)]
@@ -360,11 +502,18 @@ impl HttpsInference {
             environment_digest,
             bearer,
             invocation: None,
+            managed_request_sent: false,
         })
     }
 }
 
 impl HttpsInference {
+    /// Sticky for this transport. The first positive wire write after the TLS
+    /// handshake counts, even if a later write or the response fails.
+    pub fn managed_request_sent(&self) -> bool {
+        self.managed_request_sent
+    }
+
     /// Bind worker-owned identity and choose dispatch or a read-only outcome lookup.
     pub fn with_invocation(
         mut self,
@@ -391,7 +540,13 @@ impl HttpsInference {
         context: InferenceContext<'_>,
         body: &str,
     ) -> Result<Vec<u8>, InferenceTransportError> {
-        self.post_bounded(context, body, &[], context.binding.max_response_bytes)
+        self.post_bounded(
+            context,
+            body,
+            &[],
+            context.binding.max_response_bytes,
+            |_| {},
+        )
     }
 
     /// Exchange a streaming JSON/SSE model response whose raw wire stream may exceed the
@@ -402,11 +557,37 @@ impl HttpsInference {
         body: &str,
         max_stream_bytes: usize,
     ) -> Result<Vec<u8>, InferenceTransportError> {
+        self.post_json_stream_observed(context, body, max_stream_bytes, |_| {})
+    }
+
+    /// A trusted host codec may retain the disposition and meter of a
+    /// discarded managed stream. Never forward or log its borrowed contents.
+    pub fn post_json_stream_observed(
+        &mut self,
+        context: InferenceContext<'_>,
+        body: &str,
+        max_stream_bytes: usize,
+        observe_discard: impl FnOnce(&[u8]),
+    ) -> Result<Vec<u8>, InferenceTransportError> {
         let limit = max_stream_bytes.clamp(
             context.binding.max_response_bytes,
             MAX_STREAM_RESPONSE_BYTES,
         );
-        self.post_bounded(context, body, &[], limit)
+        self.post_bounded(context, body, &[], limit, observe_discard)
+    }
+
+    /// Apply the same screening to a complete bounded managed response
+    /// regardless of transport. A screened reply always fails the exchange.
+    pub fn screen_managed_response(
+        &self,
+        bytes: Vec<u8>,
+        observe_discard: impl FnOnce(&[u8]),
+    ) -> Result<Vec<u8>, InferenceTransportError> {
+        if String::from_utf8_lossy(&bytes).contains(&self.bearer) {
+            observe_discard(&bytes);
+            return Err(InferenceTransportError);
+        }
+        Ok(bytes)
     }
 
     /// Relay the Kimi CLI's request identity while keeping authorization host-side.
@@ -425,7 +606,13 @@ impl HttpsInference {
         }) {
             return Err(InferenceTransportError);
         }
-        self.post_bounded(context, body, headers, context.binding.max_response_bytes)
+        self.post_bounded(
+            context,
+            body,
+            headers,
+            context.binding.max_response_bytes,
+            |_| {},
+        )
     }
 
     fn post_bounded(
@@ -434,6 +621,7 @@ impl HttpsInference {
         body: &str,
         headers: &[(&str, &str)],
         max_bytes: usize,
+        observe_discard: impl FnOnce(&[u8]),
     ) -> Result<Vec<u8>, InferenceTransportError> {
         let binding = context.binding;
         if !context.is_active()
@@ -444,6 +632,22 @@ impl HttpsInference {
             || self.environment_digest != binding.environment_digest
         {
             return Err(InferenceTransportError);
+        }
+        if context.release_check.is_some() {
+            // Only the single direct POST is eligible. No recovery, CLI
+            // headers or fallback to a sender outside the live grant.
+            if self.invocation.is_some() || !headers.is_empty() {
+                return Err(InferenceTransportError);
+            }
+            let bytes = managed::post(
+                context,
+                &self.bearer,
+                body,
+                max_bytes,
+                &mut self.managed_request_sent,
+            )
+            .map_err(|_| InferenceTransportError)?;
+            return self.screen_managed_response(bytes, observe_discard);
         }
         let InferenceEndpoint {
             hostname,

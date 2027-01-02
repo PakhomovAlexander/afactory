@@ -205,6 +205,14 @@ fn help_refusal(error: &str) -> i32 {
 }
 
 fn main() {
+    // Socket-activated, single request under the separate execution issuer.
+    // There is no command for signing caller-supplied payloads.
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--afl-execution-issuer")])
+    {
+        std::process::exit(lang::managed::issuer_main());
+    }
     let mut internal = std::env::args_os().skip(1);
     if internal.next().as_deref() == Some(std::ffi::OsStr::new("--afl-journal-worker"))
         && let Some(path) = internal.next()

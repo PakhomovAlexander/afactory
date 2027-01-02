@@ -445,6 +445,18 @@ pub trait Host {
     /// Reapply live target, capability and provider checks at admission and launch.
     fn authorize(&self, run: &RunContext, call: &Call<'_>) -> Result<()>;
 
+    /// Last host fence after the durable claim, including grant-backed calls.
+    /// The complete consumer request is available only after argument binding.
+    fn authorize_dispatch(&self, _effect: &EffectRequest) -> Result<()> {
+        Ok(())
+    }
+
+    /// Only the protected local provider path records confirmed pre-send
+    /// refusals. Ordinary launch and reconciliation semantics are unchanged.
+    fn managed_provider(&self) -> bool {
+        false
+    }
+
     /// Admit a pinned pool placement against `afl-env/1` before launching the call/agent.
     /// The returned `PoolLease` (including `launch.lock`) is held for the dispatch lifecycle.
     fn admit_placement(

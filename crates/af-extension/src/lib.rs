@@ -44,7 +44,7 @@ pub use broker::ReadPermit;
 pub use inference::{
     HttpsInference, InferenceBinding, InferenceChallenge, InferenceContext, InferenceEndpoint,
     InferenceGrant, InferencePermit, InferenceTransport, InferenceTransportError,
-    MAX_STREAM_RESPONSE_BYTES, recovered_response,
+    MAX_STREAM_RESPONSE_BYTES, ReleasePoint, recovered_response,
 };
 #[cfg(unix)]
 use protocol::{
@@ -71,6 +71,15 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 const MAX_MOUNTS: usize = 8;
+#[cfg(unix)]
+const NONCE_BYTES: usize = 32;
+
+/// Check the same local prerequisites as an inference launch, without
+/// spawning a process or delivering any input.
+#[cfg(unix)]
+pub fn check_inference_confinement(program: &Path) -> Result<(), Error> {
+    confinement::command(program).map(drop)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -282,6 +291,17 @@ impl WorkerFence {
 struct PooledInvocation<'a> {
     durable: Option<(&'a InvocationIdentity, InvocationMode)>,
     fence: Option<&'a WorkerFence>,
+}
+
+/// The provider transport holds the same release check as the harness
+/// writer. Close it before signalling the supervisor, including on
+/// protocol or socket errors unrelated to authority withdrawal.
+#[cfg(unix)]
+fn abort_exchange(check: Option<&inference::ReleaseCheck>, abort: &AtomicBool) {
+    if let Some(check) = check {
+        check.close();
+    }
+    abort.store(true, Ordering::Release);
 }
 
 #[cfg(unix)]
@@ -564,6 +584,17 @@ impl Connector {
         if let Some((permit, _)) = &inference {
             deadline = deadline.min(permit.admit(&invocation)?);
         }
+        let release_check = inference
+            .as_ref()
+            .and_then(|(permit, _)| permit.release_check());
+        // Managed inference only admits the private socket without mounts.
+        // Pipes and descriptor transfer have no guarded send boundary.
+        if release_check.is_some()
+            && (!invocation.mounts.is_empty()
+                || !matches!(&transport, Transport::RpcFd(mounts) if mounts.is_empty()))
+        {
+            return Err(Error::PermitDenied);
+        }
         let check_active = || {
             if invocation.cancellation.load(Ordering::Acquire) {
                 Err(Error::Cancelled)
@@ -634,16 +665,13 @@ impl Connector {
                 handles.push(mount.handle(index, check_active)?);
             }
         }
-        let call = Call {
-            operation: invocation.operation.into(),
-            arguments: invocation.arguments,
-            mounts: handles,
-            permits: permit_token
-                .iter()
-                .chain(&inference_token)
-                .cloned()
-                .collect(),
-        };
+        let call = connector_call(
+            invocation.operation,
+            invocation.arguments,
+            handles,
+            permit_token.as_deref(),
+            inference_token.as_deref(),
+        );
         // Serialize before launch: invalid or oversized input never reaches an agent.
         let mut call_frame = Vec::new();
         let message = match (wait, durable) {
@@ -673,6 +701,15 @@ impl Connector {
         let abort = AtomicBool::new(false);
         let failure = Mutex::new(None);
         let negotiated = AtomicBool::new(false);
+        let write_call = |writer: &mut dyn std::io::Write, frames: &mpsc::Receiver<Vec<u8>>| {
+            let call = frames.recv().map_err(|_| Error::Frame)?;
+            if let Err(error) = check_active() {
+                failure.lock().expect("failure lock").get_or_insert(error);
+                abort_exchange(release_check.as_deref(), &abort);
+                return Err(Error::Frame);
+            }
+            write_bytes(writer, &call)
+        };
         let mut hello_frame = Vec::new();
         write_frame(&mut hello_frame, &HostMessage::Hello(hello.clone()))?;
         let reader = |stdout: &mut dyn std::io::Read, launcher: Option<u32>| {
@@ -817,14 +854,22 @@ impl Connector {
                 Ok(value) => Some(value),
                 Err(error) => {
                     if error != Error::Frame || negotiated.load(Ordering::Acquire) {
-                        *failure.lock().expect("single failure writer") = Some(error);
-                        abort.store(true, Ordering::Release);
+                        failure.lock().expect("failure lock").get_or_insert(error);
+                        abort_exchange(release_check.as_deref(), &abort);
                     }
                     None
                 }
             }
         };
         let signals = [invocation.cancellation, &abort];
+        if let Some(check) = &release_check {
+            drop(
+                check
+                    .acquire(ReleasePoint::Check)
+                    .ok_or(Error::PermitDenied)?,
+            );
+        }
+        check_active()?;
         let output = match transport {
             Transport::Pipes => run_supervised_duplex_signals(
                 &mut command,
@@ -833,6 +878,7 @@ impl Connector {
                 &signals,
                 |stdin| {
                     write_bytes(stdin, &hello_frame)?;
+                    write_call(stdin, &receive)?;
                     write_remaining(stdin, receive)
                 },
                 |stdout| reader(stdout, None),
@@ -847,10 +893,50 @@ impl Connector {
                     &signals,
                     stdout,
                     |socket| {
+                        if let Some(check) = release_check.as_deref() {
+                            let mut first = Some(hello_frame);
+                            let mut arguments = true;
+                            loop {
+                                let hello = first.is_some();
+                                let result = match first.take().map_or_else(
+                                    || receive.recv_timeout(Duration::from_millis(50)),
+                                    Ok,
+                                ) {
+                                    Ok(frame) => {
+                                        // The first queued frame, after the Hello handshake,
+                                        // contains the private arguments. Idle waits never
+                                        // advance this boundary.
+                                        let point = if !hello && arguments {
+                                            arguments = false;
+                                            ReleasePoint::Harness
+                                        } else {
+                                            ReleasePoint::Check
+                                        };
+                                        rpc_fd::write_managed_frame(
+                                            socket,
+                                            &frame,
+                                            &|point| check.acquire(point),
+                                            point,
+                                            deadline,
+                                            &signals,
+                                        )
+                                    }
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                                    Err(mpsc::RecvTimeoutError::Timeout) => check
+                                        .acquire(ReleasePoint::Check)
+                                        .ok_or(Error::PermitDenied)
+                                        .and_then(|_| check_active()),
+                                };
+                                if let Err(error) = result {
+                                    failure.lock().expect("failure lock").get_or_insert(error);
+                                    abort_exchange(release_check.as_deref(), &abort);
+                                    return Err(Error::Frame);
+                                }
+                            }
+                        }
                         let mut writer = rpc_fd::FrameWriter(socket);
                         write_bytes(&mut writer, &hello_frame)?;
-                        let call = receive.recv().map_err(|_| Error::Frame)?;
-                        write_bytes(&mut writer, &call)?;
+                        write_call(&mut writer, &receive)?;
                         rpc_fd::send_descriptors(socket, &mounts)?;
                         write_remaining(&mut writer, receive)
                     },
@@ -860,7 +946,18 @@ impl Connector {
                         if let Some(fence) = fence {
                             fence.spawned.store(true, Ordering::Release);
                         }
-                        reader(socket, Some(pid))
+                        if release_check.is_some() {
+                            reader(
+                                &mut rpc_fd::ManagedReader {
+                                    socket,
+                                    deadline,
+                                    signals: &signals,
+                                },
+                                Some(pid),
+                            )
+                        } else {
+                            reader(socket, Some(pid))
+                        }
                     },
                 )
             }
@@ -878,7 +975,7 @@ impl Connector {
         if matches!(&output, Err(SupervisedError::TimedOut { .. })) {
             return Err(Error::TimedOut);
         }
-        if let Some(error) = failure.into_inner().expect("single failure writer") {
+        if let Some(error) = failure.into_inner().expect("failure lock") {
             return Err(error);
         }
         let output = output.map_err(|error| match error {
@@ -938,8 +1035,28 @@ fn write_remaining(
 }
 
 #[cfg(unix)]
+fn connector_call(
+    operation: &str,
+    arguments: Value,
+    mounts: Vec<MountHandle>,
+    permit_token: Option<&str>,
+    inference_token: Option<&str>,
+) -> Call {
+    Call {
+        operation: operation.into(),
+        arguments,
+        mounts,
+        permits: permit_token
+            .into_iter()
+            .chain(inference_token)
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+#[cfg(unix)]
 fn nonce() -> Result<String, Error> {
-    let mut bytes = [0; 32];
+    let mut bytes = [0; NONCE_BYTES];
     getrandom::fill(&mut bytes).map_err(|_| Error::AgentFailed)?;
     Ok(hex(&bytes))
 }

@@ -8,9 +8,10 @@ pub(crate) mod trust;
 pub use crate::subrun::local::RecordedSubrunStatus;
 pub use encoding::{Bindable, ManifestRef};
 pub use requester::{
-    AuthChallenge, RunContext, admit_local_actor, admit_requester, admitted_root_id, check_run,
-    inspect_auth_challenge, issue_auth_challenge, prepare_migrated_local_actor, read_run,
-    recorded_root_id, recorded_run, recorded_run_challenge, recorded_subrun_status,
+    AuthChallenge, RunContext, admit_local_actor, admit_local_actor_checked, admit_requester,
+    admitted_root_id, check_run, inspect_auth_challenge, issue_auth_challenge,
+    prepare_migrated_local_actor, read_run, recorded_root_id, recorded_run, recorded_run_challenge,
+    recorded_subrun_status,
 };
 pub use trust::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust, WorkflowPolicy};
 

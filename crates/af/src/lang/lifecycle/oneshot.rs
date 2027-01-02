@@ -37,6 +37,9 @@ use super::{
 
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
+    /// Require the designated managed job, even if the service is unavailable
+    #[arg(long)]
+    pub(crate) job: Option<String>,
     /// AFL workflow source file (`.afl`)
     pub(crate) file: PathBuf,
     /// Path to afl.env.toml (auto-discovers `afl.env.toml` next to the workflow if omitted)
@@ -878,8 +881,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
                     required_providers.join(",")
                 };
                 return Err(refused(format!(
-                    "no active `af auth` grant authorizes workflow `{workflow_id}` (mode={}, providers={prov_str}). Authorize once with:\n  af auth grant --providers {prov_str} --ttl 1h --tokens 2M --mode {}\nOr for single-run interactive approval pass `--approve-once`, or enable standing VM mode with `af auth yolo --enable`.",
-                    required_mode.as_str(),
+                    "E_ADMISSION_REQUIRED: no active `af auth` grant authorizes workflow `{workflow_id}` (mode={}, providers={prov_str}). Execution stopped. Do not run the workflow or its IR through another interpreter.",
                     required_mode.as_str(),
                 )));
             }

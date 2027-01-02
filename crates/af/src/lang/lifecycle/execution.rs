@@ -138,7 +138,6 @@ impl Configuration {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn provider_config(&self, id: &str) -> Option<&provider::Configuration> {
         self.providers.get(id)
     }
@@ -2286,6 +2285,21 @@ impl BoundExecution {
         host: &host::Host,
         source_policy: Option<ExecutionPolicy>,
     ) -> Result<()> {
+        if let Some(binding) = Self::prepare(state, run, pin, host, source_policy)? {
+            binding.persist(state, run, || Ok(()))?;
+        }
+        Ok(())
+    }
+
+    // Derive the run ID without writing a declaration. A managed launch must
+    // first check the entire policy and atomically claim the exact run ID.
+    pub(super) fn prepare(
+        state: &State,
+        run: &mut RunContext,
+        pin: &LoadedPin,
+        host: &host::Host,
+        source_policy: Option<ExecutionPolicy>,
+    ) -> Result<Option<Self>> {
         let config = host
             .execution
             .as_ref()
@@ -2305,7 +2319,7 @@ impl BoundExecution {
                     "subruns require signed host execution configuration",
                 ));
             }
-            return Ok(());
+            return Ok(None);
         };
         let mut operations = BTreeMap::new();
         let mut providers = BTreeMap::new();
@@ -2579,8 +2593,12 @@ impl BoundExecution {
                 &mut operations,
             )?;
         }
-        if source_policy.is_none() && operations.is_empty() && providers.is_empty() {
-            return Ok(());
+        if host.managed.is_none()
+            && source_policy.is_none()
+            && operations.is_empty()
+            && providers.is_empty()
+        {
+            return Ok(None);
         }
         let max_slew_ppm = pin.environment.max_slew_ppm();
         let origin = match source_policy {
@@ -2612,9 +2630,24 @@ impl BoundExecution {
         let bytes = serde_json::to_vec(&binding).map_err(refused)?;
         Self::validate(&serde_json::from_slice(&bytes).map_err(refused)?)?;
         let id = digest(&bytes);
-        state.put("execution", &id, &bytes)?;
         run.run_id = format!("{RUN_PREFIX}{}", super::digest_name(&id)?);
-        Ok(())
+        Ok(Some(binding))
+    }
+
+    pub(super) fn persist<G>(
+        &self,
+        state: &State,
+        run: &RunContext,
+        check: impl FnOnce() -> Result<G>,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(refused)?;
+        let id = digest(&bytes);
+        if run.run_id.strip_prefix(RUN_PREFIX) != Some(super::digest_name(&id)?) {
+            return Err(refused(
+                "AFL execution declaration changed before admission",
+            ));
+        }
+        state.put_checked("execution", &id, &bytes, check)
     }
 
     pub(super) fn open(state: &State, run: &RunContext) -> Result<Option<Self>> {
@@ -2985,7 +3018,12 @@ impl BoundExecution {
                 if &live != pinned {
                     return Err(refused("AFL provider differs from the signed run"));
                 }
-                api_providers.insert(id.as_str(), (config.adapter(id, pin, local_git)?, live));
+                let adapter = config.adapter(id, pin, local_git)?.with_managed(
+                    host.managed.as_ref(),
+                    run,
+                    &pin.trust,
+                )?;
+                api_providers.insert(id.as_str(), (adapter, live));
             }
         }
         let mut clock_contracts = BTreeMap::new();
@@ -3297,10 +3335,19 @@ impl Host for Runtime<'_> {
     }
 
     fn revoked(&self) -> reducer::Result<BTreeSet<String>> {
+        if let Some(access) = &self.host.managed {
+            access
+                .check_run(&self.root_run_id)
+                .map_err(reducer::Error::Invalid)?;
+            return self
+                .host
+                .current_revocations()
+                .map_err(|_| reducer::Error::Invalid("E_ADMISSION_REQUIRED"));
+        }
         if self.publication.is_some() {
             return self
                 .host
-                .publication_revocations()
+                .current_revocations()
                 .map_err(|error| reducer::Error::Reference(error.message));
         }
         Ok(self.host.revoked_principals.clone())
@@ -3414,7 +3461,37 @@ impl Host for Runtime<'_> {
         Ok((connector, declaration))
     }
 
+    fn managed_provider(&self) -> bool {
+        self.host.managed.is_some()
+    }
+
+    fn authorize_dispatch(&self, effect: &EffectRequest) -> reducer::Result<()> {
+        if let Some(access) = &self.host.managed {
+            access
+                .check_effect(effect)
+                .map_err(reducer::Error::Invalid)?;
+        }
+        Ok(())
+    }
+
     fn authorize(&self, run: &RunContext, call: &Call<'_>) -> reducer::Result<()> {
+        if let Some(access) = &self.host.managed {
+            if run.run_id != self.root_run_id
+                || call.provider.is_none()
+                || !super::protected::supports_resolved_context(&call.arguments["context"])
+                || !call.read_only
+                || !call.tools.is_empty()
+                || call.placement.is_some()
+                || call.workspace_access.is_some()
+                || !call.memory_bindings.is_empty()
+                || !call.memory_snapshots.is_empty()
+            {
+                return Err(reducer::Error::Invalid("E_PROTECTED_ROUTE_UNAVAILABLE"));
+            }
+            access
+                .check_run(&self.root_run_id)
+                .map_err(reducer::Error::Invalid)?;
+        }
         #[cfg(test)]
         stop_after_reservation(run);
         if let Some(slot) = self.cluster_slot {

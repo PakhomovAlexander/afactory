@@ -8,6 +8,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const OPERATION: &str = "fixture.infer@1";
 
+#[test]
+fn managed_call_preflight_matches_the_live_permit_frame_boundary() {
+    let mut binding = binding(b"program");
+    let envelope = HostMessage::Call(Call {
+        operation: OPERATION.into(),
+        arguments: json!({"role":""}),
+        mounts: vec![],
+        permits: vec![nonce().unwrap()],
+    });
+    let available = MAX_FRAME_BYTES - serde_json::to_vec(&envelope).unwrap().len();
+    for (len, expected) in [(available, Ok(())), (available + 1, Err(Error::Frame))] {
+        let arguments = json!({"role":"x".repeat(len)});
+        binding.arguments_digest = schema_digest(&arguments).unwrap();
+        let request = InferenceRequest {
+            model: binding.model.clone(),
+            effort: binding.effort.clone(),
+            max_output_tokens: binding.max_output_tokens,
+            messages: vec![protocol::InferenceMessage {
+                role: protocol::InferenceRole::User,
+                content: "prompt".into(),
+            }],
+        };
+        assert_eq!(binding.check_managed_call(arguments, request), expected);
+    }
+}
+
 fn signed_parts(challenge: &InferenceChallenge) -> (InferenceGrant, String, String) {
     let signer = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let grant = challenge.grant().clone();
@@ -38,7 +64,7 @@ fn deadline() -> u64 {
         .unwrap()
 }
 
-fn binding(binary: &[u8]) -> InferenceBinding {
+pub(crate) fn binding(binary: &[u8]) -> InferenceBinding {
     InferenceBinding {
         operation: OPERATION.into(),
         resource: "fixture".into(),
@@ -286,6 +312,249 @@ fn exchange(
             );
         }
     });
+}
+
+#[test]
+fn managed_frame_withholds_the_remainder_after_harness_backpressure() {
+    use std::sync::Arc;
+    let (writer, mut harness) = UnixStream::pair().unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&writer, 8192).unwrap();
+    harness
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut frame = vec![b'x'; MAX_FRAME_BYTES];
+    frame.extend_from_slice(b"tail");
+    let admitted = Arc::new(AtomicBool::new(true));
+    let grant = Arc::clone(&admitted);
+    let acquire = move |_| {
+        grant
+            .load(Ordering::Acquire)
+            .then_some(Box::new(()) as inference::ReleaseGuard)
+    };
+    std::thread::scope(|scope| {
+        let sending = scope.spawn(|| {
+            let result = rpc_fd::write_managed_frame(
+                &writer,
+                &frame,
+                &acquire,
+                ReleasePoint::Harness,
+                Instant::now() + Duration::from_secs(5),
+                &[],
+            );
+            writer.shutdown(Shutdown::Write).unwrap();
+            result
+        });
+        let mut prefix = [0; 1024];
+        harness.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix, [b'x'; 1024]);
+        // Pause the reader until the writer observes withdrawal. No ability
+        // to resume the frame remains when the harness starts draining again.
+        admitted.store(false, Ordering::Release);
+        let stop = Instant::now() + Duration::from_secs(3);
+        while !sending.is_finished() && Instant::now() < stop {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !sending.is_finished() {
+            let _ = harness.shutdown(Shutdown::Both);
+            panic!("withdrawal failed to interrupt the blocked harness send");
+        }
+        assert_eq!(sending.join().unwrap(), Err(Error::PermitDenied));
+        admitted.store(true, Ordering::Release);
+        let mut rest = Vec::new();
+        harness.read_to_end(&mut rest).unwrap();
+        assert!(rest.len() + prefix.len() < frame.len());
+        assert!(rest.iter().all(|b| *b == b'x'));
+    });
+}
+
+#[test]
+fn managed_reader_handles_partial_frames_on_the_shared_nonblocking_socket() {
+    use std::io::Write;
+    let (writer, mut harness) = UnixStream::pair().unwrap();
+    let reader = writer.try_clone().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rpc_fd::write_managed_frame(
+        &writer,
+        b"call",
+        &|_| Some(Box::new(())),
+        ReleasePoint::Harness,
+        deadline,
+        &[],
+    )
+    .unwrap();
+    let cancelled = AtomicBool::new(false);
+    let mut stream = rpc_fd::ManagedReader {
+        socket: &reader,
+        deadline,
+        signals: &[&cancelled],
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut call = [0; 4];
+            harness.read_exact(&mut call).unwrap();
+            assert_eq!(&call, b"call");
+            harness.write_all(b"rep").unwrap();
+            std::thread::sleep(Duration::from_millis(70));
+            harness.write_all(b"ly").unwrap();
+        });
+        let mut response = [0; 5];
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"reply");
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            stream.read(&mut response).unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+    });
+}
+
+#[test]
+fn managed_frame_guard_lives_through_send_and_cancellation_wins_after_acquisition() {
+    use std::sync::Arc;
+    struct Probe(Arc<UnixStream>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let mut buf = [0; 4];
+            (&*self.0).read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"call");
+        }
+    }
+    let (writer, harness) = UnixStream::pair().unwrap();
+    harness.set_nonblocking(true).unwrap();
+    let harness = Arc::new(harness);
+    let probe = Arc::clone(&harness);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    rpc_fd::write_managed_frame(
+        &writer,
+        b"call",
+        &move |point| {
+            assert_eq!(point, ReleasePoint::Harness);
+            Some(Box::new(Probe(Arc::clone(&probe))))
+        },
+        ReleasePoint::Harness,
+        deadline,
+        &[],
+    )
+    .unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    let result = rpc_fd::write_managed_frame(
+        &writer,
+        b"more",
+        &move |_| {
+            signal.store(true, Ordering::Release);
+            Some(Box::new(()))
+        },
+        ReleasePoint::Harness,
+        deadline,
+        &[&cancelled],
+    );
+    assert_eq!(result, Err(Error::Cancelled));
+    assert_eq!(
+        rpc_fd::write_managed_frame(
+            &writer,
+            b"late",
+            &|_| Some(Box::new(())),
+            ReleasePoint::Harness,
+            Instant::now(),
+            &[]
+        ),
+        Err(Error::TimedOut)
+    );
+    assert_eq!(
+        (&*harness).read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn a_refused_release_cannot_be_reopened_in_the_same_invocation() {
+    use std::sync::Arc;
+    let active = Arc::new(AtomicBool::new(true));
+    let grant = Arc::clone(&active);
+    let permit = issue(binding(b"fixture"))
+        .with_release_guard(move || grant.load(Ordering::Acquire).then_some(Box::new(())))
+        .unwrap();
+    let check = permit.release_check().unwrap();
+    assert!(check.acquire(ReleasePoint::Check).is_some());
+    active.store(false, Ordering::Release);
+    assert!(check.acquire(ReleasePoint::Harness).is_none());
+    active.store(true, Ordering::Release);
+    assert!(
+        permit
+            .release_check()
+            .unwrap()
+            .acquire(ReleasePoint::Provider)
+            .is_none()
+    );
+}
+
+#[test]
+fn live_grant_is_checked_at_launch_and_again_before_releasing_arguments() {
+    use std::sync::atomic::AtomicUsize;
+    let (_dir, binary) = native_harness();
+    for allowed_checks in [0, 1, 2] {
+        let checks = AtomicUsize::new(0);
+        let permit = issue(binding(&std::fs::read(&binary).unwrap()))
+            .with_release_guard(move || {
+                (checks.fetch_add(1, Ordering::Relaxed) < allowed_checks).then_some(Box::new(()))
+            })
+            .unwrap();
+        let mut transport = FixtureTransport {
+            socket: None,
+            calls: 0,
+            credential: String::new(),
+        };
+        let result = connector(binary.clone()).invoke_inner(
+            invocation(&AtomicBool::new(false)),
+            Transport::RpcFd(vec![]),
+            Some((permit, &mut transport)),
+            None,
+            |path| {
+                let mut command = Command::new(path);
+                command.env_clear();
+                Ok(command)
+            },
+        );
+        assert_eq!(result, Err(Error::PermitDenied));
+        assert_eq!(transport.calls, 0);
+    }
+}
+
+#[test]
+fn harness_release_point_denies_the_call_after_hello() {
+    use std::sync::Arc;
+    let (_dir, binary) = native_harness();
+    let reached = Arc::new(AtomicBool::new(false));
+    let observer = Arc::clone(&reached);
+    let permit = issue(binding(&std::fs::read(&binary).unwrap()))
+        .with_release_guard_at(move |point| {
+            if point == ReleasePoint::Harness {
+                observer.store(true, Ordering::Release);
+                return None;
+            }
+            Some(Box::new(()))
+        })
+        .unwrap();
+    let mut transport = FixtureTransport {
+        socket: None,
+        calls: 0,
+        credential: String::new(),
+    };
+    let result = connector(binary).invoke_inner(
+        invocation(&AtomicBool::new(false)),
+        Transport::RpcFd(vec![]),
+        Some((permit, &mut transport)),
+        None,
+        |path| {
+            let mut command = Command::new(path);
+            command.env_clear();
+            Ok(command)
+        },
+    );
+    assert!(reached.load(Ordering::Acquire));
+    assert_eq!(result, Err(Error::PermitDenied));
+    assert_eq!(transport.calls, 0);
 }
 
 #[test]

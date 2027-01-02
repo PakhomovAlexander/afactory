@@ -87,6 +87,11 @@ review corpora belong in consuming repositories, not here.
 
 ## AFL and Afactory first
 
+- When an AFL run lacks admission, stop. Never generate an interpreter, replay compiled IR,
+  translate the workflow to another language or switch runners to bypass the decision.
+  For protected jobs require [AFactory execution verification](docs/afl-execution.md) against
+  the recipient's expected job. A simulation, local trace or client assertion cannot qualify.
+
 - All reviews must go through AFL (`af lang`) wherever the pinned release and admitted host trust
   support the required review evidence. Where acceptance, continuation, or the `ADR-0142` PR report
   gate requires native Review Kernel receipts (`FindingSet@1` Ledgers, `af review continue`, or

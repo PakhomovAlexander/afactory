@@ -42,7 +42,7 @@ af-telemetry = { path = "../af-telemetry" }
 af-sandbox = { path = "../af-sandbox" }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 # `termios` drives the `af` browser's raw-mode terminal session (ADR-0119).
-rustix = { version = "1.1.4", features = ["fs", "net", "termios", "time"] }
+rustix = { version = "1.1.4", features = ["event", "fs", "net", "termios", "time"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order", "raw_value"] }
 jsonschema = { version = "0.58.4", default-features = false }
@@ -69,7 +69,7 @@ portable-pty = { version = "0.9.0", default-features = false }
 zeroize = { version = "1.9.0", features = ["serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["time"] }
+nix = { version = "0.31.3", default-features = false, features = ["socket", "time"] }
 
 [features]
 # Phase spans of `af` itself for the performance laboratory's diagnostic builds (ADR-0174); off

@@ -585,6 +585,39 @@ fn directory(path: &Path) -> Result<std::path::PathBuf, Error> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+const DESCRIPTOR_WRAPPER: &str = "/usr/bin/perl";
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_launcher_files(launcher: &Path, wrapper: &Path) -> Result<(), Error> {
+    for path in [launcher, wrapper] {
+        if !path.is_file() || rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_err() {
+            return Err(Error::ConfinementUnavailable);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn confinement_requires_both_launcher_and_descriptor_wrapper() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("absent");
+    let executable = std::env::current_exe().unwrap();
+    assert_eq!(check_launcher_files(&executable, &executable), Ok(()));
+    for (launcher, wrapper) in [(&file, &executable), (&executable, &file)] {
+        assert_eq!(
+            check_launcher_files(launcher, wrapper),
+            Err(Error::ConfinementUnavailable)
+        );
+    }
+    std::fs::write(&file, b"not executable").unwrap();
+    assert_eq!(
+        check_launcher_files(&file, &executable),
+        Err(Error::ConfinementUnavailable)
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn descriptor_clean_command(program: &str, descriptor_directory: &str) -> Command {
     // The platform launchers can pass inherited descriptors through to the worker.
     // Close them in the trusted launcher while keeping the three stdio streams.
@@ -603,7 +636,7 @@ for my $fd (@entries) {
 }
 exec { $ARGV[0] } @ARGV or die "cannot start sandbox: $!";
 "#;
-    let mut command = Command::new("/usr/bin/perl");
+    let mut command = Command::new(DESCRIPTOR_WRAPPER);
     command.args(["-e", CLOSE_DESCRIPTORS, "--", descriptor_directory, program]);
     command
 }
@@ -733,10 +766,9 @@ pub(crate) fn worker_launcher(command: &Command) -> std::io::Result<Command> {
 
 #[cfg(target_os = "linux")]
 fn bubblewrap() -> Result<Command, Error> {
-    if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/perl").is_file() {
-        return Err(Error::ConfinementUnavailable);
-    }
-    let mut command = descriptor_clean_command("/usr/bin/bwrap", "/proc/self/fd");
+    let launcher = "/usr/bin/bwrap";
+    check_launcher_files(Path::new(launcher), Path::new(DESCRIPTOR_WRAPPER))?;
+    let mut command = descriptor_clean_command(launcher, "/proc/self/fd");
     command.args([
         "--unshare-all",
         "--unshare-user",
@@ -973,7 +1005,9 @@ fn platform_overlay(
 #[cfg(target_os = "macos")]
 fn seatbelt(profile: &str, program: &Path, paths: &[(&str, &Path)]) -> Result<Command, Error> {
     let program = program.to_str().ok_or(Error::InvalidDeclaration)?;
-    let mut command = descriptor_clean_command("/usr/bin/sandbox-exec", "/dev/fd");
+    let launcher = "/usr/bin/sandbox-exec";
+    check_launcher_files(Path::new(launcher), Path::new(DESCRIPTOR_WRAPPER))?;
+    let mut command = descriptor_clean_command(launcher, "/dev/fd");
     command
         .arg("-p")
         .arg(format!("{profile}{DYLD}"))

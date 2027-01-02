@@ -24,6 +24,7 @@ any af command ([design](design/tui.md)).
 
 - [Scaffold and lock an offline AFL workflow](../crates/afl-ir/README.md).
 - [Pin, start, inspect, decide and resume signed AFL runs](afl-approval.md).
+- [Require admission and verify results for protected AFL jobs](afl-execution.md).
 - [Publish AFL Git changes and verify signed PR reports offline](afl-publication.md).
 - [Run a Task](tasks.md), then use the [agent loop](agents.md) to plan, inspect findings,
   verify and deliver it.

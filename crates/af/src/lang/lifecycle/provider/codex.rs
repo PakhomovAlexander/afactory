@@ -4,7 +4,7 @@ use af_connector::{
     Error, InferenceTransportError,
     protocol::{InferenceRequest, InferenceResponse, InferenceUsage, Protocol},
 };
-use afl_engine::reducer::execution::Allowance;
+use afl_engine::{reducer::execution::Allowance, storage::ProviderStatus};
 use serde::Deserialize;
 
 use super::Pricing;
@@ -49,7 +49,7 @@ struct InputDetails {
 }
 
 impl Usage {
-    pub(super) fn allowance(&self, prices: &Pricing) -> Option<Allowance> {
+    fn allowance(&self, prices: &Pricing) -> Option<Allowance> {
         if self.input_tokens.checked_add(self.output_tokens)? != self.total_tokens
             || self.input_tokens_details.cache_write_tokens != 0
         {
@@ -66,9 +66,55 @@ impl Usage {
     }
 }
 
+pub(super) struct Observation {
+    pub(super) response: Value,
+    pub(super) status: ProviderStatus,
+    pub(super) meter: Option<(Usage, Allowance)>,
+}
+
+/// A valid terminal event is conclusive even if its meter is absent or unusable.
+/// Only price usage for the exact route approved before dispatch.
+pub(super) fn observe(
+    bytes: &[u8],
+    model: &str,
+    pricing: &Pricing,
+) -> Result<Observation, InferenceTransportError> {
+    let response = terminal(bytes)?;
+    let status = match response["status"].as_str() {
+        Some("completed") => ProviderStatus::Completed,
+        Some("failed") => ProviderStatus::Failed,
+        Some("incomplete") => ProviderStatus::Incomplete,
+        _ => return Err(InferenceTransportError),
+    };
+    let meter = if response["service_tier"] == "default" && response["model"] == model {
+        serde_json::from_value::<Usage>(response["usage"].clone())
+            .ok()
+            .and_then(|usage| usage.allowance(pricing).map(|charge| (usage, charge)))
+    } else {
+        None
+    };
+    Ok(Observation {
+        response,
+        status,
+        meter,
+    })
+}
+
 /// Forward only the confirmed result. The broker carries usage separately from the
 /// SSE bytes it screens for credentials, where `input_tokens` looks like a secret assignment.
 pub(super) fn broker_response(value: &Value, usage: &Usage) -> InferenceResponse {
+    InferenceResponse {
+        bytes: completion_bytes(value),
+        usage: InferenceUsage::Observed {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+        },
+    }
+}
+
+/// The response limit applies to the re-encoded event, including the JSON
+/// escaping of the result inside output_text. Usage travels separately.
+pub(in crate::lang::lifecycle) fn completion_bytes(value: &Value) -> Vec<u8> {
     let terminal = json!({
         "type": "response.completed",
         "response": {
@@ -79,13 +125,7 @@ pub(super) fn broker_response(value: &Value, usage: &Usage) -> InferenceResponse
             }]
         }
     });
-    InferenceResponse {
-        bytes: format!("event: response.completed\ndata: {terminal}\n\n").into_bytes(),
-        usage: InferenceUsage::Observed {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-        },
-    }
+    format!("event: response.completed\ndata: {terminal}\n\n").into_bytes()
 }
 
 /// Only a single completed Responses SSE event can confirm a turn. Deltas, refusals,
@@ -98,7 +138,7 @@ pub(super) fn completed(bytes: &[u8]) -> Result<Value, InferenceTransportError> 
 }
 
 /// Return a single authenticated-stream terminal response for usage extraction.
-pub(super) fn terminal(bytes: &[u8]) -> Result<Value, InferenceTransportError> {
+fn terminal(bytes: &[u8]) -> Result<Value, InferenceTransportError> {
     let stream = std::str::from_utf8(bytes).map_err(|_| InferenceTransportError)?;
     let mut data = String::new();
     let mut response = None;
@@ -158,6 +198,55 @@ pub(super) fn result(response: &Value) -> Option<Value> {
 mod tests {
     use super::*;
     use af_telemetry::redact::{carries_auth_material, looks_like_credential};
+
+    #[test]
+    fn authenticated_status_and_meter_are_independent() {
+        let pricing = Pricing {
+            input: 1_000_000,
+            cached_input: 0,
+            output: 2_000_000,
+        };
+        let parse = |status: &str, usage: Option<Value>| {
+            let mut response = json!({"status":status,"service_tier":"default","model":"fixture"});
+            if let Some(meter) = usage {
+                response["usage"] = meter;
+            }
+            let event = json!({"type":format!("response.{status}"),"response":response});
+            let observed =
+                observe(format!("data: {event}\n\n").as_bytes(), "fixture", &pricing).unwrap();
+            (observed.status, observed.meter.map(|(_, charge)| charge))
+        };
+        assert!(observe(b"", "fixture", &pricing).is_err());
+        assert_eq!(parse("completed", None), (ProviderStatus::Completed, None));
+        assert_eq!(
+            parse("completed", Some(json!({}))),
+            (ProviderStatus::Completed, None)
+        );
+        let usage = |tokens| {
+            json!({"input_tokens":tokens,"output_tokens":0,"total_tokens":tokens,
+            "input_tokens_details":{"cached_tokens":0}})
+        };
+        assert_eq!(
+            parse("failed", Some(usage(17))),
+            (
+                ProviderStatus::Failed,
+                Some(Allowance {
+                    cost_microusd: 17,
+                    tokens: 17
+                })
+            )
+        );
+        assert_eq!(
+            parse("completed", Some(usage(0))),
+            (
+                ProviderStatus::Completed,
+                Some(Allowance {
+                    cost_microusd: 0,
+                    tokens: 0
+                })
+            )
+        );
+    }
 
     #[test]
     fn incomplete_response_preserves_usage_without_confirming_output() {

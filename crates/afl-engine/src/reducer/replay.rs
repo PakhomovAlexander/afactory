@@ -65,6 +65,7 @@ impl SourceExecution<'_> {
         state.bind_actor(run, self.owners)?;
         let ops = ir.opcodes.iter().map(Step::from).collect::<Vec<_>>();
         let reducer = Reducer {
+            fixed_provider_only: false,
             replay: Some(BindingReplay {
                 source: self,
                 store,
@@ -396,6 +397,7 @@ workflow fold_replay {
         state.bind_actor(&run, &owners).unwrap();
         let ops = ir.opcodes.iter().map(Step::from).collect::<Vec<_>>();
         let reducer = Reducer {
+            fixed_provider_only: false,
             replay: Some(BindingReplay {
                 source: &source_exec,
                 store: &store,
