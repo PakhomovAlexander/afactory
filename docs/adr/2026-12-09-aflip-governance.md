@@ -1,8 +1,8 @@
 # ADR-2026-12-09-aflip-governance: Keep AFL proposals and release evidence in a portable registry
 
-**Status:** Proposed (2026-12-09). See the
-[charter record](../aflip/proposals/2026-12-09-aflip-process/record.json) for review status and the
-pending authority verification step.
+**Status:** Accepted on verified merge (2027-01-02). See the
+[charter record](../aflip/proposals/2026-12-09-aflip-process/record.json) for the accepted decision
+and verified Task Store provenance.
 
 ## Context
 

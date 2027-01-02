@@ -255,7 +255,9 @@ collide with shipped `v0.16.0` persistence shapes.
      (`E_LEGACY_PIPELINE_WRAPPER_FORBIDDEN`).
 2. **Independent Ingress & Permission Reconciliation (`make gap-audit`):** Dynamically enumerates
    (a) all `crates/af` clap subcommands (including `af lang open-pr|merge` and every `af task`
-   subcommand), (b) `.af/task-catalog.toml`, (c) **every** `.github/workflows/*.{yml,yaml}` file
+   subcommand), (b) active `.af/` authority/workflow definitions (noting that legacy root
+   `.af/task-catalog.toml` and `.af/task-packages/*.toml` were retired on `main` via PR #1585),
+   (c) **every** `.github/workflows/*.{yml,yaml}` file
    present on disk (all 21 current Tenant #1 workflows—14 historical `rc.13` workflows plus 7 added
    on `main`—and failing closed whenever any new workflow file appears without a catalog entry),
    including YAML `permissions:`, write sinks, and JIT grant checks, (d) `Makefile` targets &
@@ -280,7 +282,7 @@ ingress_surfaces = ["cli:af-lang", "make:worktree-sweep", "make:target-sweep"]
 workflow = "workflows/workspace_hygiene.afl"
 required_packs = ["@af/maintenance@1", "@std/notify@1"]
 acceptance_receipt = "signed-afl-run-report+hygiene-sweep-receipt"
-min_af_version = "0.16.0-rc.15"
+min_af_version = "0.16.2-wave1"
 consumption_domain = "host:control-01"
 conformance_fixture = "tests/afl_sim/workspace_hygiene.afl.sim.json"
 owner = "owner:pakhomov"
@@ -298,24 +300,25 @@ classified.)*
 | Surface | Baseline (`rc.13`) | Target AFL / Audited Role | Wave-1 Status & Final Wave | Authority / Evidence | Rollback Point |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **SDLC-1: Research & Design** | Manual + unmerged PR #1510 | `readonly-codebase-plan.afl` (`@af/workspace@1`, `schema`) | Genesis demonstration **W0**; `active` after W1 qualification | Genesis evidence, then signed bundle-bound AFL report + status | Mounted Git archive (`WVR-*`) |
-| **SDLC-2: ADR & AFLIP Governance** | `adr.py`, `aflip.py`, manual review | Charter ratified **G0 (`rc.13`)**; `aflip_design_and_challenge.afl` (`@af/aflip@1`) | `active` **W1 (`rc.15`)** | `AcceptedProposalCap` + Link-8 | Waived dual-review + `aflip.py` |
+| **SDLC-2: ADR & AFLIP Governance** | `adr.py`, `aflip.py`, manual review | Charter ratified **G0**; `aflip_design_and_challenge.afl` (`@af/aflip@1`) | `active` **W1** | `AcceptedProposalCap` + Link-8 | Waived dual-review + `aflip.py` |
 | **SDLC-3: Issue Dev, Remote Check & PR** | Native `af task` (`af.pipeline/6`), `af lang open-pr\|merge`, `ADR-0140` | W1: `af-dev-issue.afl` (worktree); W2: + native gate-PR Remote Check, `af-dev-issue-publish.afl`, `pr_metadata_repair.afl` | Worktree `active` W1 (`GAP-W1-PUB-01`/`SCEN-01` `waived`); full **W2** | 8-link `<!-- afl-run-report@2 ... -->` (§6.2) | Waived Route 2 (§6.2) |
-| **SDLC-4: Multi-Model Review** | Native `af review` (`FindingSet@1`) | `review-pipeline.afl` (`@af/review@1`; W2 subruns) | `active` **W1 (`rc.15`)** / **W2** | Signed AFL report + bridge | Waived `af review` |
-| **SDLC-5: Backlog & Gap Capture** | Passive `af backlog record` | `@af/gap@1` + `fix_afl_gap_seed` -> `aflip_design` -> `fix_afl_gap` + `af-gap-remediator` | Seed G0; `active` **W1 (`rc.15`)** | `af/lineage-ledger@1` (4-record) | LKG `Bundle(vN)` |
-| **SDLC-6: Self-Optimization** | Shipped M1–M3 `af self optimize` (Snapshot delivery) | `optimize_afl` (Snapshot) + `opt_publish_pr` (commit+PR) + `opt_shadow_canary_promote` + `gap_mining_to_aflip` | `blocked_on_gap`/`waived` W1–2; `active` **W3 (`rc.17`)** | `ConfirmedOptPlanCap` + `CertifiedRolloutCap` | Pin `Bundle(rc.16)` |
-| **SDLC-7: Scenario, Ant & Remote Check** | `af scenario` / `af ant` (`ADR-0274`, `ADR-0140`, `ADR-2026-12-01`) | `@af/scenario@1` + `@af/github@2` branch and gate-PR lifecycle in `scenario_triage.afl` & dev workflows | `waived` W1 (`GAP-W1-SCEN-01` via broker); `active` **W2 (`rc.16`)** | Operator receipt, per-write reservations, signed check and cleanup evidence | Signed `/af/v2/hold/global` and orphan reconciliation |
-| **SDLC-8: Workspace Maintenance** | `make worktree-sweep` / `target-sweep` | `workflows/workspace_hygiene.afl` (`@af/maintenance@1` `plan_hygiene_sweep@1` + `execute_hygiene_plan@1`) | `active` **W1 (`rc.15`)** | `HygieneSweepReceipt@1` | Waived sweep (`WVR-*`) |
+| **SDLC-4: Multi-Model Review** | Native `af review` (`FindingSet@1`) | `review-pipeline.afl` (`@af/review@1`; W2 subruns) | `active` **W1** / **W2** | Signed AFL report + bridge | Waived `af review` |
+| **SDLC-5: Backlog & Gap Capture** | Passive `af backlog record` | `@af/gap@1` + `fix_afl_gap_seed` -> `aflip_design` -> `fix_afl_gap` + `af-gap-remediator` | Seed G0; `active` **W1** | `af/lineage-ledger@1` (4-record) | LKG `Bundle(vN)` |
+| **SDLC-6: Self-Optimization** | Shipped M1–M3 `af self optimize` (Snapshot delivery) | `optimize_afl` (Snapshot) + `opt_publish_pr` (commit+PR) + `opt_shadow_canary_promote` + `gap_mining_to_aflip` | `blocked_on_gap`/`waived` W1–2; `active` **W3** | `ConfirmedOptPlanCap` + `CertifiedRolloutCap` | Pin `Bundle(W2)` |
+| **SDLC-7: Scenario, Ant & Remote Check** | `af scenario` / `af ant` (`ADR-0274`, `ADR-0140`, `ADR-2026-12-01`) | `@af/scenario@1` + `@af/github@2` branch and gate-PR lifecycle in `scenario_triage.afl` & dev workflows | `waived` W1 (`GAP-W1-SCEN-01` via broker); `active` **W2** | Operator receipt, per-write reservations, signed check and cleanup evidence | Signed `/af/v2/hold/global` and orphan reconciliation |
+| **SDLC-8: Workspace Maintenance** | `make worktree-sweep` / `target-sweep` | `workflows/workspace_hygiene.afl` (`@af/maintenance@1` `plan_hygiene_sweep@1` + `execute_hygiene_plan@1`) | `active` **W1** | `HygieneSweepReceipt@1` | Waived sweep (`WVR-*`) |
 | **GHA-01..03: `ci`, `validate`, `deny`** | Hosted CI / matrix / crate-ban checks | `hosted_validation.afl` selects and dispatches read-only verifier leaves (§6.2) | `GAP-HOSTED-VALIDATION` in **W1**; AFL orchestration **W2** | Exact selection and authenticated check receipts | Pin qualified AFL closure or block |
 | **GHA-04: `pr-report.yml`** | `ADR-0142` + `ADR-0268` + `ADR-0270` write | Read-only inspector for 8-link Routes 1–3, quarantine, live floor, opt cert and hosted validation (§6.2) | Read-only in **W1**; verifier leaf in `hosted_validation.afl` in **W2** | Subject-bound provenance and validation verdict | Block merge on inspection failure |
 | **GHA-05: `afl-native-reference.yml`** | Reference AFL E2E checks | `hosted_validation.afl` orchestrates the reference suite with pinned AFL runs and verifier leaves | Genesis demonstrations **W0**; standalone gap in **W1**; AFL orchestration **W2** | Conformance reports bound to validation run | Pin qualified AFL closure or block |
-| **GHA-06: `release.yml`** | Release build & signing (`ADR-0045`) | `afl_parented` (`afl/hosted-dispatch@1` + JIT `afl/hosted-write-grant@1`; G0/W1 pre-activation `af-waiver-verify issue-dispatch`; W2 `release_train.afl`) | `waived` W1 (`GAP-W1-REL-01`); `afl_parented` **W2 (`rc.16`)** | `afl/hosted-write-grant@1` + bundle | `rollback-bundle` |
+| **GHA-06: `release.yml`** | Release build & signing (`ADR-0045`) | `afl_parented` (`afl/hosted-dispatch@1` + JIT `afl/hosted-write-grant@1`; G0/W1 pre-activation `af-waiver-verify issue-dispatch`; W2 `release_train.afl`) | `waived` W1 (`GAP-W1-REL-01`); `afl_parented` **W2** | `afl/hosted-write-grant@1` + bundle | `rollback-bundle` |
 | **GHA-07..08: `release-*-proof.yml`** | Namespace & SHA tag proofs (`ADR-2026-11-25`) | `hosted_validation.afl` orchestrates proof leaves for `release_train.afl` and `verify_release_proof@1` | Standalone gap until AFL orchestration in **W2** | Proofs bound to exact version, SHA and binary | Block promotion |
 | **GHA-09, 11, 14: `performance`, `activation`, `fixture-benchmark`** | Perf runs, activation, workspace fixtures | `hosted_validation.afl` orchestrates read-only measurement and qualification leaves; manual activation via `perf_activation.afl` | Standalone orchestration gap through **W2**; AFL orchestration in **W3** | Subject-bound benchmark and qualification receipts | Pin qualified AFL closure or block |
-| **GHA-10, 12, 13: `perf-telemetry`, `perf-images`, `perf-release`** | Perf shard export, image build, release perf | `afl_parented` (`perf_telemetry_export.afl`, `perf_image_refresh.afl`, `release_train.afl` with JIT `afl/hosted-write-grant@1`) | `13` **W2 (`rc.16`)**; `10, 12` **W3 (`rc.17`)** | Verified JIT `afl/hosted-write-grant@1` | Disable ingest / pin image |
+| **GHA-10, 12, 13: `perf-telemetry`, `perf-images`, `perf-release`** | Perf shard export, image build, release perf | `afl_parented` (`perf_telemetry_export.afl`, `perf_image_refresh.afl`, `release_train.afl` with JIT `afl/hosted-write-grant@1`) | `13` **W2**; `10, 12` **W3** | Verified JIT `afl/hosted-write-grant@1` | Disable ingest / pin image |
 | **GHA-15: `attest-release.yml`** | Release provenance/SLSA attestation (`attestations: write`, `id-token: write`) | `afl_parented` (`release_train.afl` with JIT `afl/hosted-write-grant@1` for attestation publication; read-only verification jobs) | `waived` W1 (`GAP-W1-REL-01`); `afl_parented` **W2** | Verified JIT `afl/hosted-write-grant@1` + attestation digest | Block release promotion |
 | **GHA-16..17: `cache-gc.yml`, `cargo-mirror-warm.yml`** | Hosted Actions cache eviction & mirror warm (`actions: write`) | `afl_parented` (`workspace_hygiene.afl` with JIT `afl/hosted-write-grant@1` scoped to cache/mirror slots) | `waived` W1 (`GAP-W1-HYG-01`); `afl_parented` **W2** | Verified JIT `afl/hosted-write-grant@1` + sweep/warm receipt | Disable scheduled cache write |
 | **GHA-18: `gate-verdict.yml`** | Aggregate PR gate check-run publisher (`checks: write`) | `afl_parented` under `hosted_validation.afl` (read-only evaluation jobs + broker-redeemed check-run publication via JIT `afl/hosted-write-grant@1`) | `GAP-HOSTED-VALIDATION` in **W1**; `afl_parented` **W2** | Subject-bound validation verdict + JIT check-write receipt | Block merge on verdict failure |
-| **GHA-19..20: `pin-gate.yml`, `reconcile-checks.yml`** | Read-only pin classification & check reconciliation (`contents: read`) | `tier0_verifier` leaves orchestrated by `hosted_validation.afl` | `GAP-HOSTED-VALIDATION` in **W1**; AFL orchestration **W2** | Authenticated check receipts bound to exact base/head | Pin qualified AFL closure or block |
+| **GHA-19: `pin-gate.yml`** | Read-only pin classification (`contents: read`) | `tier0_verifier` leaf orchestrated by `hosted_validation.afl` | `GAP-HOSTED-VALIDATION` in **W1**; AFL orchestration **W2** | Authenticated check receipts bound to exact base/head | Pin qualified AFL closure or block |
+| **GHA-20: `reconcile-checks.yml`** | Check-run & attempt-ledger reconciler (`GITHUB_TOKEN` `contents: read`, mutates `ci / gate-verdict` check runs via dedicated GitHub App token `AF_RECONCILER_TOKEN`) | `afl_parented` under `hosted_validation.afl` (read-only preflight/inspection + broker-redeemed check-run reconciliation via JIT `afl/hosted-write-grant@1`) | `GAP-HOSTED-VALIDATION` in **W1**; `afl_parented` **W2** | Subject-bound reconciliation verdict + JIT check-write receipt | Block merge on reconciliation failure |
 | **GHA-21: `reconcile-release.yml`** | Release state ref CAS (`contents: write` on `refs/af-release/state` via GraphQL `updateRefs beforeOid`) | `afl_parented` (`release_train.afl` + broker-redeemed JIT `afl/hosted-write-grant@1` binding expected `beforeOid` and release state digest) | `waived` W1 (`GAP-W1-REL-01`); `afl_parented` **W2** | Verified JIT `afl/hosted-write-grant@1` + CAS state receipt | Refuse state-ref advance |
 
 ### 2.3 Empirical Audit of the 7 Genesis Blocking Gaps on `v0.16.0-rc.13` (Subset of the 12-Gap Register)
@@ -340,13 +343,13 @@ All 7 Genesis procedures below execute on **frozen `v0.16.0-rc.13`** using stock
 
 | Gap ID | `rc.13` Blocking Symptom | Executable `v0.16.0-rc.13` Baseline Workaround | Authority, Blast Radius & Crash/Reboot-Safe Cleanup | Retirement Condition |
 | :--- | :--- | :--- | :--- | :--- |
-| **GAP-RC13-01** (#1) | `read_only` agents lack live repo browse (PR #1510 unmerged). | Stock `git -C <repo> archive --format=tar <base_sha> docs/ crates/ > dossier.tar` (or G0 `/usr/local/sbin/af-genesis-dossier-pack --sha <base_sha>`), hash via `sha256sum`, mount in `context.mounts.codebase_dossier`. | Read-only snapshot; zero repo writes. | PR #1510 merged; conditional `rc.14` pinned. |
-| **GAP-RC13-02** (#2) | `schema Foo` fails `E0101` (PR #1510 unmerged). | Emit JSON in `agent_pkg.ReviewReport.summary` (`max_result_bytes = 262144`); validate via G0 digest-pinned `/usr/local/sbin/af-genesis-schema-validate --schema <file>` (`af/genesis-schema-validator@1`). | `summary` remains `TaskOutput`. | Closed `schema` + `afl-lock/2` in `rc.14`. |
+| **GAP-RC13-01** (#1) | `read_only` agents lack live repo browse (PR #1510 unmerged). | Stock `git -C <repo> archive --format=tar <base_sha> docs/ crates/ > dossier.tar` (or G0 `/usr/local/sbin/af-genesis-dossier-pack --sha <base_sha>`), hash via `sha256sum`, mount in `context.mounts.codebase_dossier`. | Read-only snapshot; zero repo writes. | PR #1510 merged; Wave-0 release pinned. |
+| **GAP-RC13-02** (#2) | `schema Foo` fails `E0101` (PR #1510 unmerged). | Emit JSON in `agent_pkg.ReviewReport.summary` (`max_result_bytes = 262144`); validate via G0 digest-pinned `/usr/local/sbin/af-genesis-schema-validate --schema <file>` (`af/genesis-schema-validator@1`). | `summary` remains `TaskOutput`. | Closed `schema` + `afl-lock/2` in Wave 0. |
 | **GAP-RC13-03** (#3) | No fleet pool scheduler on `control-01` (legacy loops hold ambient authority). | Disable legacy daemon loops; invoke single-job `/usr/local/sbin/af-genesis-waiver-guard exec-oneshot --waiver /etc/af/waivers/<id>.waiver.json --job-spec <job.json>` in transient cgroup (`NoNewPrivileges=yes`, stripped PATs, pre-claimed `mutations.sqlite` `business_mutation_key`, 1 downstream action cap, `<= 7d` TTL; §6.4). | Single-host per-job cgroup + upfront cost/effect reservation; 4-step fenced drain into W1 SQLite. | W1 `af/authority-ledger@1` + `af-legacy-broker`; W2 dedicated Etcd `v2` + `@af/pool@1`. |
-| **GAP-RC13-04** (#4) | Static `revise` `max_iterations` blocks multi-tranche runs. | Bounded run (`max_iterations: 3`); owner inspects `afl/status@1` and launches next tranche (`<= 3` manual tranches) under shared `mutations.sqlite` dedup. | Explicit human launch per tranche. | `dispatch_claimed_child_cas@1` + Etcd depth `0..4` in W2 (`rc.16`). |
+| **GAP-RC13-04** (#4) | Static `revise` `max_iterations` blocks multi-tranche runs. | Bounded run (`max_iterations: 3`); owner inspects `afl/status@1` and launches next tranche (`<= 3` manual tranches) under shared `mutations.sqlite` dedup. | Explicit human launch per tranche. | `dispatch_claimed_child_cas@1` + Etcd depth `0..4` in Wave 2. |
 | **GAP-RC13-05** (#5) | `rc.13` worker requires an exact root-owned admission stanza. | `af-genesis-admission-ctl` stages it in the private job mount only, after fsync of `PendingInstall` with backup digest and cleanup sidecar. Atomically rename and fsync the staged file before marking `Installed`. Only the §6.4 worker launch guard may use this mount. | Launch is single-use and synchronously fenced. Boot recovery and the 5m GC replay the WAL and collect orphaned files after fencing. | W0 grants (`afl-env/2`) + W1 `afl-env/3` deployed BEFORE `sudo unshare` revocation. |
-| **GAP-RC13-06** (#6) | `implementer.rs` hardcodes `codex_sol` / `gpt-6.2-sol` / fixed role. | Run `af task` (`af.pipeline/6`) via `af-genesis-waiver-guard exec-oneshot` binding `pipeline_closure_sha256` (§3.4A). | Provider-constrained until W1; emits genuine Genesis native Task evidence. | `implementer.rs` refactored to `afl-env/3` in W1 (`rc.15`). |
-| **GAP-RC13-07** (#7) | No `@af/gap@1` or `af lang gap` in `rc.13`. | From the registered checkout run `af backlog record --report-id ID --title TITLE --observed FACT --json` with available `--repro` and `--evidence-file`. After receipt validation and owner inspection, launch the admitted Genesis seed (§3.4A). | Private Project backlog capture, with a separate implementation and verification Task pair for any approved repository change. | W1 (`rc.15`) ships `@af/gap@1`, `af-gap-remediator`, `pr-report.yml`, `make gap-audit`. |
+| **GAP-RC13-06** (#6) | `implementer.rs` hardcodes `codex_sol` / `gpt-6.2-sol` / fixed role. | Run `af task` (`af.pipeline/6`) via `af-genesis-waiver-guard exec-oneshot` binding `pipeline_closure_sha256` (§3.4A). | Provider-constrained until W1; emits genuine Genesis native Task evidence. | `implementer.rs` refactored to `afl-env/3` in Wave 1. |
+| **GAP-RC13-07** (#7) | No `@af/gap@1` or `af lang gap` in `rc.13`. | From the registered checkout run `af backlog record --report-id ID --title TITLE --observed FACT --json` with available `--repro` and `--evidence-file`. After receipt validation and owner inspection, launch the admitted Genesis seed (§3.4A). | Private Project backlog capture, with a separate implementation and verification Task pair for any approved repository change. | Wave 1 ships `@af/gap@1`, `af-gap-remediator`, `pr-report.yml`, `make gap-audit`. |
 
 For gap 07, durably preselect a unique report `ID` and retain the exact arguments, evidence bytes,
 Workspace identity and source revision in the authorized private store before invoking capture.
@@ -369,15 +372,15 @@ result_schema = "@std/agent@1/ReviewReport"
 
 | `control-01` Unit / Controller Group | Wave-1 Per-Job Guard & Isolation (§6.4) | Current Non-AFL Role | Target AFL / Layer -1 Replacement | Wave & Disposition |
 | :--- | :--- | :--- | :--- | :--- |
-| `afl-agy-lead.service` (`afl_agy_lead.py`) | Per-cycle `acquire-job-lease`; 0 PATs/egress | Release lead loop | `workflows/release_lead.afl` (`monitor` + `@af/release@1`) | **W2 (`rc.16`): Retire & Delete** |
-| `afl-repair-queue.{timer,service}` (`repair_queue.py`) | Per-repair `acquire-job-lease` via broker | Receipt poll, `launch.lock`, `af task`/`review` | `workflows/repair_queue.afl` (`monitor` + `@af/pool@1` + Etcd `v2`) | **W2 (`rc.16`): Retire & Delete** |
+| `afl-agy-lead.service` (`afl_agy_lead.py`) | Per-cycle `acquire-job-lease`; 0 PATs/egress | Release lead loop | `workflows/release_lead.afl` (`monitor` + `@af/release@1`) | **W2: Retire & Delete** |
+| `afl-repair-queue.{timer,service}` (`repair_queue.py`) | Per-repair `acquire-job-lease` via broker | Receipt poll, `launch.lock`, `af task`/`review` | `workflows/repair_queue.afl` (`monitor` + `@af/pool@1` + Etcd `v2`) | **W2: Retire & Delete** |
 | `afl-lead-dispatch.{timer,service}` (`afl_lead_dispatch.py`) | `<homelab-control-dir>` masked; per-op broker lease | `<homelab-control-socket>` ops | `@ext/homelab_broker@1` (`afl-ext/1` + `afl-ext/rpc@1`) | **W2: Retire & Delete** |
-| `af-unified-provider-controller.service` (`afl_controller.py` + `worker_afl_driver.py`) | Per-node broker lease; moved to `afl-env/3` BEFORE `sudoers` revoke | 16-PR DAG; `sudo unshare`; `gh api` | `workflows/dag_delivery.afl` (`parallel` + `run_subworkflow_sync@1` + `@af/github@2`) | **W2 (`rc.16`): Retire & Delete** |
-| `af-ci-slo-controller.service` (`ci_slo_controller.py`) & `af-ci-slo-orchestrator.service` | Per-incident broker lease; 0 direct egress | CI SLO monitor & orchestrator | `workflows/ci_slo_monitor.afl` (`@af/github@2/poll_ci_slo_window@2`) -> `optimize_afl` & `gap_mining` | **W3 (`rc.17`): Retire & Delete** |
-| `controller-design-review/*/dispatch-wait.py` | Root launcher per-dispatch lease; moved to `afl-env/3` BEFORE `sudoers` revoke | Worker poll, RAM/disk floor, `unshare` | Native `af lang start` cluster admission (`@af/pool@1` + Etcd `v2`) | **W2 (`rc.16`): Retire & Delete** |
-| `af-pool-dispatcher.service` & `af-travel-pool.{timer,service}` | Per-assignment sunset lease until W2 narrowing audit | Custom pool scheduling | `af lang worker` Layer -1 supervisor + Etcd depth slots `0..4` | **W2 (`rc.16`): Narrow to Layer -1** |
-| `af-travel-telegram.service` & `afl-telegram-control.service` | Sunset lease; unsigned hold release banned | Telegram bot + local hold files | Stateless transport -> `af-gateway` -> `af/callback@2` -> `af --drain-callbacks` (§4.4) | **W2 (`rc.16`): Narrow to Transport** |
-| `afl-personal-enrollment.service` | Per-enrollment broker lease | Personal Codex subscription/credential enrollment (`ADR-2026-12-20`) | `workflows/enroll_principal.afl` (`@af/enroll@1` governing `ADR-2026-12-20` subscription + `afl-trust/2` key enrollment) | **W2 (`rc.16`): Retire & Delete** |
+| `af-unified-provider-controller.service` (`afl_controller.py` + `worker_afl_driver.py`) | Per-node broker lease; moved to `afl-env/3` BEFORE `sudoers` revoke | 16-PR DAG; `sudo unshare`; `gh api` | `workflows/dag_delivery.afl` (`parallel` + `run_subworkflow_sync@1` + `@af/github@2`) | **W2: Retire & Delete** |
+| `af-ci-slo-controller.service` (`ci_slo_controller.py`) & `af-ci-slo-orchestrator.service` | Per-incident broker lease; 0 direct egress | CI SLO monitor & orchestrator | `workflows/ci_slo_monitor.afl` (`@af/github@2/poll_ci_slo_window@2`) -> `optimize_afl` & `gap_mining` | **W3: Retire & Delete** |
+| `controller-design-review/*/dispatch-wait.py` | Root launcher per-dispatch lease; moved to `afl-env/3` BEFORE `sudoers` revoke | Worker poll, RAM/disk floor, `unshare` | Native `af lang start` cluster admission (`@af/pool@1` + Etcd `v2`) | **W2: Retire & Delete** |
+| `af-pool-dispatcher.service` & `af-travel-pool.{timer,service}` | Per-assignment sunset lease until W2 narrowing audit | Custom pool scheduling | `af lang worker` Layer -1 supervisor + Etcd depth slots `0..4` | **W2: Narrow to Layer -1** |
+| `af-travel-telegram.service` & `afl-telegram-control.service` | Sunset lease; unsigned hold release banned | Telegram bot + local hold files | Stateless transport -> `af-gateway` -> `af/callback@2` -> `af --drain-callbacks` (§4.4) | **W2: Narrow to Transport** |
+| `afl-personal-enrollment.service` | Per-enrollment broker lease | Personal Codex subscription/credential enrollment (`ADR-2026-12-20`) | `workflows/enroll_principal.afl` (`@af/enroll@1` governing `ADR-2026-12-20` subscription + `afl-trust/2` key enrollment) | **W2: Retire & Delete** |
 
 All 12 workstreams (`afl-v016`, `ampire`, `ampire-speed-1220`, `ampire-velocity-1219`,
 `astack-storage`, `ci-slo-implementation`, `controller-design-review`, `default`,
@@ -492,7 +495,7 @@ and drain receipts before the handover can advance.
      | Consume waiver from `IntentOpen`, `NoWaiver` or retry-eligible settled failure | No holds or live original executor, permitted gap revision and fresh approval. Reserve and record the new `WaiverLeaseActive` epoch (preserving all authorized write slots up to `max_cumulative_writes`). Preserve previous attempt receipts. |
      | Journal authorized intermediate effect from `IntentOpen` + `WaiverLeaseActive` | **Separated from reconciliation (B43 — waiver path):** While the bounded waiver invocation remains live, unrevoked, unfenced, and within its dual-clock deadline, atomically set `has_any_recorded_effect = true`, append the slot's authenticated `CommittedFinal` receipt to the durable effect journal, and preserve `IntentOpen` and `WaiverLeaseActive` (plus its epoch and all remaining reserved write slots) intact across dispatcher restarts. Zero H1 fencing or lease revocation occurs during healthy multi-write waiver execution. |
      | Journal authorized intermediate effect from `AdmittedNativeActive(run_id, lease_epoch)` | **Separated from reconciliation (B43 — native path):** While the captured native run remains live, unrevoked, unfenced, and within its dual-clock deadline, atomically set `has_any_recorded_effect = true`, append the slot's authenticated `CommittedFinal` receipt to the durable effect journal, and preserve `AdmittedNativeActive(run_id, lease_epoch)` (its exact `run_id`, `lease_epoch`, and remaining authorized write slots) intact across dispatcher restarts. Never transitions to `IntentOpen`, `WaiverLeaseActive`, or `ReconcilingPostEffect` during healthy multi-write native execution. |
-     | Waiver result, expiry or revocation from `WaiverLeaseActive` | Fence to `WaiverDrainingFence`, then require the drained receipt before recording success or failure. Authenticated complete execution of a live bounded waiver invocation takes precedence over successor creation: a verified original-task completion (including read-only or multi-write completion) settles the open intent directly to `SettledViaWaiverOnly` with zero replay. Failed non-retryable or unproven completion adds `HoldOnNonRetryableWaiver`. Only an unsuccessful, expired, revoked, or fenced waiver attempt with recorded or uncertain effects transitions to `ReconcilingPostEffect` before any further execution. During `IntentClosing`, record the attempt receipt and let closing settle the intent. |
+     | Waiver result, expiry or revocation from `WaiverLeaseActive` | Fence to `WaiverDrainingFence`, then require the drained receipt before recording success or failure. Authenticated complete execution of a live bounded waiver invocation takes precedence over successor creation: a verified original-task completion (including read-only or multi-write completion) settles the open intent directly to `SettledViaWaiverOnly` with zero replay. Failed non-retryable or unproven completion adds `HoldOnNonRetryableWaiver`. Any unsuccessful, crashed, expired, revoked, or fenced waiver attempt with `has_any_recorded_effect == true` OR **any** unsettled reservation (`PendingInFlight` or `UncertainNeedsReconcile` — including a crash immediately after committing `PendingInFlight` before any effect receipt or uncertainty classification is written) transitions to `ReconcilingPostEffect(H1)` before any further execution. During `IntentClosing`, record the attempt receipt and let closing settle the intent. |
      | Classify origin from `ClassificationPending` | Compare the exact request revision and an owner or scoped steward decision. In one CAS, verified positive evidence creates the confirmed gap, records the owner notification obligation and either records the verified workaround disposition and enters `RemediationQueued` or enters `TriagePending` for a missing workaround. Covered or invalid work closes intake with its non-gap disposition. Until classification, prohibit triage, waiver and remediation reservations. |
      | Workaround triage from `TriagePending` or `TriageEscalatedBlocked` | Record the signed disposition and enter `RemediationQueued` in one CAS. At 48h without disposition, CAS to escalated state with `HoldOnTriageTimeout`. The existing hold-clearance guard still applies. |
      | Remediation dispatch and progress | `RemediationQueued` → `RemediationClaimed` → `RemediationRunning` → `WorktreeDelivered` → `CommitPrepared` → `PrOpen` → `Merged` → `ReleaseCut` → `ConformanceVerified` → `Repinned`. Each edge requires the current epoch and an authenticated receipt for the exact input subject. During post-effect reconciliation, admit remediation and its publication under a separate claim epoch, budget and mutation scope, subject to applicable holds and normal governance. Keep original-task execution fenced throughout. Closing fences both scopes. Remediation may finish an independent fix after waiver completion. |
@@ -504,7 +507,7 @@ and drain receipts before the handover can advance.
      | Correct a deterministic or exhausted post-merge failure at a held checkpoint | After drain and exact owner approval, select a new bounded remediation epoch with the original Requirements, failure evidence and current protected base. Queue it through §3.2.1 for fresh governance, implementation, verification and publication of the corrective diff. Retain the old merge, release and selector evidence as immutable history. A corrective release has a fresh immutable release subject and its own proof and reproduction. Carry unrelated holds forward. A rejected or unfunded correction stays held for owner disposition or closing. |
      | Clear another hold from an eligible held revision | Owner-signed exact hold, reason and disposition. Verify corrected authority/binding, signed triage disposition, reconciled effect ledger, or reverified delivery/publication subject (including `DispatchedPrCreation` resolution to `ResolvedPr` or `ReleasedVerifiedNoOp`) as applicable. CAS-remove only that hold. Retry queues a fresh claim or reverified prepared commit with a fresh deadline and approval. Effects and terminal outcomes remain immutable. |
      | Admit original task from `IntentOpen` + `Repinned` | Empty hold set, zero execution authority, no unresolved or recorded original-task effect, and verified conformance on the selected bundle. Revalidate `RequesterChain@1` and scope against its trust and live floor. `pre_afl_task` also requires simulator pass and owner `BindSynthesizedWorkflow`. Atomically reserve and enter `AdmittedNativeActive`. |
-     | Enter post-effect reconciliation from interrupted initial execution or fenced/failed/expired/revoked waiver (`IntentOpen` with `WaiverLeaseActive` absent/fenced) | Guard strictly on (a) interrupted initial execution (`initial_execution_phase != pre_admission && has_any_recorded_effect == true`) or (b) an unsuccessful, expired, revoked, or fenced waiver attempt with `has_any_recorded_effect == true` or `UncertainNeedsReconcile` (never triggered by healthy intermediate effect journaling under a live `WaiverLeaseActive`). Fence replay and enter `ReconcilingPostEffect`. H1–H4 drain and close the old original-task execution scope. H5 alone commits `SettledViaSuccessor`, in the same CAS that installs the authorized successor start obligation (§3.2.3). |
+     | Enter post-effect reconciliation from interrupted initial execution or fenced/failed/expired/revoked waiver (`IntentOpen` with `WaiverLeaseActive` absent/fenced) | Guard strictly on (a) interrupted initial execution (`initial_execution_phase != pre_admission`) with `has_any_recorded_effect == true` OR **any** unsettled reservation (`PendingInFlight` or `UncertainNeedsReconcile`, including a crash immediately after committing `PendingInFlight` before any effect receipt or uncertainty classification is written), or (b) an unsuccessful, crashed, expired, revoked, or fenced waiver attempt with `has_any_recorded_effect == true` OR **any** unsettled reservation (`PendingInFlight` or `UncertainNeedsReconcile`) — never triggered by healthy intermediate effect journaling under a live `WaiverLeaseActive`. Fence replay and enter `ReconcilingPostEffect(H1)`. H1–H4 drain and close the old original-task execution scope (reconciling all `PendingInFlight`, `UncertainNeedsReconcile`, and committed effects). H5 alone commits `SettledViaSuccessor`, in the same CAS that installs the authorized successor start obligation (§3.2.3). |
      | Cancel or supersede from `IntentOpen`, `ReconcilingPostEffect` or `AdmittedNativeActive` | Owner approval (scoped triage delegation for supersession) binds action, old gap digest and target ID/digest if applicable. CAS to `IntentClosing`, revoke unused admissions, fence native, waiver, remediation and handoff dispatches. Supersession records `SupersededPendingDrain` preserving claimant epoch, receipts, and any active `prior_publication_subject` and `prior_merge_reservation_key` (B41). |
      | Finish closing from `IntentClosing` | Require drained receipts, zero authority and no unsettled effects (including settled or verified no-op for any `prior_merge_reservation_key` on `SupersededPendingDrain`). Determine effects from the initial run and every waiver/native attempt. Require a signed reconciliation for any recorded effect. CAS to `SettledCancelled` or atomically to `SettledSuperseded` and `SupersededSettled` (carrying forward any `settled_merge_sha` and `settled_merge_evidence_digest`). |
      | Native completion, failure, expiry or revocation from `AdmittedNativeActive(run_id, lease_epoch)` | Single precedence rule: first fence `lease_epoch` and drain the captured native run (if a closing CAS already won `IntentClosing`, closing owns settlement). (1) Authenticated complete execution (`verified_complete`, all authorized writes settled) -> CAS directly to `SettledNativeSucceeded(receipt_digest)`. (2) Unsuccessful, expired, or revoked native run with `has_any_recorded_effect == false` AND **zero** `PendingInFlight` or `UncertainNeedsReconcile` reservations -> CAS directly to `SettledNativeFailed(failure_digest)`. (3) Unsuccessful, crashed, expired, or revoked native run with `has_any_recorded_effect == true` OR **any** unsettled reservation (`PendingInFlight` or `UncertainNeedsReconcile` — including a crash immediately after committing `PendingInFlight` before any effect receipt or uncertainty classification is written, as well as failure after the first of two writes) -> CAS directly from `AdmittedNativeActive` to **`ReconcilingPostEffect(H1)`** (fencing replay, draining/reconciling all `PendingInFlight`, `UncertainNeedsReconcile`, and committed effects through H1–H4, after which owner disposition either authorizes H5 `SettledViaSuccessor` or explicitly commits terminal `SettledNativeFailed(failure_digest)` once reconciled). |
@@ -581,8 +584,10 @@ and drain receipts before the handover can advance.
      by a mandatory cron-vs-webhook race conformance case). Unresolved aliases fail via
      `E_UNRESOLVED_RESOURCE_ALIAS`; unnormalizable ops enter `HoldOnManualEffectCert` via
      `E_SEMANTIC_EQUIVALENCE_UNPROVABLE`.
-   - **Atomic Shared Pre-Dispatch Claim:** SQLite W1 uses `PRIMARY KEY (business_mutation_key)`;
-     Etcd W2+ uses `/af/v2/mutations/<key>` with a `version == 0` comparison in the `Txn`.
+   - **Atomic Shared Pre-Dispatch Claim:** SQLite W1 uses `PRIMARY KEY (reservation_attempt_id)`
+     with an active partial unique index `UNIQUE (business_mutation_key) WHERE state IN
+     ('PendingInFlight', 'UncertainNeedsReconcile', 'CommittedFinal')`; Etcd W2+ uses
+     `/af/v2/mutations/<key>` with a `version == 0` comparison in the `Txn`.
      Connectors, the legacy broker and hosted dispatch use the same authoritative normalizer and
      claim `PendingInFlight(lineage_id, invocation_id, lease_epoch)` per canonical operation.
      Hosted dispatch creation and its individual writes have distinct obligations (§6.2). States
@@ -590,7 +595,13 @@ and drain receipts before the handover can advance.
      **mutually exclusive** across all adapters/versions
      (`E_BUSINESS_MUTATION_IN_FLIGHT_OR_UNCERTAIN` / `E_DUPLICATE_BUSINESS_MUTATION_FORBIDDEN` /
      `E_CONFLICTING_BUSINESS_MUTATION_FORBIDDEN`). Reservations release to `ReleasedVerifiedNoOp` or
-     transfer **only** via authenticated external inspection or owner-signed reconciliation.
+     transfer **only** via authenticated external inspection or owner-signed reconciliation. Once a
+     reservation settles to `ReleasedVerifiedNoOp`, the coordinator archives that attempt as
+     immutable history and **releases the active exclusivity lock** on `business_mutation_key` (in
+     SQLite by leaving the partial unique index free; in Etcd by atomically writing
+     `/af/v2/mutations-history/<key>/<attempt_id>` and deleting `/af/v2/mutations/<key>`),
+     allowing a subsequent authorized replacement claim (new `invocation_id`/`lease_epoch` linked
+     via `prior_reservation_attempt_digest`) to acquire `PendingInFlight` cleanly.
      A merge reconciler uses the original reservation and receipt binding even when local expiry
      or an authorized supersession (`SupersededPendingDrain`) won the CAS. Before clearing a
      publication hold or authorizing a replacement obligation, require authenticated no-op for
@@ -643,7 +654,7 @@ and drain receipts before the handover can advance.
   "workaround_status": "supplied",
   "triage_owner": "owner:pakhomov",
   "origin": { "source_workflow_path": "docs/design/afl-v1/scenarios/readonly-codebase-plan.afl", "step_path": "/readonly_codebase_plan/planner", "detection_surface": "afl-lang", "diagnostic_code": "E0101", "error_excerpt": "unsupported custom schema declaration and workspace_access: readonly" },
-  "concrete_workaround": { "kind": "mounted_artifact", "description": "Pack SHA-256 Git archive dossier and validate ReviewReport JSON via af-genesis-schema-validate", "reproducible_command_or_config": "af-genesis-dossier-pack --sha d1f8d5676c3a8ce8c329e856bbca3b0c9c92f1e1", "executable_bytes_sha256": "sha256:000000000000000000000000000000000000000000000000000000000000000c", "blast_radius": "Read-only; zero repository mutation", "authority_requirements": "read_only; existing host trust only", "retirement_condition": "PR #1510 merged, conformance verified, and conditional rc.14 pinned" },
+  "concrete_workaround": { "kind": "mounted_artifact", "description": "Pack SHA-256 Git archive dossier and validate ReviewReport JSON via af-genesis-schema-validate", "reproducible_command_or_config": "af-genesis-dossier-pack --sha d1f8d5676c3a8ce8c329e856bbca3b0c9c92f1e1", "executable_bytes_sha256": "sha256:000000000000000000000000000000000000000000000000000000000000000c", "blast_radius": "Read-only; zero repository mutation", "authority_requirements": "read_only; existing host trust only", "retirement_condition": "PR #1510 merged, conformance verified, and Wave-0 release pinned" },
   "remediation_plan": { "remediation_kind": "AFLIP", "target_crates": ["afl-lang", "afl-ir", "af-connector", "af"], "requires_aflip": true, "existing_aflip_or_adr_refs": ["PR#1510"], "proposed_fix_workflow": "workflows/fix_afl_gap_seed.afl", "bootstrap_tier": 1 },
   "gap_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000006"
 }
@@ -981,14 +992,21 @@ excluded high-risk operations.
 
 *Publication-subject failure contract (`B42`):* When `pub_decision` resolves `"rejected"` (or
 expires before `open_pr_with_report@2` executes), or when `StandingGrantAuth@1` issuance fails
-closed (e.g., revoked signer or exhausted rolling budget), the dispatcher records
+closed **before** `open_pr_with_report@2` executes (e.g., revoked signer or exhausted rolling
+budget), the dispatcher records
 `PublicationFailedOrAbandoned(PreparedCommit { head_sha: verified.proposed_head_sha, tree_digest:
 verified.tree_digest, diff_digest: verified.diff_digest }, reason)` and
 `HoldOnPublicationFailure(PreparedCommit { ... }, reason)` with no PR number fabricated. If
 `open_pr_with_report@2` produces an ambiguous reply, it records
 `DispatchedPrCreation { creation_reservation_key, head_sha: verified.proposed_head_sha, pr_identity:
 "uncertain_pending_reconcile" }` until authenticated GitHub inspection resolves the reservation to
-`ResolvedPr` or `ReleasedVerifiedNoOp` (§3.2.2).
+`ResolvedPr` or `ReleasedVerifiedNoOp` (§3.2.2). Once `open_pr_with_report@2` succeeds and confirms
+`pr.pr_number` (entering `PrOpen`), any subsequent failure—including `StandingGrantAuth@1` issuance
+failure (revocation, stale `trust_serial`, or rolling-budget exhaustion) before `merge_cas@2`, CI
+failure, or PR expiry—preserves the confirmed PR identity by recording
+`PublicationFailedOrAbandoned(ResolvedPr { pr_number: pr.pr_number, head_sha:
+verified.proposed_head_sha }, reason)` and `HoldOnPublicationFailure(ResolvedPr { ... }, reason)`,
+never downgrading `PrOpen` back to `PreparedCommit`.
 
 ### 3.5 Authenticated Bootstrap & Hosted-Dispatch Bridge, 8-Class Manifest & Deadlock-Free 5-Step Rollback
 
@@ -1092,6 +1110,8 @@ verified.tree_digest, diff_digest: verified.diff_digest }, reason)` and
        "afl_lock_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000023",
        "afl_policy_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000024",
        "afl_env_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000025",
+       "project_config_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000029",
+       "schedules_config_sha256": "sha256:000000000000000000000000000000000000000000000000000000000000002a",
        "coverage_catalog_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000026",
        "workflows_tree_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000027",
        "store_namespace": "stores/release-0.16.2-wave1-9a8b7c6d/",
@@ -1132,14 +1152,14 @@ verified.tree_digest, diff_digest: verified.diff_digest }, reason)` and
        an approved trust rotation. A revoked binary signer requires independently authorized
        replacement bytes or a new release attestation over independently verified exact bytes,
        signed under live release authority and bound to fresh conformance and rollback approval.
-     - On `rc.16` (Etcd `v2`) -> `rc.15` (SQLite): Fence Etcd `/af/v2/guard`, export **every `@1`
+     - On Wave 2 (Etcd `v2`) -> Wave 1 (SQLite): Fence Etcd `/af/v2/guard`, export **every `@1`
        ledger table in full** (`af/authority-ledger@1`, `af/revocation-floor@1`, all
        `af/lineage-ledger@1` tables including `ActiveEntityManifest@1`, 4-record
        `afl/blocked-intent@1`, `BusinessMutationReservation@1`, `PreDispatchEffectRecord@1`,
        `UnsettledEntityFence@1`, `ClusterClaimQueue@1`, `af/holdout-ledger@1`,
        `af/activation-ledger@1`, `af/opt-capture-index@1`) into SQLite in one `IMMEDIATE`
        transaction, and verify exact row-count + canonical SHA-256 table digest parity.
-     - On `rc.15 -> rc.14`: Confirm `active_non_fenced_count == 0` (settled or fenced in R2, avoiding
+     - On Wave 1 -> Wave 0: Confirm `active_non_fenced_count == 0` (settled or fenced in R2, avoiding
        deadlock), sync `af/revocation-floor@1`, grants, `BusinessMutationReservation@1`, and
        `UnsettledEntityFence@1` into `/var/lib/af/pre-wave1-guard.sqlite`, and activate root
        **`/usr/local/sbin/af-pre-wave1-fence-shim`** enforcing those fences and revocations
@@ -1400,7 +1420,7 @@ implementation of each wave:
 | :--- | :--- | :--- |
 | **1. 100% Sync Core** | Blocking OS I/O + system `curl` across 30 core crates. | `deny.yml`: `cargo deny` + `cargo tree` (`0` `tokio`/`axum`/`hyper`/`tonic`). |
 | **2. Zero `af-telemetry` in `afl-*` & `af-connector`** | `crates/af` is sole telemetry bridge; `af-redact` has 0 deps. | `deny.yml`: `cargo tree -p afl-* -p af-connector -i af-telemetry` empty. |
-| **3. `ADR-0145` Parity, 8-Class Rollback & Live Revocation** | Fresh `@N` per changed persisted/sim shape + 5-step deadlock-free rollback + `ProtectedBase ∩ af/revocation-floor@1`. | `binary_id(af::it)`: parity suite + unbootable `rc.16->rc.15` & `rc.15->rc.14` rollback drills + revoked-key rejection across PRs & bundles. |
+| **3. `ADR-0145` Parity, 8-Class Rollback & Live Revocation** | Fresh `@N` per changed persisted/sim shape + 5-step deadlock-free rollback + `ProtectedBase ∩ af/revocation-floor@1`. | `binary_id(af::it)`: parity suite + unbootable Wave-2->Wave-1 & Wave-1->Wave-0 rollback drills + revoked-key rejection across PRs & bundles. |
 | **4. Prospective Quorum, Exclusive Mutation & JIT Hosted Grants** | Prospective `S_std ∪ S_sole` vs. `afl/auth-challenge@1` consumption; pre-dispatch `BusinessMutationReservation@1`; `120s` JIT `afl/hosted-write-grant@1`. | `binary_id(af::it)`: single- & multi-owner quorum tests, concurrent connector/broker/hosted duplicate-write rejection, expired-parent GHA write rejection. |
 | **5. Holdout Disjointness, Complete Universe & Untrusted Wall** | Pre-search `PartitionCommitment@1`, single-use `HoldoutDisclosureCap`, Ring-0 `MandatoryEvaluationUniverse@1`, `VerifiedOp`-only Pareto. | `afl-sim` (`afl/sim-suite@3`) + `binary_id(af::it)`: dev-case overlap rejection, omitted-gate/trap rejection, OTLP-off equivalence. |
 
@@ -1438,13 +1458,28 @@ implementation of each wave:
      (`E_OPT_HEAVY_COVERAGE_INSUFFICIENT`, `E_OPT_ORACLE_UNAVAILABLE`, `E_OPT_RESOURCE_INELIGIBLE`)
      and prints the exact `--mode analyze` command so the user must explicitly confirm an
      analysis-only plan before any paid proposer tokens run.
-   - `--confirm-plan <PLAN_ID>` seals single-use `ConfirmedOptPlanCap` (`af/opt-confirmed-plan@1`:
-     `plan_id`, `bundle_digest`, `repo_ref`, `resolved_base_sha`, `canonical_base_tree_digest`,
-     `policy_digest`, `strategy_digest`, **`effective_validation_mode`**, `oracle_closure_digest`,
-     `mandatory_universe_digest`, `partition_commitment_digest`, `resource_envelope_digest`,
-     `capture_chain_head_digest`, `editable_target_glob`, `provider_model_account_bindings_digest`,
-     `max_holdout_disclosures`, `max_cost_usd`, wall caps). Runtime/resume drift aborts at **`$0`
-     proposer spend** (`E_CONFIRMED_PLAN_ELIGIBILITY_LOST`).
+   - **Two Sealed Producers for `ConfirmedOptPlanCap` (`af/opt-confirmed-plan@1`):**
+     - *Interactive CLI:* `--confirm-plan <PLAN_ID>` seals single-use `ConfirmedOptPlanCap` after
+       explicit human plan confirmation (`confirmation_source = HumanConfirm(plan_id, actor)`).
+     - *Unattended Cron Ring-2 (`workflow_meta_improve.afl` under `afl-trust/2` Standing Autonomy
+       Grant):* At scheduled trigger admission, the synchronous host coordinator runs the identical
+       zero-token pre-confirmation qualifier (verifying $N_{\text{dev}} \ge 10, N_{\text{holdout}}
+       \ge 10$, oracle readiness, `bench_pool` eligibility, pre-search `PartitionCommitment@1`
+       disjointness, non-empty `MandatoryEvaluationUniverse@1`, and Ring-2 `editable_target_glob`
+       containment inside the active grant, rolling budget, and live `af/revocation-floor@1`) and
+       atomically mints single-use `ConfirmedOptPlanCap` bound to `StandingGrantAuth@1`
+       (`confirmation_source = StandingGrant(grant_digest, trust_serial,
+       rolling_budget_reservation_id)`). Any qualification failure aborts the tick at `$0` proposer
+       spend without minting `ConfirmedOptPlanCap` (recording a skipped tick and never falling back
+       to paid analysis). Ring-1 self-edits remain excluded from standing-grant
+       `ConfirmedOptPlanCap` minting until the owner resolves the deferred Ring-1 policy.
+     - Both producers seal the exact canonical fields (`plan_id`, `bundle_digest`, `repo_ref`,
+       `resolved_base_sha`, `canonical_base_tree_digest`, `policy_digest`, `strategy_digest`,
+       **`effective_validation_mode`**, `oracle_closure_digest`, `mandatory_universe_digest`,
+       `partition_commitment_digest`, `resource_envelope_digest`, `capture_chain_head_digest`,
+       `editable_target_glob`, `provider_model_account_bindings_digest`, `max_holdout_disclosures`,
+       `max_cost_usd`, wall caps, `confirmation_source`). Runtime/resume drift aborts at **`$0`
+       proposer spend** (`E_CONFIRMED_PLAN_ELIGIBILITY_LOST`).
      In this pre-search capability, `mandatory_universe_digest` names the baseline universe.
      `policy_digest` binds the deterministic evaluation policy and its protected selector inputs.
      The partition binds an immutable proposer-visible manifest, including the exact archive
@@ -1610,8 +1645,12 @@ checks), the host coordinator mints exact-subject **`StandingGrantAuth@1`** proo
 `reserve_holdout_disclosure@1` (binding `winner.frozen_diff_digest` + `PartitionCommitment@1`),
 (3) `deliver_verified_snapshot@1` (binding sealed `tree_digest`/`diff_digest` + `pareto_certificate_digest`
 + `peer_review.receipt_digest`), (4) `prepare_commit_from_snapshot@1` (binding exact
-`SnapshotDeliveryReceipt@1` + `commit_preimage_digest`), and (5) `open_pr_with_report@2` +
-`merge_cas@2` (after `wait_checks@2` returns `ci.merge_eligible == true`). Every stage preserves
+`SnapshotDeliveryReceipt@1` + `commit_preimage_digest`), (5) `open_pr_with_report@2` (binding
+`prepared.proposed_head_sha`, `certified_tree_digest`, `certified_diff_digest`,
+`pareto_certificate_digest`, and `governance_proof_digest`, immediately after
+`verify_delivered_worktree@1` succeeds), followed by `wait_checks@2` on the opened PR, and (6)
+`merge_cas@2` (binding `pr.pr_number` and `ci.evidence_digest`, strictly after `wait_checks@2`
+returns `ci.merge_eligible == true`). Every stage preserves
 its exact sealed digests and fails closed on revocation, budget exhaustion, or drift. Ring-1
 self-edits remain excluded from `StandingGrantAuth@1` across all stages until the owner resolves
 the deferred Ring-1 policy.
@@ -1762,9 +1801,9 @@ workflow opt_shadow_canary_promote {
           step post_canary = branch(canary.verdict) {
             "passed" => {
               step promote_decide = decide(
-                prompt: "Promote canary-verified CertifiedRolloutCap atomically and clear activation fence?"
+                prompt: "Promote canary-verified CertifiedRolloutCap workflow-pin closure atomically via WorkflowPinActivationCap and clear activation fence?"
                 subject: { project_id: in.project_id, expected_current_bundle_digest: in.expected_current_bundle_digest, candidate_bundle_digest: verified.bundle_digest, effective_closure_digest: verified.effective_closure_digest, canary_receipt: canary.receipt_digest }
-                choices: ["promote_bundle", "rollback_and_reject"]
+                choices: ["promote_workflow_pin", "rollback_and_reject"]
                 on_timeout: "rollback_and_reject"
                 quorum: 1 of policy.opt_owners
                 allow_self_approval: false
@@ -1772,8 +1811,8 @@ workflow opt_shadow_canary_promote {
                 expires: 12h
               )
               step fin = branch(promote_decide.choice) {
-                "promote_bundle" => {
-                  step p = call release.promote_bundle@1(fence_token: fence.token, certified_rollout: verified.rollout_cap, approval_receipt: promote_decide.receipt, timeout: 3m)
+                "promote_workflow_pin" => {
+                  step p = call release.promote_workflow_pin@1(fence_token: fence.token, certified_rollout: verified.rollout_cap, canary_receipt: canary.receipt_digest, approval_receipt: promote_decide.receipt, timeout: 3m)
                   emit p.activation_state
                 }
                 _ => {
@@ -1807,7 +1846,7 @@ workflow opt_shadow_canary_promote {
 }
 ```
 
-#### D. `workflows/gap_mining_to_aflip.afl` (Wave 3, `rc.17` — Atomic `dispatch_claimed_child_cas@1` & Receipt-Driven Cluster Settlement)
+#### D. `workflows/gap_mining_to_aflip.afl` (Wave 3 — Atomic `dispatch_claimed_child_cas@1` & Receipt-Driven Cluster Settlement)
 
 Polls read settled queue state. The independent start and receipt supervisor in §4.4 owns the
 child from the dispatch commit onward, including children dispatched by the last epoch. A monitor
@@ -1830,7 +1869,7 @@ schema ProposalDraft { topic_slug: Text, proposal_markdown: Text, record_json: O
 monitor gap_mining_to_aflip {
   inputs { repo_ref: git.RepoSlug within policy.allowed_repos, lookback_window: Text = "14d" }
   policy { allowed_repos: List<git.RepoSlug>, owners: List<Principal>, target_branch: git.Branch, aflip_list_leaf: Identifier, aflip_check_leaf: Identifier, adr_list_leaf: Identifier, adr_check_leaf: Identifier }
-  schedule { interval: 24h, max_epochs: 7, on_exhaust: pause_for_decide }
+  schedule { interval: 168h, max_epochs: 7, on_exhaust: pause_for_decide } # weekly cadence (aligns with PLATFORM-DESIGN.md §6 Stage 3; continuous weekly cron when triggered via .af/schedules.toml)
   limits { max_active_wall: 16h, max_wall: 240h, max_cost_usd: 175 }
 
   agent proposer { provider: env.agy_neon, timeout: 15m, read_only: true, workspace_access: readonly, tools: [workspace.list_files, workspace.read_file, workspace.search], result_schema: ProposalDraft }
@@ -2182,9 +2221,13 @@ eight-link chain is enforced on the later contribution PR with the Remote Check 
      or verified non-issue trigger origin, since shipped `afl-run-report@1` requires a human
      `SignedDecision` and positive issue number), and (c) companion ADRs amending `ADR-0270` and
      `ADR-0142` plus the qualified `scripts/adr.py` validation leaf.
-   - **Route 1 (AFL):** Signed `<!-- afl-run-report@2 ... -->` envelope (or `<!-- afl-run-report@1 ... -->`
-     for interactive issue-backed runs on its captured release scope). **Route 2
-     (Waived Native):** `<!-- af-task-report:v1 -->` + `<!-- af-gap-waiver:v1 -->` +
+   - **Route 1 (AFL):** After enforcement commit `E`, all Route-1 PRs MUST carry a signed
+     `<!-- afl-run-report@2 ... -->` envelope establishing the complete mandatory 8-link evidence
+     chain (`AuthorizationProof` = `HumanReceipt` or `StandingGrantAuth@1` plus bound issue or
+     verified non-issue trigger origin). Legacy `<!-- afl-run-report@1 ... -->` cannot satisfy the
+     full post-`E` 8-link chain on its own and is retained strictly for pre-`E` historical
+     inspection on its captured release scope (`E_LEGACY_REPORT_VERSION_INSUFFICIENT_POST_E` on
+     post-`E` non-exempt PRs). **Route 2 (Waived Native):** `<!-- af-task-report:v1 -->` + `<!-- af-gap-waiver:v1 -->` +
      `waiver_execution_receipt` binding `task_report_sha256`, impl/verify Task & selected Attempt
      IDs, Link-8 governance proof, and git digests. **Route 3 (Clean-LKG Break-Glass):** Full 8-link
      Route 1 or Route 2 from a clean LKG host (`Bundle(vN-1)`) + `afl/recovery-attestation@1` +
@@ -2192,7 +2235,7 @@ eight-link chain is enforced on the later contribution PR with the Remote Check 
    - **Optimization Gate:** Recomputes PR tree/diff, two-sided ring, and Link-8 scope; verifies
      `certified_tree_digest`, `certified_diff_digest`, `SnapshotDeliveryReceipt@1` ->
      `DeliveryReceipt`, `validated`, and `effective_ring != "ring0"` (`E_OPT_CERT_DIFF_MISMATCH`).
-2. **Just-In-Time (JIT) Fenced Write Grants for Effectful Hosted Workflows (`GHA-06, 10, 12, 13, 15..18, 21`):**
+2. **Just-In-Time (JIT) Fenced Write Grants for Effectful Hosted Workflows (`GHA-06, 10, 12, 13, 15..18, 20, 21`):**
    - `afl/hosted-dispatch@1` binds `(dispatch_id, repo_ref, workflow_file, protected_workflow_blob_sha256,
      git_ref, git_sha, inputs_jcs_sha256, parent_run_or_lease_id, lease_epoch,
      write_manifest_digest, max_cumulative_writes, expires_at_utc)`. The immutable manifest has
@@ -2278,7 +2321,7 @@ eight-link chain is enforced on the later contribution PR with the Remote Check 
   unbroken 8-link requirements, implementation, frozen-base verification, dual review, live
   non-revocation (`af/revocation-floor@1`), and independent governance-acceptance (`AFLIP`/`ADR`)
   chain anchored to protected `base_sha` via a pinned AFL (`af lang`) workflow carrying signed
-  `<!-- afl-run-report@2 ... -->` (or eligible `<!-- afl-run-report@1 ... -->`), OR—under a per-job consumed `<!-- af-gap-waiver:v1 -->`—via native
+  `<!-- afl-run-report@2 ... -->` (legacy `<!-- afl-run-report@1 ... -->` is retained strictly for pre-`E` historical inspection), OR—under a per-job consumed `<!-- af-gap-waiver:v1 -->`—via native
   `af task` carrying `<!-- af-task-report:v1 -->` (`ADR-0142`) bound by `task_report_sha256` and
   selected Attempts in `waiver_execution_receipt`. `pr-report.yml` is strictly read-only and
   enforces `ADR-0268` (`<!-- af-pr-quarantine:v1 -->` present iff quarantined tests are added).
@@ -2418,12 +2461,12 @@ fresh trust, and a hosted write whose parent expires or is fenced after grant is
 separate W1 bootstrap selector slot, W2 ordinary release and Rust-gap promotion through `Repinned`,
 and refusal to promote an optimizer change through the ordinary-only path. Test unbootable recovery
 with a lost slot response, covered native review refusal and unknown-origin zero spend. Seal and
-import W0–W2 source archives before retirement, including explicit incomplete ranges. Suspend an
-rc.16 run across rc.17 selection and decide, resume, inspect and cancel via its captured binding.
+import W0–W2 source archives before retirement, including explicit incomplete ranges. Suspend a
+Wave-2 run across Wave-3 selection and decide, resume, inspect and cancel via its captured binding.
 
 Before `E`, qualify the independent hosted merge predicate and recovery-only guard. Test absent
 `e2e` or `base-check`, an authorized exemption, a wrong tested SHA, a replaced check attempt and
-label-only drift after approval. Drill unbootable `rc.15` rollback with fresh unparented review
+label-only drift after approval. Drill unbootable Wave-1 rollback with fresh unparented review
 and implementation, confirmed-gap intake, allowed exact recovery and a post-`E` gate refusal.
 Restart after the positive classification CAS with a verified workaround and zero waivers. Assert
 one remediation claim and owner notification obligation. Inject a retryable failure after a
@@ -2439,14 +2482,14 @@ orchestration and zero transitional waivers for the entire 30-day conformance wi
 | **Wave 0** (post-`v0.16.0` conditional) | Merge PR #1510 (`@af/workspace@1`, `schema`, `afl-lock/2`, `afl-env/2`, `af/authority-ledger@1`, `af/revocation-floor@1`), typed provider diagnostic codes (`GAP-RC13-09`), and `af lang artifact export` (`GAP-RC13-12`) via G0 seed + Route-2 `af task`; cut signed Wave-0 release via `make release` + `release.yml` + subject-matched proofs. | §1.4 Wave 0 (`afl/ir@6`, `afl/store@39`) | 1. `readonly-codebase-plan.afl` passes with `0` dossier mounts & `0` `E0101` (`GAP-RC13-01`/`02`).<br>2. 100% pass on `openat2` symlink/escape, parser/verifier/sim parity, grant-replay, `af/revocation-floor@1` signature suites, typed provider diagnostic persistence (`GAP-RC13-09`), and digest-verified `af lang artifact export` (`GAP-RC13-12`). |
 | **Wave 1** (next conditional) | Land `afl-trust/2` (all packages + Standing Autonomy Grants), `StandingGrantAuth@1`, `afl/decision@4` & `afl/signed-decision@4` (prospective $S_{\text{std}} \cup S_{\text{sole}}$), `afl/sim-suite@3`, `af-admission` (`open-pr\|merge` + `af task` split), `@af/{gap,aflip,git,review,scenario,maintenance,task}@1`, `afl-env/3` + `implementer.rs` (eliminating `prior_diff` duplication + redacted `git apply` retry diagnostics, `GAP-RC13-10`), static mount/`AUTH_MARKERS` checks in `af lang check` (`GAP-RC13-08`/`09`), `af lang doctor` (`GAP-RC13-11`), `af/project-selection@1`, 8-class `ActiveEntityManifest@1`, 4-record `afl/blocked-intent@1`, `BusinessMutationReservation@1`, `af-lineage-reconciler`, `af-gap-remediator`, `aflip_design_and_challenge.afl`, `fix_afl_gap.afl`, `workspace_hygiene.afl`, qualified `af-legacy-broker` PR metadata writer/repair (`GAP-W1-PUB-01`, mandatory prerequisite before read-only `pr-report.yml` cutover), read-only `pr-report.yml` (8-link + `ADR-0268` + live revocation), JIT `afl/hosted-write-grant@1`; cut Wave-1 release via G0 `issue-dispatch`; run 4-step `freeze-drain-reconcile-import` -> SQLite; migrate off `unshare` THEN revoke `sudoers`. | §1.4 Wave 1 (`afl/ir@7`, `afl/store@40`, `afl/sim-suite@3`) | 1. `af-gap-remediator` runs `aflip_design_and_challenge.afl` -> `fix_afl_gap.afl` and passes all 4-record concurrent waiver/native-multiwrite/failure/cancel/supersede/lost-claimant tests.<br>2. 100% `binary_id(af::it)` pass on `ADR-0268` `0`/`1` quarantine block enforcement, qualified W1 broker metadata repair before `pr-report.yml` cutover, Link-8 universal governance rejection across Routes 1–3, live revoked-key rejection, `StandingGrantAuth@1` + prospective single/multi-owner quorum checks, concurrent connector+broker `BusinessMutationReservation@1` exclusion, `workspace_hygiene.afl` live/Snapshot exclusion, JIT expired-parent hosted-write rejection, and `GAP-RC13-08`/`10`/`11` conformance.<br>3. Unbootable Wave-1 rollback drill (with `pending_decision` settled in R2 before R3 barrier) passes; `0` async in 30 core crates & `0` `af-telemetry` in `afl-*`/`af-connector`. |
 | **Wave 2** (next conditional) | Build via W1 `aflip_design` + `fix_afl_gap`, publish/cut Wave-2 release via `GAP-W1-PUB-01`/`REL-01` broker leases + JIT `afl/hosted-write-grant@1`; land dedicated Stage-7A Etcd `v2`, `@af/pool@1`, `@std/control@1` (`dispatch_claimed_child_cas@1`), `monitor(poll(cursor)/epoch)`, `sublimit_scope`, `@af/{github@2,release@1,enroll@1}`, native `ADR-0140` two-ref gate-branch `@af/scenario@1`, `@ext/homelab_broker@1`, `fix_afl_gap_publish.afl`, `release_train.afl`, `scenario_triage.afl`, `enroll_principal.afl`; drain SQLite -> Etcd `v2`; cross `/af/v2/cutover/*/barrier` & retire 5 of 6 Python groups after 72h reversible burn-in. | §1.4 Wave 2 (`afl/ir@8`, `afl/store@41`) | 1. 72h burn-in + reversible barrier cutover with `0` split-brain dispatches, `0` duplicate `BusinessMutationReservation@1` writes, `ADR-0140` two-ref gate-branch E2E + orphan cleanup, & unbootable Wave-2 full `@1` Etcd->SQLite digest-verified rollback drill.<br>2. `fix_afl_gap_publish.afl` & `release_train.afl` self-host (`GAP-W1-PUB-01`/`REL-01`/`SCEN-01` retired); 5 of 6 Python controller groups deleted. |
-| **Wave 3** (next conditional) | Adopt `ADR-0104` & `ADR-0044` narrowing ADR; land `af/opt-capture-index@1` + `af/opt-archive@1` (`--bootstrap-from-legacy`), `af/activation-ledger@1` + `--activation-watchdog`, `afl/sim-suite@4`, `sim-from-trace`, top-level `memory`, `for_batch`, `exit_revise`, global `af-holdout-vault` (`PartitionCommitment@1`, `HoldoutDisclosureCap`), `MandatoryEvaluationUniverse@1`, `@af/{bench,optimize}@1`, `prepare_commit_from_snapshot@1`, `CertifiedRolloutCap`, `optimize_afl.afl`, `opt_publish_pr.afl`, `opt_shadow_canary_promote.afl`, `monitor gap_mining_to_aflip`; retire `ci_slo_controller.py`. | §1.4 Wave 3 (`afl/ir@9`, `afl/store@42`, `afl/sim-suite@4`) | 1. Pre-confirmation `< 10` heavy-case refusal (`E_OPT_HEAVY_COVERAGE_INSUFFICIENT`), 4-valued ring precedence (`winner: none` on `FatalBoundaryRejected`/`RecommendationOnly`), `afl/sim-suite@4` binary Arrow/Git-tree parity, `PartitionCommitment@1` 4-way anti-contamination, `HoldoutDisclosureCap` isolation, & `MandatoryEvaluationUniverse@1` omitted-gate/trap rejection pass 100%.<br>2. Uncommitted Task-ID Snapshot -> `prepare_commit_from_snapshot@1` -> PR flow, `CertifiedRolloutCap` substitution rejection, reversible-only canary ceiling, watchdog auto-rollback, single-`Txn` `promote_bundle@1`, & atomic `dispatch_claimed_child_cas@1` cross-generation recovery pass 100%.<br>3. All 6 Python controller groups retired (`0` remaining). |
-| **Wave 4** (Steady-State) | Retire all transitional waivers; continuous Ring-2 optimization & Ring-1 generation-separated meta-evaluation across all 8 SDLC domains & 12 workstreams. | `rc.17`+ (`v0.16.0` GA) | **Architecture Conformance:** 100% non-waived `.af/coverage-catalog.toml` coverage for 30 consecutive days with `0` Tier-0 safety/policy regressions.<br>**Operational Burn-In KPI:** Track holdout-certified Ring-2 Pareto promotions under live fleet load. |
+| **Wave 3** (next conditional) | Adopt `ADR-0104` & `ADR-0044` narrowing ADR; land `af/opt-capture-index@1` + `af/opt-archive@1` (`--bootstrap-from-legacy`), `af/activation-ledger@1` + `--activation-watchdog`, `afl/sim-suite@4`, `sim-from-trace`, top-level `memory`, `for_batch`, `exit_revise`, global `af-holdout-vault` (`PartitionCommitment@1`, `HoldoutDisclosureCap`), `MandatoryEvaluationUniverse@1`, `@af/{bench,optimize}@1`, `prepare_commit_from_snapshot@1`, `CertifiedRolloutCap`, `WorkflowPinActivationCap`, `optimize_afl.afl`, `opt_publish_pr.afl`, `opt_shadow_canary_promote.afl`, `monitor gap_mining_to_aflip`; retire `ci_slo_controller.py`. | §1.4 Wave 3 (`afl/ir@9`, `afl/store@42`, `afl/sim-suite@4`) | 1. Pre-confirmation `< 10` heavy-case refusal (`E_OPT_HEAVY_COVERAGE_INSUFFICIENT`), 4-valued ring precedence (`winner: none` on `FatalBoundaryRejected`/`RecommendationOnly`), `afl/sim-suite@4` binary Arrow/Git-tree parity, `PartitionCommitment@1` 4-way anti-contamination, `HoldoutDisclosureCap` isolation, & `MandatoryEvaluationUniverse@1` omitted-gate/trap rejection pass 100%.<br>2. Uncommitted Task-ID Snapshot -> `prepare_commit_from_snapshot@1` -> PR flow, `CertifiedRolloutCap` substitution rejection, reversible-only canary ceiling, watchdog auto-rollback, single-`Txn` `promote_workflow_pin@1` (`WorkflowPinActivationCap`, leaving binary `promote_bundle@1` human-only), & atomic `dispatch_claimed_child_cas@1` cross-generation recovery pass 100%.<br>3. All 6 Python controller groups retired (`0` remaining). |
+| **Wave 4** (Steady-State) | Retire all transitional waivers; continuous Ring-2 optimization & Ring-1 generation-separated meta-evaluation across all 8 SDLC domains & 12 workstreams. | Post-Wave-3 steady-state (`>= Wave-3`, post-`v0.16.0`) | **Architecture Conformance:** 100% non-waived `.af/coverage-catalog.toml` coverage for 30 consecutive days with `0` Tier-0 safety/policy regressions.<br>**Operational Burn-In KPI:** Track holdout-certified Ring-2 Pareto promotions under live fleet load. |
 
 ### 7.2 Risk, Failure-Mode & Rollback Matrix
 
 | Failure Mode / Risk | Prevention Guard | Deterministic Rollback / Recovery Action |
 | :--- | :--- | :--- |
-| **Unbootable `vN+1` (`rc.16->rc.15` or `rc.15->rc.14`) with active decisions/claims/branches** | Pre-activation 8-class `ActiveEntityManifest@1` + 5-step `RollbackTransaction@1` WAL. | Step R2 runs standalone `af-lineage-reconciler` **before** R3 zero-active barrier & complete Etcd->SQLite `@1` table transfer + `af-pre-wave1-fence-shim` install (§3.5.3). |
+| **Unbootable `vN+1` (Wave 2 -> Wave 1 or Wave 1 -> Wave 0) with active decisions/claims/branches** | Pre-activation 8-class `ActiveEntityManifest@1` + 5-step `RollbackTransaction@1` WAL. | Step R2 runs standalone `af-lineage-reconciler` **before** R3 zero-active barrier & complete Etcd->SQLite `@1` table transfer + `af-pre-wave1-fence-shim` install (§3.5.3). |
 | **Dispatched child or Remote Check cleanup outstanding at rollback** | Supervisor receipt predicate and independently reserved recovery slots (§§4.3–4.4). | Retain or transfer unsettled child claims and recovery obligations under a fence. Block reacquisition until authenticated settlement and verify destination enforcement before R5 unquiesce. |
 | **Committed merge discovered after local expiry, supersession, or later checkpoint failure** | Exact-subject receipts, `PublicationSubject@1`, original reservation, preserved `prior_merge_reservation_key` on `SupersededPendingDrain`, and CAS checkpoint holds (§3.2.2). | Recover to `Merged` from fenced `PrOpen` or `PublicationFailedOrAbandoned(ResolvedPr, _)`, or record authenticated merge evidence on `SupersededPendingDrain` under the closing fence so `Finish closing` settles `SettledSuperseded` without stranding (B41). With live authority resume unfinished work or obtain exact approval for a corrective epoch. Preserve committed receipts and unrelated holds. |
 | **Genesis drained but activation response lost** | Independent pre-reserved cutover slots and closed barrier (§§3.5.1, 6.4). | Reconcile exact PR, protected ref and gate state. Settle committed slots once and authorize only verified unfinished work. Keep admissions closed until enforcement is verified. |
@@ -2508,7 +2551,7 @@ final document without re-sending for another review cycle:
 | **B17** | Revised claimed-child recovery. | §§4.3–4.4, 5.3D, 7.1 persist start obligations and reconcile authenticated receipts independently of monitor lifetime. |
 | **B18** | **Design Resolved** — Unisolated multi-job `repair_queue.py` Genesis invocation and un-drained live Genesis executors during SQLite handover. | **§2.3, §3.5.1, §6.4:** `af-genesis-waiver-guard exec-oneshot` isolates single-job payloads in transient cgroups with stripped PATs, upfront cost tranches, and `mutations.sqlite` pre-claims; 4-step `freeze-drain-reconcile-import` fences Genesis, kills/drains live scopes, and reconciles reservations before SQLite admissions open. |
 | **B19** | **Preserved (Closed)** — Synchronous sole Etcd `v2` writer `crates/af`, verified staged redo takeover, shared cutover barrier, and fail-closed quorum refusal. | **§4.4, §6.4:** Dedicated Etcd cluster, sole writer `crates/af` under `/af/v2/guard`, SHA-256 redo verification, `/af/v2/cutover/<service>/barrier`, `E_CLUSTER_QUORUM_REQUIRED`. |
-| **B20** | **Design Resolved** — `rc.15 -> rc.14` R2-before-R3 zero-active rollback deadlock and incomplete Etcd->SQLite unsettled-record/reservation transfer. | **§3.5.3, §7.1–§7.2:** 5-step `RollbackTransaction@1` runs release-independent `af-lineage-reconciler` in **Step R2** (settling & retiring active entities without opening `afl/store@*`) **before** Step R3 zero-active check, full `@1` Etcd->SQLite table/reservation transfer + SHA-256 parity check, and pre-swap `af-pre-wave1-fence-shim` activation. |
+| **B20** | **Design Resolved** — Wave-1 -> Wave-0 R2-before-R3 zero-active rollback deadlock and incomplete Etcd->SQLite unsettled-record/reservation transfer. | **§3.5.3, §7.1–§7.2:** 5-step `RollbackTransaction@1` runs release-independent `af-lineage-reconciler` in **Step R2** (settling & retiring active entities without opening `afl/store@*`) **before** Step R3 zero-active check, full `@1` Etcd->SQLite table/reservation transfer + SHA-256 parity check, and pre-swap `af-pre-wave1-fence-shim` activation. |
 | **B21** | **Design Resolved** — Uncompensated irreversible canary effects, unconstrained `canary_max_wall` vs. `72h` fence, and missing pre-return crash rollback executor. | **§4.3, §5.3C, §7.2:** Default `CanaryEffectCeiling` permits only reversible/read-only ops (`E_CANARY_IRREVERSIBLE_EFFECT_FORBIDDEN`); clamps `canary_max_wall` reserving decision + `2h` settlement headroom within `72h` fence; persists `AutoRollbackCapability` in `af/activation-ledger@1` **before** live traffic for independent Layer -1 `--activation-watchdog` execution. |
 | **B22** | **Design Resolved** — Pre-issuance `on_decision_requested` quorum deadlock under single-owner exclusion and lost originating human requester across service dispatch. | **§1.4, §3.3, §4.1, §5.6:** Preserves `RequesterChain@1` across service dispatch; defines prospective `on_decision_requested` signed-trust predicate $\lvert S_{\text{std}} \cup S_{\text{sole}} \rvert \ge \text{quorum}$ (`afl/decision@4`) paired with consumption-time `on_decision_submitted` interactive `afl/auth-challenge@1` verification (`afl/signed-decision@4`). |
 | **B23** | **Design Resolved** — Undeclared `read_only`/`sandbox_exec` holdout authority consumption in `run_sealed_holdout@1` lacking dedicated single-use disclosure capability and credential isolation. | **§4.3, §5.3A, §5.4:** Declares `reserve_holdout_disclosure@1` & `run_sealed_holdout@1` as `reconcilable_mutation` coordinator ops; mints single-use **`HoldoutDisclosureCap`** bound to approved experiment `Receipt<Decide>`, winner, frozen diff, corpus, epoch, and ceiling; commits `Exposed` before byte release; isolates `@af/bench@1` children in credential-free `CLONE_NEWNET` sandboxes. |
