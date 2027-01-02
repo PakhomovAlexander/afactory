@@ -66,42 +66,83 @@ QUALIFY_AGGREGATE_JOB_NAMES = frozenset({'aggregate exact-payload qualification'
 PUBLISH_JOB_NAMES = frozenset({'publish', 'sign and publish'})
 CANONICAL_VERDICT_CHECK = 'ci / gate-verdict'
 _SHARDED_CLASS_RE = re.compile(
-    r'^validation / class ([a-z0-9_-]+) shard ([1-9][0-9]*)/([1-9][0-9]*) \((ubuntu-latest|macos-latest)\)$'
+    r'^validation / class ([a-z0-9_-]+) shard ([0-9]+)/([1-9][0-9]*) \((ubuntu-latest|macos-latest)\)$'
 )
 _UNSHARDED_CLASS_RE = re.compile(
     r'^validation / class ([a-z0-9_-]+) \((ubuntu-latest|macos-latest)\)$'
 )
+_AFL_NATIVE_REFERENCE_GATE_JOBS = frozenset({
+    'classify AFL native reference scope',
+    'AFL native reference gate',
+})
 _VALIDATION_PLACEHOLDER_NAMES = frozenset({
     'validation / base',
     'validation / base-smoke',
     'validation / build-test-archive',
     'validation / classes',
     'validation / classes-sharded',
+    'validation / class ${{ matrix.class }} (${{ matrix.os }})',
     'validation / check',
+})
+_NON_PR_SKIPPED_VALIDATION_JOBS = frozenset({
+    'validation / build-release-bin ${{ matrix.target }}',
+})
+_SPLIT_BASE_MUTUALLY_EXCLUSIVE_LEGACY_JOBS = frozenset({
+    'validation / base',
+    'validation / class ${{ matrix.class }} (${{ matrix.os }})',
 })
 
 
-def _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted):
+def _is_mutually_exclusive_skipped_validation_job(job, *, has_split_base):
+    if not (isinstance(job, dict) and job.get('status') == 'completed' and job.get('conclusion') == 'skipped'):
+        return False
+    name = job.get('name')
+    if name in _NON_PR_SKIPPED_VALIDATION_JOBS:
+        return True
+    return has_split_base and name in _SPLIT_BASE_MUTUALLY_EXCLUSIVE_LEGACY_JOBS
+
+
+def _resolve_release_pr_validation_topology(
+    observed_names, selected_classes, hosted, *, require_afl_gate=False
+):
     """Verify exact job roster for Linux-only (#1439), legacy/shadow, Linux-only-check, or split-base cutover."""
+    afl_gate_jobs = observed_names & _AFL_NATIVE_REFERENCE_GATE_JOBS
+    if require_afl_gate:
+        if afl_gate_jobs != _AFL_NATIVE_REFERENCE_GATE_JOBS:
+            return None
+    elif afl_gate_jobs and afl_gate_jobs != _AFL_NATIVE_REFERENCE_GATE_JOBS:
+        return None
+    afl_gate_deps = (
+        {
+            'classify AFL native reference scope': (),
+            'AFL native reference gate': ('classify AFL native reference scope',),
+        }
+        if afl_gate_jobs
+        else {}
+    )
     hosted_names = {'validation / ' + job for job in hosted}
     linux_check = {'validation / check (ubuntu-latest)'}
     linux_base = {'validation / base (ubuntu-latest)'}
     linux_classes = {'validation / class %s (ubuntu-latest)' % c for c in selected_classes}
     linux_only_unsharded = (
         {'validation / resolve', 'validation / lint'}
-        | linux_base | linux_check | linux_classes | hosted_names
+        | linux_base | linux_check | linux_classes | hosted_names | afl_gate_jobs
     )
     if observed_names == linux_only_unsharded:
         upstream_of_gates = tuple(sorted({'validation / resolve'} | linux_base | linux_classes | hosted_names))
         causal_dependencies = {
-            name: ('validation / resolve',)
-            for name in linux_base | linux_classes | hosted_names
+            **afl_gate_deps,
+            **{
+                name: ('validation / resolve',)
+                for name in linux_base | linux_classes | hosted_names
+            },
         }
         for name in {'validation / lint'} | linux_check:
             causal_dependencies[name] = upstream_of_gates
         placeholder_expansions = {
             'validation / base': linux_base,
             'validation / classes': linux_classes,
+            'validation / class ${{ matrix.class }} (${{ matrix.os }})': linux_classes,
             'validation / check': linux_check,
         }
         return observed_names, causal_dependencies, placeholder_expansions
@@ -116,20 +157,24 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
         'validation / check (ubuntu-latest)',
         'validation / check (macos-latest)',
     }
-    legacy = {'validation / resolve', 'validation / lint'} | base_jobs | legacy_checks | unsharded_classes | hosted_names
+    legacy = {'validation / resolve', 'validation / lint'} | base_jobs | legacy_checks | unsharded_classes | hosted_names | afl_gate_jobs
     linux_only_check = legacy - {'validation / check (macos-latest)'}
     if observed_names == legacy or observed_names == linux_only_check:
         check_jobs = legacy_checks if observed_names == legacy else linux_check
         upstream_of_gates = tuple(sorted({'validation / resolve'} | base_jobs | unsharded_classes | hosted_names))
         causal_dependencies = {
-            name: ('validation / resolve',)
-            for name in base_jobs | unsharded_classes | hosted_names
+            **afl_gate_deps,
+            **{
+                name: ('validation / resolve',)
+                for name in base_jobs | unsharded_classes | hosted_names
+            },
         }
         for name in {'validation / lint'} | check_jobs:
             causal_dependencies[name] = upstream_of_gates
         placeholder_expansions = {
             'validation / base': base_jobs,
             'validation / classes': unsharded_classes,
+            'validation / class ${{ matrix.class }} (${{ matrix.os }})': unsharded_classes,
             'validation / check': check_jobs,
         }
         return observed_names, causal_dependencies, placeholder_expansions
@@ -143,7 +188,15 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
     split_oses = ('ubuntu-latest', 'macos-latest') if has_macos_split else ('ubuntu-latest',)
     expected_pairs = {(os_name, c) for os_name in split_oses for c in selected_classes}
     unsharded_classes = {'validation / class %s (%s)' % (c, os_name) for os_name, c in expected_pairs}
-    base_smoke_jobs = {'validation / base-smoke (%s)' % os_name for os_name in split_oses}
+    linux_smoke = (
+        'validation / base-smoke (ubuntu-24.04)'
+        if 'validation / base-smoke (ubuntu-24.04)' in observed_names
+        else 'validation / base-smoke (ubuntu-latest)'
+    )
+    base_smoke_by_os = {'ubuntu-latest': linux_smoke}
+    if has_macos_split:
+        base_smoke_by_os['macos-latest'] = 'validation / base-smoke (macos-latest)'
+    base_smoke_jobs = set(base_smoke_by_os.values())
     archive_jobs = {'validation / build-test-archive (%s)' % os_name for os_name in split_oses}
     split_base_fixed = (
         {'validation / resolve', 'validation / lint'}
@@ -152,6 +205,7 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
         | base_smoke_jobs
         | archive_jobs
         | hosted_names
+        | afl_gate_jobs
     )
     if not split_base_fixed <= observed_names:
         return None
@@ -189,18 +243,21 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
             return None
         if set(sharded) | unsharded_seen != expected_pairs:
             return None
-        if not all(seen == set(range(1, count + 1)) for count, seen in sharded.values()):
+        if not all(seen in (set(range(0, count)), set(range(1, count + 1))) for count, seen in sharded.values()):
             return None
     class_jobs = set(remainder)
     upstream_of_gates = tuple(sorted(
         {'validation / resolve'} | base_lint_jobs | archive_jobs | base_smoke_jobs | class_jobs | hosted_names
     ))
     causal_dependencies = {
-        name: ('validation / resolve',)
-        for name in base_lint_jobs | archive_jobs | hosted_names
+        **afl_gate_deps,
+        **{
+            name: ('validation / resolve',)
+            for name in base_lint_jobs | archive_jobs | hosted_names
+        },
     }
     for os_name in split_oses:
-        causal_dependencies['validation / base-smoke (%s)' % os_name] = (
+        causal_dependencies[base_smoke_by_os[os_name]] = (
             'validation / resolve',
             'validation / build-test-archive (%s)' % os_name,
         )
@@ -221,9 +278,11 @@ def _resolve_release_pr_validation_topology(observed_names, selected_classes, ho
     return observed_names, causal_dependencies, placeholder_expansions
 
 
-def _matches_release_pr_validation_roster(observed_names, selected_classes, hosted):
+def _matches_release_pr_validation_roster(observed_names, selected_classes, hosted, *, require_afl_gate=False):
     """Verify exact job roster for legacy/shadow, Linux-only-check, or split-base cutover."""
-    return _resolve_release_pr_validation_topology(observed_names, selected_classes, hosted) is not None
+    return _resolve_release_pr_validation_topology(
+        observed_names, selected_classes, hosted, require_afl_gate=require_afl_gate
+    ) is not None
 
 
 def _required_verdict_mode(checks):
@@ -1088,6 +1147,9 @@ class Controller:
         if (workflow.get('state') != 'active' or workflow.get('path') != '.github/workflows/ci.yml'
                 or not isinstance(workflow.get('id'), int)):
             raise Refusal('validation_policy: enable the declared CI workflow')
+        ci_workflow = (ROOT / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        workflow = dict(workflow)
+        workflow['require_afl_gate'] = all(job in ci_workflow for job in _AFL_NATIVE_REFERENCE_GATE_JOBS)
         return workflow
 
     def _attempt_ledger(self):
@@ -1256,6 +1318,7 @@ class Controller:
         if evidence is None:
             return None
         hosted = resolver.catalog()['hosted_checks']
+        require_afl_gate = bool(workflow.get('require_afl_gate'))
         if attempt == 1:
             raw_jobs = self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], attempt), 'jobs')
             for job in raw_jobs:
@@ -1264,8 +1327,15 @@ class Controller:
                 if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
                         or job.get('run_attempt', attempt) != attempt):
                     raise Refusal('checks_rejected: foreign CI job identity/attempt')
+            has_split_base = any(
+                j.get('name') == 'validation / base-lint-policy (ubuntu-latest)' for j in raw_jobs
+            )
             advisory = [j for j in raw_jobs if j['name'].startswith('afl-native-reference / ')]
-            jobs = [j for j in raw_jobs if not j['name'].startswith('afl-native-reference / ')]
+            jobs = [
+                j for j in raw_jobs
+                if not j['name'].startswith('afl-native-reference / ')
+                and not _is_mutually_exclusive_skipped_validation_job(j, has_split_base=has_split_base)
+            ]
             if not completed and (not any(j['status'] != 'completed' for j in advisory)
                                   or any(j['status'] != 'completed' for j in jobs)):
                 return None
@@ -1275,7 +1345,7 @@ class Controller:
                 raise Refusal('checks_rejected: release CI failure')
             names = [j['name'] for j in jobs]
             if len(names) != len(set(names)) or not _matches_release_pr_validation_roster(
-                    set(names), plan['selected'], hosted):
+                    set(names), plan['selected'], hosted, require_afl_gate=require_afl_gate):
                 if not completed:
                     return None  # Some matrix jobs may not have started yet.
                 raise Refusal('checks_rejected: incomplete or ambiguous release CI jobs')
@@ -1286,6 +1356,11 @@ class Controller:
                 a: self.pages('actions/runs/%s/attempts/%s/jobs' % (selected['id'], a), 'jobs')
                 for a in range(1, attempt + 1)
             }
+            has_split_base = any(
+                isinstance(job, dict) and job.get('name') == 'validation / base-lint-policy (ubuntu-latest)'
+                for items in raw_jobs_by_attempt.values()
+                for job in items
+            )
             jobs_by_attempt = {}
             advisory_by_name = {}
             for job_att in range(1, attempt + 1):
@@ -1300,6 +1375,11 @@ class Controller:
                         prev = advisory_by_name.get(name)
                         if prev is None or raw_att >= prev[0]:
                             advisory_by_name[name] = (raw_att, job)
+                    elif _is_mutually_exclusive_skipped_validation_job(job, has_split_base=has_split_base):
+                        raw_att = job.get('run_attempt', job_att)
+                        if (job.get('head_sha') != selected['head_sha'] or job.get('run_id') != selected['id']
+                                or type(raw_att) is not int or not (1 <= raw_att <= job_att)):
+                            raise Refusal('checks_rejected: foreign CI job identity/attempt')
                     else:
                         val_batch.append(job)
                 jobs_by_attempt[job_att] = val_batch
@@ -1320,6 +1400,7 @@ class Controller:
                 observed_names - _VALIDATION_PLACEHOLDER_NAMES,
                 plan['selected'],
                 hosted,
+                require_afl_gate=require_afl_gate,
             )
             if topology is None:
                 if not completed:
@@ -1342,6 +1423,13 @@ class Controller:
                     return None  # Some matrix jobs may not have started yet.
                 raise Refusal('checks_rejected: ' + str(error)) from error
             latest_jobs = [effective[name] for name in sorted(effective)]
+            if 'AFL native reference gate' in effective and advisory_by_name:
+                gate_att, _ = effective['AFL native reference gate']
+                for adv_name, (adv_att, _) in sorted(advisory_by_name.items()):
+                    if adv_att > gate_att:
+                        raise Refusal(
+                            'checks_rejected: stale AFL native reference gate predates rerun ' + adv_name
+                        )
             jobs = [job for _, job in latest_jobs]
             if not completed and any(j.get('status') != 'completed' for j in jobs):
                 return None

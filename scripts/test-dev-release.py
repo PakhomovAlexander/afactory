@@ -378,7 +378,7 @@ if a[0]=='api':
    prior={**row,'id':10,'run_attempt':1}
    if d.get('ci_superseded'): prior.update(status='completed',conclusion='success')
    rows=[] if d.get('ci_missing') else ([prior] if d.get('ci_prior_run') else [])+[row];out({'total_count':len(rows)+(1 if d.get('ci_runs_partial_page') else 0),'workflow_runs':rows})
-  names=['validation / resolve','validation / lint']
+  names=['validation / resolve','validation / lint','classify AFL native reference scope','AFL native reference gate']
   names += ['validation / '+n+' (ubuntu-latest)' for n in ['base','check']+['class '+c for c in plan['selected']]]
   hosted=resolver.catalog()['hosted_checks'];names += ['validation / '+n for n in hosted]
   jobs=[{'id':i+1,'name':n,'head_sha':head,'run_id':observed_run_id,'run_attempt':(d.get('job_attempt') if d.get('job_attempt') is not None else attempt),'status':'completed','conclusion':'skipped' if n.removeprefix('validation / ') in hosted and hosted[n.removeprefix('validation / ')] not in plan['selected'] else 'success'} for i,n in enumerate(names)]
@@ -3648,7 +3648,11 @@ class ReleaseCLI(unittest.TestCase):
         self.data(skip_job=None)
         self.cli('resume')
         jobs = self.state_value()['receipts']['checks']['checks'][0]['jobs']
-        self.assertTrue(all(j['name'].startswith('validation / ') for j in jobs))
+        self.assertTrue(all(
+            j['name'].startswith('validation / ')
+            or j['name'] in {'classify AFL native reference scope', 'AFL native reference gate'}
+            for j in jobs
+        ))
         self.assertEqual(self.data()['effects'].count('merge'), 1)
 
     def test_running_native_reference_does_not_delay_release_pr(self):
@@ -4119,6 +4123,24 @@ class ReleasePRReruns(unittest.TestCase):
         self.assertEqual(results['validation / lint']['id'], 100)
         self.assertEqual(results['validation / lint']['conclusion'], 'success')
         self.assertEqual(len(results), len(self.jobs[1]))
+
+    def test_stale_afl_gate_refused_when_native_reference_rerun_is_newer(self):
+        head = self.ci_run['head_sha']
+        self.jobs[1].extend([
+            {'id': 201, 'name': 'classify AFL native reference scope', 'run_id': 20, 'head_sha': head,
+             'status': 'completed', 'conclusion': 'success'},
+            {'id': 202, 'name': 'AFL native reference gate', 'run_id': 20, 'head_sha': head,
+             'status': 'completed', 'conclusion': 'success'},
+            {'id': 203, 'name': 'afl-native-reference / Qualify AFL native targets', 'run_id': 20, 'head_sha': head,
+             'status': 'completed', 'conclusion': 'success'},
+        ])
+        self.jobs[2].append({
+            'id': 204, 'name': 'afl-native-reference / Qualify AFL native targets', 'run_id': 20, 'head_sha': head,
+            'run_attempt': 2, 'status': 'completed', 'conclusion': 'failure',
+        })
+        self.ci_run['conclusion'] = 'failure'
+        with self.assertRaisesRegex(self.refusal, 'stale AFL native reference gate'):
+            self.controller.pr_checks(self.pr)
 
     def test_cancelled_or_skipped_rerun_with_retained_plan_blocks_prior_success(self):
         for conclusion in ('cancelled', 'skipped'):
@@ -4647,6 +4669,77 @@ class B7JobNameConsumerTests(unittest.TestCase):
         # Missing shard 2/2 MUST fail closed.
         self.assertFalse(self.mod._matches_release_pr_validation_roster(
             sharded - {'validation / class functional shard 2/2 (ubuntu-latest)'}, selected, hosted))
+
+        # Linux-only archive-mode topology: 0-indexed shards (0/N..N-1/N) and ubuntu-24.04 base-smoke.
+        sharded_zero_indexed = {
+            'validation / resolve',
+            'validation / lint',
+            'validation / check (ubuntu-latest)',
+            'validation / base-lint-policy (ubuntu-latest)',
+            'validation / base-smoke (ubuntu-24.04)',
+            'validation / build-test-archive (ubuntu-latest)',
+            'validation / class functional shard 0/3 (ubuntu-latest)',
+            'validation / class functional shard 1/3 (ubuntu-latest)',
+            'validation / class functional shard 2/3 (ubuntu-latest)',
+            'validation / class e2e shard 0/6 (ubuntu-latest)',
+            'validation / class e2e shard 1/6 (ubuntu-latest)',
+            'validation / class e2e shard 2/6 (ubuntu-latest)',
+            'validation / class e2e shard 3/6 (ubuntu-latest)',
+            'validation / class e2e shard 4/6 (ubuntu-latest)',
+            'validation / class e2e shard 5/6 (ubuntu-latest)',
+            'validation / class uix shard 0/1 (ubuntu-latest)',
+            'validation / container-probes',
+            'validation / telemetry-build-smoke',
+            'validation / telemetry-runtime-smoke',
+        }
+        self.assertTrue(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed, selected, hosted))
+        self.assertTrue(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed | {
+                'classify AFL native reference scope',
+                'AFL native reference gate',
+            }, selected, hosted, require_afl_gate=True))
+        # Missing both AFL native reference gate jobs when required MUST fail closed.
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed, selected, hosted, require_afl_gate=True))
+        # Having only one of the two AFL native reference gate jobs MUST fail closed.
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed | {'classify AFL native reference scope'}, selected, hosted))
+        self.assertFalse(self.mod._matches_release_pr_validation_roster(
+            sharded_zero_indexed - {'validation / class e2e shard 0/6 (ubuntu-latest)'}, selected, hosted))
+        self.assertTrue(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=True))
+        # In legacy (non-split-base) mode, the unexpanded class matrix placeholder MUST stay in the ledger.
+        self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=False))
+        self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / class ${{ matrix.class }} (${{ matrix.os }})',
+            'status': 'completed',
+            'conclusion': 'failure',
+        }, has_split_base=True))
+        # validation / base is mutually exclusive only when split-base is active;
+        # active placeholders like validation / classes-sharded are NEVER filtered out.
+        self.assertTrue(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / base',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=True))
+        self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / base',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=False))
+        self.assertFalse(self.mod._is_mutually_exclusive_skipped_validation_job({
+            'name': 'validation / classes-sharded',
+            'status': 'completed',
+            'conclusion': 'skipped',
+        }, has_split_base=True))
 
     def test_required_verdict_mode_distinguishes_legacy_shadow_and_cutover(self):
         self.assertEqual(self.mod._required_verdict_mode([
