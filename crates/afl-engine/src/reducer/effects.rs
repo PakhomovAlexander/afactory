@@ -1175,6 +1175,301 @@ impl Reducer<'_> {
         Ok(ctx)
     }
 
+    /// Side-effect-free preflight of an uncheckpointed compiled `decide` step
+    /// (`!consumer_binding.is_null()`, including inline `with approval(...)`),
+    /// evaluating and validating every operand matching `decision` without
+    /// mutating `Store` or querying `Host::clock`/`Host::authorize`/`Host::decision`.
+    pub(super) fn preflight_compiled_decision(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        concrete_env: bool,
+        has_unbound_step: bool,
+    ) -> Result<super::decision::PreflightDecideOutcome> {
+        use super::decision::PreflightDecideOutcome;
+        let propagate_eval_err = |err: &Error| {
+            concrete_env && (!has_unbound_step || !matches!(err, Error::Reference(_)))
+        };
+        let Some(exec) = journal.execution else {
+            let operation = string(&step.operands["consumer_binding"]["op_id"])?;
+            return Err(Error::AdapterUnavailable(operation.into()));
+        };
+        let binding = &step.operands["consumer_binding"];
+        let issue_grant = binding["op_id"] == afl_ir::ISSUE_GRANT_OP;
+        let mut consumers = ops.iter().filter(|op| {
+            if issue_grant {
+                op.opcode == "grant"
+                    && op.operands["authority"]["kind"] == "receipt"
+                    && op.operands["authority"]["receipt"]["ref"].as_str() == Some(step.path)
+            } else {
+                op.opcode == "call"
+                    && op.operands["endorse_with"]["ref"].as_str() == Some(step.path)
+            }
+        });
+        let target = match consumers.next() {
+            Some(target) => target,
+            None if concrete_env => return Err(Error::Invalid("decision without consumer")),
+            None => return Ok(PreflightDecideOutcome::Pending),
+        };
+        if consumers.next().is_some()
+            || (!issue_grant && binding["op_id"] != target.operands["operation"])
+        {
+            if concrete_env {
+                return Err(Error::Invalid("ambiguous decision consumer frame"));
+            }
+            return Ok(PreflightDecideOutcome::Pending);
+        }
+        let frame = state.frame(step.path)?;
+        let target_frame = state.frame(target.path)?;
+        let args = step.operands;
+        let authority = &args["authority"];
+        let mut existing_decision = None;
+        if concrete_env {
+            if authority["allow_self_approval"] != false
+                || exec
+                    .host
+                    .trust()
+                    .workflow(&exec.run.workflow, &exec.run.repository)?
+                    .allow_self_approval
+            {
+                return Err(Error::Invalid(
+                    "compiled decision requires separation of duties",
+                ));
+            }
+            let mut excluded = BTreeSet::new();
+            for expression in array(&authority["exclude"])? {
+                match self.eval(&expression["expression"], state) {
+                    Ok(Value::Array(values)) => {
+                        for value in &values {
+                            excluded.insert(string(value)?.into());
+                        }
+                    }
+                    Ok(value) => {
+                        excluded.insert(string(&value)?.into());
+                    }
+                    Err(err) if propagate_eval_err(&err) => return Err(err),
+                    Err(_) => return Ok(PreflightDecideOutcome::Pending),
+                }
+            }
+            let prompt = if args["prompt"].is_null() {
+                Value::Null
+            } else {
+                match self.eval(&args["prompt"]["expression"], state) {
+                    Ok(val) => val,
+                    Err(err) if propagate_eval_err(&err) => return Err(err),
+                    Err(_) => return Ok(PreflightDecideOutcome::Pending),
+                }
+            };
+            let payload = if args["payload_digest"].is_null() {
+                Value::Null
+            } else {
+                match self.eval(&args["payload_digest"]["expression"], state) {
+                    Ok(val) => val,
+                    Err(err) if propagate_eval_err(&err) => return Err(err),
+                    Err(_) => return Ok(PreflightDecideOutcome::Pending),
+                }
+            };
+            let spec = DecisionSpec {
+                run_id: exec.run.run_id.clone(),
+                frame,
+                step_id: step
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .ok_or(Error::Invalid("decision step"))?
+                    .into(),
+                expires_at_ms: 0,
+                choices: serde_json::from_value(args["choice"].clone())?,
+                authorized_choices: serde_json::from_value(args["authorized_choices"].clone())?,
+                quorum: Quorum {
+                    k: authority["quorum"]["k"]
+                        .as_i64()
+                        .ok_or(Error::Invalid("quorum"))?,
+                    group: string(&authority["quorum"]["group"])?.into(),
+                },
+                require_groups: serde_json::from_value(authority["require_groups"].clone())?,
+                all_of_groups: serde_json::from_value(authority["all_of_groups"].clone())?,
+                exclude_principals: excluded,
+                prompt_digest: hash(&canonical(
+                    &json!({"prompt": prompt, "payload_digest": payload}),
+                )?),
+                consumer: Consumer {
+                    frame: target_frame.clone(),
+                    op_id: string(&binding["op_id"])?.into(),
+                    args: Default::default(),
+                    git: None,
+                    memory_snapshots: Vec::new(),
+                },
+            };
+            existing_decision = journal.store.with(|store| {
+                store
+                    .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)
+                    .map_err(Error::from)
+            })?;
+            if let Some(key) = existing_decision.as_ref() {
+                let _ = journal
+                    .store
+                    .with(|store| approval::inspect(store, key).map_err(Error::from))?;
+            } else {
+                let revoked = exec.host.revoked()?;
+                let admission = approval::Admission {
+                    trust: exec.host.trust(),
+                    revoked: &revoked,
+                    now_ms: 0,
+                };
+                match approval::check_spec_quorum(&spec, &exec.run, &admission) {
+                    Ok(()) => {}
+                    Err(approval::Error::Unsatisfiable) => {
+                        return Ok(PreflightDecideOutcome::Unsatisfiable);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if spec.authorized_choices.is_empty()
+                || !spec.authorized_choices.is_subset(&spec.choices)
+            {
+                return Err(approval::Error::Invalid("explicit authorized_choices").into());
+            }
+        }
+        let duration = match args["expires_ms"].as_i64() {
+            Some(duration) => duration,
+            None if concrete_env => return Err(Error::Invalid("decision expiry")),
+            None => return Ok(PreflightDecideOutcome::Pending),
+        };
+        if issue_grant {
+            if concrete_env {
+                let fields = binding["args"]
+                    .as_object()
+                    .ok_or(Error::Invalid("compiled grant consumer arguments"))?;
+                for field in fields.values() {
+                    match self.eval(&field["expression"], state) {
+                        Ok(value) => {
+                            let _ = bindable(&field["type"], &value)?;
+                        }
+                        Err(err) if propagate_eval_err(&err) => return Err(err),
+                        Err(_) => return Ok(PreflightDecideOutcome::Pending),
+                    }
+                }
+                if existing_decision.is_none() && duration <= 0 {
+                    return Err(approval::Error::Expired.into());
+                }
+            }
+        } else {
+            let (arguments, args_evaluated) = match self.values(&binding["args"], state) {
+                Ok(args) => (args, true),
+                Err(err) if propagate_eval_err(&err) => return Err(err),
+                Err(_) => (json!({}), false),
+            };
+            let call_cancellation = journal
+                .call_cancellation()
+                .unwrap_or_else(|| exec.host.cancellation());
+            let call = match make_call(
+                exec.pin,
+                call_cancellation,
+                *target,
+                state,
+                &target_frame,
+                &arguments,
+            ) {
+                Ok(call) => call,
+                Err(err @ (Error::AdapterUnavailable(_) | Error::HostUnavailable(_))) => {
+                    return Err(err);
+                }
+                Err(err) if propagate_eval_err(&err) => return Err(err),
+                Err(_) => return Ok(PreflightDecideOutcome::Pending),
+            };
+            let publication = exec.host.publication(&call);
+            if concrete_env {
+                let trust = exec.host.trust();
+                if !trust.allows_workflow_operation(
+                    &exec.run.workflow,
+                    &exec.run.repository,
+                    call.operation,
+                )? {
+                    return Err(Error::Invalid("operation outside signed workflow"));
+                }
+                trust.check_execution_operation(call.operation)?;
+                if args_evaluated
+                    && call
+                        .arguments
+                        .get("repo")
+                        .or_else(|| call.arguments.get("repo_ref"))
+                        .is_some_and(|repo| repo.as_str() != Some(&exec.run.repository))
+                {
+                    return Err(Error::Invalid(
+                        "operation repository differs from signed scope",
+                    ));
+                }
+                if let Some(builtin) = builtin_review(call.operation)
+                    && (&builtin != call.pin || call.provider.is_some())
+                {
+                    return Err(Error::Invalid("pinned native review declaration"));
+                }
+                if let Some(builtin) = builtin_bench(call.operation)
+                    && (&builtin != call.pin || call.provider.is_some())
+                {
+                    return Err(Error::Invalid("pinned native bench declaration"));
+                }
+            }
+            if publication.is_none()
+                && builtin_review(call.operation).is_none()
+                && builtin_bench(call.operation).is_none()
+            {
+                let (adapter, declaration) = exec.host.adapter(&call)?;
+                if call.pin.kind == DispatchKind::Provider
+                    && call.pin.ceiling.cost_microusd == 0
+                    && (declaration != call.pin || !adapter.uses_token_only_budget())
+                {
+                    return Err(Error::Invalid("pinned provider monetary ceiling"));
+                }
+                if declaration != call.pin {
+                    return Err(Error::Invalid(
+                        "live adapter differs from pinned declaration",
+                    ));
+                }
+            }
+            if concrete_env && args_evaluated {
+                if publication.is_some() {
+                    let _ = publication_gate(ops, state, &call)?;
+                } else {
+                    let fields = binding["args"]
+                        .as_object()
+                        .ok_or(Error::Invalid("compiled argument types"))?;
+                    for (name, field) in fields {
+                        let ty = field.get("ty").unwrap_or(&field["type"]);
+                        let value = &call.arguments[name];
+                        if ty["kind"] == "context" && call.provider.is_some() && name == "context" {
+                            let max = value["max_tokens"]
+                                .as_u64()
+                                .filter(|n| *n > 0)
+                                .ok_or(Error::Invalid("provider context ceiling"))?;
+                            let policy = value["on_overflow"].as_str();
+                            if max > call.pin.ceiling.tokens
+                                || !matches!(policy, Some("fail" | "truncate_tail"))
+                            {
+                                return Err(Error::Store(crate::storage::Error::Budget));
+                            }
+                            if policy == Some("truncate_tail")
+                                && context_include_tokens(&value["include"])? > max
+                            {
+                                return Err(Error::Store(crate::storage::Error::Budget));
+                            }
+                            let _ = hash(&canonical(value)?);
+                        } else {
+                            let _ = bindable(ty, value)?;
+                        }
+                    }
+                }
+            }
+            if concrete_env && existing_decision.is_none() && duration <= 0 {
+                return Err(approval::Error::Expired.into());
+            }
+        }
+        Ok(PreflightDecideOutcome::Pending)
+    }
+
     pub(super) fn decision(
         &self,
         ops: &[Step<'_>],
@@ -1495,6 +1790,11 @@ impl Reducer<'_> {
             || builtin_review(operation).is_some()
             || builtin_bench(operation).is_some()
         {
+            if let Err(err) = self.values(&step.operands["args"], state)
+                && propagate_eval_err(&err)
+            {
+                return Err(err);
+            }
             return Ok(true);
         }
         let is_harness = step.operands["harness"] == "afl-harness@1";

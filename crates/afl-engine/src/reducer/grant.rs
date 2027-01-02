@@ -109,18 +109,25 @@ pub(crate) fn initiate_active_bound_ms(timing: &Value) -> u64 {
         .saturating_add(retries.saturating_mul(reconcile_per_attempt))
 }
 
+struct ValidatedGrant<'a> {
+    grant_name: &'a str,
+    scope_val: Value,
+    targets: Vec<String>,
+    max_sends: u64,
+    expires_ms: i64,
+    authority: &'a Value,
+    authority_kind: &'a str,
+    frame: FrameKey,
+    consumer: Option<Consumer>,
+}
+
 impl Reducer<'_> {
-    pub(super) fn grant_step(
+    fn validate_grant_operands<'a>(
         &self,
-        ops: &[Step<'_>],
-        step: Step<'_>,
+        step: Step<'a>,
         state: &State,
-        journal: &mut Option<Journal<'_, '_, '_>>,
-    ) -> Result<Control> {
-        let start = journal
-            .as_ref()
-            .map_or((0, 0, 0), Journal::registration_counts);
-        let writes_start = journal.as_ref().and_then(Journal::outbox_counts);
+        exec: Option<&super::execution::Execution<'_>>,
+    ) -> Result<ValidatedGrant<'a>> {
         let args = step.operands;
         let grant_name = string(&args["name"])?;
         let scope_val = self.values(&args["scope"], state)?;
@@ -153,11 +160,7 @@ impl Reducer<'_> {
         let authority = &args["authority"];
         let authority_kind = string(&authority["kind"])?;
         let frame = state.frame(step.path)?;
-        let Some(Journal {
-            execution: Some(exec),
-            ..
-        }) = journal.as_ref()
-        else {
+        let Some(exec) = exec else {
             return Err(Error::Invalid(
                 "grant requires verified execution authority",
             ));
@@ -228,6 +231,169 @@ impl Reducer<'_> {
         } else {
             None
         };
+        Ok(ValidatedGrant {
+            grant_name,
+            scope_val,
+            targets,
+            max_sends,
+            expires_ms,
+            authority,
+            authority_kind,
+            frame,
+            consumer,
+        })
+    }
+
+    /// Side-effect-free preflight of an uncheckpointed `grant` step, sharing
+    /// exact operand, bound, trust, delegation, and authority validation with
+    /// `grant_step` without mutating `Store` or querying `Host::clock`/`Host::decision`.
+    pub(super) fn preflight_grant_operands(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        has_unbound_step: bool,
+    ) -> Result<super::decision::PreflightDecideOutcome> {
+        use super::decision::PreflightDecideOutcome;
+        let args = step.operands;
+        if has_unbound_step {
+            if let Err(Error::Reference(_)) = self.values(&args["scope"], state) {
+                return Ok(PreflightDecideOutcome::Pending);
+            }
+            if let Err(Error::Reference(_)) = self.eval(&args["max_sends"]["expression"], state) {
+                return Ok(PreflightDecideOutcome::Pending);
+            }
+        }
+        let validated = self.validate_grant_operands(step, state, journal.execution)?;
+        let exec = journal
+            .execution
+            .expect("validate_grant_operands requires execution");
+        let trust = exec.host.trust();
+        let outcome = match validated.authority_kind {
+            "owner_group" => PreflightDecideOutcome::Pending,
+            "all_of" => {
+                let policy = trust.workflow(&exec.run.workflow, &exec.run.repository)?;
+                let mut all_of_groups = policy.all_of_groups.clone();
+                all_of_groups.insert(string(&validated.authority["group"])?.into());
+                let spec = DecisionSpec {
+                    run_id: exec.run.run_id.clone(),
+                    frame: validated.frame.clone(),
+                    step_id: validated.grant_name.into(),
+                    expires_at_ms: 0,
+                    choices: ["approve".into(), "deny".into()].into(),
+                    authorized_choices: ["approve".into()].into(),
+                    quorum: Quorum {
+                        group: policy.quorum_group.clone(),
+                        k: policy.minimum_quorum,
+                    },
+                    require_groups: policy.required_groups.clone(),
+                    all_of_groups,
+                    exclude_principals: Default::default(),
+                    prompt_digest: hash(&canonical(&json!(["issue_grant", validated.grant_name]))?),
+                    consumer: validated.consumer.clone().expect("all_of grant consumer"),
+                };
+                let _ = spec.consumer.binding(&exec.run)?;
+                let existing = journal.store.with(|store| {
+                    store
+                        .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)
+                        .map_err(Error::from)
+                })?;
+                if let Some(key) = existing {
+                    let _ = journal
+                        .store
+                        .with(|store| approval::inspect(store, &key).map_err(Error::from))?;
+                    PreflightDecideOutcome::Pending
+                } else {
+                    let revoked = exec.host.revoked()?;
+                    let admission = approval::Admission {
+                        trust,
+                        revoked: &revoked,
+                        now_ms: 0,
+                    };
+                    match approval::check_spec_quorum(&spec, &exec.run, &admission) {
+                        Ok(()) => PreflightDecideOutcome::Pending,
+                        Err(approval::Error::Unsatisfiable) => {
+                            PreflightDecideOutcome::Unsatisfiable
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+            "receipt" => {
+                let expression = &validated.authority["receipt"];
+                let path = string(&expression["ref"])?;
+                let value = match self.eval(expression, state) {
+                    Ok(value) => value,
+                    Err(Error::Reference(_)) if has_unbound_step => {
+                        return Ok(PreflightDecideOutcome::Pending);
+                    }
+                    Err(err) => return Err(err),
+                };
+                let key = DecisionKey {
+                    run_id: exec.run.run_id.clone(),
+                    frame: state.frame(path)?,
+                    step_id: path
+                        .rsplit('/')
+                        .next()
+                        .ok_or(Error::Invalid("grant decision step"))?
+                        .into(),
+                    nonce: string(&value["$nonce"])?.into(),
+                };
+                let _ = string(&value["choice"])?;
+                let consumer = validated.consumer.as_ref().expect("receipt grant consumer");
+                journal.store.with(|store| -> Result<()> {
+                    if store
+                        .current_decision_key(&key.run_id, &key.frame, &key.step_id)?
+                        .as_ref()
+                        != Some(&key)
+                    {
+                        return Err(
+                            if store.checkpoint(&key.run_id, &validated.frame)?.is_some() {
+                                crate::storage::Error::StaleDecision.into()
+                            } else {
+                                Error::Invalid("grant receipt is not the current decision")
+                            },
+                        );
+                    }
+                    let (prepared, _status) = approval::inspect(store, &key)?;
+                    prepared.check_consumer(consumer, &exec.run, trust)?;
+                    Ok(())
+                })?;
+                PreflightDecideOutcome::Pending
+            }
+            _ => return Err(Error::Invalid("grant authority kind")),
+        };
+        let _ = canonical(validated.authority)?;
+        let _ = canonical(&validated.scope_val)?;
+        let _ = canonical(&json!(validated.targets))?;
+        Ok(outcome)
+    }
+
+    pub(super) fn grant_step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &mut Option<Journal<'_, '_, '_>>,
+    ) -> Result<Control> {
+        let start = journal
+            .as_ref()
+            .map_or((0, 0, 0), Journal::registration_counts);
+        let writes_start = journal.as_ref().and_then(Journal::outbox_counts);
+        let exec_ref = journal.as_ref().and_then(|j| j.execution);
+        let ValidatedGrant {
+            grant_name,
+            scope_val,
+            targets,
+            max_sends,
+            expires_ms,
+            authority,
+            authority_kind,
+            frame,
+            consumer,
+        } = self.validate_grant_operands(step, state, exec_ref)?;
+        let exec = exec_ref.expect("validate_grant_operands requires execution");
+        let trust = exec.host.trust();
         let (key, bound_choice) = match authority_kind {
             "owner_group" => (None, None),
             "all_of" => {

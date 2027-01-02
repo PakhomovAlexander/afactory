@@ -17996,3 +17996,709 @@ scope_keys = ["repo", "sha"]
         }
     }
 }
+
+#[test]
+fn uncheckpointed_grant_and_decide_concrete_errors_fail_closed_before_phase1() {
+    // Regression for converged `correctness` + Astra `evaluate_goal` finding
+    // (`mod.rs::preflight_arm_step` and `mod.rs::preflight_unconditional_block`):
+    // Uncheckpointed `decide` (both structural and compiled inline approval) and `grant` steps
+    // MUST evaluate and validate their concrete operands in preflight BEFORE Phase 1 reconciles
+    // any persisted unresolved `RemoteMutation` in a sibling lane. Across direct `parallel` arms,
+    // nested `parallel` blocks, and `for_each` bodies — in BOTH concurrent (`2`) and sequential
+    // (`1`) modes — concrete evaluation/validation failures MUST immediately return
+    // `UncertainDispatch { frame: mut0_frame, source: <exact original error> }` with ZERO
+    // Phase-1 reconciliations, ZERO sibling dispatches, ZERO `on_error` hooks, and ZERO
+    // teardown cleanups.
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let inputs = json!({
+        "repo": REPO,
+        "zero": 0,
+    });
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "target_sha": SHA,
+        "jobs": ["mut", "sib"],
+        "zero": 0,
+        "unknown_principal": "principal:unknown@example.test",
+    });
+
+    #[derive(Clone, Copy)]
+    enum Shape {
+        ParallelDirectConcurrent,
+        ParallelDirectSequential,
+        ParallelBranchConcurrent,
+        ParallelBranchSequential,
+        ParallelSubflowConcurrent,
+        ParallelSubflowSequential,
+        ForEachConcurrent,
+        ForEachSequential,
+    }
+
+    impl Shape {
+        fn label(self) -> &'static str {
+            match self {
+                Self::ParallelDirectConcurrent => "parallel_direct_concurrent",
+                Self::ParallelDirectSequential => "parallel_direct_sequential",
+                Self::ParallelBranchConcurrent => "parallel_branch_concurrent",
+                Self::ParallelBranchSequential => "parallel_branch_sequential",
+                Self::ParallelSubflowConcurrent => "parallel_subflow_concurrent",
+                Self::ParallelSubflowSequential => "parallel_subflow_sequential",
+                Self::ForEachConcurrent => "for_each_concurrent",
+                Self::ForEachSequential => "for_each_sequential",
+            }
+        }
+
+        fn limit(self) -> u64 {
+            match self {
+                Self::ParallelDirectConcurrent
+                | Self::ParallelBranchConcurrent
+                | Self::ParallelSubflowConcurrent
+                | Self::ForEachConcurrent => 2,
+                Self::ParallelDirectSequential
+                | Self::ParallelBranchSequential
+                | Self::ParallelSubflowSequential
+                | Self::ForEachSequential => 1,
+            }
+        }
+
+        fn mut0_frame(self) -> &'static str {
+            match self {
+                Self::ParallelDirectConcurrent
+                | Self::ParallelDirectSequential
+                | Self::ParallelBranchConcurrent
+                | Self::ParallelBranchSequential
+                | Self::ParallelSubflowConcurrent
+                | Self::ParallelSubflowSequential => "fk1:fan/mut_arm",
+                Self::ForEachConcurrent | Self::ForEachSequential => {
+                    "fk1:loop_res@0/item_res/$arm0/mut0"
+                }
+            }
+        }
+
+        fn is_direct_parallel_arm(self) -> bool {
+            matches!(
+                self,
+                Self::ParallelDirectConcurrent | Self::ParallelDirectSequential
+            )
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        GrantMaxSendsZero,
+        GrantDelegationViolation,
+        GrantScopeDivZero,
+        DecideBindDivZero,
+        DecideUnknownExclude,
+        InlineApprovalUnknownExclude,
+    }
+
+    impl Case {
+        fn is_authority_handle(self) -> bool {
+            !matches!(self, Self::InlineApprovalUnknownExclude)
+        }
+
+        fn label(self) -> &'static str {
+            match self {
+                Self::GrantMaxSendsZero => "grant_max_sends_zero",
+                Self::GrantDelegationViolation => "grant_delegation_violation",
+                Self::GrantScopeDivZero => "grant_scope_div_zero",
+                Self::DecideBindDivZero => "decide_bind_div_zero",
+                Self::DecideUnknownExclude => "decide_unknown_exclude",
+                Self::InlineApprovalUnknownExclude => "inline_approval_unknown_exclude",
+            }
+        }
+
+        fn matches_source(self, err: &ReduceError) -> bool {
+            match self {
+                Self::GrantMaxSendsZero => matches!(err, ReduceError::Invalid("grant max_sends")),
+                Self::GrantDelegationViolation => {
+                    matches!(
+                        err,
+                        ReduceError::Invalid("grant violates signed trust delegation")
+                    )
+                }
+                Self::GrantScopeDivZero | Self::DecideBindDivZero => {
+                    matches!(
+                        err,
+                        ReduceError::Invalid("arithmetic overflow or division by zero")
+                    )
+                }
+                Self::DecideUnknownExclude | Self::InlineApprovalUnknownExclude => matches!(
+                    err,
+                    ReduceError::Approval(afl_engine::approval::Error::Trust(
+                        "decision does not satisfy signed workflow scope"
+                    ))
+                ),
+            }
+        }
+
+        fn step_expr(self, in_subflow: bool) -> String {
+            let (repo, sha, zero) = if in_subflow {
+                ("repo", "sha", "zero")
+            } else {
+                ("in.repo", "policy.target_sha", "in.zero")
+            };
+            match self {
+                Self::GrantMaxSendsZero => format!(
+                    r#"grant(policy.owner) {{
+      scope: {{ repo: {repo}, sha: {sha} }}
+      targets: [git.tag@1]
+      max_sends: 1
+      expires: 2m
+    }}"#
+                ),
+                Self::GrantDelegationViolation => format!(
+                    r#"grant(policy.owner) {{
+      scope: {{ repo: {repo}, sha: {sha} }}
+      targets: [git.tag@1]
+      max_sends: 2
+      expires: 2m
+    }}"#
+                ),
+                Self::GrantScopeDivZero => format!(
+                    r#"grant(policy.owner) {{
+      scope: {{ repo: {repo}, count: 1 / policy.zero }}
+      targets: [git.tag@1]
+      max_sends: 1
+      expires: 2m
+    }}"#
+                ),
+                Self::DecideBindDivZero => format!(
+                    r#"decide(
+      choice: ["approve", "reject"],
+      authorized_choices: ["approve"],
+      quorum: 1 of policy.maintainers,
+      expires: 2m,
+      bind: [1 / {zero}]
+    )"#
+                ),
+                Self::DecideUnknownExclude => format!(
+                    r#"decide(
+      choice: ["approve", "reject"],
+      authorized_choices: ["approve"],
+      quorum: 1 of policy.maintainers,
+      exclude: [policy.unknown_principal],
+      expires: 2m,
+      bind: [{repo}]
+    )"#
+                ),
+                Self::InlineApprovalUnknownExclude => format!(
+                    r#"call git.tag@1(repo: {repo}, sha: {sha}, timeout: 1m) with approval(policy.maintainers, quorum: 1, exclude: [policy.unknown_principal], expires: 2m)"#
+                ),
+            }
+        }
+    }
+
+    for shape in [
+        Shape::ParallelDirectConcurrent,
+        Shape::ParallelDirectSequential,
+        Shape::ParallelBranchConcurrent,
+        Shape::ParallelBranchSequential,
+        Shape::ParallelSubflowConcurrent,
+        Shape::ParallelSubflowSequential,
+        Shape::ForEachConcurrent,
+        Shape::ForEachSequential,
+    ] {
+        let limit = shape.limit();
+        let mut0_frame = shape.mut0_frame();
+
+        for case in [
+            Case::GrantMaxSendsZero,
+            Case::GrantDelegationViolation,
+            Case::GrantScopeDivZero,
+            Case::DecideBindDivZero,
+            Case::DecideUnknownExclude,
+            Case::InlineApprovalUnknownExclude,
+        ] {
+            let in_subflow = matches!(
+                shape,
+                Shape::ParallelSubflowConcurrent | Shape::ParallelSubflowSequential
+            );
+            let step_expr = case.step_expr(in_subflow);
+            let promote_direct_arm = shape.is_direct_parallel_arm() && case.is_authority_handle();
+            let source = match shape {
+                Shape::ParallelDirectConcurrent | Shape::ParallelDirectSequential
+                    if !promote_direct_arm =>
+                {
+                    format!(
+                        r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {{
+  policy {{
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    zero: Int
+    unknown_principal: Principal
+  }}
+  inputs {{
+    repo: git.RepoSlug within policy.allowed_repos
+    zero: Int
+  }}
+  limits {{ max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }}
+  hook on_err on_error() for tag_release {{
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }}
+  cleanup(on: always) {{
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }}
+  step tag_grant = grant(policy.owner) {{
+    scope: {{ repo: in.repo, sha: policy.target_sha }}
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }}
+  step fan = parallel(max_concurrency: {limit}, fail_fast: false) {{
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sib_arm: {step_expr}
+  }}
+  outputs {{ commit_sha: fan.mut_arm.commit_sha }}
+}}
+"#
+                    )
+                }
+                Shape::ParallelDirectConcurrent
+                | Shape::ParallelDirectSequential
+                | Shape::ParallelBranchConcurrent
+                | Shape::ParallelBranchSequential => format!(
+                    r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {{
+  policy {{
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    zero: Int
+    unknown_principal: Principal
+  }}
+  inputs {{
+    repo: git.RepoSlug within policy.allowed_repos
+    zero: Int
+  }}
+  limits {{ max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }}
+  hook on_err on_error() for tag_release {{
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }}
+  cleanup(on: always) {{
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }}
+  step tag_grant = grant(policy.owner) {{
+    scope: {{ repo: in.repo, sha: policy.target_sha }}
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }}
+  step fan = parallel(max_concurrency: {limit}, fail_fast: false) {{
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sib_arm: branch true {{
+      true => {{
+        step sib_step = {step_expr}
+        emit "sib-done"
+      }}
+      else => {{ emit "sib-skip" }}
+    }}
+  }}
+  outputs {{ commit_sha: fan.mut_arm.commit_sha }}
+}}
+"#
+                ),
+                Shape::ParallelSubflowConcurrent | Shape::ParallelSubflowSequential => format!(
+                    r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+subflow run_sib(repo: git.RepoSlug, sha: git.Sha, zero: Int) -> Text {{
+  limits {{ max_active_wall: 1h, max_wall: 2h, max_cost_usd: 2 }}
+  step sib_step = {step_expr}
+  emit "sib-done"
+}}
+
+workflow tag_release {{
+  policy {{
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    zero: Int
+    unknown_principal: Principal
+  }}
+  inputs {{
+    repo: git.RepoSlug within policy.allowed_repos
+    zero: Int
+  }}
+  limits {{ max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }}
+  hook on_err on_error() for tag_release {{
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }}
+  cleanup(on: always) {{
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }}
+  step tag_grant = grant(policy.owner) {{
+    scope: {{ repo: in.repo, sha: policy.target_sha }}
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }}
+  step fan = parallel(max_concurrency: {limit}, fail_fast: false) {{
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sib_arm: call run_sib(repo: in.repo, sha: policy.target_sha, zero: in.zero)
+  }}
+  outputs {{ commit_sha: fan.mut_arm.commit_sha }}
+}}
+"#
+                ),
+                Shape::ForEachConcurrent | Shape::ForEachSequential => format!(
+                    r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow tag_release {{
+  policy {{
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+    zero: Int
+    unknown_principal: Principal
+  }}
+  inputs {{
+    repo: git.RepoSlug within policy.allowed_repos
+    zero: Int
+  }}
+  limits {{ max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }}
+  hook on_err on_error() for tag_release {{
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }}
+  cleanup(on: always) {{
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }}
+  step tag_grant = grant(policy.owner) {{
+    scope: {{ repo: in.repo, sha: policy.target_sha }}
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }}
+  step loop_res = for_each job in policy.jobs with (max_items: 2, parallel: {limit}) {{
+    step item_res = branch job == "mut" {{
+      true => {{
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-done"
+      }}
+      else => {{
+        step sib_step = {step_expr}
+        emit "sib-done"
+      }}
+    }}
+    yield item_res
+  }}
+  outputs {{ ok: "done" }}
+}}
+"#
+                ),
+            };
+
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1", "@std/control@1.decide@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+
+[grants.tag_release.sib_arm]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+
+[grants.tag_release.sib_step]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let mut prog = pinned(dir.path(), Some(&source));
+            if promote_direct_arm {
+                // Point `fan`'s `sib_arm` directly at the `decide` / `grant` opcode in IR so
+                // `preflight_arm_step` is exercised directly for authority-handle opcodes too.
+                let mut promoted = false;
+                let direct_path = prog
+                    .ir()
+                    .opcodes
+                    .iter()
+                    .find(|op| (op.op == "decide" || op.op == "grant") && op.path != "tag_grant")
+                    .map(|op| op.path.clone())
+                    .expect("sibling decide/grant opcode");
+                for op in &mut prog.ir_mut().opcodes {
+                    if op.op == "parallel" {
+                        for arm in op.operands["arms"].as_array_mut().unwrap() {
+                            if arm["path"]
+                                .as_str()
+                                .is_some_and(|p| p.ends_with("/sib_arm"))
+                            {
+                                arm["path"] = json!(direct_path);
+                                promoted = true;
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    promoted,
+                    "{}/{}: expected to promote direct parallel arm",
+                    shape.label(),
+                    case.label()
+                );
+            }
+            if matches!(case, Case::GrantMaxSendsZero) {
+                // Wire the sibling grant's `max_sends` expression to input `in.zero` (`0`) so
+                // runtime `grant_step` rejects it with `Invalid("grant max_sends")`.
+                let mut patched = false;
+                for op in &mut prog.ir_mut().opcodes {
+                    if op.op == "grant" && op.path != "tag_grant" {
+                        op.operands["max_sends"]["expression"] = json!({"ref": "in.zero"});
+                        patched = true;
+                    }
+                }
+                assert!(
+                    patched,
+                    "{}/{}: expected sibling grant opcode to patch",
+                    shape.label(),
+                    case.label()
+                );
+            }
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            if limit == 1 {
+                // Sequential Run 1 launches `mut0` directly and persists its unresolved launch row.
+                let host1 = ConcurrencyHost::new(
+                    trust.clone(),
+                    &pin,
+                    0,
+                    BTreeMap::from([(
+                        mut0_frame.into(),
+                        JobBehavior::FailDispatch {
+                            hold_ms: 0,
+                            timeout: true,
+                        },
+                    )]),
+                );
+                let err1 = prog
+                    .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                    .unwrap_err();
+                assert!(
+                    matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == mut0_frame),
+                    "{}/{}: sequential Run 1 must stop with UncertainDispatch at {mut0_frame}, got: {err1:?}",
+                    shape.label(),
+                    case.label()
+                );
+                drop(store);
+            } else {
+                // Concurrent Run 1 MUST fail closed in preflight BEFORE dispatching `mut0`.
+                let host1 = ConcurrencyHost::new(
+                    trust.clone(),
+                    &pin,
+                    0,
+                    BTreeMap::from([(
+                        mut0_frame.into(),
+                        JobBehavior::FailDispatch {
+                            hold_ms: 0,
+                            timeout: true,
+                        },
+                    )]),
+                );
+                let err1 = prog
+                    .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                    .unwrap_err();
+                assert!(
+                    case.matches_source(&err1),
+                    "{}/{}: concurrent Run 1 preflight must fail closed with expected source error, got: {err1:?}",
+                    shape.label(),
+                    case.label()
+                );
+                assert!(
+                    !host1.dispatched().contains(&mut0_frame.to_string()),
+                    "{}/{}: concurrent Run 1 must NOT dispatch mut0, got: {:?}",
+                    shape.label(),
+                    case.label(),
+                    host1.dispatched()
+                );
+
+                // Seed a genuine unresolved `RemoteMutation` launch at `mut0_frame` so Run 2
+                // exercises resume preflight with a persisted unresolved launch in SQLite.
+                let frame_key = FrameKey::new(mut0_frame).unwrap();
+                let effect_id = format!("eff-{}-{}", shape.label(), case.label());
+                let effect_req = afl_engine::storage::EffectRequest {
+                    key: afl_engine::storage::EffectKey {
+                        authority_instance_id: "concurrency-git".into(),
+                        effect_id: effect_id.clone(),
+                    },
+                    run_id: ctx.run_id.clone(),
+                    frame: frame_key,
+                    idempotency_key: effect_id,
+                    consumer: afl_engine::storage::ConsumerBinding {
+                        op_id: REMOTE.into(),
+                        args_jcs: br#"{"business_args":{}}"#.to_vec(),
+                    },
+                };
+                let grant_frame = FrameKey::new("fk1:tag_grant").unwrap();
+                let _ = store
+                    .charge_grant(&afl_engine::storage::GrantChargeRequest {
+                        key: &effect_req.key,
+                        run_id: &effect_req.run_id,
+                        grant_frame: &grant_frame,
+                        call_frame: &effect_req.frame,
+                        op_id: &effect_req.consumer.op_id,
+                        now_ms: NOW,
+                    })
+                    .unwrap();
+                let _ = store
+                    .reserve_granted_operation(
+                        &effect_req,
+                        afl_engine::storage::AttemptBudget {
+                            attempt: Allowance {
+                                cost_microusd: 10,
+                                tokens: 2,
+                            },
+                            run: Allowance {
+                                cost_microusd: 1_000_000,
+                                tokens: 100,
+                            },
+                        },
+                    )
+                    .unwrap();
+                assert!(store.claim_operation_launch(&effect_req.key, None).unwrap());
+                drop(store);
+
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                conn.execute(
+                    "DELETE FROM checkpoints WHERE run_id = ?1 AND frame_key != 'fk1:tag_grant'",
+                    rusqlite::params![&ctx.run_id],
+                )
+                .unwrap();
+                drop(conn);
+            }
+
+            // Resume (Run 2): `mut0` has a persisted unresolved launch and is ready to reconcile
+            // cleanly (`ReconcileCompleted`). Preflight MUST fail closed immediately with
+            // `UncertainDispatch { frame: mut0_frame, source: <original error> }`, with ZERO
+            // Phase-1 reconciliations, ZERO sibling/hook/cleanup dispatches, and `mut0` left
+            // unsettled in Store.
+            let mut store2 = Store::open(&db_path).unwrap();
+            let host2 = ConcurrencyHost::new(
+                trust,
+                &pin,
+                0,
+                BTreeMap::from([(mut0_frame.into(), JobBehavior::ReconcileCompleted)]),
+            );
+            let err2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &err2,
+                    ReduceError::UncertainDispatch { frame, source }
+                        if frame == mut0_frame && case.matches_source(source.as_ref())
+                ),
+                "{}/{}: expected UncertainDispatch({mut0_frame}, expected source), got: {err2:?}",
+                shape.label(),
+                case.label()
+            );
+            assert!(
+                host2.reconciled().is_empty(),
+                "{}/{}: ZERO Phase-1 reconciliations allowed, got: {:?}",
+                shape.label(),
+                case.label(),
+                host2.reconciled()
+            );
+            assert!(
+                host2.dispatched().is_empty(),
+                "{}/{}: ZERO sibling/hook/cleanup dispatches allowed, got: {:?}",
+                shape.label(),
+                case.label(),
+                host2.dispatched()
+            );
+            let reqs = store2
+                .effect_requests(&ctx.run_id, "concurrency-git", true)
+                .unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(
+                !matches!(
+                    store2.effect(&reqs[0].key).unwrap(),
+                    Some((_, EffectState::Completed(_)))
+                ),
+                "{}/{}: unresolved launch must remain unsettled in Store",
+                shape.label(),
+                case.label()
+            );
+        }
+    }
+}

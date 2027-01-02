@@ -9,7 +9,203 @@ use super::{
 use crate::approval::{self, Bindable, Consumer, DecisionSpec, Quorum, STRUCTURAL_DECISION_OP};
 use crate::storage::{DecisionKey, DecisionStatus, FrameKey, Store};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PreflightDecideOutcome {
+    Pending,
+    Unsatisfiable,
+}
+
 impl Reducer<'_> {
+    /// Side-effect-free preflight of an uncheckpointed structural `decide` step
+    /// (`consumer_binding.is_null()`), evaluating and validating every operand
+    /// matching `structural_decision` without mutating `Store` or querying
+    /// `Host::clock`/`Host::decision`.
+    pub(super) fn preflight_structural_decision(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        has_unbound_step: bool,
+    ) -> Result<PreflightDecideOutcome> {
+        let path = step.path;
+        let args = step.operands;
+        let frame = state.frame(path)?;
+        let step_name = path
+            .rsplit('/')
+            .next()
+            .ok_or(Error::Invalid("decision step"))?;
+        let duration = args["expires_ms"]
+            .as_i64()
+            .ok_or(Error::Invalid("decision expiry"))?;
+        let mut bindings = Vec::new();
+        for binding in array(&args["bind"])? {
+            let value = match self.eval(&binding["expression"], state) {
+                Ok(value) => value,
+                Err(Error::Reference(_)) if has_unbound_step => {
+                    return Ok(PreflightDecideOutcome::Pending);
+                }
+                Err(err) => return Err(err),
+            };
+            bindings.push(encode(&binding["type"], &value)?);
+        }
+        let allow_self_approval = if let Some(exec) = journal.execution {
+            exec.host
+                .trust()
+                .workflow(&exec.run.workflow, &exec.run.repository)
+                .is_ok_and(|policy| policy.allow_self_approval)
+        } else if let Some(admission) = journal.admission {
+            let run = journal.store.with(|store| {
+                approval::read_run(store, journal.run_id, admission.trust).map_err(Error::from)
+            });
+            run.ok()
+                .and_then(|run| {
+                    admission
+                        .trust
+                        .workflow(&run.workflow, &run.repository)
+                        .ok()
+                })
+                .is_some_and(|policy| policy.allow_self_approval)
+        } else {
+            false
+        };
+        let mut exclusions = BTreeSet::new();
+        for (idx, excluded) in array(&args["authority"]["exclude"])?.iter().enumerate() {
+            if idx == 0
+                && allow_self_approval
+                && excluded["expression"]["ref"].as_str() == Some("run.started_by")
+            {
+                continue;
+            }
+            let values = match self.eval(&excluded["expression"], state) {
+                Ok(values) => values,
+                Err(Error::Reference(_)) if has_unbound_step => {
+                    return Ok(PreflightDecideOutcome::Pending);
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(values) = values.as_array() {
+                exclusions.extend(
+                    values
+                        .iter()
+                        .map(|value| string(value).map(str::to_owned))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            } else {
+                exclusions.insert(string(&values)?.into());
+            }
+        }
+        let mut prompt = Vec::with_capacity(2);
+        for key in ["prompt", "payload_digest"] {
+            if args[key].is_null() {
+                prompt.push(Value::Null);
+            } else {
+                match self.eval(&args[key]["expression"], state) {
+                    Ok(value) => prompt.push(value),
+                    Err(Error::Reference(_)) if has_unbound_step => {
+                        return Ok(PreflightDecideOutcome::Pending);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let prompt_digest = format!(
+            "sha256:{}",
+            af_contracts::hex::encode(&Sha256::digest(serde_json::to_vec(&prompt)?))
+        );
+        let authority = &args["authority"];
+        let choices: BTreeSet<String> = serde_json::from_value(args["choice"].clone())?;
+        let authorized_choices: BTreeSet<String> =
+            serde_json::from_value(args["authorized_choices"].clone())?;
+        let spec = DecisionSpec {
+            run_id: journal.run_id.into(),
+            frame: frame.clone(),
+            step_id: step_name.into(),
+            expires_at_ms: 0,
+            choices,
+            authorized_choices,
+            quorum: Quorum {
+                group: string(&authority["quorum"]["group"])?.into(),
+                k: authority["quorum"]["k"]
+                    .as_i64()
+                    .ok_or(Error::Invalid("decision quorum"))?,
+            },
+            require_groups: serde_json::from_value(authority["require_groups"].clone())?,
+            all_of_groups: serde_json::from_value(authority["all_of_groups"].clone())?,
+            exclude_principals: exclusions,
+            prompt_digest,
+            consumer: Consumer {
+                frame,
+                op_id: STRUCTURAL_DECISION_OP.into(),
+                args: BTreeMap::from([("bindings".into(), Bindable::List(bindings))]),
+                git: None,
+                memory_snapshots: Vec::new(),
+            },
+        };
+        if spec.authorized_choices.is_empty() || !spec.authorized_choices.is_subset(&spec.choices) {
+            return Err(approval::Error::Invalid("explicit authorized_choices").into());
+        }
+        if let Some(exec) = journal.execution {
+            let trust = exec.host.trust();
+            let _ = trust.workflow(&exec.run.workflow, &exec.run.repository)?;
+            let _ = spec.consumer.binding(&exec.run)?;
+            let existing = journal.store.with(|store| {
+                store
+                    .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)
+                    .map_err(Error::from)
+            })?;
+            if let Some(key) = existing {
+                let _ = journal
+                    .store
+                    .with(|store| approval::inspect(store, &key).map_err(Error::from))?;
+            } else {
+                if duration <= 0 {
+                    return Err(approval::Error::Expired.into());
+                }
+                let revoked = exec.host.revoked()?;
+                let admission = approval::Admission {
+                    trust,
+                    revoked: &revoked,
+                    now_ms: 0,
+                };
+                match approval::check_spec_quorum(&spec, &exec.run, &admission) {
+                    Ok(()) => {}
+                    Err(approval::Error::Unsatisfiable) => {
+                        return Ok(PreflightDecideOutcome::Unsatisfiable);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        } else if let Some(admission) = journal.admission {
+            let run = journal.store.with(|store| {
+                approval::read_run(store, journal.run_id, admission.trust).map_err(Error::from)
+            })?;
+            let _ = admission.trust.workflow(&run.workflow, &run.repository)?;
+            let _ = spec.consumer.binding(&run)?;
+            let existing = journal.store.with(|store| {
+                store
+                    .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)
+                    .map_err(Error::from)
+            })?;
+            if let Some(key) = existing {
+                let _ = journal
+                    .store
+                    .with(|store| approval::inspect(store, &key).map_err(Error::from))?;
+            } else {
+                if duration <= 0 {
+                    return Err(approval::Error::Expired.into());
+                }
+                match approval::check_spec_quorum(&spec, &run, admission) {
+                    Ok(()) => {}
+                    Err(approval::Error::Unsatisfiable) => {
+                        return Ok(PreflightDecideOutcome::Unsatisfiable);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok(PreflightDecideOutcome::Pending)
+    }
+
     pub(super) fn structural_decision(
         &self,
         ops: &[Step<'_>],

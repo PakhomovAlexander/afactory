@@ -3193,6 +3193,72 @@ enum PreflightInlineApproval {
     Incomplete,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreflightOpcode {
+    Policy,
+    Limits,
+    Memory,
+    Outputs,
+    Context,
+    Monitor,
+    Let,
+    Require,
+    Escalate,
+    Decide,
+    Call,
+    Subflow,
+    Branch,
+    Match,
+    Cleanup,
+    Hook,
+    Parallel,
+    Revise,
+    For,
+    ForEach,
+    Emit,
+    Yield,
+    Continue,
+    Break,
+    Abort,
+    Grant,
+    Obligation,
+}
+
+impl PreflightOpcode {
+    fn parse(opcode: &str) -> Option<Self> {
+        match opcode {
+            "policy" => Some(Self::Policy),
+            "limits" => Some(Self::Limits),
+            "memory" => Some(Self::Memory),
+            "outputs" => Some(Self::Outputs),
+            "context" => Some(Self::Context),
+            "monitor" => Some(Self::Monitor),
+            "let" => Some(Self::Let),
+            "require" => Some(Self::Require),
+            "escalate" => Some(Self::Escalate),
+            "decide" => Some(Self::Decide),
+            "call" => Some(Self::Call),
+            "subflow" => Some(Self::Subflow),
+            "branch" => Some(Self::Branch),
+            "match" => Some(Self::Match),
+            "cleanup" => Some(Self::Cleanup),
+            "hook" => Some(Self::Hook),
+            "parallel" => Some(Self::Parallel),
+            "revise" => Some(Self::Revise),
+            "for" => Some(Self::For),
+            "for_each" => Some(Self::ForEach),
+            "emit" => Some(Self::Emit),
+            "yield" => Some(Self::Yield),
+            "continue" => Some(Self::Continue),
+            "break" => Some(Self::Break),
+            "abort" => Some(Self::Abort),
+            "grant" => Some(Self::Grant),
+            "obligation" => Some(Self::Obligation),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PreflightCollector {
     executed: PreflightRegistrations,
@@ -4182,39 +4248,51 @@ impl Reducer<'_> {
             }
             match step.opcode {
                 "hook" => {
-                    if !collector.seen_unexecuted_call
-                        && nested.hook_trigger.is_none()
-                        && nested.decision_hook.is_none()
-                        && let Some(event) = step.operands["event"].as_str()
-                    {
-                        if event == "on_decision_requested" {
-                            collector
-                                .pending
-                                .decision_hooks
-                                .push((step.path.into(), nested.clone()));
-                        } else if event == "on_drain" {
-                            collector.pending.drain_hooks.push(DrainHook {
-                                path: step.path.into(),
-                                captured: nested.clone(),
+                    if !collector.seen_unexecuted_call {
+                        let event = string(&step.operands["event"]).map_err(|err| {
+                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
                             });
-                        } else if is_step_hook_event(event)
-                            || matches!(event, "on_exhaust" | "on_timeout")
-                        {
-                            collector.pending.event_hooks.push((
-                                step.path.into(),
-                                event.to_owned(),
-                                nested.clone(),
-                            ));
+                            Self::preflight_error(*step, frame, &nested, collector, err)
+                        })?;
+                        if nested.hook_trigger.is_none() && nested.decision_hook.is_none() {
+                            if event == "on_decision_requested" {
+                                collector
+                                    .pending
+                                    .decision_hooks
+                                    .push((step.path.into(), nested.clone()));
+                            } else if event == "on_drain" {
+                                collector.pending.drain_hooks.push(DrainHook {
+                                    path: step.path.into(),
+                                    captured: nested.clone(),
+                                });
+                            } else if is_step_hook_event(event)
+                                || matches!(event, "on_exhaust" | "on_timeout")
+                            {
+                                collector.pending.event_hooks.push((
+                                    step.path.into(),
+                                    event.to_owned(),
+                                    nested.clone(),
+                                ));
+                            }
                         }
                     }
                     continue;
                 }
                 "obligation" => {
-                    if !collector.seen_unexecuted_call
-                        && let Ok(name) = string(&step.operands["name"])
-                        && let Ok(on_mode) = string(&step.operands["on"])
-                        && let Ok(frame) = nested.frame(step.path)
-                    {
+                    if !collector.seen_unexecuted_call {
+                        let (name, on_mode, frame) = (|| -> Result<(&str, &str, FrameKey)> {
+                            let name = string(&step.operands["name"])?;
+                            let on_mode = string(&step.operands["on"])?;
+                            let frame = nested.frame(step.path)?;
+                            Ok((name, on_mode, frame))
+                        })()
+                        .map_err(|err| {
+                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            Self::preflight_error(*step, frame, &nested, collector, err)
+                        })?;
                         let existing = journal
                             .store
                             .with(|store| store.obligation_settled(journal.run_id, &frame))
@@ -4355,147 +4433,21 @@ impl Reducer<'_> {
                 }
             }
 
-            if decision_request_trigger(step.opcode, step.operands) {
-                self.preflight_decision_hooks(ops, *step, &nested, journal, depth, collector)?;
-            }
-
-            match step.opcode {
-                "policy" | "limits" => {}
-                "memory" => {
-                    let mem_res: Result<(String, crate::storage::MemoryScopeKey)> = (|| {
-                        let name = string(&step.operands["name"])?;
-                        let scope_key = match string(&step.operands["scope"]["kind"])? {
-                            "run" => crate::storage::MemoryScopeKey::for_run(journal.run_id)?,
-                            "entity" => {
-                                let kv = self.eval(&step.operands["scope"]["key"], &nested)?;
-                                let jcs = crate::approval::encoding::canonical(&kv)
-                                    .map_err(|_| Error::Invalid("entity scope key"))?;
-                                let tv = self.eval(&step.operands["scope"]["tenant"], &nested)?;
-                                let tenant = tv
-                                    .as_str()
-                                    .filter(|s| !s.is_empty())
-                                    .ok_or(Error::Invalid(
-                                        "entity-scoped memory requires non-empty policy.org_ns tenant identity",
-                                    ))?;
-                                crate::storage::MemoryScopeKey::for_entity(tenant, &jcs)?
-                            }
-                            _ => return Err(Error::Invalid("memory scope kind")),
-                        };
-                        Ok((name.to_owned(), scope_key))
-                    })(
-                    );
-                    match mem_res {
-                        Ok((name, scope_key)) => {
-                            let contract = json!({
-                                "kind": step.operands["kind"],
-                                "key_type": step.operands["key_type"],
-                                "value_type": step.operands["value_type"],
-                                "min_trust": step.operands["min_trust"],
-                            });
-                            if !collector.seen_unexecuted_call
-                                && let Ok(contract_jcs) =
-                                    crate::approval::encoding::canonical(&contract)
-                            {
-                                collector.pending.memory_contracts.push((
-                                    scope_key.clone(),
-                                    name.clone(),
-                                    contract_jcs,
-                                ));
-                            }
-                            nested.values.insert(
-                                step.path.into(),
-                                json!({
-                                    "name": name,
-                                    "scope_key": scope_key.as_str(),
-                                }),
-                            );
-                        }
-                        Err(err) => {
-                            if collector.should_propagate_eval_error(&err) {
-                                let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                    FrameKey::new("fk1:$invalid").expect("static frame key")
-                                });
-                                return Err(Self::preflight_error(
-                                    *step, frame, &nested, collector, err,
-                                ));
-                            }
-                            collector.has_unbound_step = true;
-                        }
-                    }
+            match PreflightOpcode::parse(step.opcode) {
+                Some(PreflightOpcode::Policy | PreflightOpcode::Limits) => {}
+                Some(PreflightOpcode::Memory) => {
+                    self.preflight_memory_step(*step, &mut nested, journal, collector)?;
                 }
-                "let" => match self.eval(&step.operands["expression"], &nested) {
-                    Ok(value) => {
-                        let parent_roots = nested.bench_roots.clone();
-                        record_expr_bench_roots(
-                            step.path,
-                            &step.operands["expression"],
-                            &parent_roots,
-                            &mut nested.bench_roots,
-                        );
-                        let step_trust = step.operands["effective_trust"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                value
-                                    .get("filesystem")
-                                    .and_then(|f| f.get("effective_trust"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                            .or_else(|| {
-                                reference_root(&step.operands["expression"])
-                                    .and_then(|k| nested.value_trust.get(k))
-                                    .cloned()
-                            })
-                            .unwrap_or_else(|| "PolicyLiteral".into());
-                        nested.value_trust.insert(step.path.into(), step_trust);
-                        nested.values.insert(step.path.into(), value);
-                        let short = step.path.rsplit('/').next().unwrap_or(step.path);
-                        nested.settled.insert(short.to_owned());
-                    }
-                    Err(err) => {
-                        if collector.should_propagate_eval_error(&err) {
-                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                FrameKey::new("fk1:$invalid").expect("static frame key")
-                            });
-                            return Err(Self::preflight_error(
-                                *step, frame, &nested, collector, err,
-                            ));
-                        }
-                        collector.has_unbound_step = true;
-                    }
-                },
-                "context" => match self.context(step.operands, &nested) {
-                    Ok(value) => {
-                        let step_trust = step.operands["effective_trust"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                value
-                                    .get("filesystem")
-                                    .and_then(|f| f.get("effective_trust"))
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                            .unwrap_or_else(|| "PolicyLiteral".into());
-                        nested.value_trust.insert(step.path.into(), step_trust);
-                        nested.values.insert(step.path.into(), value);
-                        let short = step.path.rsplit('/').next().unwrap_or(step.path);
-                        nested.settled.insert(short.to_owned());
-                    }
-                    Err(err) => {
-                        if collector.should_propagate_eval_error(&err) {
-                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                FrameKey::new("fk1:$invalid").expect("static frame key")
-                            });
-                            return Err(Self::preflight_error(
-                                *step, frame, &nested, collector, err,
-                            ));
-                        }
-                        collector.has_unbound_step = true;
-                    }
-                },
-                "call" => {
+                Some(PreflightOpcode::Let) => {
+                    self.preflight_let_step(*step, &mut nested, collector)?;
+                }
+                Some(PreflightOpcode::Context) => {
+                    self.preflight_context_step(*step, &mut nested, journal, collector)?;
+                }
+                Some(PreflightOpcode::Outputs) => {
+                    self.preflight_outputs_step(*step, &mut nested, collector)?;
+                }
+                Some(PreflightOpcode::Call) => {
                     match self.preflight_call_adapter(
                         ops,
                         *step,
@@ -4520,7 +4472,29 @@ impl Reducer<'_> {
                         }
                     }
                 }
-                "subflow" => {
+                Some(PreflightOpcode::Decide) => {
+                    let outcome =
+                        self.preflight_decide_step(ops, *step, &nested, journal, depth, collector)?;
+                    if matches!(outcome, decision::PreflightDecideOutcome::Unsatisfiable) {
+                        collector.terminated = true;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                Some(PreflightOpcode::Grant) => {
+                    let outcome =
+                        self.preflight_grant_step(ops, *step, &nested, journal, depth, collector)?;
+                    if matches!(outcome, decision::PreflightDecideOutcome::Unsatisfiable) {
+                        collector.terminated = true;
+                        return Ok(true);
+                    }
+                    if step.operands["authority"]["kind"] == "owner_group" {
+                        collector.has_unbound_step = true;
+                    } else {
+                        return Ok(false);
+                    }
+                }
+                Some(PreflightOpcode::Subflow) => {
                     if !self
                         .preflight_subflow_step(ops, *step, &nested, journal, depth, collector)?
                     {
@@ -4542,7 +4516,7 @@ impl Reducer<'_> {
                         collector.has_unbound_step = true;
                     }
                 }
-                "parallel" => {
+                Some(PreflightOpcode::Parallel) => {
                     if !self.preflight_nested_parallel_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
@@ -4553,7 +4527,7 @@ impl Reducer<'_> {
                     }
                     collector.has_unbound_step = true;
                 }
-                "for_each" => {
+                Some(PreflightOpcode::ForEach) => {
                     if !self.preflight_nested_for_each_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
@@ -4564,7 +4538,7 @@ impl Reducer<'_> {
                     }
                     collector.has_unbound_step = true;
                 }
-                "revise" => {
+                Some(PreflightOpcode::Revise) => {
                     if !self
                         .preflight_revise_step(ops, *step, &nested, journal, depth, collector)?
                     {
@@ -4575,7 +4549,7 @@ impl Reducer<'_> {
                     }
                     collector.has_unbound_step = true;
                 }
-                "for" => {
+                Some(PreflightOpcode::For) => {
                     if !self
                         .preflight_for_fold_step(ops, *step, &nested, journal, depth, collector)?
                     {
@@ -4586,7 +4560,7 @@ impl Reducer<'_> {
                     }
                     collector.has_unbound_step = true;
                 }
-                "monitor" => {
+                Some(PreflightOpcode::Monitor) => {
                     if !self
                         .preflight_monitor_step(ops, *step, &nested, journal, depth, collector)?
                     {
@@ -4597,7 +4571,7 @@ impl Reducer<'_> {
                     }
                     collector.has_unbound_step = true;
                 }
-                "branch" | "match" => {
+                Some(PreflightOpcode::Branch | PreflightOpcode::Match) => {
                     if !self.preflight_branch_or_match_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
@@ -4619,139 +4593,490 @@ impl Reducer<'_> {
                         collector.has_unbound_step = true;
                     }
                 }
-                "require" => match self.eval(&step.operands["condition"], &nested) {
-                    Ok(val) => match boolean(&val) {
-                        Ok(true) => continue,
-                        Ok(false) => {
-                            if !collector.seen_unexecuted_call {
-                                let failure = &step.operands["failure"];
-                                let fail_res: Result<()> = (|| {
-                                    let action = string(&failure["action"])?;
-                                    let reason_val = self.eval(&failure["reason"], &nested)?;
-                                    let _ = failure_exit(action, string(&reason_val)?)?;
-                                    Ok(())
-                                })();
-                                if let Err(err) = fail_res
-                                    && collector.should_propagate_eval_error(&err)
-                                {
-                                    let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                        FrameKey::new("fk1:$invalid").expect("static frame key")
-                                    });
-                                    return Err(Self::preflight_error(
-                                        *step, frame, &nested, collector, err,
-                                    ));
-                                }
-                            }
-                            return Ok(false);
-                        }
-                        Err(err) => {
-                            if collector.should_propagate_eval_error(&err) {
-                                let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                    FrameKey::new("fk1:$invalid").expect("static frame key")
-                                });
-                                return Err(Self::preflight_error(
-                                    *step, frame, &nested, collector, err,
-                                ));
-                            }
-                            return Ok(false);
-                        }
-                    },
-                    Err(err) => {
-                        if collector.should_propagate_eval_error(&err) {
-                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                FrameKey::new("fk1:$invalid").expect("static frame key")
-                            });
-                            return Err(Self::preflight_error(
-                                *step, frame, &nested, collector, err,
-                            ));
-                        }
+                Some(PreflightOpcode::Require) => {
+                    if !self.preflight_require_step(*step, &nested, collector)? {
                         return Ok(false);
                     }
-                },
-                "emit" | "yield" => {
-                    if collector.has_executed_evidence && !collector.seen_unexecuted_call {
-                        collector.promote_pending();
-                    }
-                    let val = if !collector.seen_unexecuted_call {
-                        match self.eval(&step.operands["expression"], &nested) {
-                            Ok(val) => Some(val),
-                            Err(err) if collector.should_propagate_eval_error(&err) => {
-                                let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                    FrameKey::new("fk1:$invalid").expect("static frame key")
-                                });
-                                return Err(Self::preflight_error(
-                                    *step, frame, &nested, collector, err,
-                                ));
-                            }
-                            Err(_) => None,
-                        }
-                    } else {
-                        None
-                    };
-                    collector.block_exit = Some(PreflightBlockExit::Emit(val));
+                }
+                Some(PreflightOpcode::Emit | PreflightOpcode::Yield) => {
+                    self.preflight_emit_or_yield_step(*step, &nested, collector)?;
                     return Ok(true);
                 }
-                "continue" => {
-                    if collector.has_executed_evidence && !collector.seen_unexecuted_call {
-                        collector.promote_pending();
-                    }
-                    let val = if !collector.seen_unexecuted_call {
-                        match self.eval(&step.operands["expression"], &nested) {
-                            Ok(val) => Some(val),
-                            Err(err) if collector.should_propagate_eval_error(&err) => {
-                                let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                    FrameKey::new("fk1:$invalid").expect("static frame key")
-                                });
-                                return Err(Self::preflight_error(
-                                    *step, frame, &nested, collector, err,
-                                ));
-                            }
-                            Err(_) => None,
-                        }
-                    } else {
-                        None
-                    };
-                    collector.block_exit = Some(PreflightBlockExit::Continue(val));
+                Some(PreflightOpcode::Continue) => {
+                    self.preflight_continue_step(*step, &nested, collector)?;
                     return Ok(true);
                 }
-                "break" => {
-                    if collector.has_executed_evidence && !collector.seen_unexecuted_call {
-                        collector.promote_pending();
-                    }
-                    if !collector.seen_unexecuted_call
-                        && let Err(err) = self.eval(&step.operands["expression"], &nested)
-                        && collector.should_propagate_eval_error(&err)
-                    {
+                Some(PreflightOpcode::Break) => {
+                    self.preflight_break_step(*step, &nested, collector)?;
+                    return Ok(true);
+                }
+                Some(PreflightOpcode::Abort | PreflightOpcode::Escalate) => {
+                    self.preflight_abort_or_escalate_step(*step, &nested, collector)?;
+                    return Ok(false);
+                }
+                Some(
+                    PreflightOpcode::Hook | PreflightOpcode::Obligation | PreflightOpcode::Cleanup,
+                ) => unreachable!("declaration opcodes handled before frame preflight"),
+                None => {
+                    if !collector.seen_unexecuted_call {
                         let frame = nested.frame(step.path).unwrap_or_else(|_| {
                             FrameKey::new("fk1:$invalid").expect("static frame key")
                         });
-                        return Err(Self::preflight_error(*step, frame, &nested, collector, err));
-                    }
-                    collector.block_exit = Some(PreflightBlockExit::Break);
-                    return Ok(true);
-                }
-                "abort" | "escalate" => {
-                    if !collector.seen_unexecuted_call {
-                        let expr_res = self
-                            .eval(&step.operands["expression"], &nested)
-                            .and_then(|val| string(&val).map(|_| ()));
-                        if let Err(err) = expr_res
-                            && collector.should_propagate_eval_error(&err)
-                        {
-                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
-                                FrameKey::new("fk1:$invalid").expect("static frame key")
-                            });
-                            return Err(Self::preflight_error(
-                                *step, frame, &nested, collector, err,
-                            ));
-                        }
+                        return Err(Self::preflight_error(
+                            *step,
+                            frame,
+                            &nested,
+                            collector,
+                            Error::Unavailable(step.opcode.into()),
+                        ));
                     }
                     return Ok(false);
                 }
-                _ => return Ok(false),
             }
         }
         Ok(true)
+    }
+
+    fn preflight_memory_step(
+        &self,
+        step: Step<'_>,
+        state: &mut State,
+        journal: &Journal<'_, '_, '_>,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        let mem_res: Result<(String, crate::storage::MemoryScopeKey)> = (|| {
+            let name = string(&step.operands["name"])?;
+            let scope_key = match string(&step.operands["scope"]["kind"])? {
+                "run" => crate::storage::MemoryScopeKey::for_run(journal.run_id)?,
+                "entity" => {
+                    let kv = self.eval(&step.operands["scope"]["key"], state)?;
+                    let jcs = crate::approval::encoding::canonical(&kv)
+                        .map_err(|_| Error::Invalid("entity scope key"))?;
+                    let tv = self.eval(&step.operands["scope"]["tenant"], state)?;
+                    let tenant = tv.as_str().filter(|s| !s.is_empty()).ok_or(Error::Invalid(
+                        "entity-scoped memory requires non-empty policy.org_ns tenant identity",
+                    ))?;
+                    crate::storage::MemoryScopeKey::for_entity(tenant, &jcs)?
+                }
+                _ => return Err(Error::Invalid("memory scope kind")),
+            };
+            Ok((name.to_owned(), scope_key))
+        })();
+        match mem_res {
+            Ok((name, scope_key)) => {
+                let contract = json!({
+                    "kind": step.operands["kind"],
+                    "key_type": step.operands["key_type"],
+                    "value_type": step.operands["value_type"],
+                    "min_trust": step.operands["min_trust"],
+                });
+                if !collector.seen_unexecuted_call
+                    && let Ok(contract_jcs) = crate::approval::encoding::canonical(&contract)
+                {
+                    collector.pending.memory_contracts.push((
+                        scope_key.clone(),
+                        name.clone(),
+                        contract_jcs,
+                    ));
+                }
+                state.values.insert(
+                    step.path.into(),
+                    json!({
+                        "name": name,
+                        "scope_key": scope_key.as_str(),
+                    }),
+                );
+            }
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    let frame = state.frame(step.path).unwrap_or_else(|_| {
+                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                    });
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                collector.has_unbound_step = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_let_step(
+        &self,
+        step: Step<'_>,
+        state: &mut State,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        match self.eval(&step.operands["expression"], state) {
+            Ok(value) => {
+                let parent_roots = state.bench_roots.clone();
+                record_expr_bench_roots(
+                    step.path,
+                    &step.operands["expression"],
+                    &parent_roots,
+                    &mut state.bench_roots,
+                );
+                let step_trust = step.operands["effective_trust"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        value
+                            .get("filesystem")
+                            .and_then(|f| f.get("effective_trust"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        reference_root(&step.operands["expression"])
+                            .and_then(|k| state.value_trust.get(k))
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| "PolicyLiteral".into());
+                state.value_trust.insert(step.path.into(), step_trust);
+                state.values.insert(step.path.into(), value);
+                let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                state.settled.insert(short.to_owned());
+            }
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    let frame = state.frame(step.path).unwrap_or_else(|_| {
+                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                    });
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                collector.has_unbound_step = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_context_step(
+        &self,
+        step: Step<'_>,
+        state: &mut State,
+        journal: &Journal<'_, '_, '_>,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        if self.replay.is_none() && journal.execution.is_none() {
+            if !collector.seen_unexecuted_call {
+                let frame = state
+                    .frame(step.path)
+                    .unwrap_or_else(|_| FrameKey::new("fk1:$invalid").expect("static frame key"));
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Unavailable(step.opcode.into()),
+                ));
+            }
+            collector.has_unbound_step = true;
+            return Ok(());
+        }
+        match self.context(step.operands, state) {
+            Ok(value) => {
+                let step_trust = step.operands["effective_trust"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        value
+                            .get("filesystem")
+                            .and_then(|f| f.get("effective_trust"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "PolicyLiteral".into());
+                state.value_trust.insert(step.path.into(), step_trust);
+                state.values.insert(step.path.into(), value);
+                let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                state.settled.insert(short.to_owned());
+            }
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    let frame = state.frame(step.path).unwrap_or_else(|_| {
+                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                    });
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                collector.has_unbound_step = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_outputs_step(
+        &self,
+        step: Step<'_>,
+        state: &mut State,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        let outputs_res: Result<serde_json::Map<String, Value>> = (|| {
+            let mut output = serde_json::Map::new();
+            for arg in array(step.operands)? {
+                output.insert(
+                    string(&arg["name"])?.into(),
+                    self.eval(&arg["value"]["expression"], state)?,
+                );
+            }
+            Ok(output)
+        })();
+        match outputs_res {
+            Ok(output) => {
+                let parent_roots = state.bench_roots.clone();
+                if let Ok(items) = array(step.operands) {
+                    for arg in items {
+                        if let Ok(name) = string(&arg["name"]) {
+                            record_expr_bench_roots(
+                                &format!("{}.{name}", step.path),
+                                &arg["value"]["expression"],
+                                &parent_roots,
+                                &mut state.bench_roots,
+                            );
+                        }
+                    }
+                }
+                state.values.insert(step.path.into(), Value::Object(output));
+                let short = step.path.rsplit('/').next().unwrap_or(step.path);
+                state.settled.insert(short.to_owned());
+            }
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    let frame = state.frame(step.path).unwrap_or_else(|_| {
+                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                    });
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                collector.has_unbound_step = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_require_step(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<bool, Box<PreflightFailure>> {
+        match self.eval(&step.operands["condition"], state) {
+            Ok(val) => match boolean(&val) {
+                Ok(true) => Ok(true),
+                Ok(false) => {
+                    if !collector.seen_unexecuted_call {
+                        let failure = &step.operands["failure"];
+                        let fail_res: Result<()> = (|| {
+                            let action = string(&failure["action"])?;
+                            let reason_val = self.eval(&failure["reason"], state)?;
+                            let _ = failure_exit(action, string(&reason_val)?)?;
+                            Ok(())
+                        })();
+                        if let Err(err) = fail_res
+                            && collector.should_propagate_eval_error(&err)
+                        {
+                            let frame = state.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(step, frame, state, collector, err));
+                        }
+                    }
+                    Ok(false)
+                }
+                Err(err) => {
+                    if collector.should_propagate_eval_error(&err) {
+                        let frame = state.frame(step.path).unwrap_or_else(|_| {
+                            FrameKey::new("fk1:$invalid").expect("static frame key")
+                        });
+                        return Err(Self::preflight_error(step, frame, state, collector, err));
+                    }
+                    Ok(false)
+                }
+            },
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    let frame = state.frame(step.path).unwrap_or_else(|_| {
+                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                    });
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn preflight_emit_or_yield_step(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        if collector.has_executed_evidence && !collector.seen_unexecuted_call {
+            collector.promote_pending();
+        }
+        let val = if !collector.seen_unexecuted_call {
+            match self.eval(&step.operands["expression"], state) {
+                Ok(val) => Some(val),
+                Err(err) if collector.should_propagate_eval_error(&err) => {
+                    let frame = state.frame(step.path).unwrap_or_else(|_| {
+                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                    });
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        collector.block_exit = Some(PreflightBlockExit::Emit(val));
+        Ok(())
+    }
+
+    fn preflight_continue_step(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        if collector.has_executed_evidence && !collector.seen_unexecuted_call {
+            collector.promote_pending();
+        }
+        let val = if !collector.seen_unexecuted_call {
+            match self.eval(&step.operands["expression"], state) {
+                Ok(val) => Some(val),
+                Err(err) if collector.should_propagate_eval_error(&err) => {
+                    let frame = state.frame(step.path).unwrap_or_else(|_| {
+                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                    });
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        collector.block_exit = Some(PreflightBlockExit::Continue(val));
+        Ok(())
+    }
+
+    fn preflight_break_step(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        if collector.has_executed_evidence && !collector.seen_unexecuted_call {
+            collector.promote_pending();
+        }
+        if !collector.seen_unexecuted_call
+            && let Err(err) = self.eval(&step.operands["expression"], state)
+            && collector.should_propagate_eval_error(&err)
+        {
+            let frame = state
+                .frame(step.path)
+                .unwrap_or_else(|_| FrameKey::new("fk1:$invalid").expect("static frame key"));
+            return Err(Self::preflight_error(step, frame, state, collector, err));
+        }
+        collector.block_exit = Some(PreflightBlockExit::Break);
+        Ok(())
+    }
+
+    fn preflight_abort_or_escalate_step(
+        &self,
+        step: Step<'_>,
+        state: &State,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<(), Box<PreflightFailure>> {
+        if !collector.seen_unexecuted_call {
+            let expr_res = self
+                .eval(&step.operands["expression"], state)
+                .and_then(|val| string(&val).map(|_| ()));
+            if let Err(err) = expr_res
+                && collector.should_propagate_eval_error(&err)
+            {
+                let frame = state
+                    .frame(step.path)
+                    .unwrap_or_else(|_| FrameKey::new("fk1:$invalid").expect("static frame key"));
+                return Err(Self::preflight_error(step, frame, state, collector, err));
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_decide_step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<decision::PreflightDecideOutcome, Box<PreflightFailure>> {
+        let frame = state
+            .frame(step.path)
+            .unwrap_or_else(|_| FrameKey::new("fk1:$invalid").expect("static frame key"));
+        if step.operands["consumer_binding"].is_null() {
+            let outcome = if !collector.seen_unexecuted_call {
+                self.preflight_structural_decision(step, state, journal, collector.has_unbound_step)
+                    .map_err(|err| Self::preflight_error(step, frame, state, collector, err))?
+            } else {
+                decision::PreflightDecideOutcome::Pending
+            };
+            self.preflight_decision_hooks(
+                ops,
+                step,
+                state,
+                journal,
+                depth,
+                outcome != decision::PreflightDecideOutcome::Unsatisfiable,
+                collector,
+            )?;
+            Ok(outcome)
+        } else {
+            let outcome = self
+                .preflight_compiled_decision(
+                    ops,
+                    step,
+                    state,
+                    journal,
+                    !collector.seen_unexecuted_call,
+                    collector.has_unbound_step,
+                )
+                .map_err(|err| Self::preflight_error(step, frame, state, collector, err))?;
+            if outcome != decision::PreflightDecideOutcome::Unsatisfiable {
+                self.preflight_decision_hooks(ops, step, state, journal, depth, true, collector)?;
+            }
+            Ok(outcome)
+        }
+    }
+
+    fn preflight_grant_step(
+        &self,
+        ops: &[Step<'_>],
+        step: Step<'_>,
+        state: &State,
+        journal: &Journal<'_, '_, '_>,
+        depth: usize,
+        collector: &mut PreflightCollector,
+    ) -> std::result::Result<decision::PreflightDecideOutcome, Box<PreflightFailure>> {
+        let frame = state
+            .frame(step.path)
+            .unwrap_or_else(|_| FrameKey::new("fk1:$invalid").expect("static frame key"));
+        let outcome = if !collector.seen_unexecuted_call {
+            self.preflight_grant_operands(step, state, journal, collector.has_unbound_step)
+                .map_err(|err| Self::preflight_error(step, frame, state, collector, err))?
+        } else {
+            decision::PreflightDecideOutcome::Pending
+        };
+        if decision_request_trigger(step.opcode, step.operands) {
+            self.preflight_decision_hooks(
+                ops,
+                step,
+                state,
+                journal,
+                depth,
+                outcome != decision::PreflightDecideOutcome::Unsatisfiable,
+                collector,
+            )?;
+        }
+        Ok(outcome)
     }
 
     fn preflight_error(
@@ -5120,6 +5445,7 @@ impl Reducer<'_> {
         state: &State,
         journal: &Journal<'_, '_, '_>,
         depth: usize,
+        run_hook_bodies: bool,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<(), Box<PreflightFailure>> {
         if !decision_request_trigger(step.opcode, step.operands)
@@ -5185,7 +5511,7 @@ impl Reducer<'_> {
                 })?;
                 collector.record_checkpoint(&cp);
             }
-            let matched = if collector.seen_unexecuted_call {
+            let matched = if !run_hook_bodies || collector.seen_unexecuted_call {
                 false
             } else {
                 match self.hook_matches(ops, &path, &captured, step_id) {
@@ -5322,9 +5648,22 @@ impl Reducer<'_> {
                 }
             };
         }
-        self.preflight_decision_hooks(ops, approval, &approval_state, journal, depth, collector)?;
         if matches!(start, PreflightHookOutcome::Incomplete) {
+            self.preflight_decision_hooks(
+                ops,
+                approval,
+                &approval_state,
+                journal,
+                depth,
+                true,
+                collector,
+            )?;
             return Ok(PreflightInlineApproval::Incomplete);
+        }
+        let outcome =
+            self.preflight_decide_step(ops, approval, &approval_state, journal, depth, collector)?;
+        if matches!(outcome, decision::PreflightDecideOutcome::Unsatisfiable) {
+            return Ok(PreflightInlineApproval::Exit);
         }
         Ok(PreflightInlineApproval::Pending)
     }
@@ -6647,11 +6986,29 @@ impl Reducer<'_> {
         {
             return Ok(false);
         }
-        if decision_request_trigger(step.opcode, step.operands) {
-            self.preflight_decision_hooks(ops, step, state, journal, depth, collector)?;
-        }
-        match step.opcode {
-            "call" => {
+        match PreflightOpcode::parse(step.opcode) {
+            Some(PreflightOpcode::Policy | PreflightOpcode::Limits) => Ok(true),
+            Some(PreflightOpcode::Memory) => {
+                let mut arm_state = state.clone();
+                self.preflight_memory_step(step, &mut arm_state, journal, collector)?;
+                Ok(true)
+            }
+            Some(PreflightOpcode::Let) => {
+                let mut arm_state = state.clone();
+                self.preflight_let_step(step, &mut arm_state, collector)?;
+                Ok(true)
+            }
+            Some(PreflightOpcode::Context) => {
+                let mut arm_state = state.clone();
+                self.preflight_context_step(step, &mut arm_state, journal, collector)?;
+                Ok(true)
+            }
+            Some(PreflightOpcode::Outputs) => {
+                let mut arm_state = state.clone();
+                self.preflight_outputs_step(step, &mut arm_state, collector)?;
+                Ok(true)
+            }
+            Some(PreflightOpcode::Call) => {
                 match self.preflight_call_adapter(
                     ops,
                     step,
@@ -6670,20 +7027,82 @@ impl Reducer<'_> {
                     Err(error) => Err(Self::preflight_error(step, frame, state, collector, error)),
                 }
             }
-            "subflow" => self.preflight_subflow_step(ops, step, state, journal, depth, collector),
-            "parallel" => {
+            Some(PreflightOpcode::Decide) => {
+                let outcome =
+                    self.preflight_decide_step(ops, step, state, journal, depth, collector)?;
+                if matches!(outcome, decision::PreflightDecideOutcome::Unsatisfiable) {
+                    collector.terminated = true;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            Some(PreflightOpcode::Grant) => {
+                let outcome =
+                    self.preflight_grant_step(ops, step, state, journal, depth, collector)?;
+                if matches!(outcome, decision::PreflightDecideOutcome::Unsatisfiable) {
+                    collector.terminated = true;
+                    return Ok(true);
+                }
+                if step.operands["authority"]["kind"] == "owner_group" {
+                    collector.has_unbound_step = true;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            Some(PreflightOpcode::Subflow) => {
+                self.preflight_subflow_step(ops, step, state, journal, depth, collector)
+            }
+            Some(PreflightOpcode::Parallel) => {
                 self.preflight_nested_parallel_step(ops, step, state, journal, depth, collector)
             }
-            "for_each" => {
+            Some(PreflightOpcode::ForEach) => {
                 self.preflight_nested_for_each_step(ops, step, state, journal, depth, collector)
             }
-            "revise" => self.preflight_revise_step(ops, step, state, journal, depth, collector),
-            "for" => self.preflight_for_fold_step(ops, step, state, journal, depth, collector),
-            "monitor" => self.preflight_monitor_step(ops, step, state, journal, depth, collector),
-            "branch" | "match" => {
+            Some(PreflightOpcode::Revise) => {
+                self.preflight_revise_step(ops, step, state, journal, depth, collector)
+            }
+            Some(PreflightOpcode::For) => {
+                self.preflight_for_fold_step(ops, step, state, journal, depth, collector)
+            }
+            Some(PreflightOpcode::Monitor) => {
+                self.preflight_monitor_step(ops, step, state, journal, depth, collector)
+            }
+            Some(PreflightOpcode::Branch | PreflightOpcode::Match) => {
                 self.preflight_branch_or_match_step(ops, step, state, journal, depth, collector)
             }
-            _ => Ok(false),
+            Some(PreflightOpcode::Require) => self.preflight_require_step(step, state, collector),
+            Some(PreflightOpcode::Emit | PreflightOpcode::Yield) => {
+                self.preflight_emit_or_yield_step(step, state, collector)?;
+                Ok(true)
+            }
+            Some(PreflightOpcode::Continue) => {
+                self.preflight_continue_step(step, state, collector)?;
+                Ok(true)
+            }
+            Some(PreflightOpcode::Break) => {
+                self.preflight_break_step(step, state, collector)?;
+                Ok(true)
+            }
+            Some(PreflightOpcode::Abort | PreflightOpcode::Escalate) => {
+                self.preflight_abort_or_escalate_step(step, state, collector)?;
+                Ok(false)
+            }
+            Some(
+                PreflightOpcode::Hook | PreflightOpcode::Obligation | PreflightOpcode::Cleanup,
+            )
+            | None => {
+                if !collector.seen_unexecuted_call {
+                    return Err(Self::preflight_error(
+                        step,
+                        frame,
+                        state,
+                        collector,
+                        Error::Unavailable(step.opcode.into()),
+                    ));
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -11100,5 +11519,45 @@ workflow hook_and_revise {
                 corrupt.frame.as_str()
             );
         }
+    }
+
+    #[test]
+    fn preflight_opcode_covers_every_afl_ir_opcode() {
+        const ALL_IR_OPCODES: &[&str] = &[
+            "policy",
+            "limits",
+            "memory",
+            "outputs",
+            "context",
+            "monitor",
+            "let",
+            "require",
+            "escalate",
+            "decide",
+            "call",
+            "subflow",
+            "branch",
+            "match",
+            "cleanup",
+            "hook",
+            "parallel",
+            "revise",
+            "for",
+            "for_each",
+            "emit",
+            "yield",
+            "continue",
+            "break",
+            "abort",
+            "grant",
+            "obligation",
+        ];
+        for opcode in ALL_IR_OPCODES {
+            assert!(
+                PreflightOpcode::parse(opcode).is_some(),
+                "PreflightOpcode::parse must handle AFL IR opcode `{opcode}`"
+            );
+        }
+        assert!(PreflightOpcode::parse("unknown_opcode").is_none());
     }
 }
