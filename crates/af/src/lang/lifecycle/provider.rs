@@ -50,7 +50,7 @@ pub(super) mod kimi_cli;
 mod pi;
 pub(super) mod readonly_workspace;
 #[cfg(all(test, target_os = "linux"))]
-pub(super) use codex::protocol as codex_protocol;
+pub(super) use codex::{completion_bytes as codex_completion_bytes, protocol as codex_protocol};
 #[cfg(all(test, target_os = "linux"))]
 pub(super) use pi::protocol as pi_protocol;
 
@@ -178,6 +178,56 @@ pub(super) fn json_schema_from_ir_type(ty: &Value) -> std::result::Result<Value,
         other => Err(format!(
             "AFL IR type kind `{other}` is not representable in provider JSON Schema"
         )),
+    }
+}
+
+/// A lower bound for the encoded result, including every mandatory AFL
+/// field. Domain strings may require more bytes, as may the configured
+/// JSON Schema. These placeholders are only for sizing and never returned.
+fn minimum_result_shape(ty: &Value, bare_nullable: bool) -> Value {
+    let spec = &ty["value"];
+    match ty["kind"].as_str() {
+        Some("schema" | "record") => {
+            let fields = if ty["kind"] == "schema" {
+                &spec[1]
+            } else {
+                spec
+            };
+            Value::Object(
+                fields
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, field)| (key.clone(), minimum_result_shape(field, bare_nullable)))
+                    .collect(),
+            )
+        }
+        Some("tuple") => Value::Array(
+            spec.as_array()
+                .into_iter()
+                .flatten()
+                .map(|item| minimum_result_shape(item, bare_nullable))
+                .collect(),
+        ),
+        Some("list") => Value::Array(Vec::new()),
+        Some("optional") => {
+            // A bare value (e.g. 0) can be shorter than null on the wire.
+            // A normalized {"some":...} cannot. Prefer null on ties so
+            // escaping the embedded JSON never overstates the lower bound.
+            if bare_nullable {
+                let inner = minimum_result_shape(spec, true);
+                if inner.to_string().len() < 4 {
+                    return inner;
+                }
+            }
+            Value::Null
+        }
+        Some("scalar") => match spec.as_str() {
+            Some("Bool") => Value::Bool(true),
+            Some("Int" | "Duration" | "Timestamp") => Value::from(0),
+            _ => Value::String(String::new()),
+        },
+        _ => Value::from(0),
     }
 }
 
@@ -643,6 +693,19 @@ impl Configuration {
         };
         af_connector::Operation::new(self.harness.operation.clone(), schema)?
             .validate_arguments(&arguments)?;
+        // Independent limits cover the raw result and the broker envelope.
+        // Derived schemas additionally bound the normalized AFL result.
+        // The permit's response cap already reserves framing overhead for
+        // every byte encoded as a JSON integer in the return RPC.
+        let minimum = minimum_result_shape(result_type, true);
+        let result_limit = self.harness.operation.max_result_bytes;
+        if minimum.to_string().len() > result_limit
+            || codex::completion_bytes(&minimum).len() > self.max_response_bytes
+            || (self.harness.result_schema.is_none()
+                && minimum_result_shape(result_type, false).to_string().len() > result_limit)
+        {
+            return Err(Error::InvalidDeclaration.into());
+        }
         let request = inference_request(&arguments)?;
         let body = bounded_model_body(&request, schema, false, self.max_request_bytes, input)?;
         check_worst_case_budget(
@@ -2092,6 +2155,32 @@ fn screening_withholds_the_stream_and_keeps_only_valid_terminal_observations() {
             .unwrap(),
         b"clean"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn minimum_result_shape_counts_required_keys_and_nullable_wire_values() {
+    use serde_json::json;
+    let integer = json!({"kind":"scalar","value":"Int"});
+    let text = json!({"kind":"scalar","value":"Text"});
+    let ty = json!({"kind":"schema","value":["fixture",{
+        "fields":{"kind":"tuple","value":[
+            {"kind":"optional","value":integer},
+            {"kind":"optional","value":{"kind":"tuple","value":[text]}},
+            {"kind":"list","value":text},
+            {"kind":"record","value":{"ok":{"kind":"scalar","value":"Bool"}}}
+        ]}
+    }]});
+    let wire = minimum_result_shape(&ty, true);
+    assert_eq!(wire, json!({"fields":[0,null,[],{"ok":true}]}));
+    assert_eq!(
+        minimum_result_shape(&ty, false),
+        json!({"fields":[null,null,[],{"ok":true}]})
+    );
+    // [""] and null tie in raw JSON, but quoting the former takes more space.
+    let alternative = json!({"fields":[0,[""],[],{"ok":true}]});
+    assert_eq!(wire.to_string().len(), alternative.to_string().len());
+    assert!(codex::completion_bytes(&wire).len() < codex::completion_bytes(&alternative).len());
 }
 
 #[cfg(test)]

@@ -59,16 +59,9 @@ pub(in crate::lang) fn dispatch(command: &Command) -> Option<i32> {
         | Command::RunReport { .. }
         | Command::Execution { .. } => return None,
     };
-    Some(match result {
-        Ok(document) => {
-            if machine {
-                println!("{document}");
-            } else {
-                println!(
-                    "Verified AFactory execution · {} · {}\n{}",
-                    document["job_id"], document["run_id"], document["outputs"]
-                );
-            }
+    Some(match result.and_then(|reply| reply.render(machine)) {
+        Ok(line) => {
+            println!("{line}");
             0
         }
         Err(error) => {
@@ -111,7 +104,36 @@ pub(in crate::lang) fn dispatch(command: &Command) -> Option<i32> {
     })
 }
 
-fn start(a: &Start) -> Result<Value> {
+struct Prepared {
+    access: Access,
+    run_id: String,
+    document: Value,
+}
+
+impl Prepared {
+    fn render(self, machine: bool) -> Result<String> {
+        let Self {
+            access,
+            run_id,
+            document,
+        } = self;
+        let line = if machine {
+            document.to_string()
+        } else {
+            format!(
+                "Verified AFactory execution · {} · {}\n{}",
+                document["job_id"], document["run_id"], document["outputs"]
+            )
+        };
+        drop(document);
+        // Commit the completed response to the caller here. Never keep the
+        // controller waiting on an unbounded stdout write.
+        let _guard = access.result_release(&run_id).map_err(refused)?;
+        Ok(line)
+    }
+}
+
+fn start(a: &Start) -> Result<Prepared> {
     let access = managed::runner().map_err(refused)?;
     if a.allow_unsafe_local_trust
         || a.requester_nonce.is_some()
@@ -126,7 +148,7 @@ fn start(a: &Start) -> Result<Value> {
     launch(access, None, Some(&a.inputs), a.inputs_signature.as_deref())
 }
 
-fn one_shot(a: &oneshot::RunArgs) -> Result<Value> {
+fn one_shot(a: &oneshot::RunArgs) -> Result<Prepared> {
     let access = managed::runner().map_err(refused)?;
     if a.job.as_ref().is_some_and(|id| id != &access.job.job_id) {
         return Err(refused(MISMATCH));
@@ -253,7 +275,7 @@ fn launch(
     source: Option<&Path>,
     input: Option<&Path>,
     signature: Option<&str>,
-) -> Result<Value> {
+) -> Result<Prepared> {
     let state = State(access.state_dir().map_err(refused)?);
     let mut host = host::Host::load()?;
     if host.cluster.is_some() || host.execution.is_none() {
@@ -513,12 +535,12 @@ fn launch(
         Some((&binding, runtime)),
     )?;
     check().map_err(deny)?;
-    finish_committed(&access, &store, &context)
+    finish_committed(access, &store, &context)
 }
 
 // No reducer entry here. A lost signing acknowledgement cannot launch a
 // second call. A missing terminal or a failed run never becomes a success.
-fn recover(run: &str) -> Result<Value> {
+fn recover(run: &str) -> Result<Prepared> {
     let access = managed::runner().map_err(refused)?;
     // Probe before opening any Store snapshot. A blocked owner can still
     // commit a result. An exited owner can never reacquire this spent claim.
@@ -546,10 +568,10 @@ fn recover(run: &str) -> Result<Value> {
     access
         .matches_policy(binding.policy(), &pin.program.ir().outputs)
         .map_err(refused)?;
-    finish_committed(&access, &store, &context)
+    finish_committed(access, &store, &context)
 }
 
-fn finish_committed(access: &Access, store: &Store, context: &RunContext) -> Result<Value> {
+fn finish_committed(access: Access, store: &Store, context: &RunContext) -> Result<Prepared> {
     let id = &context.run_id;
     access.check_run(id).map_err(refused)?;
     if context.pin_digest != access.job.pin_digest
@@ -559,7 +581,7 @@ fn finish_committed(access: &Access, store: &Store, context: &RunContext) -> Res
     {
         return Err(refused(MISMATCH));
     }
-    let seal = match managed_completion(access, store, id)? {
+    let seal = match managed_completion(&access, store, id)? {
         ManagedCompletion::Blocked => return Err(refused(MISSING)),
         ManagedCompletion::Rejected(reason) => {
             access.record_failure(id, reason).map_err(refused)?;
@@ -577,17 +599,21 @@ fn finish_committed(access: &Access, store: &Store, context: &RunContext) -> Res
     verified(access, Some(id))
 }
 
-fn read(id: Option<&str>) -> Result<Value> {
-    verified(&managed::active().map_err(refused)?, id)
+fn read(id: Option<&str>) -> Result<Prepared> {
+    verified(managed::active().map_err(refused)?, id)
 }
 
-fn verified(access: &Access, id: Option<&str>) -> Result<Value> {
+fn verified(access: Access, id: Option<&str>) -> Result<Prepared> {
     let (run_id, outputs) = access.verified_result(id).map_err(refused)?;
-    Ok(
-        json!({"schema":"afl/verified-result@1","status":"succeeded","mode":"live",
+    let mut document = json!({"schema":"afl/verified-result@1","status":"succeeded","mode":"live",
         "job_id":access.job.job_id,"run_id":run_id,"pin_digest":access.job.pin_digest,
         "entrypoint":access.job.entrypoint,
         "source_digest":access.job.source_digest,"inputs_digest":access.job.inputs_digest,
-        "execution_verified":true,"requirements_met":true,"publish":false,"outputs":outputs}),
-    )
+        "execution_verified":true,"requirements_met":true,"publish":false});
+    document["outputs"] = outputs;
+    Ok(Prepared {
+        access,
+        run_id,
+        document,
+    })
 }

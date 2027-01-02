@@ -89,17 +89,17 @@ fn read_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 
 // Check permission before writing any evidence and again before publication.
 // Stage privately and never replace an existing destination.
-fn export_file(
+fn export_file<G>(
     path: &Path,
     bundle: &[u8],
-    mut recheck: impl FnMut() -> Result<(), &'static str>,
+    mut recheck: impl FnMut() -> Result<G, &'static str>,
 ) -> Result<(), Failure> {
     recheck().map_err(Blocked)?;
     let failed = |_| Blocked("E_EXPORT_FAILED");
     let mut file = tempfile::NamedTempFile::new_in(scaffold::directory(path)).map_err(failed)?;
     file.write_all(bundle).map_err(failed)?;
     file.as_file().sync_all().map_err(failed)?;
-    recheck().map_err(Blocked)?;
+    let _release = recheck().map_err(Blocked)?;
     file.persist_noclobber(path).map_err(|e| failed(e.error))?;
     Ok(())
 }
@@ -288,7 +288,7 @@ fn verification_time(
     }
 }
 
-fn execute(cmd: &Command) -> Result<(i32, Value), Failure> {
+fn execute(cmd: &Command) -> Result<(i32, String), Failure> {
     let Resolved {
         access,
         pair: (bundle, result),
@@ -310,27 +310,30 @@ fn execute(cmd: &Command) -> Result<(i32, Value), Failure> {
             .map_err(|e| Rejected(e.code()))?,
     };
     match cmd {
-        Command::Verify { offline, .. } => {
-            if !offline {
-                access.check_claim(proof.run_id()).map_err(Blocked)?;
-            }
-            Ok(checked(
+        Command::Verify { offline, json, .. } => {
+            let (exit, document) = checked(
                 &access.job,
                 &proof,
                 &result,
                 offline.then_some(access.now_ms),
-            ))
+            );
+            let reply = render(&document, *json);
+            if !offline {
+                access.result_release(proof.run_id()).map_err(Blocked)?;
+            }
+            Ok((exit, reply))
         }
-        Command::Export { out, .. } => {
-            export_file(out, &bundle, || access.check_claim(proof.run_id()))?;
-            Ok((
-                0,
-                json!({
+        Command::Export { out, json, .. } => {
+            let reply = render(
+                &json!({
                     "schema": "afl/execution-export@1", "verdict": "exported",
                     "code": null, "publish": false, "job_id": access.job.job_id,
                     "run_id": proof.run_id(), "bundle_sha256": sha256(&digest(&bundle)),
                 }),
-            ))
+                *json,
+            );
+            export_file(out, &bundle, || access.result_release(proof.run_id()))?;
+            Ok((0, reply))
         }
     }
 }
@@ -338,7 +341,7 @@ fn execute(cmd: &Command) -> Result<(i32, Value), Failure> {
 pub(super) fn run(cmd: &Command) -> i32 {
     let (exit, reply) = execute(cmd).unwrap_or_else(|failure| {
         let (exit, verdict, code) = failure.details();
-        match cmd {
+        let (exit, document) = match cmd {
             Command::Verify { .. } => unverified(exit, verdict, code),
             Command::Export { .. } => (
                 exit,
@@ -347,34 +350,45 @@ pub(super) fn run(cmd: &Command) -> i32 {
                     "publish": false, "job_id": null, "run_id": null, "bundle_sha256": null,
                 }),
             ),
-        }
+        };
+        let (Command::Verify { json, .. } | Command::Export { json, .. }) = cmd;
+        (exit, render(&document, *json))
     });
-    let (Command::Verify { json, .. } | Command::Export { json, .. }) = cmd;
-    if *json {
-        println!("{reply}");
+    println!("{reply}");
+    exit
+}
+
+fn render(reply: &Value, json: bool) -> String {
+    if json {
+        return reply.to_string();
+    }
+    let mut lines = Vec::new();
+    let verdict = reply["verdict"].as_str().expect("verdict");
+    if let Some(code) = reply["code"].as_str() {
+        lines.push(format!("{verdict} ({code})"));
     } else {
-        let verdict = reply["verdict"].as_str().expect("verdict");
-        if let Some(code) = reply["code"].as_str() {
-            println!("{verdict} ({code})");
-        } else {
-            println!("{verdict}");
-        }
-        if let Some(run) = reply["run_id"].as_str() {
-            println!("Run {run}");
-        }
-        if let Some(checkpoint) = reply["as_of"].as_i64() {
-            println!(
-                "Historical checkpoint {checkpoint} UTC milliseconds. Ineligible for live use."
-            );
-        }
-        if let Some(count) = reply["required_effects"].as_u64() {
-            println!("Checked program and {count} required operations. No publication authority.");
-            for key in ["source_manifest_sha256", "inputs_sha256", "result_sha256"] {
-                println!("{key}  {}", reply[key].as_str().expect("verified digest"));
-            }
+        lines.push(verdict.to_owned());
+    }
+    if let Some(run) = reply["run_id"].as_str() {
+        lines.push(format!("Run {run}"));
+    }
+    if let Some(checkpoint) = reply["as_of"].as_i64() {
+        lines.push(format!(
+            "Historical checkpoint {checkpoint} UTC milliseconds. Ineligible for live use."
+        ));
+    }
+    if let Some(count) = reply["required_effects"].as_u64() {
+        lines.push(format!(
+            "Checked program and {count} required operations. No publication authority."
+        ));
+        for key in ["source_manifest_sha256", "inputs_sha256", "result_sha256"] {
+            lines.push(format!(
+                "{key}  {}",
+                reply[key].as_str().expect("verified digest")
+            ));
         }
     }
-    exit
+    lines.join("\n")
 }
 
 #[cfg(test)]

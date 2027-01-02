@@ -103,6 +103,18 @@ pub(super) fn observe(
 /// Forward only the confirmed result. The broker carries usage separately from the
 /// SSE bytes it screens for credentials, where `input_tokens` looks like a secret assignment.
 pub(super) fn broker_response(value: &Value, usage: &Usage) -> InferenceResponse {
+    InferenceResponse {
+        bytes: completion_bytes(value),
+        usage: InferenceUsage::Observed {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+        },
+    }
+}
+
+/// The response limit applies to the re-encoded event, including the JSON
+/// escaping of the result inside output_text. Usage travels separately.
+pub(in crate::lang::lifecycle) fn completion_bytes(value: &Value) -> Vec<u8> {
     let terminal = json!({
         "type": "response.completed",
         "response": {
@@ -113,13 +125,7 @@ pub(super) fn broker_response(value: &Value, usage: &Usage) -> InferenceResponse
             }]
         }
     });
-    InferenceResponse {
-        bytes: format!("event: response.completed\ndata: {terminal}\n\n").into_bytes(),
-        usage: InferenceUsage::Observed {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-        },
-    }
+    format!("event: response.completed\ndata: {terminal}\n\n").into_bytes()
 }
 
 /// Only a single completed Responses SSE event can confirm a turn. Deltas, refusals,

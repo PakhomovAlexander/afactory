@@ -100,6 +100,30 @@ fn fixed_request_envelope_and_result_schema_must_fit_before_claim() {
 }
 
 #[test]
+fn minimum_completed_response_and_harness_result_must_fit_before_claim() {
+    // ReviewReport requires both keys. A one-digit integer and an empty
+    // string fit the schema, and the broker must quote the result again.
+    let result = json!({"blockers":0, "summary":""});
+    let result_bytes = result.to_string().len();
+    let response_bytes = provider::codex_completion_bytes(&result).len();
+    for limit in [1, response_bytes - 1] {
+        rejected(PROVIDER_WORKFLOW, "{}", |route| {
+            route["max_response_bytes"] = json!(limit);
+        });
+    }
+    rejected(PROVIDER_WORKFLOW, "{}", |route| {
+        route["harness"]["operation"]["max_result_bytes"] = json!(result_bytes - 1);
+    });
+    rejected(PROVIDER_WORKFLOW, "{}", |route| {
+        route["harness"]
+            .as_object_mut()
+            .unwrap()
+            .remove("result_schema");
+        route["max_response_bytes"] = json!(response_bytes - 1);
+    });
+}
+
+#[test]
 fn rendered_body_must_fit_token_and_price_reservations_before_claim() {
     // The text fits the four-byte context limit and 4096-byte route, but the
     // full request plus 20 output tokens exceeds the 1044-token reservation.
@@ -136,16 +160,20 @@ fn fixed_request_sizes_the_authenticated_input_and_the_whole_panel() {
 fn fixed_request_accepts_the_same_valid_prompt_with_explicit_or_derived_schema() {
     for derived in [false, true] {
         let (f, listener) = prepared_with("codex-personal", PROVIDER_WORKFLOW, "{}", |f| {
+            let mut host: Value =
+                toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
+                    .unwrap();
+            let route = &mut host["execution"]["providers"]["fixture"];
+            let result = json!({"blockers":0, "summary":""});
+            route["max_response_bytes"] = json!(provider::codex_completion_bytes(&result).len());
+            route["harness"]["operation"]["max_result_bytes"] = json!(result.to_string().len());
             if derived {
-                let mut host: Value =
-                    toml::from_str(&fs::read_to_string(f.dir.path().join("host.toml")).unwrap())
-                        .unwrap();
-                host["execution"]["providers"]["fixture"]["harness"]
+                route["harness"]
                     .as_object_mut()
                     .unwrap()
                     .remove("result_schema");
-                f.write("host.toml", &toml::to_string(&host).unwrap());
             }
+            f.write("host.toml", &toml::to_string(&host).unwrap());
         });
         check_request(&f).unwrap();
         // Avoid launching even where all static prerequisites are present.

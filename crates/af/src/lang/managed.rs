@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -347,6 +347,12 @@ impl Access {
     pub(super) fn claim(&self, run_id: &str, principal: impl Fn() -> Result<()>) -> Result<File> {
         self.require_runner()?;
         self.recheck()?;
+        #[cfg(test)]
+        if std::env::var_os("AF_TEST_AFL_CLAIM_UMASK_077").is_some() {
+            // The fixture launches its own dedicated child for this command.
+            assert!(std::env::var_os("AF_TEST_AFL_ARGS").is_some());
+            let _ = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+        }
         let exchange = self.preflight_exchange(exchange::Writer::Runner)?;
         self.contact_issuer(issuer::PREFLIGHT)?;
         self.recheck()?;
@@ -364,24 +370,40 @@ impl Access {
         #[cfg(test)]
         interrupt_claim("reserved");
         self.recheck()?;
-        fs::DirBuilder::new()
-            .mode(0o750)
-            .create(&dir)
+        // A dot-prefixed sibling cannot be a job ID. Readers must see
+        // either no directory or the complete, correctly permissioned claim.
+        let staged = tempfile::Builder::new()
+            .prefix(".claim-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
             .map_err(|_| UNAVAILABLE)?;
         #[cfg(test)]
         interrupt_claim("created");
-        exchange::prepare_job_directory(&dir, self.runner_uid)?;
-        sync_directory(parent)?;
-        #[cfg(test)]
-        interrupt_claim("synced");
+        exchange::prepare_job_directory(staged.path(), self.runner_uid)?;
         // Establish ownership before the claim can be observed. The retained
         // descriptor is close-on-exec, so a provider cannot keep it alive.
-        let claim = stage_record(&dir, &self.claim_bytes(run_id)?)?;
+        let claim = stage_record(staged.path(), &self.claim_bytes(run_id)?)?;
         fs2::FileExt::try_lock_exclusive(claim.as_file()).map_err(|_| UNAVAILABLE)?;
         let owner = claim
-            .persist_noclobber(dir.join("claim"))
+            .persist_noclobber(staged.path().join("claim"))
             .map_err(|_| UNAVAILABLE)?;
-        sync_directory(&dir)?;
+        sync_directory(staged.path())?;
+        #[cfg(test)]
+        interrupt_claim("synced");
+        self.recheck()?;
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            staged.path(),
+            rustix::fs::CWD,
+            &dir,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|_| UNAVAILABLE)?;
+        // Disarm TempDir cleanup after moving its contents into place.
+        let _ = staged.keep();
+        #[cfg(test)]
+        interrupt_claim("published");
+        sync_directory(parent)?;
         self.check_run(run_id)?;
         Ok(owner)
     }
@@ -473,11 +495,39 @@ impl Access {
         if !verified.requirements_met() {
             return Err("E_REQUIRED_WORK_MISSING");
         }
+        let outputs = serde_json::from_slice(&result).map_err(|_| MISMATCH)?;
         self.check_claim(verified.run_id())?;
-        Ok((
-            verified.run_id().into(),
-            serde_json::from_slice(&result).map_err(|_| MISMATCH)?,
-        ))
+        Ok((verified.run_id().into(), outputs))
+    }
+
+    /// Only release a fully prepared answer. Decoding, hashing, formatting and
+    /// staging may take long enough for the original admission to expire.
+    pub(super) fn result_release(&self, run: &str) -> Result<File> {
+        #[cfg(test)]
+        if std::env::var_os("AF_TEST_WITHDRAW_BEFORE_RESULT_RELEASE").is_some()
+            && self.root == control()
+        {
+            fs::rename(
+                self.root.join("replacement.json"),
+                self.root.join("active.json"),
+            )
+            .unwrap();
+        }
+        self.check_claim(run)?;
+        let lock = self.release_guard()?;
+        // check_claim read the entire immutable grant. Exclude replacement
+        // while checking its identity and sample the clock after the last I/O.
+        if generation(&control_file(&self.root.join("active.json"))?)? != self.generation {
+            return Err(DENIED);
+        }
+        let now = clock()?;
+        if now < self.now_ms {
+            return Err(DENIED);
+        }
+        if now >= self.job.expires_at_ms {
+            return Err("E_ADMISSION_EXPIRED");
+        }
+        Ok(lock)
     }
 }
 
@@ -545,6 +595,10 @@ fn consume_admission<G>(
 
 #[cfg(test)]
 fn interrupt_claim(point: &str) {
+    if std::env::var("AF_TEST_AFL_PAUSE_CLAIM").as_deref() == Ok(point) {
+        eprintln!("{point}");
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+    }
     if std::env::var("AF_TEST_AFL_INTERRUPT_CLAIM").as_deref() == Ok(point) {
         std::process::exit(86);
     }

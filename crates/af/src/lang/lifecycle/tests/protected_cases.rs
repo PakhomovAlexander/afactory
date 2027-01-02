@@ -290,6 +290,49 @@ fn no_admission_no_launch_or_output_even_with_local_approval() {
 }
 
 #[test]
+fn withdrawal_after_preparing_a_live_response_withholds_every_result() {
+    for command in [
+        "run", "status", "wait", "watch", "trace", "resume", "verify", "export",
+    ] {
+        let (f, mut doc) = prepared();
+        f.activate(&doc);
+        let mut args = RUN.to_vec();
+        let completed;
+        if command != "run" {
+            completed = f.checked(RUN, 0);
+            args = match command {
+                "verify" => VERIFY.to_vec(),
+                "export" => vec![
+                    "execution",
+                    "export",
+                    "--job",
+                    "job-1",
+                    "--out",
+                    "proof.json",
+                ],
+                _ => vec![command, completed["run_id"].as_str().unwrap()],
+            };
+        }
+        doc["admitted"] = json!(false);
+        f.write("control/replacement.json", &doc.to_string());
+        let output = f
+            .protected(&args)
+            .env("AF_TEST_WITHDRAW_BEFORE_RESULT_RELEASE", "1")
+            .output()
+            .unwrap();
+        let denied = Fixture::json_output(&args, 3, output);
+        assert_eq!(denied["code"], "E_OWNER_DENIED", "{command}");
+        assert_eq!(denied["publish"], false);
+        assert_ne!(denied["execution_verified"], true);
+        assert!(denied.get("outputs").is_none());
+        assert!(denied["result_sha256"].is_null());
+        assert!(denied["bundle_sha256"].is_null());
+        assert!(!f.dir.path().join("proof.json").exists());
+        assert!(!f.dir.path().join("control/replacement.json").exists());
+    }
+}
+
+#[test]
 fn admitted_native_run_is_verifiable_once_and_can_be_rechecked() {
     let (f, mut doc) = prepared();
     f.activate(&doc);
@@ -460,19 +503,21 @@ fn a_signature_never_substitutes_for_missing_required_work() {
 
 #[test]
 fn interrupted_claim_spends_both_identifiers_before_staging_inputs() {
-    for point in ["reserved", "created", "synced"] {
+    for point in ["reserved", "created", "synced", "published"] {
         let (f, mut doc) = prepared();
         f.activate(&doc);
         let interrupted = f
             .protected(RUN)
+            .env("AF_TEST_AFL_CLAIM_UMASK_077", "1")
             .env("AF_TEST_AFL_INTERRUPT_CLAIM", point)
             .output()
             .unwrap();
         assert_eq!(interrupted.status.code(), Some(86), "{point}");
         let root = f.dir.path().join("control");
         let dir = root.join("records/job-1");
-        assert_eq!(dir.exists(), point != "reserved");
-        assert!(!dir.join("claim").exists());
+        assert_eq!(dir.exists(), point == "published");
+        assert_eq!(dir.join("claim").is_file(), point == "published");
+        assert_eq!(f.checked(VERIFY, 3)["code"], "E_PROOF_PENDING");
         assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
 
         // A new job cannot reuse the challenge. A new challenge cannot
@@ -873,7 +918,25 @@ fn terminal_failure_is_rejected_even_if_interrupted_before_publication() {
             assert_eq!(rejection["publish"], false);
             assert!(!rejection.to_string().contains("private reason"));
         }
-        assert!(dir.join("failed").is_file());
+        let failed = dir.join("failed");
+        let original = fs::read_to_string(&failed).unwrap();
+        for conflicting in [
+            original.replace(
+                &digest(&fs::read(dir.join("claim")).unwrap()),
+                &digest(b"other claim"),
+            ),
+            original.replace("E_EXECUTION_FAILED", "E_UNCERTAIN_DISPATCH"),
+        ] {
+            assert_ne!(conflicting, original);
+            fs::write(&failed, &conflicting).unwrap();
+            assert_eq!(
+                f.checked(&["resume", &id], 1)["code"],
+                "E_INVALID_EXECUTION_PROOF"
+            );
+            assert_eq!(fs::read_to_string(&failed).unwrap(), conflicting);
+        }
+        fs::write(&failed, original).unwrap();
+        assert_eq!(f.checked(&["resume", &id], 1)["code"], "E_EXECUTION_FAILED");
         assert!(!root.join("issued/job-1").exists());
         assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
     }
@@ -1081,6 +1144,8 @@ fn wrong_run_never_inherits_the_active_jobs_success_or_rejection() {
         };
         wrong_run();
         let root = f.dir.path().join("control");
+        let (_, id, _): (Value, String, Value) =
+            serde_json::from_slice(&fs::read(root.join("records/job-1/claim")).unwrap()).unwrap();
         for (name, limit) in [
             ("records/job-1/failed", 128),
             ("records/job-1/result", MAX_RESULT_BYTES),
@@ -1095,12 +1160,25 @@ fn wrong_run_never_inherits_the_active_jobs_success_or_rejection() {
             fs::write(&path, []).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
             assert_eq!(f.checked(VERIFY, 1)["code"], "E_INVALID_EXECUTION_PROOF");
+            assert_eq!(
+                f.checked(&["resume", &id], 1)["code"],
+                "E_INVALID_EXECUTION_PROOF"
+            );
+            assert_eq!(fs::metadata(&path).unwrap().len(), 0);
             wrong_run();
             fs::File::create(&path)
                 .unwrap()
                 .set_len(limit as u64 + 1)
                 .unwrap();
             assert_eq!(f.checked(VERIFY, 1)["code"], "E_SIZE_LIMIT");
+            for command in ["status", "resume"] {
+                assert_eq!(
+                    f.checked(&[command, &id], 1)["code"],
+                    "E_SIZE_LIMIT",
+                    "{name}"
+                );
+            }
+            assert_eq!(fs::metadata(&path).unwrap().len(), limit as u64 + 1);
             wrong_run();
             fs::write(&path, saved).unwrap();
         }

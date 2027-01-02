@@ -40,6 +40,10 @@ pub(super) fn parse_ready(bytes: &[u8]) -> Result<(String, String, Vec<receipt::
 
 // Do not expose reducer diagnostics or output. The claim commits to the job,
 // native run and authority generation. Each has only one terminal outcome.
+fn failure_record(dir: &Path, owner: u32) -> Result<Option<Vec<u8>>> {
+    optional_record(&dir.join("failed"), owner, 128)
+}
+
 fn failure_marker(claim_digest: &str, reason: Rejection) -> String {
     format!(
         "afl/execution-rejection@1\n{}\n{claim_digest}",
@@ -110,9 +114,24 @@ impl Access {
         {
             return Err(BAD_RECORD);
         }
-        let marker = failure_marker(&digest(&self.claim_bytes(run_id)?), reason);
-        self.recheck()?;
-        publish(&dir, "failed", marker.as_bytes())?;
+        let claim = self.claim_bytes(run_id)?;
+        let existing = match failure_record(&dir, self.runner_uid)? {
+            Some(marker) => marker,
+            None => {
+                let marker = failure_marker(&digest(&claim), reason);
+                self.recheck()?;
+                if publish_once(&dir, "failed", marker.as_bytes())? {
+                    return self.check_run(run_id);
+                }
+                // A concurrent recovery won the slot. Apply the same size
+                // limit and binding checks as a live verifier to its marker.
+                failure_record(&dir, self.runner_uid)?.ok_or(BAD_RECORD)?
+            }
+        };
+        if rejection(&existing, &claim)? != reason {
+            return Err(BAD_RECORD);
+        }
+        sync_directory(&dir)?;
         self.check_run(run_id)
     }
 
@@ -181,7 +200,7 @@ impl Access {
             });
         }
         check_directory(&dir, self.runner_uid).map_err(|_| BAD_RECORD)?;
-        let failed = read("failed", 128);
+        let failed = failure_record(&dir, self.runner_uid);
         let ready = read("ready", MAX_BUNDLE_BYTES);
         let result = read("result", MAX_RESULT_BYTES);
         if claimed.is_none() {

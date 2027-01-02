@@ -171,15 +171,22 @@ a shared account or untrusted processes under either UID is ineligible.
   replay state blocks every new claim, even when the directory is empty.
   Never bootstrap it from a request, restart or missing file. Recovery
   requires the authoritative, rollback-protected state. A stale copy can
-  have a valid schema. Only after the insert commits does the runner
-  create the job directory and persist the claim. Interruption after the
-  insert leaves both identifiers spent. The runner rechecks authority after
+  have a valid schema. After the insert commits the runner stages and syncs
+  the locked claim in a temporary sibling directory. It publishes the
+  complete job directory in one atomic rename without replacement, then
+  syncs `records/`. The filesystem must support Linux `RENAME_NOREPLACE`
+  or Darwin `RENAME_EXCL`. Interruption after the insert leaves both
+  identifiers spent. Unpublished directories cannot authorize a run or
+  supply evidence. The runner rechecks authority after
   opening the Store, after syncing the private input and inside the actor
   admission transaction. The actor and requester proof commit together
   before the runner publishes the execution binding. The runner checks the
   claim and current principal revocations before releasing harness arguments
   and again before each provider send. Withdrawal cannot recall a request
-  already sent.
+  already sent. After preparing a live result, digest or verification
+  response, the service checks the claim, current grant and expiry again
+  before handing the response to the caller. Export repeats the check
+  after staging and holds the release lock through file publication.
   A permanent rejection produces a bounded `records/JOB_ID/failed` marker
   containing `afl/execution-rejection@1`, the rejection code and the SHA-256
   digest of the claim, separated by LF. It omits private diagnostics.
@@ -236,7 +243,11 @@ the selected adapters and checks required local files before claiming.
 It uses the native expression evaluator to bind each request, checks the
 inference permit and sizes both the encoded harness call and the provider
 request with its result schema. It checks the byte limits, token reservation
-and worst case price. Literals, declared inputs and defaults, policy and environment
+and worst case price. It uses required AFL fields to check that the minimum
+encoded provider completion and harness result fit their respective limits.
+This lower bound cannot predict actual output length or establish every
+custom schema constraint. The live response checks still apply.
+Literals, declared inputs and defaults, policy and environment
 bindings can supply fixed values. Expressions that require a previous step,
 a running frame or dispatch are ineligible. Provider calls in conditional
 branches, loops, hooks and cleanup blocks depend on runtime control flow and

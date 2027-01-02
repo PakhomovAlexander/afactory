@@ -7,6 +7,92 @@ fn claim_run(dir: &Path) -> String {
 }
 
 #[test]
+fn restrictive_umask_never_exposes_a_partial_claim_to_concurrent_readers() {
+    use std::io::{BufRead, BufReader};
+    for point in ["created", "synced", "published"] {
+        let (f, doc) = prepared();
+        f.activate(&doc);
+        let mut runner = f
+            .protected(RUN)
+            .env("AF_TEST_AFL_CLAIM_UMASK_077", "1")
+            .env("AF_TEST_AFL_PAUSE_CLAIM", point)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(runner.stderr.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), point);
+        let records = f.dir.path().join("control/records");
+        let dir = records.join("job-1");
+        let published = point == "published";
+        assert_eq!(dir.exists(), published);
+        let staged = if published {
+            dir.clone()
+        } else {
+            fs::read_dir(&records)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(".claim-")
+                })
+                .unwrap()
+        };
+        let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, if point == "created" { 0o700 } else { 0o750 });
+        if point != "created" {
+            let claim = fs::File::open(staged.join("claim")).unwrap();
+            assert_eq!(
+                fs2::FileExt::try_lock_shared(&claim).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let id = claim_run(&staged);
+            assert_eq!(f.checked(&["status", &id], 3)["code"], "E_PROOF_PENDING");
+        }
+        assert_eq!(f.checked(VERIFY, 3)["code"], "E_PROOF_PENDING");
+        runner.stdin.take().unwrap().write_all(b"1").unwrap();
+        let completed = Fixture::json_output(RUN, 0, runner.wait_with_output().unwrap());
+        assert_eq!(completed["run_id"], claim_run(&dir));
+        assert_eq!(f.checked(VERIFY, 0)["run_id"], completed["run_id"]);
+        if !published {
+            assert!(!staged.exists());
+        }
+    }
+}
+
+#[test]
+fn claim_publication_never_replaces_an_existing_directory() {
+    use std::os::unix::fs::MetadataExt;
+    for occupied in [false, true] {
+        let (f, doc) = prepared();
+        f.activate(&doc);
+        let root = f.dir.path().join("control");
+        let dir = root.join("records/job-1");
+        fs::create_dir(&dir).unwrap();
+        let original = fs::metadata(&dir).unwrap().ino();
+        if occupied {
+            fs::write(dir.join("claim"), b"original").unwrap();
+        }
+        assert_eq!(
+            f.checked(RUN, 3)["code"],
+            "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+        );
+        assert_eq!(fs::metadata(&dir).unwrap().ino(), original);
+        if occupied {
+            assert_eq!(fs::read(dir.join("claim")).unwrap(), b"original");
+        } else {
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        assert!(!root.join("afl/runs.sqlite").exists());
+        assert_eq!(f.checked(RUN, 3)["code"], "E_ADMISSION_USED");
+    }
+}
+
+#[test]
 fn invalid_exchange_permissions_leave_admission_and_input_untouched() {
     let (f, doc) = prepared();
     f.activate(&doc);
