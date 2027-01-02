@@ -6765,6 +6765,372 @@ sys.exit(proc.returncode)
                 self.assertEqual(parsed_err["error"], "golden e2e harness failed")
                 self.assertFalse(parsed_out["passed"])
 
+    def test_sourcemap_spans_validated_against_source_bytes_utf8_and_line_col(self):
+        sc01 = HARNESS.SCENARIOS[0]
+        suite01, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc01, 1)
+        self.assertIsNotNone(suite01)
+        ir01, d01 = _make_valid_identity_ir(sc01.afl)
+
+        # Build a multi-line, multi-byte UTF-8 source ("afl 1\n// café 😀\nworkflow x {}\n")
+        utf8_src = "afl 1\n// caf\u00e9 \U0001f600 ok\nworkflow x {}\n"
+        utf8_bytes = utf8_src.encode("utf-8")
+        utf8_digest = HARNESS.sha256_bytes(utf8_bytes)
+        pkg_src = "afl 1\n// pkg\n"
+        pkg_bytes = pkg_src.encode("utf-8")
+
+        def _compile_for(
+            source_text: str,
+            spans: dict[str, Any],
+            *,
+            suite: Any = None,
+            package_files: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            src_digest = HARNESS.sha256_bytes(source_text.encode("utf-8"))
+            closure, closure_digest = _make_valid_lock_closure(src_digest)
+            return {
+                "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
+                "ir": ir01,
+                "source_map": {
+                    "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
+                    "source_digest": src_digest,
+                    "ir_digest": d01,
+                    "spans": spans,
+                },
+                "source": source_text,
+                "closure": closure,
+                "package_files": {} if package_files is None else package_files,
+                "closure_digest": closure_digest,
+            }
+
+        # Offset right after "afl 1\n// café 😀 " -> line 2, col 11 (char count, NOT UTF-8 byte count 15!)
+        ok_start = utf8_bytes.index(b"ok")
+        ok_end = ok_start + 2
+        # Offset of "workflow" -> line 3, col 1
+        wf_start = utf8_bytes.index(b"workflow")
+        wf_end = wf_start + len(b"workflow")
+        # Offset inside 4-byte emoji 😀 (continuation byte)
+        emoji_start = utf8_bytes.index("\U0001f600".encode("utf-8"))
+        mid_emoji = emoji_start + 1
+
+        # 1. Positive controls: exact UTF-8 char column, line 3 col 1, EOF empty span, and package_files span.
+        valid_spans = {
+            "after_emoji": {
+                "file": "utf8.afl",
+                "line": 2,
+                "col": 11,
+                "byte_start": ok_start,
+                "byte_end": ok_end,
+            },
+            "wf": {
+                "file": "utf8.afl",
+                "line": 3,
+                "col": 1,
+                "byte_start": wf_start,
+                "byte_end": wf_end,
+            },
+            "eof": {
+                "file": "utf8.afl",
+                "line": 4,
+                "col": 1,
+                "byte_start": len(utf8_bytes),
+                "byte_end": len(utf8_bytes),
+            },
+            "pkg_span": {
+                "file": "pkg/helper.afl",
+                "line": 2,
+                "col": 1,
+                "byte_start": len(b"afl 1\n"),
+                "byte_end": len(pkg_bytes),
+            },
+        }
+        ok_res = HARNESS.validate_compile_output(
+            _make_cmd_result(
+                json.dumps(
+                    _compile_for(utf8_src, valid_spans, package_files={"pkg/helper.afl": pkg_src})
+                )
+            ),
+            None,
+        )
+        self.assertTrue(ok_res["passed"], ok_res)
+
+        # 2. Negative controls against utf8_src (matching source & IR digests).
+        bad_utf8_spans: list[tuple[str, dict[str, Any]]] = [
+            (
+                "beyond_eof_both",
+                {
+                    "file": "utf8.afl",
+                    "line": 1,
+                    "col": 1,
+                    "byte_start": len(utf8_bytes) + 1,
+                    "byte_end": len(utf8_bytes) + 5,
+                },
+            ),
+            (
+                "beyond_eof_end",
+                {
+                    "file": "utf8.afl",
+                    "line": 1,
+                    "col": 1,
+                    "byte_start": 0,
+                    "byte_end": len(utf8_bytes) + 1,
+                },
+            ),
+            (
+                "mid_utf8_start",
+                {
+                    "file": "utf8.afl",
+                    "line": 2,
+                    "col": 9,
+                    "byte_start": mid_emoji,
+                    "byte_end": ok_end,
+                },
+            ),
+            (
+                "mid_utf8_end",
+                {
+                    "file": "utf8.afl",
+                    "line": 2,
+                    "col": 9,
+                    "byte_start": emoji_start,
+                    "byte_end": mid_emoji,
+                },
+            ),
+            (
+                "line_999999",
+                {
+                    "file": "utf8.afl",
+                    "line": 999999,
+                    "col": 1,
+                    "byte_start": 0,
+                    "byte_end": 5,
+                },
+            ),
+            (
+                "line_2_at_byte_0",
+                {
+                    "file": "utf8.afl",
+                    "line": 2,
+                    "col": 1,
+                    "byte_start": 0,
+                    "byte_end": 5,
+                },
+            ),
+            (
+                "byte_col_instead_of_char_col",
+                {
+                    "file": "utf8.afl",
+                    "line": 2,
+                    "col": 15,  # byte column instead of Unicode scalar column 11
+                    "byte_start": ok_start,
+                    "byte_end": ok_end,
+                },
+            ),
+            (
+                "empty_file",
+                {
+                    "file": "",
+                    "line": 1,
+                    "col": 1,
+                    "byte_start": 0,
+                    "byte_end": 5,
+                },
+            ),
+        ]
+        for label, bad_loc in bad_utf8_spans:
+            with self.subTest(bad_span=label):
+                res = HARNESS.validate_compile_output(
+                    _make_cmd_result(json.dumps(_compile_for(utf8_src, {"bad": bad_loc}))),
+                    None,
+                )
+                self.assertFalse(res["passed"], res)
+                self.assertIn("invalid source_map.spans", res["error"] or "")
+
+        # 3. With expected_suite, unknown span file (not fixture .afl and not in package_files) fails.
+        res_unknown_file = HARNESS.validate_compile_output(
+            _make_cmd_result(
+                json.dumps(
+                    _compile_for(
+                        suite01.workflow_source,
+                        {
+                            "bad": {
+                                "file": "other.afl",
+                                "line": 1,
+                                "col": 1,
+                                "byte_start": 0,
+                                "byte_end": 5,
+                            }
+                        },
+                    )
+                )
+            ),
+            suite01,
+        )
+        self.assertFalse(res_unknown_file["passed"], res_unknown_file)
+        self.assertIn("unknown file", res_unknown_file["error"] or "")
+
+    def test_simulation_report_verifies_numeric_events_observed_monitor_event_count(self):
+        sc01 = HARNESS.SCENARIOS[0]
+        _, valid_ir_digest = _make_valid_identity_ir(sc01.afl)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "suite"
+            _copy_writable_tree(GOLDEN_DIR, work_dir)
+            sim_path = work_dir / sc01.sim
+            base_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+
+            # 1. Fixture expecting numeric events_observed = 2.
+            doc2 = copy.deepcopy(base_doc)
+            doc2["cases"][0]["expect"]["events_observed"] = 2
+            sim_path.write_text(json.dumps(doc2), encoding="utf-8")
+            suite2, summ2 = HARNESS.load_expected_suite(work_dir, sc01, 1)
+            self.assertIsNotNone(suite2, summ2)
+            self.assertEqual(suite2.cases[0].events_observed_count, 2)
+            self.assertIsNone(suite2.cases[0].events_observed_names)
+
+            def _rep_with_monitor_events(n: int) -> dict[str, Any]:
+                rep = _make_sim_report(sc01, suite2, seeds=1, ir_digest=valid_ir_digest)
+                evs = rep["suites"][0]["cases"][0]["events"]
+                seq = len(evs)
+                for idx in range(n):
+                    evs.append(
+                        {
+                            "sequence": seq + idx,
+                            "boot_ms": 20 + idx * 10,
+                            "step": f"watch@{idx}",
+                            "kind": "monitor_event",
+                        }
+                    )
+                return rep
+
+            # Exact count (2) PASSES.
+            res_ok = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(_rep_with_monitor_events(2))),
+                sc01,
+                suite2,
+                1,
+                valid_ir_digest,
+            )
+            self.assertTrue(res_ok["passed"], res_ok)
+
+            # Wrong counts (0, 1, 3) FAIL CLOSED even when report claims passed=True!
+            for bad_count in (0, 1, 3):
+                with self.subTest(expected=2, actual=bad_count):
+                    res_bad = HARNESS.validate_simulation_report(
+                        _make_cmd_result(json.dumps(_rep_with_monitor_events(bad_count))),
+                        sc01,
+                        suite2,
+                        1,
+                        valid_ir_digest,
+                    )
+                    self.assertFalse(res_bad["passed"], res_bad)
+                    self.assertTrue(
+                        any("events_observed count mismatch" in e for e in res_bad["errors"]),
+                        res_bad["errors"],
+                    )
+
+            # 2. Fixture expecting numeric events_observed = 0 passes at 0 and fails at 1.
+            doc0 = copy.deepcopy(base_doc)
+            doc0["cases"][0]["expect"]["events_observed"] = 0
+            sim_path.write_text(json.dumps(doc0), encoding="utf-8")
+            suite0, _ = HARNESS.load_expected_suite(work_dir, sc01, 1)
+            self.assertIsNotNone(suite0)
+            self.assertEqual(suite0.cases[0].events_observed_count, 0)
+            rep_zero = _make_sim_report(sc01, suite0, seeds=1, ir_digest=valid_ir_digest)
+            self.assertTrue(
+                HARNESS.validate_simulation_report(
+                    _make_cmd_result(json.dumps(rep_zero)), sc01, suite0, 1, valid_ir_digest
+                )["passed"]
+            )
+            rep_one = copy.deepcopy(rep_zero)
+            rep_one["suites"][0]["cases"][0]["events"].append(
+                {"sequence": 2, "boot_ms": 20, "step": "watch@0", "kind": "monitor_event"}
+            )
+            res_zero_bad = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(rep_one)), sc01, suite0, 1, valid_ir_digest
+            )
+            self.assertFalse(res_zero_bad["passed"], res_zero_bad)
+            self.assertTrue(
+                any("events_observed count mismatch" in e for e in res_zero_bad["errors"]),
+                res_zero_bad["errors"],
+            )
+
+    def test_tool_contract_extractor_matches_afl_lexer_and_parser_rules(self):
+        # 1. Positive direct lexer/parser header checks (including adjacent string literal).
+        for label, src, expected in (
+            ("adjacent_quote", 'afl 1\ntool_contract"afl.tools/1"\nworkflow x {}\n', "afl.tools/1"),
+            (
+                "comments_and_blank_lines",
+                '// header comment\n\nafl 1 // version\n\n// gap\ntool_contract"afl.tools/1" // trailing\nworkflow x {}\n',
+                "afl.tools/1",
+            ),
+            ("crlf_adjacent", 'afl 1\r\ntool_contract"afl.tools/1"\r\nworkflow x {}\r\n', "afl.tools/1"),
+            ("eof_after_contract", 'afl 1\ntool_contract"afl.tools/1"', "afl.tools/1"),
+            ("spaced_contract", 'afl 1\ntool_contract \t "afl.tools/1"\nworkflow x {}\n', "afl.tools/1"),
+            ("no_contract", "afl 1\n// comment\nworkflow x {}\n", None),
+            ("bare_afl_1_eof", "afl 1", None),
+        ):
+            with self.subTest(valid_header=label):
+                self.assertEqual(HARNESS._extract_source_tool_contract(src), expected)
+
+        # 2. Negative header checks rejected by AFL lexer/parser.
+        for label, bad_src in (
+            ("wrong_contract", 'afl 1\ntool_contract"afl.tools/2"\n'),
+            ("newline_before_string", 'afl 1\ntool_contract\n"afl.tools/1"\n'),
+            ("comment_newline_before_string", 'afl 1\ntool_contract // c\n"afl.tools/1"\n'),
+            ("missing_newline_after_afl_1", 'afl 1 tool_contract "afl.tools/1"\n'),
+            ("missing_newline_after_contract", 'afl 1\ntool_contract"afl.tools/1" workflow x {}\n'),
+            ("unsupported_version", "afl 2\nworkflow x {}\n"),
+            ("unterminated_string", 'afl 1\ntool_contract"afl.tools/1\n'),
+        ):
+            with self.subTest(invalid_header=label):
+                with self.assertRaises(ValueError):
+                    HARNESS._extract_source_tool_contract(bad_src)
+
+        # 3. Fixture-to-compile integration: fixture with `afl 1\ntool_contract"afl.tools/1"\n`
+        #    extracts expected_tool_contract="afl.tools/1" and passes compile validation!
+        sc05 = HARNESS.SCENARIOS[4]
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "suite"
+            _copy_writable_tree(GOLDEN_DIR, work_dir)
+            afl_path = work_dir / sc05.afl
+            orig_afl = afl_path.read_text(encoding="utf-8")
+            adj_afl = orig_afl.replace('tool_contract "afl.tools/1"', 'tool_contract"afl.tools/1"', 1)
+            self.assertNotEqual(adj_afl, orig_afl)
+            afl_path.write_text(adj_afl, encoding="utf-8")
+
+            suite, summ = HARNESS.load_expected_suite(work_dir, sc05, 1)
+            self.assertIsNotNone(suite, summ)
+            self.assertEqual(suite.expected_tool_contract, "afl.tools/1")
+
+            ir05, d05 = _make_valid_identity_ir(sc05.afl, tool_contract="afl.tools/1")
+            closure, closure_digest = _make_valid_lock_closure(suite.workflow_sha256)
+            compile_doc = {
+                "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
+                "ir": ir05,
+                "source_map": {
+                    "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
+                    "source_digest": suite.workflow_sha256,
+                    "ir_digest": d05,
+                    "spans": {
+                        "header": {
+                            "file": sc05.afl,
+                            "line": 1,
+                            "col": 1,
+                            "byte_start": 0,
+                            "byte_end": 5,
+                        }
+                    },
+                },
+                "source": suite.workflow_source,
+                "closure": closure,
+                "package_files": {},
+                "closure_digest": closure_digest,
+            }
+            comp_res = HARNESS.validate_compile_output(
+                _make_cmd_result(json.dumps(compile_doc)), suite
+            )
+            self.assertTrue(comp_res["passed"], comp_res)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -416,6 +416,7 @@ class ExpectedCase:
     outputs: dict[str, Any]
     audited_dropped_signers: dict[str, list[str]] | None = None
     valid_quorum_count: int | None = None
+    events_observed_count: int | None = None
     events_observed_names: tuple[str, ...] | None = None
     derived_for_batch_present: bool = False
 
@@ -1574,52 +1575,116 @@ def _read_regular_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
+def _lex_afl_header_token(source: str, pos: int) -> tuple[str, str, int]:
+    """Lex one AFL 1 token at `pos` mirroring `crates/afl-lang/src/lexer.rs`."""
+    n = len(source)
+    while pos < n:
+        ch = source[pos]
+        if ch in (" ", "\t"):
+            pos += 1
+            continue
+        if ch == "/" and pos + 1 < n and source[pos + 1] == "/":
+            pos += 2
+            while pos < n and source[pos] not in ("\r", "\n"):
+                pos += 1
+            continue
+        break
+    if pos >= n:
+        return "Eof", "", n
+    ch = source[pos]
+    if ch == "\r" and pos + 1 < n and source[pos + 1] == "\n":
+        return "Newline", "\r\n", pos + 2
+    if ch == "\n":
+        return "Newline", "\n", pos + 1
+    if ch == '"':
+        start = pos
+        pos += 1
+        while pos < n:
+            c = source[pos]
+            if c == '"':
+                return "StringLiteral", source[start : pos + 1], pos + 1
+            if c in ("\r", "\n"):
+                raise ValueError("workflow source has newline in string literal")
+            if c == "\\":
+                pos += 1
+                if pos >= n:
+                    raise ValueError("workflow source has incomplete string escape")
+                esc = source[pos]
+                pos += 1
+                if esc in ('"', "\\", "/", "b", "f", "n", "r", "t"):
+                    continue
+                if esc == "u":
+                    hex4 = source[pos : pos + 4]
+                    if len(hex4) != 4 or _JSON_HEX4_RE.fullmatch(hex4) is None:
+                        raise ValueError("workflow source has invalid Unicode escape in string")
+                    pos += 4
+                    continue
+                raise ValueError("workflow source has invalid string escape")
+            pos += 1
+        raise ValueError("workflow source has unterminated string literal")
+    if "0" <= ch <= "9":
+        start = pos
+        while pos < n and "0" <= source[pos] <= "9":
+            pos += 1
+        suffix_start = pos
+        while pos < n and (source[pos].isascii() and (source[pos].isalnum() or source[pos] == "_")):
+            pos += 1
+        suffix = source[suffix_start:pos]
+        if suffix == "":
+            return "Int", source[start:pos], pos
+        if suffix in ("ms", "s", "m", "h", "d"):
+            return "Duration", source[start:pos], pos
+        if suffix in ("KiB", "MiB", "GiB", "TiB"):
+            return "Size", source[start:pos], pos
+        raise ValueError(
+            f"workflow source has invalid numeric suffix {_format_bounded_value(suffix)}"
+        )
+    if ch.isascii() and (ch.isalpha() or ch == "_"):
+        start = pos
+        while pos < n and (source[pos].isascii() and (source[pos].isalnum() or source[pos] == "_")):
+            pos += 1
+        word = source[start:pos]
+        if word in ("true", "false"):
+            return "Bool", word, pos
+        if word == "none":
+            return "NoneLiteral", word, pos
+        return "Word", word, pos
+    return "Other", ch, pos + 1
+
+
 def _extract_source_tool_contract(workflow_source: str) -> str | None:
-    """Extract optional header `tool_contract` immediately after `afl 1` per afl-lang."""
-    non_empty: list[str] = []
-    for raw_line in workflow_source.splitlines():
-        in_str = False
-        escaped = False
-        cut = len(raw_line)
-        i = 0
-        while i < len(raw_line):
-            ch = raw_line[i]
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
-            else:
-                if ch == '"':
-                    in_str = True
-                elif ch == "/" and i + 1 < len(raw_line) and raw_line[i + 1] == "/":
-                    cut = i
-                    break
-            i += 1
-        line = raw_line[:cut].strip(" \t")
-        if line:
-            non_empty.append(line)
-            if len(non_empty) >= 2:
-                break
-    if not non_empty or not re.fullmatch(r"afl[ \t]+1", non_empty[0]):
+    """Extract optional header `tool_contract` immediately after `afl 1` per afl-lang lexer/parser."""
+    pos = 0
+    kind, text, pos = _lex_afl_header_token(workflow_source, pos)
+    while kind == "Newline":
+        kind, text, pos = _lex_afl_header_token(workflow_source, pos)
+
+    if kind != "Word" or text != "afl":
         raise ValueError("workflow source must begin with 'afl 1'")
-    if len(non_empty) >= 2:
-        m = re.fullmatch(r'tool_contract[ \t]+"([^"\\]*)"', non_empty[1])
-        if m:
-            contract = m.group(1)
-            if contract != EXPECTED_TOOL_CONTRACT:
-                raise ValueError(
-                    f"workflow source declares unsupported tool_contract "
-                    f"{_format_bounded_value(contract)}; expected {EXPECTED_TOOL_CONTRACT!r}"
-                )
-            return contract
-        if re.match(r"tool_contract(?:[ \t]|$)", non_empty[1]):
+    kind, text, pos = _lex_afl_header_token(workflow_source, pos)
+    if kind != "Int" or text != "1":
+        raise ValueError("workflow source must begin with 'afl 1'")
+
+    kind, text, pos = _lex_afl_header_token(workflow_source, pos)
+    if kind == "Eof":
+        return None
+    if kind != "Newline":
+        raise ValueError("workflow source must have a newline after 'afl 1'")
+    while kind == "Newline":
+        kind, text, pos = _lex_afl_header_token(workflow_source, pos)
+
+    if kind == "Word" and text == "tool_contract":
+        kind, text, pos = _lex_afl_header_token(workflow_source, pos)
+        expected_lit = f'"{EXPECTED_TOOL_CONTRACT}"'
+        if kind != "StringLiteral" or text != expected_lit:
             raise ValueError(
-                f"invalid tool_contract declaration in workflow source: "
-                f"{_format_bounded_value(non_empty[1])}"
+                f"invalid or unsupported tool_contract declaration in workflow source: "
+                f"{_format_bounded_value(text)}; expected {EXPECTED_TOOL_CONTRACT!r}"
             )
+        kind, text, pos = _lex_afl_header_token(workflow_source, pos)
+        if kind not in ("Newline", "Eof"):
+            raise ValueError("workflow source must have a newline after tool_contract declaration")
+        return EXPECTED_TOOL_CONTRACT
     return None
 
 
@@ -2139,19 +2204,19 @@ def load_expected_suite(
                         f"got {_format_bounded_value(raw_vqc)}"
                     )
                 valid_quorum_count = raw_vqc
+            events_observed_count: int | None = None
             events_observed_names: tuple[str, ...] | None = None
             if "events_observed" in expect and expect["events_observed"] is not None:
                 eo = expect["events_observed"]
-                valid_eo = _is_u64(eo) or (
-                    isinstance(eo, list) and all(isinstance(item_s, str) for item_s in eo)
-                )
-                if not valid_eo:
+                if _is_u64(eo):
+                    events_observed_count = eo
+                elif isinstance(eo, list) and all(isinstance(item_s, str) for item_s in eo):
+                    events_observed_names = tuple(eo)
+                else:
                     raise ValueError(
                         f"{case_label}: expect.events_observed must be u64, list of strings, or null, "
                         f"got {_format_bounded_value(eo)}"
                     )
-                if isinstance(eo, list):
-                    events_observed_names = tuple(eo)
             derived_for_batch_present = False
             if "derived_for_batch" in expect and expect["derived_for_batch"] is not None:
                 if not isinstance(expect["derived_for_batch"], dict):
@@ -2176,6 +2241,7 @@ def load_expected_suite(
                     outputs=outputs,
                     audited_dropped_signers=audited_dropped_signers,
                     valid_quorum_count=valid_quorum_count,
+                    events_observed_count=events_observed_count,
                     events_observed_names=events_observed_names,
                     derived_for_batch_present=derived_for_batch_present,
                 )
@@ -2787,6 +2853,7 @@ def validate_compile_output(
                 or not isinstance(loc, dict)
                 or not _keys_match_exact(loc, SOURCEMAP_LOCATION_KEYS)
                 or not isinstance(loc["file"], str)
+                or not loc["file"]
                 or not _is_pos_u64(loc["line"])
                 or not _is_pos_u64(loc["col"])
                 or not _is_u64(loc["byte_start"])
@@ -2845,7 +2912,8 @@ def validate_compile_output(
         embedded_source = payload.get("source")
         if not isinstance(embedded_source, str) or not embedded_source:
             raise ValueError("compile: missing or empty embedded source")
-        embedded_digest = sha256_bytes(embedded_source.encode("utf-8"))
+        embedded_source_bytes = embedded_source.encode("utf-8")
+        embedded_digest = sha256_bytes(embedded_source_bytes)
         if embedded_digest != sm_source_digest:
             raise ValueError(
                 f"compile: embedded source digest {embedded_digest} does not match "
@@ -2861,6 +2929,62 @@ def validate_compile_output(
                     f"compile: embedded source digest {embedded_digest} does not match "
                     f"fixture workflow {expected_suite.workflow_sha256}"
                 )
+
+        # Validate every source_map span directly against its referenced source bytes
+        # matching crates/afl-ir/src/lib.rs::Location::new (UTF-8 char boundaries + 1-based line/col).
+        pkg_bytes_cache: dict[str, bytes] = {}
+        expected_afl_file = expected_suite.afl_file if expected_suite is not None else None
+        for span_key, loc in spans.items():
+            k_disp = _format_bounded_value(span_key, max_chars=MAX_DIAG_KEY_CHARS, max_depth=0)
+            span_file = loc["file"]
+            if expected_afl_file is not None:
+                if span_file == expected_afl_file:
+                    src_bytes = embedded_source_bytes
+                elif span_file in package_files:
+                    src_bytes = pkg_bytes_cache.get(span_file)
+                    if src_bytes is None:
+                        src_bytes = package_files[span_file].encode("utf-8")
+                        pkg_bytes_cache[span_file] = src_bytes
+                else:
+                    raise ValueError(
+                        f"compile: invalid source_map.spans[{k_disp}] unknown file "
+                        f"{_format_bounded_value(span_file)}"
+                    )
+            else:
+                if span_file in package_files:
+                    src_bytes = pkg_bytes_cache.get(span_file)
+                    if src_bytes is None:
+                        src_bytes = package_files[span_file].encode("utf-8")
+                        pkg_bytes_cache[span_file] = src_bytes
+                else:
+                    src_bytes = embedded_source_bytes
+            b_start = loc["byte_start"]
+            b_end = loc["byte_end"]
+            src_len = len(src_bytes)
+            if b_end > src_len:
+                raise ValueError(
+                    f"compile: invalid source_map.spans[{k_disp}] byte range "
+                    f"{b_start}..{b_end} exceeds source length {src_len}"
+                )
+            if (b_start < src_len and (src_bytes[b_start] & 0xC0) == 0x80) or (
+                b_end < src_len and (src_bytes[b_end] & 0xC0) == 0x80
+            ):
+                raise ValueError(
+                    f"compile: invalid source_map.spans[{k_disp}] byte offset "
+                    f"{b_start}..{b_end} is not on a UTF-8 character boundary"
+                )
+            before_bytes = src_bytes[:b_start]
+            expected_line = before_bytes.count(b"\n") + 1
+            last_nl = before_bytes.rfind(b"\n")
+            line_prefix_bytes = before_bytes if last_nl == -1 else before_bytes[last_nl + 1 :]
+            expected_col = len(line_prefix_bytes.decode("utf-8")) + 1
+            if loc["line"] != expected_line or loc["col"] != expected_col:
+                raise ValueError(
+                    f"compile: invalid source_map.spans[{k_disp}] coordinates "
+                    f"line={loc['line']}, col={loc['col']} != expected "
+                    f"line={expected_line}, col={expected_col} at byte_start={b_start}"
+                )
+
         _raise_if_rust_int_range_violations(payload, "compile")
         entry["passed"] = True
     except ValueError as exc:
@@ -3556,6 +3680,19 @@ def validate_simulation_report(
                     f"got {_format_bounded_value(case['audited_dropped_signers'])}"
                 )
             )
+        if exp.events_observed_count is not None and isinstance(case["events"], list):
+            monitor_event_count = sum(
+                1
+                for ev in case["events"]
+                if isinstance(ev, dict) and ev.get("kind") == "monitor_event"
+            )
+            if monitor_event_count != exp.events_observed_count:
+                _case_err(
+                    lambda actual=monitor_event_count, expected=exp.events_observed_count: (
+                        f"{ctx}: events_observed count mismatch: expected {expected} "
+                        f"monitor_event entries, got {actual}"
+                    )
+                )
         if exp.events_observed_names is not None and isinstance(case["events"], list):
             observed_kinds = {
                 ev.get("kind")
