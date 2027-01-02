@@ -35,6 +35,6 @@ Introduce `afl-trust/2` **Standing Autonomy Grants** backed by cross-release `af
 ## Alternatives, objections and open decisions
 
 - **Alternative considered:** Keep per-PR interactive `decide` prompts. Rejected because it contradicts unattended cron-driven SDLC maintenance.
-- **Open decisions (deferred to owner confirmation before Phase 1 activation):**
-  1. Initial rolling run/token/USD ceilings per workflow class for Tenant #1 (`PakhomovAlexander/afactory`).
-  2. Whether Ring-1 meta-optimizer self-edits auto-promote immediately after `Gen_k` meta-corpus + CI pass or observe a 24h owner veto window.
+- **Open decisions (independently gated per operational stage):**
+  1. *(Gates Stage 1 / Phase 1 Tenant #1 standing-autonomy activation)* Initial rolling run/token/USD ceilings per workflow class for Tenant #1 (`PakhomovAlexander/afactory`).
+  2. *(Independently gates Stage 3 Ring-1 self-edit activation; Ring-1 stays blocked from `StandingGrantAuth@1` until resolved)* Whether Ring-1 meta-optimizer self-edits auto-promote immediately after `Gen_k` meta-corpus + CI pass or observe a 24h owner veto window.

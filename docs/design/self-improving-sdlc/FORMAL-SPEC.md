@@ -217,7 +217,7 @@ collide with shipped `v0.16.0` persistence shapes.
      (`E_UNAPPROVED_LEAF_EXEC`).
    - **Read-Only Hosted Inspectors (`tier0_verifier`) vs. JIT-Fenced Hosted Mutations
      (`afl_parented`):**
-     - All `tier0_verifier` GHA workflows (`GHA-01..05, 07..09, 11, 14, 19, 20`) run with
+     - All `tier0_verifier` GHA workflows (`GHA-01..05, 07..09, 11, 14, 19`) run with
        **read-only** `GITHUB_TOKEN` scopes (`contents: read, pull-requests: read, checks: read`)
        and **zero remote writes**. Wave 1 amends `ADR-0270` while preserving `ADR-0268` (§6.2):
        `GHA-04 (pr-report.yml)` **never mutates PR descriptions**; as a mandatory prerequisite
@@ -235,8 +235,9 @@ collide with shipped `v0.16.0` persistence shapes.
        checks event routes and rejects standalone YAML orchestration claimed as AFL coverage.
      - Effectful GHA workflows (`GHA-06 release.yml`, `GHA-10 performance-telemetry.yml`, `GHA-12
        performance-images.yml`, `GHA-13 performance-release.yml`, `GHA-15 attest-release.yml`,
-       `GHA-16 cache-gc.yml`, `GHA-17 cargo-mirror-warm.yml`, `GHA-18 gate-verdict.yml`, `GHA-21
-       reconcile-release.yml`) verify **`afl/hosted-dispatch@1`** in the gate job, request one
+       `GHA-16 cache-gc.yml`, `GHA-17 cargo-mirror-warm.yml`, `GHA-18 gate-verdict.yml`, `GHA-20
+       reconcile-checks.yml`, `GHA-21 reconcile-release.yml`) verify **`afl/hosted-dispatch@1`** in
+       the gate job, request one
        short-lived `afl/hosted-write-grant@1` per slot and submit it to the protected write broker.
        Only the broker holds mutation authority. It rechecks live authority and atomically redeems
        the grant at privileged submission (§6.2).
@@ -601,7 +602,11 @@ and drain receipts before the handover can advance.
      SQLite by leaving the partial unique index free; in Etcd by atomically writing
      `/af/v2/mutations-history/<key>/<attempt_id>` and deleting `/af/v2/mutations/<key>`),
      allowing a subsequent authorized replacement claim (new `invocation_id`/`lease_epoch` linked
-     via `prior_reservation_attempt_digest`) to acquire `PendingInFlight` cleanly.
+     via `prior_reservation_attempt_digest`) to acquire `PendingInFlight` cleanly. In Etcd, that
+     release transaction MUST compare-and-delete `/af/v2/mutations/<key>` guarded on exact
+     `mod_revision` and original `reservation_attempt_id` (`Txn If(ModRevision(key) == expected &&
+     Value(key).attempt_id == original_attempt_id)`), so a replayed or delayed no-op settlement can
+     never delete a newer replacement claim.
      A merge reconciler uses the original reservation and receipt binding even when local expiry
      or an authorized supersession (`SupersededPendingDrain`) won the CAS. Before clearing a
      publication hold or authorizing a replacement obligation, require authenticated no-op for
@@ -1346,7 +1351,7 @@ reservation fences through R3 and verify destination enforcement in R5. Revoked 
 ambiguous subjects remain fenced for exact reauthorization or proof of settlement.
 
 | **`@af/pool@1`** (`reserve@1`, `dispatch@1`, `settle@1`, `inventory@1`, `resolve_canary_envelope@1`, `acquire_activation_fence@1`, `run_shadow_dry_run@1`, `activate_bounded_canary@1`, `release_activation_fence@1`) | W2/W3 | `reconcilable_mutation`/`read_only` (`VerifiedOp`) | Rollout ops require **`CertifiedRolloutCap`** (re-verifying closure & ring at every sink); enforce **reversible/read-only default `CanaryEffectCeiling`** (`E_CANARY_IRREVERSIBLE_EFFECT_FORBIDDEN`), remaining-wall + `2h` settlement headroom check, and pre-traffic durable `AutoRollbackCapability` installation in `af/activation-ledger@1` supervised by `--activation-watchdog`. |
-| **`@af/release@1`** (`stage_rollback_plan@1`, `execute_release_rollback@1`, `stage_trust_rotation@1`, `rotate_trust_cas@1`, `verify_release_proof@1`, `authorize_promotion@1`, `promote_bundle@1`, `promote_workflow_pin@1`, `cut_rc@1`, `stage_bundle@1`, `stage_aflip_availability_pr@1`, `rollback_bundle@1`) | W1 authority and selector ops, W2 train, W3 canary | `read_only`/`reconcilable_mutation` (`VerifiedOp`) | Binary release promotion (`promote_bundle@1` via `ReleasePromotionCap`) and trust/rollback ops strictly require `HumanReceipt(Receipt<Decide>)`. Ring-2 workflow-pin activation (`promote_workflow_pin@1`) uses a distinct **`WorkflowPinActivationCap`** minted from `CertifiedRolloutCap` + verified canary receipt + `AuthorizationProof` (`HumanReceipt` or eligible `StandingGrantAuth@1`) and may advance only the project's Ring-2 workflow-pin closure without changing the signed `af` binary. The W3 canary `rollback_bundle@1` retains its existing bounded `AutoRollbackCapability` path. |
+| **`@af/release@1`** (`stage_rollback_plan@1`, `execute_release_rollback@1`, `stage_trust_rotation@1`, `rotate_trust_cas@1`, `verify_release_proof@1`, `authorize_promotion@1`, `promote_bundle@1`, `mint_human_ring2_pin_cap@1`, `mint_optimizer_ring2_pin_cap@1`, `promote_workflow_pin@1`, `promote_ring1_meta_pin@1`, `cut_rc@1`, `stage_bundle@1`, `stage_aflip_availability_pr@1`, `rollback_bundle@1`) | W1 authority and selector ops, W2 train, W3 canary | `read_only`/`reconcilable_mutation` (`VerifiedOp`) | Binary release promotion (`promote_bundle@1` via `ReleasePromotionCap`) and trust/rollback ops strictly require `HumanReceipt(Receipt<Decide>)`. Ring-2 workflow-pin activation (`promote_workflow_pin@1`) consumes a distinct **`WorkflowPinActivationCap`** minted via either (a) `mint_optimizer_ring2_pin_cap@1` (for optimizer-authored Ring-2 changes: requires `CertifiedRolloutCap` + verified canary receipt + `AuthorizationProof`) or (b) `mint_human_ring2_pin_cap@1` (for human-authored Ring-2 PRs: requires verified `MergeReceipt` + protected-base CI/Ring-2 proof + `AuthorizationProof`, without requiring optimizer `HoldoutCorpus` `CertifiedRolloutCap`), advancing only the project's Ring-2 workflow-pin closure without changing the signed `af` binary. Ring-1 meta-optimizer pin activation uses a separate **`promote_ring1_meta_pin@1`** sink requiring `CertifiedRolloutCap` (`effective_ring == "ring1"` under frozen `Gen_k`) + verified canary receipt + `HumanReceipt(Receipt<Decide>)` (until owner resolves deferred Ring-1 policy). The W3 canary `rollback_bundle@1` retains its existing bounded `AutoRollbackCapability` path. |
 | **`@af/bench@1`** (`run_paired_case@1`, `verify_fixture_suite@1`) | W3 | `sandbox_exec` (`attested_measurement_of`, `attested_independent_of`) | Interleaved `(B_i, C_i)` `CLONE_NEWNET` trials on matched `worker_fingerprint` hosts with **zero** holdout-ledger/vault credentials. |
 | **`@af/optimize@1`** (`verify_confirmed_plan_and_admit@1`, `stage_and_verify_boundary@1`, `record_recoverable_skip@1`, `build_experiment_spec@1`, `run_paired_dev_trial@1`, `advance_dev_winner@1`, `finalize_dev_search@1`, `reserve_holdout_disclosure@1`, `run_sealed_holdout@1`, `evaluate_pareto@1`, `seal_and_verify_winner@1`, `emit_analysis_result@1`, `emit_recommendation_only_result@1`, `emit_rejected_result@1`, `deliver_verified_snapshot@1`, `finalize_without_delivery@1`, `select_top_gap_cluster@1`, `verify_snapshot_lineage@1`, `verify_result_for_rollout@1`) | W3 | Dev trials: `read_only`/`sandbox_exec`; **`reserve_holdout_disclosure@1` & `run_sealed_holdout@1`: `reconcilable_mutation`**; seal/Snapshot: `local_state_write` (`VerifiedOp`) | Enforces pre-qualified `ConfirmedOptPlanCap` (`$0` abort on drift), 4-valued boundary precedence, `MandatoryEvaluationUniverse@1` set-equality + 4x4 Pareto oracle, `PartitionCommitment@1` disjointness + single-use **`HoldoutDisclosureCap`**, uncommitted Task-ID **`SnapshotDeliveryReceipt@1`**, and 9-link **`CertifiedRolloutCap`** minting. |
 | **`@ext/homelab_broker@1`** (`dispatch_op@1`) | W2 | `reconcilable_mutation` (`afl-ext/1` + `afl-ext/rpc@1`) | Pinned extension replacing `afl_lead_dispatch.py`. |
@@ -1359,16 +1364,24 @@ exact effective closure delta and merge provenance under protected policy:
 - **Signed binary / platform releases (`promote_bundle@1`):** Strictly require human-signed
   `ReleasePromotionCap` (and if adopting optimizer-derived changes, also `CertifiedRolloutCap` and
   a verified canary receipt). Unknown provenance refuses.
-- **Unattended Ring-2 workflow-pin activations (`promote_workflow_pin@1`, §5.3C):** Strictly scoped
-  to Ring-2 workflow/prompt pin closures with zero binary/Ring-0/Ring-1 changes. After a verified
-  `MergeReceipt`, `CertifiedRolloutCap`, and passing reversible canary under `--activation-watchdog`,
-  the host mints **`WorkflowPinActivationCap`** from `CertifiedRolloutCap` + canary receipt +
-  `AuthorizationProof` (`StandingGrantAuth@1` for admitted Ring-2 standing grants, or `Receipt<Decide>`),
-  leaving `ReleasePromotionCap` strictly human-only.
-Both paths use one fenced CAS consuming their respective capability, checking §1.4, swapping the
-selector (full bundle for `promote_bundle@1`; workflow-pin closure only for `promote_workflow_pin@1`)
-and clearing the fence and any armed watchdog. Reconcile lost replies by the original slot and
-selector receipt.
+- **Ring-2 workflow-pin activations (`promote_workflow_pin@1`, §5.3C & `PLATFORM-DESIGN.md` §5):**
+  Strictly scoped to Ring-2 workflow/prompt pin closures with zero binary/Ring-0/Ring-1 changes,
+  consuming **`WorkflowPinActivationCap`** minted by one of two explicit producers:
+  - *Optimizer-authored Ring-2 (`mint_optimizer_ring2_pin_cap@1`):* Requires verified `MergeReceipt`,
+    `CertifiedRolloutCap` (`effective_ring == "ring2"`), passing reversible canary under
+    `--activation-watchdog`, and `AuthorizationProof` (`StandingGrantAuth@1` or `Receipt<Decide>`).
+  - *Human-authored Ring-2 (`mint_human_ring2_pin_cap@1`):* Requires verified `MergeReceipt`,
+    protected-base CI + two-sided Ring-2 proof (`0` Ring-0/1 edges), and `AuthorizationProof`
+    (`StandingGrantAuth@1` or `Receipt<Decide>`, with optional canary/watchdog when configured).
+- **Ring-1 meta-optimizer pin activations (`promote_ring1_meta_pin@1`, §5.3C):** Strictly scoped to
+  Ring-1 meta-optimizer closures (`effective_ring == "ring1"`), requiring `CertifiedRolloutCap`
+  (frozen parent `Gen_k` + 100% planted-trap meta-corpus), passing reversible canary, and human
+  `Receipt<Decide>` (blocked from `StandingGrantAuth@1` until the owner resolves the deferred
+  Ring-1 policy).
+All promotion paths use one fenced CAS consuming their respective capability, checking §1.4,
+swapping the selector (full bundle for `promote_bundle@1`; Ring-2 workflow-pin closure for
+`promote_workflow_pin@1`; Ring-1 meta-pin closure for `promote_ring1_meta_pin@1`) and clearing the
+fence and any armed watchdog. Reconcile lost replies by the original slot and selector receipt.
 ### 4.4 Unified Provider `afl-env/3`, Non-Custodial Callback Drain & Dedicated Stage-7A Etcd `v2`
 
 1. **Unified Provider `afl-env/3`:** `/etc/af/host-admission.toml` sets root ceiling; `afl-env/3`
@@ -1812,8 +1825,19 @@ workflow opt_shadow_canary_promote {
               )
               step fin = branch(promote_decide.choice) {
                 "promote_workflow_pin" => {
-                  step p = call release.promote_workflow_pin@1(fence_token: fence.token, certified_rollout: verified.rollout_cap, canary_receipt: canary.receipt_digest, approval_receipt: promote_decide.receipt, timeout: 3m)
-                  emit p.activation_state
+                  step promo_state = branch(verified.effective_ring) {
+                    "ring2" => {
+                      step pin_cap = call release.mint_optimizer_ring2_pin_cap@1(certified_rollout: verified.rollout_cap, canary_receipt: canary.receipt_digest, approval_receipt: promote_decide.receipt, timeout: 1m)
+                      step p2 = call release.promote_workflow_pin@1(fence_token: fence.token, workflow_pin_cap: pin_cap.cap, timeout: 3m)
+                      emit p2.activation_state
+                    }
+                    _ => {
+                      # Ring-1 meta-optimizer pin promotion strictly requires interactive HumanReceipt(Receipt<Decide>)
+                      step p1 = call release.promote_ring1_meta_pin@1(fence_token: fence.token, certified_rollout: verified.rollout_cap, canary_receipt: canary.receipt_digest, approval_receipt: promote_decide.receipt, timeout: 3m)
+                      emit p1.activation_state
+                    }
+                  }
+                  emit promo_state
                 }
                 _ => {
                   step rb1 = call release.rollback_bundle@1(project_id: in.project_id, fence_token: fence.token, expected_current_bundle_digest: in.expected_current_bundle_digest, rollback_capability: canary.auto_rollback_cap, reason: "owner_rejected_or_timed_out_promotion", timeout: 5m)
@@ -1869,8 +1893,8 @@ schema ProposalDraft { topic_slug: Text, proposal_markdown: Text, record_json: O
 monitor gap_mining_to_aflip {
   inputs { repo_ref: git.RepoSlug within policy.allowed_repos, lookback_window: Text = "14d" }
   policy { allowed_repos: List<git.RepoSlug>, owners: List<Principal>, target_branch: git.Branch, aflip_list_leaf: Identifier, aflip_check_leaf: Identifier, adr_list_leaf: Identifier, adr_check_leaf: Identifier }
-  schedule { interval: 168h, max_epochs: 7, on_exhaust: pause_for_decide } # weekly cadence (aligns with PLATFORM-DESIGN.md §6 Stage 3; continuous weekly cron when triggered via .af/schedules.toml)
-  limits { max_active_wall: 16h, max_wall: 240h, max_cost_usd: 175 }
+  schedule { interval: 168h, max_epochs: 7, on_exhaust: pause_for_decide } # weekly cadence (aligns with PLATFORM-DESIGN.md §6 Stage 3; continuous weekly cron via .af/schedules.toml dispatches single-epoch runs with max_wall: 24h)
+  limits { max_active_wall: 16h, max_wall: 1200h, max_cost_usd: 175 }
 
   agent proposer { provider: env.agy_neon, timeout: 15m, read_only: true, workspace_access: readonly, tools: [workspace.list_files, workspace.read_file, workspace.search], result_schema: ProposalDraft }
 
@@ -2088,7 +2112,7 @@ parity tests together (§1.4).
   "capability_fixtures": {
     "cap_confirmed_plan_001": {
       "cap_type": "@af/optimize@1/ConfirmedOptPlanCap",
-      "backing_object": { "schema": "af/opt-confirmed-plan@1", "plan_id": "PLAN-001", "bundle_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000020", "repo_ref": "PakhomovAlexander/afactory", "resolved_base_sha": "d1f8d5676c3a8ce8c329e856bbca3b0c9c92f1e1", "canonical_base_tree_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000103", "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000110", "strategy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000106", "effective_validation_mode": "measure", "qualifying_dev_case_count": 12, "qualifying_holdout_case_count": 12, "oracle_closure_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000111", "mandatory_universe_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000112", "partition_commitment_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000113", "resource_envelope_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000114", "capture_chain_head_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000115", "editable_target_glob": "afl.env.toml", "provider_model_account_bindings_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000116", "max_holdout_disclosures": 1, "max_cost_usd": 150, "max_active_wall_ms": 14400000, "max_wall_ms": 259200000 }
+      "backing_object": { "schema": "af/opt-confirmed-plan@1", "plan_id": "PLAN-001", "bundle_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000020", "repo_ref": "PakhomovAlexander/afactory", "resolved_base_sha": "d1f8d5676c3a8ce8c329e856bbca3b0c9c92f1e1", "canonical_base_tree_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000103", "policy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000110", "strategy_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000106", "effective_validation_mode": "measure", "qualifying_dev_case_count": 12, "qualifying_holdout_case_count": 12, "oracle_closure_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000111", "mandatory_universe_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000112", "partition_commitment_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000113", "resource_envelope_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000114", "capture_chain_head_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000115", "editable_target_glob": "afl.env.toml", "provider_model_account_bindings_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000116", "max_holdout_disclosures": 1, "max_cost_usd": 150, "max_active_wall_ms": 14400000, "max_wall_ms": 259200000, "confirmation_source": { "kind": "HumanConfirm", "plan_id": "PLAN-001", "actor": "owner:pakhomov" } }
     }
   },
   "artifact_fixtures": {
