@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "tests-binaries-afl-sim-hooks",
+  "name": "tests-binaries-afl-sim-hooks",
+  "kind": "docs",
+  "title": "tests-binaries afl-sim::hooks",
+  "body": "\"functional\"",
+  "revision": 1,
+  "revises": null,
+  "retired": false,
+  "supersedes": [],
+  "depends_on": [],
+  "conflicts_with": [],
+  "metadata": {
+    "family": "tests-binaries",
+    "key": "afl-sim::hooks"
+  },
+  "sections": [],
+  "accepted": false,
+  "performance": null,
+  "provenance": null
+}

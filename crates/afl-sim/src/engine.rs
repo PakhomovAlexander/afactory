@@ -58,6 +58,7 @@ impl<'a> Plan<'a> {
             max_cost_usd: None,
             fired_budget_hooks: BTreeSet::new(),
             budget_pauses: BTreeMap::new(),
+            drain_hooks: Vec::new(),
             cleanups: Vec::new(),
             receipts: BTreeMap::new(),
             used: BTreeSet::new(),
@@ -117,7 +118,9 @@ impl<'a> Plan<'a> {
                 shared.report.reason = reason;
                 shared.report.detail = detail;
                 shared.report.error_code = code.map(|code| match code {
-                    FailureCode::Diagnostic(code) | FailureCode::Connector(code) => code,
+                    FailureCode::Diagnostic(code)
+                    | FailureCode::Connector(code)
+                    | FailureCode::HookConnector(code) => code,
                     FailureCode::Budget => "E0701".into(),
                 });
             }
@@ -244,6 +247,7 @@ struct Hook<'a> {
     op: &'a Opcode,
     scope: Object,
     grants: Grants,
+    iterations: Option<BTreeMap<String, selectors::Occurrence>>,
 }
 
 struct Shared<'a> {
@@ -252,6 +256,7 @@ struct Shared<'a> {
     max_cost_usd: Option<u64>,
     fired_budget_hooks: BTreeSet<&'a str>,
     budget_pauses: BTreeMap<String, u64>,
+    drain_hooks: Vec<Hook<'a>>,
     cleanups: Vec<Cleanup<'a>>,
     receipts: BTreeMap<String, Receipt>,
     used: BTreeSet<&'a str>,
@@ -303,6 +308,7 @@ impl Stop {
 enum FailureCode {
     Diagnostic(String),
     Connector(String),
+    HookConnector(String),
     Budget,
 }
 
@@ -406,7 +412,11 @@ impl<'a> Execution<'a> {
         let mut scope = Object::from([
             (
                 "run".into(),
-                json!({"started_by": meta.started_by, "requested_by": meta.requested_by}),
+                json!({
+                    "id": "sim_run",
+                    "started_by": meta.started_by,
+                    "requested_by": meta.requested_by,
+                }),
             ),
             ("$owners".into(), json!(self.owners())),
             ("policy".into(), json!(self.suite.policy)),
@@ -436,8 +446,30 @@ impl<'a> Execution<'a> {
         scope.insert("in".into(), json!(inputs));
         let max_cost_usd = self.resolve_cost_limit(self.limits(), &scope)?;
         self.shared.borrow_mut().max_cost_usd = max_cost_usd;
-        let mut result = self.block("", &mut scope).await;
+        let mut result = self.block("", &mut scope).await.map(|_| ());
+        self.hooks.clear();
+        let limits_before_drain = self.check_limits().is_ok();
+        let mut drain_exceeded_limits = false;
         loop {
+            self.in_hook = false;
+            let drain_hooks = std::mem::take(&mut self.shared.borrow_mut().drain_hooks);
+            for hook in drain_hooks {
+                self.hooks.push(hook);
+                let drain = self
+                    .fire_hooks("on_drain", &self.plan.ir.workflow_id, None)
+                    .await;
+                self.hooks.clear();
+                if let Err(error) = drain {
+                    self.record_drain_failure(&mut result, error);
+                }
+                if limits_before_drain
+                    && !drain_exceeded_limits
+                    && let Err(error) = self.check_limits()
+                {
+                    drain_exceeded_limits = true;
+                    self.record_drain_failure(&mut result, error);
+                }
+            }
             let cleanup = self.shared.borrow_mut().cleanups.pop();
             let Some(mut cleanup) = cleanup else { break };
             self.in_hook = cleanup.in_hook;
@@ -447,10 +479,90 @@ impl<'a> Execution<'a> {
             result = select_result(result, outcome.map(|_| ()));
         }
         self.in_hook = false;
-        select_result(result, self.check_limits())?;
+        // A wall limit crossed during drain has already been recorded.
+        if drain_exceeded_limits {
+            result?;
+        } else {
+            select_result(result, self.check_limits())?;
+        }
         self.shared.borrow_mut().report.outputs =
             scope.remove("$outputs").map_or_else(Object::new, object);
         Ok(())
+    }
+
+    fn record_drain_failure(&self, result: &mut StepResult<()>, error: Stop) {
+        if result.is_ok() {
+            *result = Err(match error {
+                Stop::Invalid(failure) => {
+                    let code = FailureCode::Diagnostic(failure.code.into());
+                    self.shared.borrow_mut().report.failures.push(failure);
+                    Stop::Terminal {
+                        status: Status::Failed,
+                        reason: None,
+                        detail: None,
+                        code: Some(code),
+                    }
+                }
+                error => error,
+            });
+            return;
+        }
+        let failure = match error {
+            Stop::Invalid(failure) => failure,
+            Stop::Terminal {
+                code: Some(FailureCode::Budget),
+                detail,
+                ..
+            } => fail("E0701", detail.unwrap_or_default()),
+            Stop::Terminal {
+                code:
+                    Some(
+                        FailureCode::Diagnostic(code)
+                        | FailureCode::Connector(code)
+                        | FailureCode::HookConnector(code),
+                    ),
+                detail,
+                ..
+            } => fail(
+                "E0804",
+                format!("drain hook failed ({code}): {}", detail.unwrap_or_default()),
+            ),
+            Stop::AmbiguousEffect(frame) => fail("E0804", format!("{frame}: AmbiguousEffect")),
+            Stop::Terminal { code: None, .. } | Stop::OptionalExpired(_) => return,
+        };
+        self.shared.borrow_mut().report.failures.push(failure);
+    }
+
+    fn finish_hook<T>(
+        &self,
+        primary: StepResult<T>,
+        hook: StepResult<()>,
+        event: &str,
+    ) -> StepResult<T> {
+        match (primary, hook) {
+            (Ok(value), hook) => hook.map(|()| value),
+            (Err(primary), Ok(())) => Err(primary),
+            (Err(primary), Err(error)) => {
+                let failure = match error {
+                    Stop::Invalid(failure) => failure,
+                    Stop::Terminal {
+                        code: Some(FailureCode::Budget),
+                        detail,
+                        ..
+                    } => fail("E0701", detail.unwrap_or_default()),
+                    Stop::Terminal { detail, .. } => fail(
+                        "E0804",
+                        format!("{event} stopped: {}", detail.unwrap_or_default()),
+                    ),
+                    Stop::AmbiguousEffect(frame) => {
+                        fail("E0804", format!("{frame}: AmbiguousEffect"))
+                    }
+                    Stop::OptionalExpired(_) => return Err(primary),
+                };
+                self.shared.borrow_mut().report.failures.push(failure);
+                Err(primary)
+            }
+        }
     }
 
     // Gate 6 permits no limits opcode only for a zero-bound workflow.
@@ -507,13 +619,23 @@ impl<'a> Execution<'a> {
             ("max_active_wall_ms", self.clock.active),
         ] {
             if actual > limits[key].as_u64().unwrap_or(0) {
-                return Err(denied("E0701", format!("{key} exceeded")));
+                return Err(self.wall_limit_exceeded(key));
             }
         }
         if self.shared.borrow().report.counts.agent_attempts > self.agent_attempt_limit() {
             return Err(denied("E0701", "agent attempt bound exceeded"));
         }
         Ok(())
+    }
+
+    fn wall_limit_exceeded(&self, key: &str) -> Stop {
+        let limits = self.limits();
+        let active = limits["max_active_wall_ms"].as_u64().unwrap_or(0);
+        let wall = limits["max_wall_ms"].as_u64().unwrap_or(0);
+        denied(
+            "E0701",
+            format!("{key} exceeded with max_active_wall {active}ms and max_wall {wall}ms"),
+        )
     }
 
     fn event(&mut self, step: &str, kind: &'static str) {
@@ -535,7 +657,7 @@ impl<'a> Execution<'a> {
         eval(
             &value["expression"],
             scope,
-            &selectors::path(path, &self.iterations),
+            &selectors::frame(path, &self.iterations),
         )
     }
 
@@ -579,6 +701,17 @@ impl<'a> Execution<'a> {
         target: &str,
         percent: Option<u64>,
     ) -> StepResult<()> {
+        self.fire_hooks_with_scope(event, target, percent, None)
+            .await
+    }
+
+    async fn fire_hooks_with_scope(
+        &mut self,
+        event: &str,
+        target: &str,
+        percent: Option<u64>,
+        live_scope: Option<&Object>,
+    ) -> StepResult<()> {
         if self.in_hook {
             return Ok(());
         }
@@ -608,8 +741,41 @@ impl<'a> Execution<'a> {
                 }
                 scope.insert("$hook_percent".into(), json!(percent));
             }
-            if !args["filter"].is_null() && eval(&args["filter"], &scope, &hook.path)? != true {
-                continue;
+            let iterations = captured.iterations.as_ref().unwrap_or(&self.iterations);
+            let frame = selectors::frame(&hook.path, iterations);
+            if !args["filter"].is_null() {
+                if !scope.contains_key("$settled") {
+                    let mut settled = serde_json::Map::new();
+                    for path in scope
+                        .keys()
+                        .chain(live_scope.into_iter().flat_map(|scope| scope.keys()))
+                    {
+                        if !self
+                            .plan
+                            .ops
+                            .get(path.as_str())
+                            .is_some_and(|op| op.is_step() || op.op == "decide")
+                        {
+                            continue;
+                        }
+                        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+                        settled.insert(path.clone(), Value::Bool(true));
+                        if parent.is_empty()
+                            || hook
+                                .path
+                                .strip_prefix(parent)
+                                .is_some_and(|suffix| suffix.starts_with('/'))
+                        {
+                            settled.insert(name.into(), Value::Bool(true));
+                        }
+                    }
+                    scope.insert("$hook_settled".into(), Value::Object(settled));
+                }
+                let matched = eval(&args["filter"], &scope, &frame)? == true;
+                scope.remove("$hook_settled");
+                if !matched {
+                    continue;
+                }
             }
             if percent.is_some() {
                 self.shared
@@ -619,9 +785,23 @@ impl<'a> Execution<'a> {
             }
             self.in_hook = true;
             let previous = std::mem::replace(&mut self.grants, captured.grants.clone());
-            let result = self.block(&hook.path, &mut scope).await;
+            let previous_iterations = captured
+                .iterations
+                .as_ref()
+                .map(|iterations| std::mem::replace(&mut self.iterations, iterations.clone()));
+            let mut result = self.block(&hook.path, &mut scope).await;
             self.grants = previous;
+            if let Some(iterations) = previous_iterations {
+                self.iterations = iterations;
+            }
             self.in_hook = false;
+            if let Err(Stop::Terminal {
+                code: Some(code), ..
+            }) = &mut result
+                && let FailureCode::Connector(connector_code) = code
+            {
+                *code = FailureCode::HookConnector(std::mem::take(connector_code));
+            }
             result?;
         }
         Ok(())
@@ -650,33 +830,29 @@ impl<'a> Execution<'a> {
                 return self.step_inner(op, scope).await;
             }
             let name = op.path.rsplit('/').next().expect("step has a name");
-            self.fire_hooks("on_step_start", name, None).await?;
+            self.fire_hooks_with_scope("on_step_start", name, None, Some(scope))
+                .await?;
             let primary = match self.step_inner(op, scope).await {
                 Ok(flow) => {
-                    self.fire_hooks("on_step_complete", name, None).await?;
+                    self.fire_hooks_with_scope("on_step_complete", name, None, Some(scope))
+                        .await?;
                     return Ok(flow);
                 }
                 Err(expiry @ Stop::OptionalExpired(_)) => return Err(expiry),
+                Err(exit @ Stop::AmbiguousEffect(_)) => return Err(exit),
+                Err(
+                    exit @ Stop::Terminal {
+                        status: Status::Cancelled | Status::Escalated,
+                        code: None,
+                        ..
+                    },
+                ) => return Err(exit),
                 Err(error) => error,
             };
-            if let Err(hook_error) = self.fire_hooks("on_error", name, None).await {
-                if hook_error.outranks(&primary) {
-                    return Err(hook_error);
-                }
-                match hook_error {
-                    Stop::Invalid(failure) => {
-                        self.shared.borrow_mut().report.failures.push(failure)
-                    }
-                    Stop::Terminal { detail, .. } => {
-                        self.shared.borrow_mut().report.failures.push(fail(
-                            "E0804",
-                            format!("{name}: error hook stopped: {}", detail.unwrap_or_default()),
-                        ))
-                    }
-                    _ => {}
-                }
-            }
-            Err(primary)
+            let hook = self
+                .fire_hooks_with_scope("on_error", name, None, Some(scope))
+                .await;
+            self.finish_hook(Err(primary), hook, "error hook")
         })
     }
 
@@ -685,13 +861,24 @@ impl<'a> Execution<'a> {
         let args = &op.operands;
         let frame = selectors::path(path, &self.iterations);
         let value = match op.op.as_str() {
-            "policy" | "limits" | "memory" => return Ok(Flow::Next),
+            "policy" | "limits" => return Ok(Flow::Next),
+            "memory" => Value::Null,
             "hook" => {
-                self.hooks.push(Hook {
+                if self.in_hook {
+                    return Ok(Flow::Next);
+                }
+                let drain = args["event"] == "on_drain";
+                let hook = Hook {
                     op,
                     scope: scope.clone(),
                     grants: self.grants.clone(),
-                });
+                    iterations: drain.then(|| self.iterations.clone()),
+                };
+                if drain {
+                    self.shared.borrow_mut().drain_hooks.push(hook);
+                } else {
+                    self.hooks.push(hook);
+                }
                 return Ok(Flow::Next);
             }
             "monitor" => {
@@ -768,6 +955,7 @@ impl<'a> Execution<'a> {
             }
             "let" => self.value(args, scope, path)?,
             "require" => {
+                let frame = selectors::frame(path, &self.iterations);
                 if eval(&args["condition"], scope, &frame)? == true {
                     return Ok(Flow::Next);
                 }
@@ -792,10 +980,13 @@ impl<'a> Execution<'a> {
                 };
                 return Err(terminal(status, None, detail.as_str().map(str::to_owned)));
             }
-            "branch" | "match" => match self.dispatch(op, scope, &frame).await? {
-                Flow::Emit(value) if !path.ends_with("/$exit") => value,
-                flow => return Ok(flow),
-            },
+            "branch" | "match" => {
+                let frame = selectors::frame(path, &self.iterations);
+                match self.dispatch(op, scope, &frame).await? {
+                    Flow::Emit(value) if !path.ends_with("/$exit") => value,
+                    flow => return Ok(flow),
+                }
+            }
             "revise" | "for" | "for_each" => self.iterate(op, scope).await?,
             "subflow" => {
                 let arguments = self.values(&args["args"], scope, path)?;
@@ -820,6 +1011,7 @@ impl<'a> Execution<'a> {
         watch: &Value,
         scope: &Object,
         frame: &str,
+        eval_frame: &str,
     ) -> StepResult<(Value, &'a crate::Mock)> {
         let timing = &watch["timing"];
         let timeout = number(&timing["timeout_ms"]);
@@ -836,7 +1028,7 @@ impl<'a> Execution<'a> {
                 }
             }
             if let Some(expected) = &mock.expect_input
-                && self.values(&watch["arguments"], scope, frame)? != *expected
+                && self.values(&watch["arguments"], scope, eval_frame)? != *expected
             {
                 return Err(
                     fail("E0803", format!("{frame}: monitor watch arguments differ")).into(),
@@ -908,6 +1100,7 @@ impl<'a> Execution<'a> {
             max_polls.min(max_events) - 1
         };
         let monitor_frame = selectors::path(path, &self.iterations);
+        let monitor_eval_frame = selectors::frame(path, &self.iterations);
         let watch = &args["watch"];
         let ev_key = text(&args["event_binding"]);
 
@@ -976,12 +1169,16 @@ impl<'a> Execution<'a> {
                 self.advance(wait, false).await?;
                 self.check_limits()?;
             }
-            let watch_frame = if on_diff {
-                format!("{monitor_frame}#poll@{poll}")
+            let poll_suffix = if on_diff {
+                format!("#poll@{poll}")
             } else {
-                format!("{monitor_frame}@{poll}")
+                format!("@{poll}")
             };
-            let (value, mock) = self.monitor_watch(watch, scope, &watch_frame).await?;
+            let watch_frame = format!("{monitor_frame}{poll_suffix}");
+            let watch_eval_frame = format!("{monitor_eval_frame}{poll_suffix}");
+            let (value, mock) = self
+                .monitor_watch(watch, scope, &watch_frame, &watch_eval_frame)
+                .await?;
             let mut nested = scope.clone();
             nested.insert("$settled".into(), json!(mock.settled_observations));
             if on_diff {
@@ -992,7 +1189,7 @@ impl<'a> Execution<'a> {
                 if quiet {
                     if args["until_uses_event"] == false
                         && !args["until"].is_null()
-                        && eval(&args["until"], &nested, &watch_frame)? == true
+                        && eval(&args["until"], &nested, &watch_eval_frame)? == true
                     {
                         return Ok(());
                     }
@@ -1025,7 +1222,13 @@ impl<'a> Execution<'a> {
             self.iterations.remove(path);
             body_result?;
 
-            if !args["until"].is_null() && eval(&args["until"], &nested, &event_frame)? == true {
+            if !args["until"].is_null()
+                && eval(
+                    &args["until"],
+                    &nested,
+                    &format!("{monitor_eval_frame}@{epoch}"),
+                )? == true
+            {
                 return Ok(());
             }
             epoch += 1;
@@ -1034,48 +1237,78 @@ impl<'a> Execution<'a> {
             }
         }
 
-        // Fire `on_exhaust` hooks targeting this monitor, including hooks declared after it
-        // in the same parent block.
+        let hook = self.fire_exhaust_hooks(path, name, scope).await;
+
+        let on_exhaust = &args["on_exhaust"];
+        let primary = match text(&on_exhaust["action"]) {
+            action @ ("escalate" | "cancel") => eval(&on_exhaust["reason"], scope, path)
+                .map_err(Stop::from)
+                .and_then(|detail| {
+                    Err(terminal(
+                        if action == "cancel" {
+                            Status::Cancelled
+                        } else {
+                            Status::Escalated
+                        },
+                        Some(Reason::MonitorExhausted),
+                        detail.as_str().map(str::to_owned),
+                    ))
+                }),
+            "emit_state" => Ok(()),
+            _ => Err(fail("E0803", format!("{path}: invalid monitor on_exhaust")).into()),
+        };
+        self.finish_hook(primary, hook, "exhaustion hook")
+    }
+
+    async fn fire_exhaust_hooks(
+        &mut self,
+        path: &str,
+        name: &str,
+        scope: &Object,
+    ) -> StepResult<()> {
+        if self.in_hook {
+            return Ok(());
+        }
+        // Later hooks in the same block can fire with the trigger's current bindings.
         let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
         let registered_before = self.hooks.len();
-        for sibling in self.plan.blocks.get(parent).into_iter().flatten().copied() {
+        for sibling in self
+            .plan
+            .blocks
+            .get(parent)
+            .into_iter()
+            .flatten()
+            .skip_while(|sibling| sibling.path != path)
+            .skip(1)
+            .copied()
+        {
+            let target = sibling.operands["target"].as_str();
             if sibling.op == "hook"
                 && sibling.operands["event"] == "on_exhaust"
-                && sibling.operands["target"].as_str() == Some(name)
+                && target.is_none_or(|target| target == name)
+                && Ir::exhaust_hook_captures_bound(
+                    &sibling.path,
+                    self.plan
+                        .ops
+                        .values()
+                        .map(|op| (op.path.as_str(), &op.operands)),
+                    |binding| scope.contains_key(binding),
+                )
                 && !self.hooks.iter().any(|hook| hook.op.path == sibling.path)
             {
                 self.hooks.push(Hook {
                     op: sibling,
                     scope: scope.clone(),
                     grants: self.grants.clone(),
+                    iterations: None,
                 });
             }
         }
-        let hook_result = self.fire_hooks("on_exhaust", name, None).await;
+        let result = self
+            .fire_hooks_with_scope("on_exhaust", name, None, Some(scope))
+            .await;
         self.hooks.truncate(registered_before);
-        hook_result?;
-
-        let on_exhaust = &args["on_exhaust"];
-        match text(&on_exhaust["action"]) {
-            "escalate" => {
-                let detail = eval(&on_exhaust["reason"], scope, path)?;
-                Err(terminal(
-                    Status::Escalated,
-                    Some(Reason::MonitorExhausted),
-                    detail.as_str().map(str::to_owned),
-                ))
-            }
-            "cancel" => {
-                let detail = eval(&on_exhaust["reason"], scope, path)?;
-                Err(terminal(
-                    Status::Cancelled,
-                    Some(Reason::MonitorExhausted),
-                    detail.as_str().map(str::to_owned),
-                ))
-            }
-            "emit_state" => Ok(()),
-            _ => Err(fail("E0803", format!("{path}: invalid monitor on_exhaust")).into()),
-        }
+        result
     }
 
     async fn dispatch(&mut self, op: &Opcode, scope: &Object, frame: &str) -> StepResult<Flow> {
@@ -1149,10 +1382,15 @@ impl<'a> Execution<'a> {
         if !revise {
             return Ok(state);
         }
-        if let Some(exit) = self.plan.ops.get(format!("{path}/$exhaust/$exit").as_str()) {
-            self.step(exit, &mut scope.clone()).await?;
-        }
-        match text(&args["on_exhaust"]) {
+        let name = path.rsplit('/').next().expect("revise has a name");
+        let hook = self.fire_exhaust_hooks(path, name, scope).await;
+        let exit = if let Some(exit) = self.plan.ops.get(format!("{path}/$exhaust/$exit").as_str())
+        {
+            self.step(exit, &mut scope.clone()).await.map(|_| ())
+        } else {
+            Ok(())
+        };
+        let primary = exit.and_then(|()| match text(&args["on_exhaust"]) {
             "emit_state" => Ok(state),
             action @ ("cancel" | "escalate") => Err(terminal(
                 if action == "cancel" {
@@ -1164,7 +1402,8 @@ impl<'a> Execution<'a> {
                 Some("revise exhausted".into()),
             )),
             _ => Err(fail("E0803", format!("{path}: invalid exhaustion action")).into()),
-        }
+        });
+        self.finish_hook(primary, hook, "exhaustion hook")
     }
 
     async fn for_each(
@@ -1276,7 +1515,11 @@ fn fields(
                 .map_err(|_| fail("E0803", format!("invalid value for {name}")))?
         } else if !decl["default"].is_null() {
             let default = eval(&decl["default"]["expression"], scope, "")?;
-            if !typed(&default, &decl["type"], true) {
+            if !afl_ir::runtime::valid_evaluated_input(
+                &default,
+                &decl["type"],
+                values::validate_input_scalar,
+            ) {
                 return Err(fail("E0803", format!("invalid value for {name}")).into());
             }
             default
@@ -1291,7 +1534,7 @@ fn fields(
         {
             return Err(denied("E0701", format!("{name}: range exceeded")));
         }
-        let normalized = values::normalize(value, &decl["type"], &Value::Null)?;
+        let normalized = values::normalize(value, &decl["type"], &decl["type"])?;
         if let Some(allowlist) = decl["within"].as_str() {
             let invalid = || fail("E0803", format!("{name}: invalid compiled allowlist"));
             let ty: Type = serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?;
@@ -1300,25 +1543,29 @@ fn fields(
                 .get("$owners")
                 .and_then(|owners| owners.get(policy_key))
                 .cloned();
-            let (allowed_type, allowed_raw) =
-                if let Some(decl) = policy_decls.iter().find(|decl| decl["name"] == policy_key) {
-                    (
-                        serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?,
-                        lookup(scope, allowlist)?,
-                    )
-                } else if let Some(builtin) = afl_ir::policy_value_type(policy_key) {
-                    (builtin, lookup(scope, allowlist)?)
-                } else if let Some(members) = owner_group {
-                    (
-                        Type::List(Box::new(Type::Scalar("Principal".into()))),
-                        members,
-                    )
-                } else {
-                    return Err(invalid().into());
-                };
+            let declared = policy_decls.iter().find(|decl| decl["name"] == policy_key);
+            let (allowed_type, allowed_raw) = if let Some(decl) = declared {
+                (
+                    serde_json::from_value(decl["type"].clone()).map_err(|_| invalid())?,
+                    lookup(scope, allowlist)?,
+                )
+            } else if let Some(builtin) = afl_ir::policy_value_type(policy_key) {
+                (builtin, lookup(scope, allowlist)?)
+            } else if let Some(members) = owner_group {
+                (
+                    Type::List(Box::new(Type::Scalar("Principal".into()))),
+                    members,
+                )
+            } else {
+                return Err(invalid().into());
+            };
             let (kind, target) = ty.within_operation(&allowed_type).ok_or_else(invalid)?;
             let comparable = values::normalize(normalized.clone(), &json!(target), &decl["type"])?;
-            let allowed = values::normalize(allowed_raw, &json!(allowed_type), &Value::Null)?;
+            let allowed = if declared.is_some() {
+                allowed_raw
+            } else {
+                values::normalize(allowed_raw, &json!(allowed_type), &Value::Null)?
+            };
             if !within(&comparable, &allowed, kind) {
                 return Err(denied(
                     "E0401",

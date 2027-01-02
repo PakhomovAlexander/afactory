@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Read,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
@@ -29,7 +30,7 @@ use super::{
 };
 use crate::lang::{
     config::Provider,
-    lifecycle::{execution::verify_executable_file, local_git},
+    lifecycle::{execution::verify_executable_file, host, host_failure, io_failure, local_git},
 };
 
 const ZERO_TOOL_DIRECTIVE: &str = "\
@@ -290,15 +291,17 @@ impl Configuration {
         if self.allow_user_home {
             verify_user_executable_file(&self.executable, &self.executable_digest)?;
             let metadata = fs::symlink_metadata(&self.antigravity_home).map_err(|error| {
-                refused(format!(
+                let message = format!(
                     "checking Antigravity home `{}`: {error}",
                     self.antigravity_home.display()
-                ))
+                );
+                host_failure(error, message)
             })?;
             let expected_uid = nix::unistd::geteuid().as_raw();
             let mode = metadata.mode() & 0o7777;
             if !self.antigravity_home.is_absolute()
-                || self.antigravity_home.canonicalize().map_err(refused)? != self.antigravity_home
+                || host::canonicalize(&self.antigravity_home).map_err(io_failure)?
+                    != self.antigravity_home
                 || !metadata.is_dir()
                 || metadata.mode() & 0o077 != 0
                 || metadata.uid() != expected_uid
@@ -338,11 +341,12 @@ pub(in crate::lang::lifecycle) fn verify_readonly_workspace(
             workspace.display()
         )));
     }
-    let canonical = fs::canonicalize(workspace).map_err(|error| {
-        refused(format!(
+    let canonical = host::canonicalize(workspace).map_err(|error| {
+        let message = format!(
             "checking readonly_workspace `{}`: {error}",
             workspace.display()
-        ))
+        );
+        host_failure(error, message)
     })?;
     if canonical != workspace {
         return Err(refused(format!(
@@ -351,7 +355,7 @@ pub(in crate::lang::lifecycle) fn verify_readonly_workspace(
             canonical.display()
         )));
     }
-    let metadata = fs::symlink_metadata(&canonical).map_err(refused)?;
+    let metadata = fs::symlink_metadata(&canonical).map_err(io_failure)?;
     if !metadata.is_dir() {
         return Err(refused(format!(
             "readonly_workspace `{}` is not a directory",
@@ -396,22 +400,31 @@ pub(in crate::lang::lifecycle) fn verify_user_executable_file(
     path: &Path,
     expected_digest: &str,
 ) -> Result<()> {
-    let canonical = fs::canonicalize(path)
-        .map_err(|error| refused(format!("checking executable `{}`: {error}", path.display())))?;
-    if !path.is_absolute() || canonical != path {
-        return Err(refused(format!(
+    let not_canonical = || {
+        refused(format!(
             "executable `{}` must be a canonical absolute path",
             path.display()
-        )));
+        ))
+    };
+    if !path.is_absolute() {
+        return Err(not_canonical());
     }
-    let metadata = fs::symlink_metadata(&canonical).map_err(refused)?;
-    if !metadata.is_file() || metadata.mode() & 0o022 != 0 {
+    let canonical = host::canonicalize(path).map_err(|error| {
+        let message = format!("checking executable `{}`: {error}", path.display());
+        host_failure(error, message)
+    })?;
+    if canonical != path {
+        return Err(not_canonical());
+    }
+    let mut file = crate::lang::lifecycle::open_regular(&canonical)?;
+    if file.metadata().map_err(io_failure)?.mode() & 0o022 != 0 {
         return Err(refused(format!(
             "executable `{}` must be a regular non-group/world-writable file",
             canonical.display()
         )));
     }
-    let bytes = fs::read(&canonical).map_err(refused)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(io_failure)?;
     let actual = digest(&bytes);
     if actual != expected_digest {
         return Err(refused(format!(
@@ -446,7 +459,11 @@ impl Antigravity<'_> {
         self
     }
 
-    fn verify_live_grant(&self, call: &Call<'_>) -> reducer::Result<()> {
+    fn verify_live_grant(
+        &self,
+        call: &Call<'_>,
+        preparation: &context::Preparation,
+    ) -> reducer::Result<()> {
         if let Some(grant) = &self.live_grant {
             if grant.strict_token_ceiling {
                 return Err(Error::AgentDiagnostic(format!(
@@ -458,7 +475,7 @@ impl Antigravity<'_> {
             if call.pin.ceiling.tokens == 0 {
                 return Err(afl_engine::storage::Error::Budget.into());
             }
-            grant.verify_active(call)?;
+            preparation.authority(grant.verify_active(call))?;
         }
         Ok(())
     }
@@ -533,6 +550,11 @@ impl Antigravity<'_> {
             .ok_or_else(|| afl_engine::storage::Error::Budget.into())
     }
 
+    /// The bytes one call may send, which also bound the memory captured for it.
+    pub(in super::super) fn call_request_limit(&self, call: &Call<'_>) -> reducer::Result<usize> {
+        self.request_limit(self.input_limit(call)?)
+    }
+
     fn request_limit(&self, input_limit: u64) -> reducer::Result<usize> {
         let token_byte_bound =
             usize::try_from(input_limit.saturating_mul(super::MAX_BYTES_PER_INPUT_TOKEN))
@@ -543,6 +565,7 @@ impl Antigravity<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_cli_turn(
         &self,
         call: &Call<'_>,
@@ -551,9 +574,10 @@ impl Antigravity<'_> {
         input_limit: u64,
         request_limit: usize,
         schema_override: Option<&Value>,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = &self.config;
-        self.verify_live_grant(call)?;
+        self.verify_live_grant(call, preparation)?;
         let mut prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
@@ -588,23 +612,21 @@ impl Antigravity<'_> {
         let schema = serde_json::to_vec(active_schema)?;
         let total_request_bytes = prompt.len().saturating_add(schema.len());
         if total_request_bytes > request_limit {
-            return Err(Error::AgentDiagnostic(format!(
+            return Err(context::not_dispatched(Error::AgentDiagnostic(format!(
                 "[E_PROMPT_TOO_LARGE] provider `{}` prompt+schema ({total_request_bytes} bytes) exceeded request_limit ({request_limit} bytes)",
                 self.id
-            ))
-            .into());
+            ))));
         }
         if af_telemetry::redact::prompt_carries_auth_material(&prompt) {
-            return Err(Error::AgentDiagnostic(format!(
+            return Err(context::not_dispatched(Error::AgentDiagnostic(format!(
                 "[E_REDACT_AUTH_MATERIAL] provider `{}` prompt matched auth-material redaction filter (content redacted)",
                 self.id
-            ))
-            .into());
+            ))));
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
             .verify_installation()
-            .map_err(|err| reducer::Error::Reference(err.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         let scratch = tempfile::tempdir_in(&config.antigravity_home)
             .map_err(|_| Error::ConfinementUnavailable)?;
         let home_dir = resolve_attempt_home(&config.antigravity_home, scratch.path())
@@ -661,6 +683,7 @@ impl Antigravity<'_> {
             deadline,
             call.cancellation,
         )?;
+        preparation.finish();
         let mut _confined_guard = None;
         let mut command = if let Some(ws) = &workspace {
             // Private per-attempt writable HOME/.gemini/antigravity-cli; NEVER mount arbitrary
@@ -1103,62 +1126,64 @@ impl Adapter for Antigravity<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        super::require_mediated_tools(call)?;
-        let deadline = Instant::now()
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
-        let input_limit = self.input_limit(call)?;
-        let request_limit = self.request_limit(input_limit)?;
-        if let Some(implementer) = &self.config.implementer {
-            let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
-            return implementer.dispatch_turns(
-                repository,
-                call,
-                call.arguments.clone(),
-                deadline,
+        context::prepare_then_run(call.cancellation, |preparation| {
+            super::require_mediated_tools(call)?;
+            let deadline = Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?;
+            let input_limit = self.input_limit(call)?;
+            let request_limit = self.request_limit(input_limit)?;
+            if let Some(implementer) = &self.config.implementer {
+                let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
+                return implementer.dispatch_turns(
+                    repository,
+                    call,
+                    call.arguments.clone(),
+                    deadline,
+                    request_limit,
+                    |arguments, schema| {
+                        self.run_cli_turn(
+                            call,
+                            &arguments,
+                            deadline,
+                            input_limit,
+                            request_limit,
+                            schema,
+                            preparation,
+                        )
+                    },
+                );
+            }
+            let mut arguments = call.arguments.clone();
+            context::prepare_for_subscription(
+                self.id,
+                self.config.artifact_directory.as_deref(),
+                &mut arguments,
                 request_limit,
-                |arguments, schema| {
-                    self.run_cli_turn(
-                        call,
-                        &arguments,
-                        deadline,
-                        input_limit,
-                        request_limit,
-                        schema,
-                    )
-                },
-            );
-        }
-        let mut arguments = call.arguments.clone();
-        context::prepare_for_subscription(
-            self.id,
-            self.config.artifact_directory.as_deref(),
-            &mut arguments,
-            request_limit,
-            self.local_git.as_ref(),
-        )?;
-        context::append_captured_memory_snapshots_for_subscription(
-            self.id,
-            &mut arguments,
-            &call.memory_bindings,
-            &call.memory_snapshots,
-            request_limit,
-        )?;
-        match call.workspace_access {
-            Some("readonly") if !call.tools.is_empty() => {
-                if arguments
-                    .get("context")
-                    .and_then(|ctx| ctx.get("filesystem"))
-                    .is_some()
-                {
-                    return Err(Error::InvalidDeclaration.into());
-                }
-                let readonly_ws = self
-                    .config
-                    .readonly_workspace
-                    .as_deref()
-                    .ok_or(Error::InvalidDeclaration)?;
-                let derived_schema = match &self.config.result_schema {
+                self.local_git.as_ref(),
+            )?;
+            context::append_captured_memory_snapshots_for_subscription(
+                self.id,
+                &mut arguments,
+                &call.memory_bindings,
+                &call.memory_snapshots,
+                request_limit,
+            )?;
+            match call.workspace_access {
+                Some("readonly") if !call.tools.is_empty() => {
+                    if arguments
+                        .get("context")
+                        .and_then(|ctx| ctx.get("filesystem"))
+                        .is_some()
+                    {
+                        return Err(Error::InvalidDeclaration.into());
+                    }
+                    let readonly_ws = self
+                        .config
+                        .readonly_workspace
+                        .as_deref()
+                        .ok_or(Error::InvalidDeclaration)?;
+                    let derived_schema = match &self.config.result_schema {
                     Some(_) => None,
                     None => Some(super::json_schema_from_ir_type(call.result_type).map_err(
                         |msg| {
@@ -1169,53 +1194,63 @@ impl Adapter for Antigravity<'_> {
                         },
                     )?),
                 };
-                let result_schema = self
-                    .config
-                    .result_schema
-                    .as_ref()
-                    .or(derived_schema.as_ref())
-                    .ok_or(Error::InvalidDeclaration)?;
-                let optional_wire_format = if derived_schema.is_some() {
-                    super::OptionalWireFormat::BareNullable
-                } else {
-                    super::OptionalWireFormat::Configured
-                };
-                let per_turn_ceiling = self
-                    .config
-                    .max_input_tokens
-                    .checked_add(self.config.max_output_tokens)
-                    .ok_or(afl_engine::storage::Error::Budget)?;
-                let max_turns =
-                    super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
-                        .map_err(|_| Error::InvalidDeclaration)?;
-                super::readonly_workspace::dispatch_turns_with_limit(
-                    readonly_ws,
+                    let result_schema = self
+                        .config
+                        .result_schema
+                        .as_ref()
+                        .or(derived_schema.as_ref())
+                        .ok_or(Error::InvalidDeclaration)?;
+                    let optional_wire_format = if derived_schema.is_some() {
+                        super::OptionalWireFormat::BareNullable
+                    } else {
+                        super::OptionalWireFormat::Configured
+                    };
+                    let per_turn_ceiling = self
+                        .config
+                        .max_input_tokens
+                        .checked_add(self.config.max_output_tokens)
+                        .ok_or(afl_engine::storage::Error::Budget)?;
+                    let max_turns =
+                        super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
+                            .map_err(|_| Error::InvalidDeclaration)?;
+                    verify_readonly_workspace(readonly_ws, self.config.allow_user_home)
+                        .map_err(crate::lang::lifecycle::failure)?;
+                    super::readonly_workspace::dispatch_turns_with_limit(
+                        readonly_ws,
+                        call,
+                        arguments,
+                        result_schema,
+                        optional_wire_format,
+                        deadline,
+                        request_limit,
+                        per_turn_ceiling,
+                        max_turns,
+                        || self.verify_live_grant(call, preparation),
+                        |turn_args, schema| {
+                            self.run_cli_turn(
+                                call,
+                                &turn_args,
+                                deadline,
+                                input_limit,
+                                request_limit,
+                                schema,
+                                preparation,
+                            )
+                        },
+                    )
+                }
+                None | Some("none" | "readonly") => self.run_cli_turn(
                     call,
-                    arguments,
-                    result_schema,
-                    optional_wire_format,
+                    &arguments,
                     deadline,
+                    input_limit,
                     request_limit,
-                    per_turn_ceiling,
-                    max_turns,
-                    || self.verify_live_grant(call),
-                    |turn_args, schema| {
-                        self.run_cli_turn(
-                            call,
-                            &turn_args,
-                            deadline,
-                            input_limit,
-                            request_limit,
-                            schema,
-                        )
-                    },
-                )
+                    None,
+                    preparation,
+                ),
+                Some(_) => Err(Error::InvalidDeclaration.into()),
             }
-            None | Some("none" | "readonly") => {
-                self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
-            }
-            Some(_) => Err(Error::InvalidDeclaration.into()),
-        }
+        })
     }
 }
 
@@ -1741,10 +1776,31 @@ mod tests {
             .dispatch_with_usage(&plain_call, &effect)
             .unwrap_err();
         assert!(err.to_string().contains("E_HARD_TOKEN_CEILING_UNSUPPORTED"));
+        assert!(matches!(err, reducer::Error::NotDispatched(_)), "{err:?}");
         assert!(
             !launch_log.exists(),
             "CLI must not launch for token-budgeted grant"
         );
+
+        // An inactive grant is no verdict on the call, because the owner can grant access again.
+        let ungranted_adapter = Antigravity {
+            id: "agy",
+            config: config.clone(),
+            local_git: None,
+            schema: None,
+            live_grant: Some(super::super::LiveGrantBinding {
+                grant_id: "grant-ended".into(),
+                run_id: "run-1".into(),
+                repository: "local/dev".into(),
+                provider_backend: ANTIGRAVITY_BACKEND.into(),
+                strict_token_ceiling: false,
+            }),
+        };
+        let err = ungranted_adapter
+            .dispatch_with_usage(&plain_call, &effect)
+            .unwrap_err();
+        assert!(matches!(err, reducer::Error::HostUnavailable(_)), "{err:?}");
+        assert!(!launch_log.exists());
 
         // 2. Over-budget response on non-budgeted turn is rejected with observed usage preserved.
         let adapter = Antigravity {
@@ -1810,8 +1866,12 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             mixed_err,
-            reducer::Error::Connector(Error::AgentDiagnostic(message))
-                if message.contains("filesystem mounts alone")
+            reducer::Error::NotDispatched(source)
+                if matches!(
+                    &*source,
+                    reducer::Error::Connector(Error::AgentDiagnostic(message))
+                        if message.contains("filesystem mounts alone")
+                )
         ));
         assert!(
             !launch_log.exists(),

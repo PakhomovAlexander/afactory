@@ -1,12 +1,45 @@
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
+
+struct SyncCell<T>(Mutex<T>);
+
+impl<T> SyncCell<T> {
+    fn new(value: T) -> Self {
+        Self(Mutex::new(value))
+    }
+
+    fn borrow(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn borrow_mut(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn replace(&self, value: T) -> T {
+        std::mem::replace(&mut *self.borrow_mut(), value)
+    }
+
+    fn take(&self) -> T
+    where
+        T: Default,
+    {
+        self.replace(T::default())
+    }
+}
 
 use afl_engine::{
     approval::{self, KeyQuorum, RunContext, TrustAnchor, VerifiedTrust},
@@ -241,34 +274,34 @@ enum ProbeFault {
 
 struct MockAdapter {
     dispatches: AtomicUsize,
-    notify_messages: RefCell<Vec<String>>,
+    notify_messages: SyncCell<Vec<String>>,
     fail_notify: AtomicBool,
-    refused_message: RefCell<Option<String>>,
+    refused_message: SyncCell<Option<String>>,
     initiate_fail_once: AtomicBool,
     prepare_calls: AtomicUsize,
     poll_calls: AtomicUsize,
     reconcile_calls: AtomicUsize,
-    reconcile_timeouts: RefCell<Vec<Duration>>,
-    probe_faults: RefCell<VecDeque<ProbeFault>>,
-    reconcile_result: RefCell<Option<Value>>,
-    poll_result: RefCell<Option<Value>>,
+    reconcile_timeouts: SyncCell<Vec<Duration>>,
+    probe_faults: SyncCell<VecDeque<ProbeFault>>,
+    reconcile_result: SyncCell<Option<Value>>,
+    poll_result: SyncCell<Option<Value>>,
 }
 
 impl Default for MockAdapter {
     fn default() -> Self {
         Self {
             dispatches: AtomicUsize::new(0),
-            notify_messages: RefCell::new(Vec::new()),
+            notify_messages: SyncCell::new(Vec::new()),
             fail_notify: AtomicBool::new(false),
-            refused_message: RefCell::new(None),
+            refused_message: SyncCell::new(None),
             initiate_fail_once: AtomicBool::new(false),
             prepare_calls: AtomicUsize::new(0),
             poll_calls: AtomicUsize::new(0),
             reconcile_calls: AtomicUsize::new(0),
-            reconcile_timeouts: RefCell::new(Vec::new()),
-            probe_faults: RefCell::new(VecDeque::new()),
-            reconcile_result: RefCell::new(None),
-            poll_result: RefCell::new(None),
+            reconcile_timeouts: SyncCell::new(Vec::new()),
+            probe_faults: SyncCell::new(VecDeque::new()),
+            reconcile_result: SyncCell::new(None),
+            poll_result: SyncCell::new(None),
         }
     }
 }
@@ -313,7 +346,8 @@ impl Adapter for MockAdapter {
     fn reconcile(&self, call: &Call<'_>, _effect: &EffectRequest) -> ReduceResult<Observation> {
         self.reconcile_calls.fetch_add(1, Ordering::SeqCst);
         self.reconcile_timeouts.borrow_mut().push(call.timeout);
-        match self.probe_faults.borrow_mut().pop_front() {
+        let fault = self.probe_faults.borrow_mut().pop_front();
+        match fault {
             Some(ProbeFault::Error) => return Err(ReduceError::Invalid("injected probe failure")),
             Some(ProbeFault::Interrupt) => panic!("injected interruption inside reserved probe"),
             None => {}
@@ -377,13 +411,16 @@ scope_keys = ["repo"]
 struct MockHost {
     trust: VerifiedTrust,
     policy: ExecutionPolicy,
-    clock: RefCell<ClockEvidence>,
+    clock: SyncCell<ClockEvidence>,
     adapter: MockAdapter,
     cancel: AtomicBool,
     authorizations: AtomicUsize,
     tag_lookups: AtomicUsize,
     changed_tag_declaration: Option<OperationPin>,
-    response: RefCell<Option<DecisionResponse>>,
+    response: SyncCell<Option<DecisionResponse>>,
+    answer_delay_ms: AtomicI64,
+    /// Runs once while the host is being asked for a decision.
+    during_answer: SyncCell<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MockHost {
@@ -401,13 +438,15 @@ impl MockHost {
         Self {
             trust,
             policy,
-            clock: RefCell::new(clock),
+            clock: SyncCell::new(clock),
             adapter: MockAdapter::default(),
             cancel: AtomicBool::new(false),
             authorizations: AtomicUsize::new(0),
             tag_lookups: AtomicUsize::new(0),
             changed_tag_declaration: None,
-            response: RefCell::new(None),
+            response: SyncCell::new(None),
+            answer_delay_ms: AtomicI64::new(0),
+            during_answer: SyncCell::new(None),
         }
     }
 }
@@ -454,6 +493,10 @@ impl Host for MockHost {
         &self,
         _prepared: &approval::PreparedDecision,
     ) -> ReduceResult<Option<DecisionResponse>> {
+        self.clock.borrow_mut().utc_upper_ms += self.answer_delay_ms.load(Ordering::Relaxed);
+        if let Some(run) = self.during_answer.take() {
+            run();
+        }
         Ok(self
             .response
             .borrow()
@@ -786,6 +829,69 @@ workflow grant_exhaust_wf {
 }
 
 #[test]
+fn interrupted_teardown_keeps_the_obligation_of_a_trapping_exhaust_hook() {
+    let dir = tempdir().unwrap();
+    let source = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow exhaust_obligation_wf {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    divisor: Int
+  }
+  limits {
+    max_active_wall: 20m
+    max_wall: 1h
+    max_cost_usd: 1
+  }
+  hook register on_exhaust(target: tag_grant) for exhaust_obligation_wf {
+    obligation finish(on: always) {
+      step settle = call notify.send@1(recipient: policy.owners, message: "obligation_settled", timeout: 30s)
+    }
+    let trap = 1 / in.divisor
+  }
+  step wt = call git.checkout_worktree@1(repo: in.repo, branch: "main", issue_number: 1, timeout: 1m)
+  step tag_grant = grant(policy.owners) {
+    scope: { repo: in.repo }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 30m
+  }
+  step first = call git.tag@1(repo: in.repo, sha: wt.base_sha, grant: tag_grant, timeout: 1m)
+  step second = call git.tag@1(repo: in.repo, sha: first.commit_sha, grant: tag_grant, timeout: 1m)
+  outputs { commit: second.commit_sha }
+}
+"#;
+    let program = compile(dir.path(), source);
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let host = MockHost::new("exhaust_obligation_wf");
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run-exhaust-obligation",
+        "exhaust_obligation_wf",
+        &program.ir().ir_digest,
+    );
+    let inputs = json!({ "repo": REPO, "divisor": 0 });
+    let resume = |store: &mut Store| resume_suspend_workflow(&program, store, &run, &host, &inputs);
+
+    host.adapter.fail_notify.store(true, Ordering::SeqCst);
+    let interrupted = resume(&mut store).unwrap_err();
+    assert!(interrupted.stops_teardown(), "{interrupted:?}");
+    assert_eq!(store.unsettled_obligations(&run.run_id).unwrap().len(), 1);
+
+    // The resumed run fires the hook again, which restores the obligation for the teardown.
+    *host.adapter.reconcile_result.borrow_mut() = Some(json!({}));
+    let failed = resume(&mut store).unwrap_err();
+    assert!(!failed.stops_teardown(), "{failed:?}");
+    assert!(store.unsettled_obligations(&run.run_id).unwrap().is_empty());
+}
+
+#[test]
 fn obligation_settlement_enforcement_and_drain_hook() {
     let dir = tempdir().unwrap();
     let source = r#"afl 1
@@ -846,44 +952,163 @@ workflow obligation_wf {
         &["drained", "obligation_settled"]
     );
 
-    // 2. Failure path: obligation fails -> engine fails closed with ObligationUnsettled and leaves settled = false.
-    let store_fail_path = dir.path().join("store-fail.sqlite");
-    let mut store_fail = Store::create(&store_fail_path).unwrap();
-    let host_fail = MockHost::new("obligation_wf");
-    host_fail.adapter.fail_notify.store(true, Ordering::SeqCst);
-    let run_fail = admit_run(
-        &mut store_fail,
-        &host_fail.trust,
-        "run-ob-fail",
-        "obligation_wf",
+    // 2. Refused before launch: the engine fails closed with ObligationUnsettled.
+    // 3. Launched without a confirmed outcome: teardown stops, so a resume can reconcile it.
+    // Both leave settled = false.
+    for (name, launched) in [("refused", false), ("unconfirmed", true)] {
+        let mut store = Store::create(dir.path().join(format!("store-{name}.sqlite"))).unwrap();
+        let host = MockHost::new("obligation_wf");
+        if launched {
+            host.adapter.fail_notify.store(true, Ordering::SeqCst);
+        } else {
+            *host.adapter.refused_message.borrow_mut() = Some("obligation_settled".into());
+        }
+        let run = admit_run(
+            &mut store,
+            &host.trust,
+            name,
+            "obligation_wf",
+            &program.ir().ir_digest,
+        );
+        let err = program
+            .execute_admitted(
+                &mut store,
+                AdmittedExecution {
+                    run: &run,
+                    inputs: &json!({}),
+                    policy: &json!({}),
+                    env: &json!({}),
+                    execution: &host.policy,
+                },
+                &host,
+            )
+            .unwrap_err();
+        if launched {
+            assert!(
+                matches!(err, ReduceError::UncertainDispatch { .. }),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, ReduceError::ObligationUnsettled(ref name) if name == "release_lock"),
+                "{err:?}"
+            );
+        }
+        let frame = FrameKey::new("fk1:release_lock").unwrap();
+        assert_eq!(store.obligation_settled(name, &frame).unwrap(), Some(false));
+        assert_eq!(store.unsettled_obligations(name).unwrap(), vec![frame]);
+    }
+}
+
+#[test]
+fn a_recorded_grant_with_an_unsupported_scope_shape_keeps_the_run_resumable() {
+    let dir = tempdir().unwrap();
+    let source = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+workflow grant_shape_wf {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits {
+    max_active_wall: 20m
+    max_wall: 1h
+    max_cost_usd: 1
+  }
+  hook alert on_exhaust(target: tag_grant) for grant_shape_wf {
+    step sent = call notify.send@1(recipient: policy.owners, message: "obligation_settled", timeout: 30s)
+  }
+  obligation finish(on: always) {
+    step settle = call notify.send@1(recipient: policy.owners, message: "finished", timeout: 30s)
+  }
+  step wt = call git.checkout_worktree@1(repo: in.repo, branch: "main", issue_number: 1, timeout: 1m)
+  step tag_grant = grant(policy.owners) {
+    scope: { repo: in.repo }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 30m
+  }
+  step first = call git.tag@1(repo: in.repo, sha: wt.base_sha, grant: tag_grant, timeout: 1m)
+  step second = call git.tag@1(repo: in.repo, sha: first.commit_sha, grant: tag_grant, timeout: 1m)
+  outputs { commit: second.commit_sha }
+}
+"#;
+    let program = compile(dir.path(), source);
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&path).unwrap();
+    let host = MockHost::new("grant_shape_wf");
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run-grant-shape",
+        "grant_shape_wf",
         &program.ir().ir_digest,
     );
-    let err = program
-        .execute_admitted(
-            &mut store_fail,
-            AdmittedExecution {
-                run: &run_fail,
-                inputs: &json!({}),
-                policy: &json!({}),
-                env: &json!({}),
-                execution: &host_fail.policy,
-            },
-            &host_fail,
-        )
-        .unwrap_err();
+    let inputs = json!({ "repo": REPO });
+
+    // The adapter fails this one message: stop in the exhaust hook of the second call, which reads the grant again after a resume.
+    host.adapter.fail_notify.store(true, Ordering::SeqCst);
+    resume_suspend_workflow(&program, &mut store, &run, &host, &inputs).unwrap_err();
+    let changed = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE grants SET scope_jcs = ?1", [b"[]".as_slice()])
+        .unwrap();
+    assert_eq!(changed, 1);
+    *host.adapter.reconcile_result.borrow_mut() = Some(json!({}));
+
+    let error = resume_suspend_workflow(&program, &mut store, &run, &host, &inputs).unwrap_err();
+    assert!(error.stops_teardown(), "{error:?}");
     assert!(
-        matches!(err, ReduceError::ObligationUnsettled(ref name) if name == "release_lock"),
-        "expected ObligationUnsettled(\"release_lock\"), got {err:?}"
+        error.to_string().contains("recorded effect shape"),
+        "{error}"
     );
-    assert_eq!(
-        store_fail
-            .obligation_settled("run-ob-fail", &FrameKey::new("fk1:release_lock").unwrap())
-            .unwrap(),
-        Some(false)
+    assert_eq!(store.unsettled_obligations(&run.run_id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_drain_hook_in_the_body_of_a_drain_hook_is_not_registered() {
+    let dir = tempdir().unwrap();
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+
+workflow nested_drain_wf {
+  limits {
+    max_active_wall: 5m
+    max_wall: 10m
+    max_cost_usd: 1
+  }
+  // Hooks do not nest: a hook body runs its steps and registers no other hook.
+  hook outer on_drain() for nested_drain_wf {
+    hook inner on_drain() for nested_drain_wf {
+      step alert = call notify.send@1(recipient: policy.owners, message: "inner", timeout: 30s)
+    }
+    step alert = call notify.send@1(recipient: policy.owners, message: "outer", timeout: 30s)
+  }
+  hook second on_drain() for nested_drain_wf {
+    step alert = call notify.send@1(recipient: policy.owners, message: "second", timeout: 30s)
+  }
+  outputs { done: true }
+}
+"#;
+    let program = compile(dir.path(), source);
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let host = MockHost::new("nested_drain_wf");
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run-nested-drain",
+        "nested_drain_wf",
+        &program.ir().ir_digest,
     );
+    let outcome = resume_suspend_workflow(&program, &mut store, &run, &host, &json!({})).unwrap();
+    assert_eq!(outcome, RunOutcome::Succeeded(json!({ "done": true })));
     assert_eq!(
-        store_fail.unsettled_obligations("run-ob-fail").unwrap(),
-        vec![FrameKey::new("fk1:release_lock").unwrap()]
+        host.adapter.notify_messages.borrow().as_slice(),
+        &["outer", "second"]
     );
 }
 
@@ -2841,6 +3066,249 @@ fn delegated_grants_require_signed_workflow_scope_limits_group_and_targets() {
 }
 
 #[test]
+fn an_expired_unanimous_grant_decision_cancels_the_run() {
+    for expires_while_answering in [false, true] {
+        expired_unanimous_grant_decision(expires_while_answering);
+    }
+}
+
+fn expired_unanimous_grant_decision(expires_while_answering: bool) {
+    let dir = tempdir().unwrap();
+    let source = AUTHORITY_WORKFLOW.replace(
+        "grant(policy.owners)",
+        "grant(authority: all of policy.approvers)",
+    );
+    let program = compile(dir.path(), &source);
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let host = MockHost::with_trust(make_trust(
+        "grant_authority",
+        "approvers",
+        &delegated("grant_authority", "approvers"),
+    ));
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    let RunOutcome::Waiting(key) = execute_grant(&program, &mut store, &host, &run).unwrap() else {
+        panic!("the grant did not wait for its decision");
+    };
+    if expires_while_answering {
+        let (prepared, _) = approval::inspect(&store, &key).unwrap();
+        *host.response.borrow_mut() = Some(grant_response(
+            &prepared,
+            "approve",
+            &[(MAINTAINER, 4), (SECOND, 5)],
+        ));
+        host.answer_delay_ms.store(60_000, Ordering::Relaxed);
+    } else {
+        host.clock.borrow_mut().utc_upper_ms += 60_000;
+    }
+    assert_eq!(
+        execute_grant(&program, &mut store, &host, &run).unwrap(),
+        RunOutcome::Cancelled("decide_expired".into())
+    );
+    let grant = FrameKey::new("fk1:tag_grant").unwrap();
+    assert!(store.grant("run", &grant).unwrap().is_none());
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_grant_settled_by_another_process_during_the_answer_is_replayed() {
+    for expired in [false, true] {
+        grant_settled_during_the_answer(expired);
+    }
+}
+
+fn grant_settled_during_the_answer(expired: bool) {
+    let dir = tempdir().unwrap();
+    let source = AUTHORITY_WORKFLOW.replace(
+        "grant(policy.owners)",
+        "grant(authority: all of policy.approvers)",
+    );
+    let program = Arc::new(compile(dir.path(), &source));
+    let db_path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&db_path).unwrap();
+    let new_host = || {
+        MockHost::with_trust(make_trust(
+            "grant_authority",
+            "approvers",
+            &delegated("grant_authority", "approvers"),
+        ))
+    };
+    let host = new_host();
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    let RunOutcome::Waiting(key) = execute_grant(&program, &mut store, &host, &run).unwrap() else {
+        panic!("the grant did not wait for its decision");
+    };
+    let (prepared, _) = approval::inspect(&store, &key).unwrap();
+    let votes = [(MAINTAINER, 4), (SECOND, 5)];
+    host.response
+        .replace(Some(grant_response(&prepared, "approve", &votes)));
+
+    let winner = new_host();
+    if expired {
+        winner.clock.borrow_mut().utc_upper_ms += 60_000;
+        host.answer_delay_ms.store(60_000, Ordering::Relaxed);
+    }
+    winner
+        .response
+        .replace(Some(grant_response(&prepared, "approve", &votes)));
+    let won = Arc::new(SyncCell::new(None));
+    let (other, other_run, result) = (program.clone(), run.clone(), won.clone());
+    host.during_answer.replace(Some(Box::new(move || {
+        let mut store = Store::open(&db_path).unwrap();
+        let outcome = execute_grant(&other, &mut store, &winner, &other_run).unwrap();
+        result.replace(Some(outcome));
+    })));
+
+    let outcome = execute_grant(&program, &mut store, &host, &run).unwrap();
+    if expired {
+        assert_eq!(outcome, RunOutcome::Cancelled("decide_expired".into()));
+    }
+    assert_eq!(Some(outcome), won.take());
+    assert!(host.during_answer.borrow().is_none());
+    let grant = FrameKey::new("fk1:tag_grant").unwrap();
+    assert_eq!(store.grant("run", &grant).unwrap().is_some(), !expired);
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_issued_unanimous_grant_keeps_the_registrations_of_its_request_hook() {
+    let dir = tempdir().unwrap();
+    let source = AUTHORITY_WORKFLOW
+        .replace(
+            "grant(policy.owners)",
+            "grant(authority: all of policy.approvers)",
+        )
+        .replace(
+            "  step tag_grant =",
+            r#"  hook requested on_decision_requested() for grant_authority {
+    obligation after_request(on: always) {
+      let witness = true
+    }
+  }
+  step tag_grant ="#,
+        );
+    let program = compile(dir.path(), &source);
+    let grant = program.ir().opcodes.iter().find(|op| op.op == "grant");
+    assert_eq!(grant.unwrap().operands["authority"]["kind"], "all_of");
+    let db_path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&db_path).unwrap();
+    let host = MockHost::with_trust(make_trust(
+        "grant_authority",
+        "approvers",
+        &delegated("grant_authority", "approvers"),
+    ));
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    let RunOutcome::Waiting(key) = execute_grant(&program, &mut store, &host, &run).unwrap() else {
+        panic!("the grant did not wait for its decision");
+    };
+    let (prepared, _) = approval::inspect(&store, &key).unwrap();
+    let votes = [(MAINTAINER, 4), (SECOND, 5)];
+    host.response
+        .replace(Some(grant_response(&prepared, "approve", &votes)));
+    let obligation = FrameKey::new("fk1:tag_grant/$hook/requested/after_request").unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            execute_grant(&program, &mut store, &host, &run).unwrap(),
+            RunOutcome::Succeeded(_)
+        ));
+        assert_eq!(
+            store.obligation_settled("run", &obligation).unwrap(),
+            Some(true)
+        );
+        drop(store);
+        store = Store::open(&db_path).unwrap();
+    }
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_unanimous_grant_in_a_parallel_arm_keeps_the_writes_of_its_request_hook() {
+    let dir = tempdir().unwrap();
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow grant_authority {
+  policy { allowed_repos: List<git.RepoSlug> }
+  inputs { repo: git.RepoSlug within policy.allowed_repos }
+  limits { max_active_wall: 5m, max_wall: 10m, max_cost_usd: 1 }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  step tags = parallel(max_concurrency: 1) {
+    release: for_each repo in policy.allowed_repos with (max_items: 1) {
+      hook requested on_decision_requested() for grant_authority {
+        step note = call log.append_entry(idempotency_key: frame_key(), entry: "requested", timeout: 1s)
+      }
+      step tag_grant = grant(authority: all of policy.approvers) {
+        scope: { repo: in.repo }
+        targets: [git.tag@1]
+        max_sends: 1
+        expires: 1m
+      }
+      step tag = call git.tag@1(repo: in.repo, sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", grant: tag_grant, timeout: 1m)
+      yield tag.commit_sha
+    }
+  }
+  outputs { commits: tags.release }
+}
+"#;
+    let program = compile(dir.path(), source);
+    let db_path = dir.path().join("store.sqlite");
+    let mut store = Store::create(&db_path).unwrap();
+    let host = MockHost::with_trust(make_trust(
+        "grant_authority",
+        "approvers",
+        &delegated("grant_authority", "approvers"),
+    ));
+    let run = admit_run(
+        &mut store,
+        &host.trust,
+        "run",
+        "grant_authority",
+        &program.ir().ir_digest,
+    );
+    let RunOutcome::Waiting(key) = execute_grant(&program, &mut store, &host, &run).unwrap() else {
+        panic!("the grant did not wait for its decision");
+    };
+    let (prepared, _) = approval::inspect(&store, &key).unwrap();
+    let votes = [(MAINTAINER, 4), (SECOND, 5)];
+    host.response
+        .replace(Some(grant_response(&prepared, "approve", &votes)));
+    for _ in 0..2 {
+        assert!(matches!(
+            execute_grant(&program, &mut store, &host, &run).unwrap(),
+            RunOutcome::Succeeded(_)
+        ));
+        let entries: i64 = rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM memory_store WHERE kind = 'event_log'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(entries, 1);
+        drop(store);
+        store = Store::open(&db_path).unwrap();
+    }
+    assert_eq!(host.adapter.dispatches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn unanimous_decision_commits_grant_and_checkpoint_with_single_receipt_use() {
     let dir = tempdir().unwrap();
     let source = AUTHORITY_WORKFLOW.replace(
@@ -3002,7 +3470,7 @@ fn compiled_parent_receipt_binds_exact_grant_and_refuses_denial_and_expiry() {
   require approve is "yes" else cancel("declined")
   step tag_grant = grant(approve)"#,
     );
-    for choice in ["changed", "no", "expired", "yes"] {
+    for choice in ["changed", "no", "expired", "unused", "yes"] {
         let dir = tempdir().unwrap();
         let program = compile(dir.path(), &source);
         let db_path = dir.path().join("store.sqlite");
@@ -3052,15 +3520,46 @@ fn compiled_parent_receipt_binds_exact_grant_and_refuses_denial_and_expiry() {
                 );
                 execute_grant(&changed, &mut store, &host, &run)
             }
-            "expired" => {
+            "expired" | "unused" => {
+                if choice == "unused" {
+                    // The run stops after the approval's checkpoint and before the grant uses it.
+                    let db = rusqlite::Connection::open(&db_path).unwrap();
+                    db.execute_batch("CREATE TRIGGER stop_grant BEFORE INSERT ON checkpoints
+                        WHEN NEW.frame_key = 'fk1:tag_grant' BEGIN SELECT RAISE(ABORT, 'stop'); END;").unwrap();
+                    assert!(execute_grant(&program, &mut store, &host, &run).is_err());
+                    db.execute_batch("DROP TRIGGER stop_grant").unwrap();
+                    let approve = FrameKey::new("fk1:approve").unwrap();
+                    assert!(store.checkpoint("run", &approve).unwrap().is_some());
+                }
                 host.clock.borrow_mut().utc_upper_ms += 60_000;
+                if choice == "unused" {
+                    // An expired approval of another grant is refused, not reported as expired.
+                    let changed = compile(
+                        dir.path(),
+                        &source
+                            .replace("}, 1, 1m", "}, 2, 1m")
+                            .replace("max_sends: 1", "max_sends: 2"),
+                    );
+                    let refused = execute_grant(&changed, &mut store, &host, &run);
+                    assert!(
+                        matches!(
+                            refused,
+                            Err(ReduceError::Approval(approval::Error::Binding))
+                        ),
+                        "{refused:?}"
+                    );
+                }
                 execute_grant(&program, &mut store, &host, &run)
             }
             _ => execute_grant(&program, &mut store, &host, &run),
         };
         let frame = FrameKey::new("fk1:tag_grant").unwrap();
         match choice {
-            "changed" | "expired" => assert!(result.is_err(), "{result:?}"),
+            "changed" => assert!(result.is_err(), "{result:?}"),
+            "expired" | "unused" => assert_eq!(
+                result.unwrap(),
+                RunOutcome::Cancelled("decide_expired".into())
+            ),
             "no" => assert!(matches!(result.unwrap(), RunOutcome::Cancelled(_))),
             _ => assert!(matches!(result.unwrap(), RunOutcome::Succeeded(_))),
         }

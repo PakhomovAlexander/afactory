@@ -12,7 +12,7 @@ use afl_engine::{
         execute_cutover, infer_restart_step, reconcile_effect, recover_migration, verify_migration,
     },
     reducer::{
-        SourceExecution,
+        Outcome, Program, SourceExecution,
         execution::{AdmittedExecution, DispatchKind, ExecutionPolicy, OperationPin},
     },
     storage::{
@@ -286,7 +286,16 @@ fn effect_req(run_id: &str, frame: &str, effect_id: &str, idem: &str) -> EffectR
 }
 
 fn fetch_effect(run_id: &str, header: &RunHeader, ir: &Ir, cmd: &str) -> EffectRequest {
-    let frame = "fk1:fetch";
+    fetch_effect_at(run_id, header, ir, "fk1:fetch", cmd)
+}
+
+fn fetch_effect_at(
+    run_id: &str,
+    header: &RunHeader,
+    ir: &Ir,
+    frame: &str,
+    cmd: &str,
+) -> EffectRequest {
     let id = digest(
         &af_contracts::canonical_json::canonicalize(&json!([
             "afl/effect@1",
@@ -312,6 +321,1202 @@ fn fetch_checkpoint(value: &str) -> Vec<u8> {
         "control": {"transition": "bind", "value": value}
     }))
     .unwrap()
+}
+
+fn step_hook_ir(event: &str, scoped: bool) -> Ir {
+    let scope = if scoped { "scope/" } else { "" };
+    let mut ir = sample_ir("step_hooks", "captured", "publish");
+    let mut call = ir.opcodes.remove(0);
+    call.path = format!("{scope}finish/send");
+    let fetch = format!("{scope}fetch");
+    let body = format!("{fetch}/body");
+    call.operands["args"]["cmd"]["expression"] = json!({"ref": "message"});
+    let opcode = |path: &str, op: &str, operands: Value| {
+        serde_json::from_value(json!({"path": path, "op": op, "operands": operands})).unwrap()
+    };
+    let work_ref = if event == "on_error" {
+        "missing"
+    } else {
+        "message"
+    };
+    ir.opcodes = vec![
+        opcode(
+            "message",
+            "let",
+            json!({"expression": {"literal": "captured"}}),
+        ),
+        opcode(
+            "start",
+            "hook",
+            json!({"event": "on_step_start", "workflow": ir.workflow_id}),
+        ),
+        opcode(
+            "start/witness",
+            "let",
+            json!({"expression": {"ref": "message"}}),
+        ),
+        opcode(
+            &format!("{scope}finish"),
+            "hook",
+            json!({"event": event, "workflow": ir.workflow_id, "target": "fetch"}),
+        ),
+        opcode(
+            &format!("{scope}finish/witness"),
+            "let",
+            json!({"expression": {"ref": "message"}}),
+        ),
+        call,
+        opcode(
+            &fetch,
+            "branch",
+            json!({
+                "subject": {"expression": {"literal": true}},
+                "arms": [{"body": body, "guard": {"literal": true}}],
+            }),
+        ),
+        opcode(
+            &format!("{body}/work"),
+            "let",
+            json!({"expression": {"ref": work_ref}}),
+        ),
+        opcode(
+            &format!("{body}/end"),
+            "emit",
+            json!({"expression": {"ref": format!("{body}/work")}}),
+        ),
+        ir.opcodes.pop().unwrap(),
+    ];
+    if scoped {
+        ir.opcodes
+            .insert(3, opcode("scope", "subflow", json!({"args": {}})));
+        ir.edges[0].from = "scope".into();
+    }
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+    ir
+}
+
+#[test]
+fn cutover_copies_step_hook_checkpoints_and_replays_effect_bindings() {
+    for (event, scoped) in [
+        ("on_step_complete", false),
+        ("on_error", false),
+        ("on_step_complete", true),
+    ] {
+        let (_dir, mut store) = make_store();
+        let ir = step_hook_ir(event, scoped);
+        let fixture = AdmittedFixture::new(&ir.workflow_id);
+        let pin = fixture.pin(&ir);
+        let source = fixture.run(&ir, &pin, "source");
+        fixture.admit(&mut store, &source);
+
+        let fetch = if scoped { "scope/fetch" } else { "fetch" };
+        let start =
+            FrameKey::new(format!("fk1:{fetch}/$on_step_start/$hook/start/witness")).unwrap();
+        let registration = if scoped { "scope/finish" } else { "finish" };
+        let finish = format!("fk1:{fetch}/${event}/$hook/{registration}");
+        let witness = FrameKey::new(format!("{finish}/witness")).unwrap();
+        let suffix = FrameKey::new("fk1:publish/$on_step_start/$hook/start/witness").unwrap();
+        let bytes = fetch_checkpoint("captured");
+        for frame in [&start, &witness] {
+            store.record_checkpoint("source", frame, &bytes).unwrap();
+        }
+
+        let input = VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: &ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: Some(fixture.source(&source)),
+            new_ir: &ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "publish",
+            active_fence: None,
+        };
+        let inner_cut = verify_migration(
+            &store,
+            &VerificationInput {
+                from_step: &format!("{fetch}/body/work"),
+                ..input.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            inner_cut.prefix_checkpoints_to_copy,
+            [start.as_str().to_owned()]
+        );
+
+        if event == "on_step_complete" {
+            for frame in [
+                FrameKey::new(format!("fk1:{fetch}")).unwrap(),
+                suffix.clone(),
+            ] {
+                store.record_checkpoint("source", &frame, &bytes).unwrap();
+            }
+        }
+        if event == "on_error" {
+            let evidence = FrameKey::new(format!("{finish}/$error")).unwrap();
+            store
+                .record_checkpoint("source", &evidence, b"true")
+                .unwrap();
+        }
+        let effect = fetch_effect_at("source", &pin, &ir, &format!("{finish}/send"), "captured");
+        assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+        store
+            .record_reconciliation(&effect, &EffectState::Completed(br#""captured""#.to_vec()))
+            .unwrap();
+        store
+            .record_checkpoint("source", &effect.frame, &bytes)
+            .unwrap();
+        assert_eq!(
+            infer_restart_step(&store, "source", &ir, &ir).unwrap(),
+            "publish"
+        );
+        let request = CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: "publish".into(),
+            fence_owner_id: "owner".into(),
+        };
+        let target = fixture.run(&ir, &pin, "target");
+        execute_cutover(&mut store, &request, &input, fixture.target(&target), 100).unwrap();
+        for frame in [&start, &witness, &effect.frame] {
+            assert_eq!(
+                store.checkpoint("target", frame).unwrap().as_deref(),
+                Some(bytes.as_slice())
+            );
+        }
+        assert_eq!(store.checkpoint("target", &suffix).unwrap(), None);
+        assert!(store.list_run_effects("target").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn binding_replay_uses_settlement_at_the_step_hook_trigger() {
+    let (_dir, mut store) = make_store();
+    let mut ir = step_hook_ir("on_step_complete", false);
+    let fetch = ir.opcodes.iter().position(|op| op.path == "fetch").unwrap();
+    ir.opcodes.insert(
+        fetch,
+        serde_json::from_value(json!({
+            "path": "before", "op": "let", "operands": {"expression": {"literal": true}}
+        }))
+        .unwrap(),
+    );
+    let send = ir
+        .opcodes
+        .iter()
+        .position(|op| op.path == "finish/send")
+        .unwrap();
+    ir.opcodes.insert(
+        send,
+        serde_json::from_value(json!({
+            "path": "finish/check", "op": "require", "operands": {
+                "condition": {"settled": "before"},
+                "failure": {"action": "cancel", "reason": {"literal": "unsettled"}}
+            }
+        }))
+        .unwrap(),
+    );
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+
+    let fixture = AdmittedFixture::new(&ir.workflow_id);
+    let pin = fixture.pin(&ir);
+    let source = fixture.run(&ir, &pin, "source");
+    fixture.admit(&mut store, &source);
+    let effect = fetch_effect_at(
+        "source",
+        &pin,
+        &ir,
+        "fk1:fetch/$on_step_complete/$hook/finish/send",
+        "captured",
+    );
+    assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+    store
+        .record_reconciliation(&effect, &EffectState::Completed(br#""captured""#.to_vec()))
+        .unwrap();
+    let bytes = fetch_checkpoint("captured");
+    for frame in [FrameKey::new("fk1:fetch").unwrap(), effect.frame] {
+        store.record_checkpoint("source", &frame, &bytes).unwrap();
+    }
+    verify_migration(
+        &store,
+        &VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: &ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: Some(fixture.source(&source)),
+            new_ir: &ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "publish",
+            active_fence: None,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn binding_replay_stops_at_step_hook_exits() {
+    for event in ["on_step_start", "on_step_complete", "on_error"] {
+        for (action, separate_registration) in [
+            ("cancel", false),
+            ("escalate", false),
+            ("cancel", true),
+            ("escalate", true),
+        ] {
+            let (_dir, mut store) = make_store();
+            let mut ir = step_hook_ir(event, false);
+            let send = ir
+                .opcodes
+                .iter()
+                .position(|op| op.path == "finish/send")
+                .unwrap();
+            let mut unreachable = ir.opcodes[send].clone();
+            let registration = if separate_registration {
+                "later"
+            } else {
+                "finish"
+            };
+            unreachable.path = format!("{registration}/unreached");
+            ir.opcodes.insert(
+                send + 1,
+                serde_json::from_value(json!({
+                    "path": "finish/stop", "op": "require", "operands": {
+                        "condition": {"literal": false},
+                        "failure": {"action": action, "reason": {"literal": "stop"}}
+                    }
+                }))
+                .unwrap(),
+            );
+            let mut after_stop = send + 2;
+            if separate_registration {
+                let mut later = ir
+                    .opcodes
+                    .iter()
+                    .find(|op| op.path == "finish")
+                    .unwrap()
+                    .clone();
+                later.path = registration.into();
+                ir.opcodes.insert(after_stop, later);
+                after_stop += 1;
+            }
+            ir.opcodes.insert(after_stop, unreachable);
+            ir.ir_digest.clear();
+            ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+
+            let fixture = AdmittedFixture::new(&ir.workflow_id);
+            let pin = fixture.pin(&ir);
+            let source = fixture.run(&ir, &pin, "source");
+            fixture.admit(&mut store, &source);
+            let hook_frame = format!("fk1:fetch/${event}/$hook/finish");
+            let evidence = match event {
+                "on_step_complete" => Some((
+                    FrameKey::new("fk1:fetch").unwrap(),
+                    fetch_checkpoint("captured"),
+                )),
+                "on_error" => Some((
+                    FrameKey::new(format!("{hook_frame}/$error")).unwrap(),
+                    b"true".to_vec(),
+                )),
+                _ => None,
+            };
+            if let Some((frame, bytes)) = evidence {
+                store.record_checkpoint("source", &frame, &bytes).unwrap();
+            }
+            if separate_registration && event == "on_error" {
+                let evidence =
+                    FrameKey::new(format!("fk1:fetch/$on_error/$hook/{registration}/$error"))
+                        .unwrap();
+                store
+                    .record_checkpoint("source", &evidence, b"true")
+                    .unwrap();
+            }
+
+            let complete = |store: &mut Store, registration: &str, step: &str| {
+                let frame = format!("fk1:fetch/${event}/$hook/{registration}/{step}");
+                let effect = fetch_effect_at("source", &pin, &ir, &frame, "captured");
+                assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+                store
+                    .record_reconciliation(
+                        &effect,
+                        &EffectState::Completed(br#""captured""#.to_vec()),
+                    )
+                    .unwrap();
+                store
+                    .record_checkpoint("source", &effect.frame, &fetch_checkpoint("captured"))
+                    .unwrap();
+                frame
+            };
+            let before = complete(&mut store, "finish", "send");
+            let input = VerificationInput {
+                source_run_id: "source",
+                old_pin_digest: &pin.pin_digest,
+                new_pin_digest: &pin.pin_digest,
+                old_ir: &ir,
+                old_pin_bytes: &pin.bytes,
+                source_execution: Some(fixture.source(&source)),
+                new_ir: &ir,
+                new_pin_bytes: &pin.bytes,
+                from_step: "publish",
+                active_fence: None,
+            };
+            let report = verify_migration(&store, &input).unwrap();
+            assert!(report.prefix_checkpoints_to_copy.contains(&before));
+            let after = complete(&mut store, registration, "unreached");
+            let result = verify_migration(&store, &input);
+            assert!(
+                matches!(&result, Err(MigrationError::InvalidEffectReplay(detail))
+                    if detail.starts_with(after.as_str())
+                        && detail.contains("source step hook was not reached during binding replay")),
+                "{event}, {action}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cutover_replays_a_completed_forward_exhaust_hook() {
+    let (_dir, mut store) = make_store();
+    let mut ir = step_hook_ir("on_exhaust", false);
+    let fetch = ir.opcodes.iter().position(|op| op.path == "fetch").unwrap();
+    ir.opcodes[fetch].op = "revise".into();
+    ir.opcodes[fetch].operands = json!({
+        "initial": {"expression": {"literal": "initial"}},
+        "max_iterations": {"expression": {"literal": 1}},
+        "upper_bound": 1, "on_exhaust": "emit_state"
+    });
+    ir.opcodes.retain(|op| !op.path.starts_with("fetch/body/"));
+    ir.opcodes.insert(
+        fetch + 1,
+        serde_json::from_value(json!({
+            "path": "fetch/next", "op": "continue",
+            "operands": {"expression": {"ref": "message"}}
+        }))
+        .unwrap(),
+    );
+    let publish = ir.opcodes.pop().unwrap();
+    ir.opcodes.sort_by_key(|op| op.path.starts_with("finish"));
+    ir.opcodes.push(publish);
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+
+    let fixture = AdmittedFixture::new(&ir.workflow_id);
+    let pin = fixture.pin(&ir);
+    let source = fixture.run(&ir, &pin, "source");
+    fixture.admit(&mut store, &source);
+    let frame = "fk1:fetch/$hook/finish/send";
+    let effect = fetch_effect_at("source", &pin, &ir, frame, "captured");
+    assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+    store
+        .record_reconciliation(&effect, &EffectState::Completed(br#""captured""#.to_vec()))
+        .unwrap();
+    let bytes = fetch_checkpoint("captured");
+    for key in [FrameKey::new("fk1:fetch").unwrap(), effect.frame] {
+        store.record_checkpoint("source", &key, &bytes).unwrap();
+    }
+    let request = CutoverRequest {
+        migration_id: "migration".into(),
+        source_run_id: "source".into(),
+        target_run_id: "target".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: Some(fixture.source(&source)),
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    let target = fixture.run(&ir, &pin, "target");
+    execute_cutover(&mut store, &request, &input, fixture.target(&target), 100).unwrap();
+    assert_eq!(
+        store
+            .checkpoint("target", &FrameKey::new(frame).unwrap())
+            .unwrap(),
+        Some(bytes)
+    );
+}
+
+#[test]
+fn cutover_preserves_matching_and_skipped_step_filters() {
+    use afl_engine::reducer::Error;
+    use afl_ir::package::{self, LockMode};
+
+    let (dir, mut store) = make_store();
+    let path = dir.path().join("workflow.afl");
+    std::fs::write(
+        &path,
+        r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow inherited_filter {
+  inputs { original: Identifier, items: List<Text> }
+  limits { max_wall: 5m, max_active_wall: 5m }
+  hook stopping on_step_complete(in.original != "unmatched") for inherited_filter {
+    step trap = for item in in.items acc kept: Text = "" with (max_items: 1) {
+      emit kept + item
+    }
+  }
+  step work = call ready()
+  let later = work
+  outputs { done: later }
+}
+"#,
+    )
+    .unwrap();
+    let generated = package::load(&path, LockMode::Generate).unwrap();
+    std::fs::write(dir.path().join("afl.lock"), generated.lock_bytes()).unwrap();
+    let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
+    let program = Program::compile(&loaded, "workflow.afl").unwrap();
+    let ir = program.ir();
+    let hook = ir.opcodes.iter().find(|op| op.op == "hook").unwrap();
+    let filter = FrameKey::new(format!(
+        "fk1:work/$on_step_complete/$hook/{}/$filter",
+        hook.path
+    ))
+    .unwrap();
+    for (source, target, matched) in [("first", "second", false), ("third", "fourth", true)] {
+        let original = if matched { "matched" } else { "unmatched" };
+        let expect = |result: Result<Outcome, Error>| {
+            if matched {
+                assert!(matches!(
+                    result,
+                    Err(Error::Invalid("for source exceeds max_items"))
+                ));
+            } else {
+                assert_eq!(result.unwrap(), Outcome::Succeeded(json!({"done": true})));
+            }
+        };
+        expect(program.start(
+            &mut store,
+            source,
+            &json!({"original": original, "items": ["a", "b"]}),
+            &json!({}),
+        ));
+        let pin = store.run(source).unwrap().unwrap();
+        let input = VerificationInput {
+            source_run_id: source,
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: None,
+            new_ir: ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "later",
+            active_fence: None,
+        };
+        let request = CutoverRequest {
+            migration_id: format!("migration-{source}"),
+            source_run_id: source.into(),
+            target_run_id: target.into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: "later".into(),
+            fence_owner_id: "owner".into(),
+        };
+        execute_cutover(
+            &mut store,
+            &request,
+            &input,
+            TargetRunAdmission::structural(target, pin.clone()),
+            100,
+        )
+        .unwrap();
+        expect(program.resume(&mut store, target));
+        let decision = if matched {
+            b"true".as_slice()
+        } else {
+            b"false".as_slice()
+        };
+        assert_eq!(
+            store.checkpoint(target, &filter).unwrap().as_deref(),
+            Some(decision)
+        );
+    }
+}
+
+#[test]
+fn binding_replay_refuses_step_hooks_without_their_phase() {
+    for event in ["on_error", "on_step_complete", "on_step_start"] {
+        let (_dir, mut store) = make_store();
+        let mut ir = step_hook_ir(event, false);
+        if event == "on_step_start" {
+            ir.opcodes.retain(|op| !op.path.starts_with("fetch/body/"));
+            let index = ir.opcodes.iter().position(|op| op.path == "fetch").unwrap();
+            ir.opcodes[index].op = "call".into();
+            ir.opcodes[index].operands = json!({"operation": FETCH});
+            ir.opcodes.insert(
+                index,
+                serde_json::from_value(json!({
+                    "path": "fetch/approval", "op": "decide", "operands": {}
+                }))
+                .unwrap(),
+            );
+            ir.ir_digest.clear();
+            ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+        }
+        let fixture = AdmittedFixture::new(&ir.workflow_id);
+        let pin = fixture.pin(&ir);
+        let source = fixture.run(&ir, &pin, "source");
+        fixture.admit(&mut store, &source);
+        if event == "on_error" {
+            store
+                .record_checkpoint(
+                    "source",
+                    &FrameKey::new("fk1:fetch").unwrap(),
+                    &fetch_checkpoint("captured"),
+                )
+                .unwrap();
+        }
+        let effect = fetch_effect_at(
+            "source",
+            &pin,
+            &ir,
+            &format!("fk1:fetch/${event}/$hook/finish/send"),
+            "captured",
+        );
+        assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+        store
+            .record_reconciliation(&effect, &EffectState::Completed(br#""captured""#.to_vec()))
+            .unwrap();
+        store
+            .record_checkpoint("source", &effect.frame, &fetch_checkpoint("captured"))
+            .unwrap();
+        let input = VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: &ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: Some(fixture.source(&source)),
+            new_ir: &ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "publish",
+            active_fence: None,
+        };
+        assert!(
+            matches!(
+                verify_migration(&store, &input),
+                Err(MigrationError::InvalidEffectReplay(detail)) if detail.contains("source step hook phase")
+            ),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn cutover_rejects_changed_run_default() {
+    assert_restart_refuses_run_default("", "input `label` resolves to a different value");
+}
+
+#[test]
+fn cutover_checks_run_default_against_target_allowlist() {
+    assert_restart_refuses_run_default(
+        " within policy.labels",
+        "target workflow inputs: invalid input outside allowlist",
+    );
+}
+
+fn assert_restart_refuses_run_default(constraint: &str, expected: &str) {
+    use afl_ir::package::{self, LockMode};
+
+    let (dir, mut store) = make_store();
+    let path = dir.path().join("workflow.afl");
+    std::fs::write(
+        &path,
+        format!(
+            r#"afl 1
+workflow run_label {{
+  policy {{ labels: List<Text> }}
+  inputs {{ label: Text{constraint} = run.id }}
+  let saved = in.label
+  let read_again = in.label
+  outputs {{ saved: saved, latest: read_again }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let generated = package::load(&path, LockMode::Generate).unwrap();
+    std::fs::write(dir.path().join("afl.lock"), generated.lock_bytes()).unwrap();
+    let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
+    let program = afl_engine::reducer::Program::compile(&loaded, "workflow.afl").unwrap();
+    let policy = json!({"labels": ["source"]});
+    assert_eq!(
+        program
+            .start(&mut store, "source", &json!({}), &policy)
+            .unwrap(),
+        afl_engine::reducer::Outcome::Succeeded(json!({"saved": "source", "latest": "source"}))
+    );
+    let pin = store.run("source").unwrap().unwrap();
+    let request = CutoverRequest {
+        migration_id: "migration".into(),
+        source_run_id: "source".into(),
+        target_run_id: "target".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "read_again".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: program.ir(),
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: program.ir(),
+        new_pin_bytes: &pin.bytes,
+        from_step: "read_again",
+        active_fence: None,
+    };
+    let dry_run = input.verify_for_target(&store, "target").unwrap_err();
+    assert!(
+        matches!(&dry_run, MigrationError::PinIncompatible(detail) if detail.contains(expected)),
+        "{dry_run}"
+    );
+    let err = execute_cutover(
+        &mut store,
+        &request,
+        &input,
+        TargetRunAdmission::structural("target", pin.clone()),
+        100,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, MigrationError::PinIncompatible(detail) if detail.contains(expected)),
+        "{err}"
+    );
+    assert!(store.run("target").unwrap().is_none());
+}
+
+#[test]
+fn cutover_rejects_a_changed_run_id_in_the_copied_prefix() {
+    let error = cutover_with_run_metadata("run.id", true).unwrap_err();
+    assert!(matches!(error, MigrationError::PrefixDivergence { step, .. } if step == "saved"));
+    assert_eq!(
+        cutover_with_run_metadata("run.started_by", true)
+            .unwrap()
+            .copied_checkpoints,
+        1
+    );
+}
+
+#[test]
+fn cutover_rejects_a_run_id_read_after_the_cut_in_a_copied_subflow() {
+    let (_dir, mut store) = make_store();
+    let ir = afl_ir::compile(
+        "metadata.afl",
+        r#"afl 1
+subflow pick() -> Identifier {
+  let cursor = true
+  emit run.id
+}
+workflow run_metadata {
+  inputs { repo: Text }
+  step saved = call pick()
+  outputs { result: saved }
+}
+"#,
+    )
+    .unwrap()
+    .ir;
+    let pin = header(&ir);
+    store.record_run("source", &pin).unwrap();
+    store
+        .record_checkpoint(
+            "source",
+            &FrameKey::new("fk1:saved").unwrap(),
+            &fetch_checkpoint("source"),
+        )
+        .unwrap();
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "saved/cursor",
+        active_fence: None,
+    };
+    assert_eq!(
+        verify_migration(&store, &input)
+            .unwrap()
+            .prefix_checkpoints_to_copy,
+        ["fk1:saved"]
+    );
+    assert!(matches!(
+        input.verify_for_target(&store, "target"),
+        Err(MigrationError::PrefixDivergence { detail, .. })
+            if detail == "run.id differs under the target run"
+    ));
+}
+
+#[test]
+fn cutover_uses_explicit_inputs_without_an_execution_declaration() {
+    assert_eq!(
+        cutover_with_run_metadata("run.requested_by", false)
+            .unwrap()
+            .copied_checkpoints,
+        1
+    );
+}
+
+fn cutover_with_run_metadata(
+    reference: &str,
+    with_execution: bool,
+) -> Result<afl_engine::migration::CutoverCommitResult, MigrationError> {
+    let (_dir, mut store) = make_store();
+    let source_text = format!(
+        r#"afl 1
+workflow run_metadata {{
+  inputs {{ who: Principal = run.started_by }}
+  let saved = {reference}
+  let read_again = {{ prior: saved, explicit: in.who }}
+  outputs {{ result: read_again }}
+}}
+"#,
+    );
+    let ir = afl_ir::compile("metadata.afl", &source_text).unwrap().ir;
+    let mut fixture = AdmittedFixture::new(&ir.workflow_id);
+    fixture.inputs = json!({"who": "principal:explicit@example.test"});
+    let pin = fixture.pin(&ir);
+    let source = fixture.run(&ir, &pin, "source");
+    let target = fixture.run(&ir, &pin, "target");
+    fixture.admit(&mut store, &source);
+    let saved = if reference == "run.id" {
+        "source"
+    } else {
+        ACTOR
+    };
+    store
+        .record_checkpoint(
+            &source.run_id,
+            &FrameKey::new("fk1:saved").unwrap(),
+            &fetch_checkpoint(saved),
+        )
+        .unwrap();
+    let attested = if with_execution {
+        fixture.source(&source)
+    } else {
+        SourceExecution::bindings_only(
+            &source,
+            &fixture.inputs,
+            &fixture.empty,
+            &fixture.empty,
+            fixture.trust.owners(),
+            None,
+        )
+    };
+    let request = CutoverRequest {
+        migration_id: "migration".into(),
+        source_run_id: source.run_id.clone(),
+        target_run_id: target.run_id.clone(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "read_again".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let input = VerificationInput {
+        source_run_id: &source.run_id,
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: Some(attested),
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: &request.from_step,
+        active_fence: None,
+    };
+    execute_cutover(&mut store, &request, &input, fixture.target(&target), 100)
+}
+
+#[test]
+fn cutover_accepts_unchanged_run_dependent_cost_cap() {
+    let (_dir, mut store) = make_store();
+    let ir = afl_ir::compile(
+        "budget.afl",
+        r#"afl 1
+workflow budget_wf {
+  inputs { budget: Int<1..2> = match run.started_by { _ => { emit 1 } } }
+  limits { max_wall: 2m, max_active_wall: 2m, max_cost_usd: in.budget }
+  let saved = in.budget
+  let read_again = in.budget
+  outputs { saved: saved, latest: read_again }
+}
+"#,
+    )
+    .unwrap()
+    .ir;
+    let mut fixture = AdmittedFixture::new(&ir.workflow_id);
+    fixture.inputs = json!({});
+    let pin = fixture.pin(&ir);
+    let source = fixture.run(&ir, &pin, "source");
+    let target = fixture.run(&ir, &pin, "target");
+    fixture.admit(&mut store, &source);
+    let result = execute_cutover(
+        &mut store,
+        &CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: "read_again".into(),
+            fence_owner_id: "owner".into(),
+        },
+        &VerificationInput {
+            source_run_id: "source",
+            old_pin_digest: &pin.pin_digest,
+            new_pin_digest: &pin.pin_digest,
+            old_ir: &ir,
+            old_pin_bytes: &pin.bytes,
+            source_execution: Some(fixture.source(&source)),
+            new_ir: &ir,
+            new_pin_bytes: &pin.bytes,
+            from_step: "read_again",
+            active_fence: None,
+        },
+        fixture.target(&target),
+        100,
+    )
+    .unwrap();
+    assert_eq!(result.record.state, CutoverState::Committed);
+}
+
+const NESTED_TEARDOWN_SOURCE: &str = r#"afl 1
+workflow nested_teardown {
+  inputs { first: Bool }
+  limits { max_wall: 5m, max_active_wall: 5m }
+  step picked = branch in.first {
+    true => {
+      let restart_here = 41
+      obligation outer(on: always) {
+        obligation inner(on: always) {
+          hook notice on_drain() for nested_teardown {
+            let hook_witness = "hook"
+          }
+          obligation finish(on: always) {
+            let obligation_witness = "obligation"
+          }
+        }
+      }
+      emit restart_here
+    }
+    else => { emit 0 }
+  }
+  hook alternate on_drain() for nested_teardown { let alternate_witness = true }
+  outputs { picked: picked }
+}
+"#;
+
+const NESTED_OUTER: &str = "fk1:picked/$arm0/outer";
+const NESTED_INNER: &str = "fk1:picked/$arm0/outer/inner";
+const NESTED_FINISH: &str = "fk1:picked/$arm0/outer/inner/finish";
+
+fn nested_teardown_program(source: &str) -> Program {
+    use afl_ir::package::{self, LockMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workflow.afl");
+    std::fs::write(&path, source).unwrap();
+    let generated = package::load(&path, LockMode::Generate).unwrap();
+    std::fs::write(dir.path().join("afl.lock"), generated.lock_bytes()).unwrap();
+    let loaded = package::load(&path, LockMode::Pinned(generated.closure_digest())).unwrap();
+    Program::compile(&loaded, "workflow.afl").unwrap()
+}
+
+fn seed_nested_teardown(
+    store: &mut Store,
+    program: &Program,
+    hook_path: Option<&str>,
+) -> RunHeader {
+    program
+        .start(store, "seed", &json!({"first": true}), &json!({}))
+        .unwrap();
+    let pin = store.run("seed").unwrap().unwrap();
+    store.record_run("source", &pin).unwrap();
+    for path in ["fk1:picked", NESTED_OUTER, NESTED_INNER] {
+        let frame = FrameKey::new(path).unwrap();
+        let mut bytes = store.checkpoint("seed", &frame).unwrap().unwrap();
+        if let Some(hook_path) = hook_path.filter(|_| path == NESTED_INNER) {
+            let mut checkpoint: Value = serde_json::from_slice(&bytes).unwrap();
+            checkpoint["drain_hooks"][0]["path"] = json!(hook_path);
+            bytes = serde_json::to_vec(&checkpoint).unwrap();
+        }
+        store.record_checkpoint("source", &frame, &bytes).unwrap();
+    }
+    for (path, name, settled) in [
+        (NESTED_OUTER, "outer", true),
+        (NESTED_INNER, "inner", true),
+        (NESTED_FINISH, "finish", false),
+    ] {
+        let frame = FrameKey::new(path).unwrap();
+        store
+            .register_obligation("source", name, &frame, "always")
+            .unwrap();
+        if settled {
+            store.mark_obligation_settled("source", &frame).unwrap();
+        }
+    }
+    pin
+}
+
+fn nested_teardown_input<'a>(program: &'a Program, pin: &'a RunHeader) -> VerificationInput<'a> {
+    VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: program.ir(),
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: program.ir(),
+        new_pin_bytes: &pin.bytes,
+        from_step: "picked/$arm0/restart_here",
+        active_fence: None,
+    }
+}
+
+#[test]
+fn restarted_cleanup_shares_the_memory_of_the_run() {
+    assert_restarted_registration_memory("cleanup(on: always)", None);
+}
+
+#[test]
+fn restarted_obligation_shares_the_memory_of_the_run() {
+    assert_restarted_registration_memory("obligation finish(on: always)", Some("finish"));
+}
+
+fn assert_restarted_registration_memory(registration: &str, obligation: Option<&str>) {
+    use afl_engine::storage::MemoryScopeKey;
+
+    let source = r#"afl 1
+workflow restart_memory {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  policy { org_ns: Text }
+  memory local_kv : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  memory entity_kv : KeyValue<Text, Text> {
+    scope: entity("example")
+    min_trust: Untrusted
+  }
+  step write_prefix = call local_kv.put(key: "prefix", value: "before", timeout: 1m)
+  step picked = branch true {
+    true => {
+      REGISTER {
+        step local_write = call local_kv.put(key: "teardown", value: "written", timeout: 1m)
+        step entity_write = call entity_kv.put(key: "teardown", value: "written", timeout: 1m)
+      }
+      emit true
+    }
+    else => { emit false }
+  }
+  let restart_here = picked
+  step body_write = call local_kv.put(key: "body", value: "after", timeout: 1m)
+  outputs { done: restart_here }
+}
+"#;
+    let program = nested_teardown_program(&source.replace("REGISTER", registration));
+    let (_seed_dir, mut seed) = make_store();
+    let (_dir, mut store) = make_store();
+    let expected = Outcome::Succeeded(json!({"done": true}));
+    assert_eq!(
+        program
+            .start(&mut seed, "source", &json!({}), &json!({"org_ns": "acme"}))
+            .unwrap(),
+        expected
+    );
+    let pin = seed.run("source").unwrap().unwrap();
+
+    // Stage the source at the branch checkpoint, before any teardown runs.
+    store.record_run("source", &pin).unwrap();
+    for path in [
+        "fk1:local_kv",
+        "fk1:entity_kv",
+        "fk1:write_prefix",
+        "fk1:picked",
+    ] {
+        let frame = FrameKey::new(path).unwrap();
+        let bytes = seed.checkpoint("source", &frame).unwrap().unwrap();
+        store.record_checkpoint("source", &frame, &bytes).unwrap();
+    }
+    if let Some(name) = obligation {
+        let frame = FrameKey::new(format!("fk1:picked/$arm0/{name}")).unwrap();
+        store
+            .register_obligation("source", name, &frame, "always")
+            .unwrap();
+    }
+    let source_scope = MemoryScopeKey::for_run("source").unwrap();
+    store
+        .memory_kv_put(&source_scope, "local_kv", br#""prefix""#, br#""before""#)
+        .unwrap();
+    let input = VerificationInput {
+        from_step: "restart_here",
+        ..nested_teardown_input(&program, &pin)
+    };
+    execute_cutover(
+        &mut store,
+        &CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: input.from_step.into(),
+            fence_owner_id: "owner".into(),
+        },
+        &input,
+        TargetRunAdmission::structural("target", pin.clone()),
+        100,
+    )
+    .unwrap();
+    assert_eq!(program.resume(&mut store, "target").unwrap(), expected);
+    let frame = FrameKey::new("fk1:picked").unwrap();
+    assert_eq!(
+        store.checkpoint("target", &frame).unwrap(),
+        store.checkpoint("source", &frame).unwrap()
+    );
+
+    // A restart copies the memory declaration, so the main body and the teardown of the
+    // restarted run continue with the rows written before it.
+    let rows = store.memory_kv_entries(&source_scope, "local_kv").unwrap();
+    let keys: Vec<_> = rows.iter().map(|(key, _)| key.as_slice()).collect();
+    assert_eq!(
+        keys,
+        [br#""body""#.as_slice(), br#""prefix""#, br#""teardown""#]
+    );
+    let target_scope = MemoryScopeKey::for_run("target").unwrap();
+    assert!(
+        store
+            .memory_kv_entries(&target_scope, "local_kv")
+            .unwrap()
+            .is_empty()
+    );
+    let entity_scope = MemoryScopeKey::for_entity("acme", br#""example""#).unwrap();
+    let shared = store
+        .memory_kv_get(&entity_scope, "entity_kv", br#""teardown""#)
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared.value, br#""written""#);
+    assert_eq!(shared.version, 1);
+}
+
+#[test]
+fn restart_replays_nested_obligation_and_drain_hook_once() {
+    let (_dir, mut store) = make_store();
+    let program = nested_teardown_program(NESTED_TEARDOWN_SOURCE);
+    let pin = seed_nested_teardown(&mut store, &program, None);
+    let input = nested_teardown_input(&program, &pin);
+    let cutover = execute_cutover(
+        &mut store,
+        &CutoverRequest {
+            migration_id: "migration".into(),
+            source_run_id: "source".into(),
+            target_run_id: "target".into(),
+            old_pin_digest: pin.pin_digest.clone(),
+            new_pin_digest: pin.pin_digest.clone(),
+            from_step: input.from_step.into(),
+            fence_owner_id: "owner".into(),
+        },
+        &input,
+        TargetRunAdmission::structural("target", pin.clone()),
+        100,
+    )
+    .unwrap();
+    assert_eq!(
+        cutover.verification.prefix_checkpoints_to_copy,
+        ["fk1:picked", NESTED_OUTER, NESTED_INNER].map(str::to_owned),
+    );
+    let finish = FrameKey::new(NESTED_FINISH).unwrap();
+    assert_eq!(
+        store.obligation_settled("target", &finish).unwrap(),
+        Some(false),
+    );
+
+    let expected = Outcome::Succeeded(json!({"picked": 41}));
+    assert_eq!(program.resume(&mut store, "target").unwrap(), expected);
+    for (path, value) in [
+        (
+            "fk1:$drain/$hook/picked/$arm0/outer/inner/notice/hook_witness",
+            "hook",
+        ),
+        (
+            "fk1:picked/$arm0/outer/inner/finish/obligation_witness",
+            "obligation",
+        ),
+    ] {
+        let frame = FrameKey::new(path).unwrap();
+        let bytes = store.checkpoint("target", &frame).unwrap().unwrap();
+        let checkpoint: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(checkpoint["control"]["value"], value);
+    }
+    assert_eq!(
+        store.obligation_settled("target", &finish).unwrap(),
+        Some(true),
+    );
+    let checkpoints = store.list_checkpoints("target").unwrap();
+    assert_eq!(program.resume(&mut store, "target").unwrap(), expected);
+    assert_eq!(store.list_checkpoints("target").unwrap(), checkpoints);
+}
+
+#[test]
+fn restart_rejects_changed_registration_in_nested_checkpoint() {
+    let (_dir, mut store) = make_store();
+    let old = nested_teardown_program(NESTED_TEARDOWN_SOURCE);
+    let new = nested_teardown_program(&NESTED_TEARDOWN_SOURCE.replace(
+        "let alternate_witness = true",
+        "let alternate_witness = false",
+    ));
+    // Use a separate hook opcode to exercise validation of the inner checkpoint itself.
+    let old_pin = seed_nested_teardown(&mut store, &old, Some("alternate"));
+    new.start(
+        &mut store,
+        "pin-fixture",
+        &json!({"first": true}),
+        &json!({}),
+    )
+    .unwrap();
+    let new_pin = store.run("pin-fixture").unwrap().unwrap();
+    let input = nested_teardown_input(&old, &old_pin);
+    verify_migration(&store, &input).unwrap();
+    let result = verify_migration(
+        &store,
+        &VerificationInput {
+            new_pin_digest: &new_pin.pin_digest,
+            new_ir: new.ir(),
+            new_pin_bytes: &new_pin.bytes,
+            ..input
+        },
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(MigrationError::PrefixDivergence { step, detail })
+                if step == "alternate" && detail.contains(NESTED_INNER)
+        ),
+        "{result:?}",
+    );
 }
 
 #[test]
@@ -507,6 +1712,41 @@ fn four_state_cutover_commits_prefix_checkpoints_and_fences_source_permanently()
         store.reserve_effect(&stale_eff),
         Err(StoreError::RunFenced)
     ));
+}
+
+#[test]
+fn verify_refuses_misbound_step_hook_checkpoints() {
+    let ir = step_hook_ir("on_step_complete", false);
+    let pin = header(&ir);
+    let input = VerificationInput {
+        source_run_id: "source",
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: None,
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: "publish",
+        active_fence: None,
+    };
+    for path in [
+        "fk1:fetch/$on_error/$hook/finish/witness",
+        "fk1:publish/$on_step_complete/$hook/finish/witness",
+        "fk1:fetch/body/work/$on_step_start/$hook/start/witness",
+    ] {
+        let (_dir, mut store) = make_store();
+        store.record_run("source", &pin).unwrap();
+        let frame = FrameKey::new(path).unwrap();
+        store
+            .record_checkpoint("source", &frame, &fetch_checkpoint("captured"))
+            .unwrap();
+        assert!(matches!(
+            verify_migration(&store, &input),
+            Err(MigrationError::InvalidEffectReplay(detail))
+                if detail == format!("{path}: unbound replay checkpoint")
+        ));
+    }
 }
 
 #[test]
@@ -1184,6 +2424,11 @@ fn public_cutover_paths_refuse_completed_effects_without_prefix_replay() {
             store
                 .record_checkpoint("source", &effect.frame, bytes)
                 .unwrap();
+        }
+        if case == "wrong-authority" {
+            // A recorded teardown failure must not hide the effect or drop the fence.
+            let frame = FrameKey::new(afl_engine::reducer::TEARDOWN_FAILURE_FRAME).unwrap();
+            store.record_checkpoint("source", &frame, b"{}").unwrap();
         }
         drop(store);
         let mut store = Store::open(dir.path().join("afl-store.sqlite")).unwrap();
@@ -2183,5 +3428,144 @@ signature = "ed25519:{signature}"
     assert_eq!(
         store.checkpoint("run-3", &eval_frame).unwrap().as_deref(),
         Some(checkpoint_bytes.as_slice())
+    );
+}
+
+#[test]
+fn cutover_reconciles_a_launched_union_argument() {
+    use afl_engine::reducer::{
+        Result,
+        execution::{Adapter, Call, ClockSample, Host, Observation},
+        reconcile_cutover_effects,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    struct UnionHost<'a> {
+        fixture: &'a AdmittedFixture,
+        cancelled: AtomicBool,
+    }
+    impl Host for UnionHost<'_> {
+        fn trust(&self) -> &VerifiedTrust {
+            &self.fixture.trust
+        }
+        fn clock(&self) -> Result<ClockSample> {
+            Ok(ClockSample {
+                evidence: self.fixture.execution.origin.clone(),
+                observed_utc_ms: 0,
+            })
+        }
+        fn revoked(&self) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
+        }
+        fn cancellation(&self) -> &AtomicBool {
+            &self.cancelled
+        }
+        fn adapter(&self, call: &Call<'_>) -> Result<(&dyn Adapter, &OperationPin)> {
+            Ok((self, &self.fixture.execution.operations[call.operation]))
+        }
+        fn authorize(&self, _: &RunContext, _: &Call<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+    impl Adapter for UnionHost<'_> {
+        fn dispatch(&self, _: &Call<'_>, _: &EffectRequest) -> Result<Value> {
+            panic!("cutover redispatched the call");
+        }
+        fn reconcile(&self, call: &Call<'_>, _: &EffectRequest) -> Result<Observation> {
+            assert_eq!(call.arguments["cmd"]["type"]["value"], "Int");
+            assert_eq!(call.arguments["cmd"]["value"], 7);
+            Ok(Observation::Completed(json!("done")))
+        }
+    }
+
+    let (dir, mut store) = make_store();
+    let mut ir = afl_ir::compile(
+        "union_replay.afl",
+        r#"afl 1
+workflow union_replay {
+  inputs { repo: Text }
+  limits { max_wall: 2m, max_active_wall: 2m }
+  let saved: Int | Text = 7
+  let fetch = saved
+  let publish = true
+  outputs { result: fetch, ready: publish }
+}
+"#,
+    )
+    .unwrap()
+    .ir;
+    let opcode = ir.opcodes.iter_mut().find(|op| op.path == "fetch").unwrap();
+    opcode.op = "call".into();
+    opcode.operands = json!({
+        "operation": FETCH,
+        "args": {"cmd": {"expression": {"ref": "saved"}, "ty": {
+            "kind": "union", "value": [
+                {"kind": "scalar", "value": "Int"}, {"kind": "scalar", "value": "Text"}
+            ]
+        }}},
+        "timing": {"timeout_ms": 100},
+        "result_type": {"kind": "scalar", "value": "Text"}
+    });
+    ir.ir_digest.clear();
+    ir.ir_digest = digest(&serde_json::to_vec(&ir).unwrap());
+    let fixture = AdmittedFixture::new(&ir.workflow_id);
+    let pin = fixture.pin(&ir);
+    let run = fixture.run(&ir, &pin, "source");
+    fixture.admit(&mut store, &run);
+    let mut effect = fetch_effect(&run.run_id, &pin, &ir, "unused");
+    let mut binding: Value = serde_json::from_slice(&effect.consumer.args_jcs).unwrap();
+    binding["business_args"]["cmd"] = json!({"$i64": "7"});
+    effect.consumer.args_jcs = af_contracts::canonical_json::canonicalize(&binding).unwrap();
+    assert_eq!(store.reserve_effect(&effect).unwrap(), Reservation::Send);
+    // The process stopped after it launched the call and before it recorded a result.
+    rusqlite::Connection::open(dir.path().join("afl-store.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO operation_attempts
+                 (authority_id, effect_id, run_id, cost_microusd, tokens,
+                  reserved_cost_microusd, reserved_tokens, launched, usage_reported)
+             VALUES (?1, ?2, ?3, 0, 0, 0, 0, 1, 0)",
+            (
+                &effect.key.authority_instance_id,
+                &effect.key.effect_id,
+                &effect.run_id,
+            ),
+        )
+        .unwrap();
+
+    let request = CutoverRequest {
+        migration_id: "migration".into(),
+        source_run_id: run.run_id.clone(),
+        target_run_id: "target".into(),
+        old_pin_digest: pin.pin_digest.clone(),
+        new_pin_digest: pin.pin_digest.clone(),
+        from_step: "publish".into(),
+        fence_owner_id: "owner".into(),
+    };
+    let source = fixture.source(&run);
+    let input = VerificationInput {
+        source_run_id: &run.run_id,
+        old_pin_digest: &pin.pin_digest,
+        new_pin_digest: &pin.pin_digest,
+        old_ir: &ir,
+        old_pin_bytes: &pin.bytes,
+        source_execution: Some(source),
+        new_ir: &ir,
+        new_pin_bytes: &pin.bytes,
+        from_step: &request.from_step,
+        active_fence: None,
+    };
+    let target = fixture.run(&ir, &pin, "target");
+    let pending = begin_cutover(&mut store, &request, &input, &fixture.target(&target), 0).unwrap();
+    let active =
+        enter_reconciling(&mut store, "migration", "owner", pending.fence_epoch, 0).unwrap();
+    let host = UnionHost {
+        fixture: &fixture,
+        cancelled: AtomicBool::new(false),
+    };
+    reconcile_cutover_effects(&ir, &mut store, &active, &source, &pin.bytes, &host).unwrap();
+    assert_eq!(
+        store.effect(&effect.key).unwrap().unwrap().1,
+        EffectState::Completed(br#""done""#.to_vec())
     );
 }

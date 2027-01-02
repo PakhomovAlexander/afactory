@@ -21,6 +21,7 @@ use std::{
 };
 
 use af_connector::Error;
+use afl_engine::reducer;
 use afl_ir::value::ArtifactRef;
 use serde::Deserialize;
 use serde_json::Value;
@@ -28,7 +29,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use super::{LocalGit, digest};
-use crate::lang::lifecycle::open_regular;
+use crate::lang::lifecycle::{io_unavailable, open_regular};
 
 const REPO_TREE_MEDIA: &str = "application/vnd.afl.local-tree+json";
 const DIR_REF_MEDIA: &str = "application/vnd.afl.fs-dir+json";
@@ -39,6 +40,15 @@ pub(super) struct MaterializedWorkspace {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) cwd: PathBuf,
     expected_digest: String,
+}
+
+/// The tree is read-only while an agent runs. Its directories must be writable again before
+/// `TempDir` can remove them, or a full copy of the repository stays behind.
+#[cfg(unix)]
+impl Drop for MaterializedWorkspace {
+    fn drop(&mut self) {
+        let _ = make_directories_writable(&self.root_path);
+    }
 }
 
 /// Fail-closed pre-dispatch probe verifying kernel-enforced, credential-free,
@@ -2388,14 +2398,14 @@ pub(super) fn build_native_cli_confined_command(
         use std::os::unix::fs::PermissionsExt;
 
         let bwrap = Path::new("/usr/bin/bwrap");
-        if !bwrap.is_file() {
+        if !installed_helper(bwrap)? {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: kernel confinement helper /usr/bin/bwrap is unavailable"
                     .into(),
             ));
         }
         let python3 = Path::new("/usr/bin/python3");
-        if !python3.is_file() {
+        if !installed_helper(python3)? {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: /usr/bin/python3 is unavailable for outbound egress enforcement"
                     .into(),
@@ -2596,7 +2606,7 @@ fn build_confined_command_raw(
     #[cfg(target_os = "linux")]
     {
         let bwrap = Path::new("/usr/bin/bwrap");
-        if !bwrap.is_file() {
+        if !installed_helper(bwrap)? {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: kernel confinement helper /usr/bin/bwrap is unavailable"
                     .into(),
@@ -2683,7 +2693,58 @@ pub(super) fn materialize(
     local_git: Option<&LocalGit<'_>>,
     deadline: Instant,
     cancellation: &AtomicBool,
-) -> Result<Option<MaterializedWorkspace>, Error> {
+) -> reducer::Result<Option<MaterializedWorkspace>> {
+    materialize_declared(
+        arguments,
+        artifact_directory,
+        local_git,
+        deadline,
+        cancellation,
+    )
+    .map_err(super::context::not_dispatched)
+}
+
+/// Whether a host tool is installed. A failed read is not an answer, so the call stays unresolved.
+#[cfg(any(target_os = "linux", test))]
+fn installed_helper(path: &Path) -> Result<bool, Error> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error::ConfinementUnavailable),
+    }
+}
+
+/// The host could not do this, unless another entry of the declaration occupies the path.
+fn host_error(error: &std::io::Error, message: impl Into<String>) -> reducer::Error {
+    let occupied = matches!(
+        error.kind(),
+        std::io::ErrorKind::AlreadyExists
+            | std::io::ErrorKind::IsADirectory
+            | std::io::ErrorKind::NotADirectory
+    );
+    if occupied || !io_unavailable(error) {
+        Error::AgentDiagnostic(message.into()).into()
+    } else {
+        reducer::Error::HostUnavailable(message.into())
+    }
+}
+
+/// The host could not do this, and no entry of the declaration can be the reason.
+fn host_only_error(error: &std::io::Error, message: impl Into<String>) -> reducer::Error {
+    if io_unavailable(error) {
+        reducer::Error::HostUnavailable(message.into())
+    } else {
+        Error::AgentDiagnostic(message.into()).into()
+    }
+}
+
+fn materialize_declared(
+    arguments: &Value,
+    artifact_directory: Option<&Path>,
+    local_git: Option<&LocalGit<'_>>,
+    deadline: Instant,
+    cancellation: &AtomicBool,
+) -> reducer::Result<Option<MaterializedWorkspace>> {
     let Some(fs_obj) = arguments
         .get("context")
         .and_then(|ctx| ctx.get("filesystem"))
@@ -2700,8 +2761,11 @@ pub(super) fn materialize(
                 "E_FILESYSTEM_MOUNT_ERROR: empty context.filesystem.entries".into(),
             )
         })?;
-    let root = tempfile::tempdir().map_err(|_| {
-        Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to create attempt root".into())
+    let root = tempfile::tempdir().map_err(|error| {
+        host_only_error(
+            &error,
+            "E_FILESYSTEM_MOUNT_ERROR: failed to create attempt root",
+        )
     })?;
     let root_path = root.path().to_path_buf();
 
@@ -2716,7 +2780,8 @@ pub(super) fn materialize(
         if access != "read_only" {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: only read_only mounts are supported in Phase 1".into(),
-            ));
+            )
+            .into());
         }
         let source_str = entry.get("source").and_then(Value::as_str).ok_or_else(|| {
             Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: missing entry source".into())
@@ -2731,7 +2796,7 @@ pub(super) fn materialize(
                     return Err(Error::AgentDiagnostic(format!(
                         "E_FILESYSTEM_MOUNT_ERROR: generic ArtifactRef mount `{mount_path}` cannot carry structured media type `{}`",
                         reference.media_type
-                    )));
+                    )).into());
                 }
                 let bytes = if super::super::local_git::report_artifact_kind(reference.media_type)
                     .is_some()
@@ -2749,15 +2814,17 @@ pub(super) fn materialize(
                     read_artifact(artifact_directory, &reference)?
                 };
                 if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|_| {
-                        Error::AgentDiagnostic(
-                            "E_FILESYSTEM_MOUNT_ERROR: failed to create parent directory".into(),
+                    fs::create_dir_all(parent).map_err(|error| {
+                        host_error(
+                            &error,
+                            "E_FILESYSTEM_MOUNT_ERROR: failed to create parent directory",
                         )
                     })?;
                 }
-                fs::write(&target, &bytes).map_err(|_| {
-                    Error::AgentDiagnostic(
-                        "E_FILESYSTEM_MOUNT_ERROR: failed to materialize artifact file".into(),
+                fs::write(&target, &bytes).map_err(|error| {
+                    host_error(
+                        &error,
+                        "E_FILESYSTEM_MOUNT_ERROR: failed to materialize artifact file",
                     )
                 })?;
             }
@@ -2766,7 +2833,7 @@ pub(super) fn materialize(
                     return Err(Error::AgentDiagnostic(format!(
                         "E_FILESYSTEM_MOUNT_ERROR: repo_tree mount `{mount_path}` has unexpected media type `{}`",
                         reference.media_type
-                    )));
+                    )).into());
                 }
                 let git = local_git.ok_or_else(|| {
                     Error::AgentDiagnostic(
@@ -2775,8 +2842,10 @@ pub(super) fn materialize(
                     )
                 })?;
                 git.materialize_repo_tree(source_str, &target, deadline, cancellation)
-                    .map_err(|err| {
-                        Error::AgentDiagnostic(format!("E_FILESYSTEM_MOUNT_ERROR: {err:?}"))
+                    .map_err(|err| match err {
+                        err if err.stops_teardown() || super::context::undecided(&err) => err,
+                        err => Error::AgentDiagnostic(format!("E_FILESYSTEM_MOUNT_ERROR: {err:?}"))
+                            .into(),
                     })?;
             }
             "dir_ref" => {
@@ -2784,7 +2853,7 @@ pub(super) fn materialize(
                     return Err(Error::AgentDiagnostic(format!(
                         "E_FILESYSTEM_MOUNT_ERROR: dir_ref mount `{mount_path}` has unexpected media type `{}`",
                         reference.media_type
-                    )));
+                    )).into());
                 }
                 let raw = read_artifact(artifact_directory, &reference)?;
                 let descriptor: DirDescriptor = serde_json::from_slice(&raw).map_err(|_| {
@@ -2796,7 +2865,8 @@ pub(super) fn materialize(
                     return Err(Error::AgentDiagnostic(format!(
                         "E_FILESYSTEM_MOUNT_ERROR: unsupported DirRef schema `{}`",
                         descriptor.schema
-                    )));
+                    ))
+                    .into());
                 }
                 let filters: Option<Vec<&str>> = entry
                     .get("paths")
@@ -2807,7 +2877,8 @@ pub(super) fn materialize(
             _ => {
                 return Err(Error::AgentDiagnostic(format!(
                     "E_FILESYSTEM_MOUNT_ERROR: unknown filesystem entry kind `{kind}`"
-                )));
+                ))
+                .into());
             }
         }
     }
@@ -2818,31 +2889,41 @@ pub(super) fn materialize(
     } else {
         validate_relative_mount_path(logical_cwd)?;
         let candidate = root_path.join(logical_cwd);
-        let canon_root = fs::canonicalize(&root_path).map_err(|_| {
-            Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to canonicalize root".into())
+        let canon_root = fs::canonicalize(&root_path).map_err(|error| {
+            host_only_error(
+                &error,
+                "E_FILESYSTEM_MOUNT_ERROR: failed to canonicalize root",
+            )
         })?;
-        let canon_cwd = fs::canonicalize(&candidate).map_err(|_| {
-            Error::AgentDiagnostic(format!(
-                "E_FILESYSTEM_MOUNT_ERROR: cwd `{logical_cwd}` does not exist"
-            ))
+        let canon_cwd = fs::canonicalize(&candidate).map_err(|error| {
+            let message = format!("E_FILESYSTEM_MOUNT_ERROR: cwd `{logical_cwd}` does not exist");
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::AgentDiagnostic(message).into()
+            } else {
+                host_error(&error, message)
+            }
         })?;
-        if !canon_cwd.is_dir() || !canon_cwd.starts_with(&canon_root) {
+        let metadata = fs::metadata(&canon_cwd).map_err(|error| {
+            host_only_error(&error, "E_FILESYSTEM_MOUNT_ERROR: failed to read cwd")
+        })?;
+        if !metadata.is_dir() || !canon_cwd.starts_with(&canon_root) {
             return Err(Error::AgentDiagnostic(format!(
                 "E_FILESYSTEM_MOUNT_ERROR: cwd `{logical_cwd}` must be a directory confined to attempt root"
-            )));
+            )).into());
         }
         candidate
     };
 
     #[cfg(unix)]
-    make_tree_readonly(&root_path).map_err(|_| {
-        Error::AgentDiagnostic(
-            "E_FILESYSTEM_MOUNT_ERROR: failed to set read-only permissions".into(),
+    make_tree_readonly(&root_path).map_err(|error| {
+        host_only_error(
+            &error,
+            "E_FILESYSTEM_MOUNT_ERROR: failed to set read-only permissions",
         )
     })?;
 
-    let expected_digest = tree_integrity_digest(&root_path).map_err(|_| {
-        Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to hash workspace".into())
+    let expected_digest = tree_integrity_digest(&root_path).map_err(|error| {
+        host_only_error(&error, "E_FILESYSTEM_MOUNT_ERROR: failed to hash workspace")
     })?;
 
     Ok(Some(MaterializedWorkspace {
@@ -2881,7 +2962,10 @@ fn validate_relative_mount_path(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_artifact(directory: Option<&Path>, reference: &ArtifactRef<'_>) -> Result<Vec<u8>, Error> {
+fn read_artifact(
+    directory: Option<&Path>,
+    reference: &ArtifactRef<'_>,
+) -> reducer::Result<Vec<u8>> {
     let dir = directory.ok_or_else(|| {
         Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: no artifact directory configured".into())
     })?;
@@ -2892,19 +2976,28 @@ fn read_artifact(directory: Option<&Path>, reference: &ArtifactRef<'_>) -> Resul
         .ok_or_else(|| {
             Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: invalid artifact digest".into())
         })?;
-    let file = open_regular(&dir.join(hex)).map_err(|_| {
-        Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: artifact blob missing".into())
+    let file = open_regular(&dir.join(hex)).map_err(|error| {
+        let message = "E_FILESYSTEM_MOUNT_ERROR: artifact blob missing";
+        if error.unavailable {
+            reducer::Error::HostUnavailable(message.into())
+        } else {
+            Error::AgentDiagnostic(message.into()).into()
+        }
     })?;
     let mut bytes = Vec::new();
     file.take(reference.size.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| {
-            Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed reading artifact blob".into())
+        .map_err(|error| {
+            host_only_error(
+                &error,
+                "E_FILESYSTEM_MOUNT_ERROR: failed reading artifact blob",
+            )
         })?;
     if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
         return Err(Error::AgentDiagnostic(
             "E_FILESYSTEM_MOUNT_ERROR: artifact size/digest mismatch".into(),
-        ));
+        )
+        .into());
     }
     Ok(bytes)
 }
@@ -2914,7 +3007,7 @@ fn materialize_dir_ref(
     filters: Option<&[&str]>,
     artifact_directory: Option<&Path>,
     target_root: &Path,
-) -> Result<(), Error> {
+) -> reducer::Result<()> {
     // Validate root_digest format and verify canonical digest over all entries before extraction.
     let expected_hex = descriptor
         .root_digest
@@ -2937,7 +3030,7 @@ fn materialize_dir_ref(
             return Err(Error::AgentDiagnostic(format!(
                 "E_FILESYSTEM_MOUNT_ERROR: dir_ref entry path `{}` contains forbidden `.git` metadata component",
                 entry.path
-            )));
+            )).into());
         }
         if let Some(prev) = prev_path
             && entry.path.as_str() <= prev
@@ -2945,7 +3038,8 @@ fn materialize_dir_ref(
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: DirRef entries must be strictly sorted and unique"
                     .into(),
-            ));
+            )
+            .into());
         }
         prev_path = Some(entry.path.as_str());
         match entry.kind.as_str() {
@@ -2954,7 +3048,8 @@ fn materialize_dir_ref(
                     return Err(Error::AgentDiagnostic(format!(
                         "E_FILESYSTEM_MOUNT_ERROR: unsupported DirRef file mode `{}`",
                         entry.mode
-                    )));
+                    ))
+                    .into());
                 }
             }
             "symlink" => {
@@ -2962,13 +3057,15 @@ fn materialize_dir_ref(
                     return Err(Error::AgentDiagnostic(format!(
                         "E_FILESYSTEM_MOUNT_ERROR: unsupported DirRef symlink mode `{}`",
                         entry.mode
-                    )));
+                    ))
+                    .into());
                 }
             }
             other => {
                 return Err(Error::AgentDiagnostic(format!(
                     "E_FILESYSTEM_MOUNT_ERROR: unsupported dir_ref entry kind `{other}`"
-                )));
+                ))
+                .into());
             }
         }
         root_hasher.update(entry.path.as_bytes());
@@ -2998,7 +3095,8 @@ fn materialize_dir_ref(
     if computed_root != expected_hex {
         return Err(Error::AgentDiagnostic(
             "E_FILESYSTEM_MOUNT_ERROR: DirRef root_digest mismatch".into(),
-        ));
+        )
+        .into());
     }
 
     // Validate the COMPLETE descriptor BEFORE filtering: NFC normalization and component-level
@@ -3011,7 +3109,8 @@ fn materialize_dir_ref(
             return Err(Error::AgentDiagnostic(format!(
                 "E_FILESYSTEM_MOUNT_ERROR: dir_ref entry path `{}` must be NFC-normalized",
                 entry.path
-            )));
+            ))
+            .into());
         }
         let segments: Vec<&str> = entry.path.split('/').collect();
         let mut orig_prefix = String::new();
@@ -3033,12 +3132,12 @@ fn materialize_dir_ref(
                         return Err(Error::AgentDiagnostic(format!(
                             "E_FILESYSTEM_MOUNT_ERROR: dir_ref entry `{}` has symlink ancestor `{orig_prefix}`",
                             entry.path
-                        )));
+                        )).into());
                     }
                     if existing_orig != &orig_prefix || !is_dir || !*existing_is_dir {
                         return Err(Error::AgentDiagnostic(format!(
                             "E_FILESYSTEM_MOUNT_ERROR: intra-tree case-folded collision between `{existing_orig}` and `{orig_prefix}`"
-                        )));
+                        )).into());
                     }
                 }
                 None => {
@@ -3071,7 +3170,8 @@ fn materialize_dir_ref(
             if target.is_empty() || target.starts_with('/') || target.contains('\0') {
                 return Err(Error::AgentDiagnostic(
                     "E_FILESYSTEM_MOUNT_ERROR: unsafe or absolute symlink rejected".into(),
-                ));
+                )
+                .into());
             }
             all_symlinks.insert(entry.path.clone(), target.to_owned());
         }
@@ -3081,7 +3181,8 @@ fn materialize_dir_ref(
         if !all_paths.contains(resolved.as_str()) && !all_dirs.contains(resolved.as_str()) {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: symlink target omitted or dangling".into(),
-            ));
+            )
+            .into());
         }
     }
 
@@ -3111,13 +3212,17 @@ fn materialize_dir_ref(
             other => {
                 return Err(Error::AgentDiagnostic(format!(
                     "E_FILESYSTEM_MOUNT_ERROR: unsupported dir_ref entry kind `{other}`"
-                )));
+                ))
+                .into());
             }
         }
     }
 
-    fs::create_dir_all(target_root).map_err(|_| {
-        Error::AgentDiagnostic("E_FILESYSTEM_MOUNT_ERROR: failed to create dir_ref root".into())
+    fs::create_dir_all(target_root).map_err(|error| {
+        host_error(
+            &error,
+            "E_FILESYSTEM_MOUNT_ERROR: failed to create dir_ref root",
+        )
     })?;
     let mut selected_paths = BTreeSet::new();
     let mut selected = Vec::new();
@@ -3155,7 +3260,8 @@ fn materialize_dir_ref(
         return Err(Error::AgentDiagnostic(
             "E_FILESYSTEM_MOUNT_ERROR: one or more dir_ref paths filters matched zero entries"
                 .into(),
-        ));
+        )
+        .into());
     }
     // Pre-extraction multi-hop symlink graph validation across all selected entries.
     let mut selected_symlinks = BTreeMap::new();
@@ -3167,7 +3273,8 @@ fn materialize_dir_ref(
             if target.is_empty() || target.starts_with('/') || target.contains('\0') {
                 return Err(Error::AgentDiagnostic(
                     "E_FILESYSTEM_MOUNT_ERROR: unsafe or absolute symlink rejected".into(),
-                ));
+                )
+                .into());
             }
             selected_symlinks.insert(entry.path.clone(), target.to_owned());
         }
@@ -3186,7 +3293,8 @@ fn materialize_dir_ref(
         {
             return Err(Error::AgentDiagnostic(
                 "E_FILESYSTEM_MOUNT_ERROR: symlink target omitted or dangling".into(),
-            ));
+            )
+            .into());
         }
     }
     // Reject any entry whose proper ancestor is a symlink so extraction can never traverse
@@ -3197,7 +3305,8 @@ fn materialize_dir_ref(
             if selected_symlinks.contains_key(parent) {
                 return Err(Error::AgentDiagnostic(
                     "E_FILESYSTEM_MOUNT_ERROR: entry path traverses a symlink ancestor".into(),
-                ));
+                )
+                .into());
             }
             cur = parent;
         }
@@ -3215,14 +3324,16 @@ fn materialize_dir_ref(
                     return Err(Error::AgentDiagnostic(
                         "E_FILESYSTEM_MOUNT_ERROR: symlink component encountered during extraction"
                             .into(),
-                    ));
+                    )
+                    .into());
                 }
             }
         }
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|_| {
-                Error::AgentDiagnostic(
-                    "E_FILESYSTEM_MOUNT_ERROR: failed creating dir_ref parent".into(),
+            fs::create_dir_all(parent).map_err(|error| {
+                host_error(
+                    &error,
+                    "E_FILESYSTEM_MOUNT_ERROR: failed creating dir_ref parent",
                 )
             })?;
         }
@@ -3244,20 +3355,24 @@ fn materialize_dir_ref(
                     size,
                 };
                 let bytes = read_artifact(artifact_directory, &reference)?;
-                fs::write(&dest, bytes).map_err(|_| {
-                    Error::AgentDiagnostic(
-                        "E_FILESYSTEM_MOUNT_ERROR: failed writing dir_ref file".into(),
+                fs::write(&dest, bytes).map_err(|error| {
+                    host_error(
+                        &error,
+                        "E_FILESYSTEM_MOUNT_ERROR: failed writing dir_ref file",
                     )
                 })?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let perm = if entry.mode == "0755" { 0o755 } else { 0o644 };
-                    fs::set_permissions(&dest, fs::Permissions::from_mode(perm)).map_err(|_| {
-                        Error::AgentDiagnostic(
-                            "E_FILESYSTEM_MOUNT_ERROR: failed setting dir_ref file mode".into(),
-                        )
-                    })?;
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(perm)).map_err(
+                        |error| {
+                            host_error(
+                                &error,
+                                "E_FILESYSTEM_MOUNT_ERROR: failed setting dir_ref file mode",
+                            )
+                        },
+                    )?;
                 }
             }
             "symlink" => {
@@ -3267,16 +3382,15 @@ fn materialize_dir_ref(
                     )
                 })?;
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(target, &dest).map_err(|_| {
-                    Error::AgentDiagnostic(
-                        "E_FILESYSTEM_MOUNT_ERROR: failed creating symlink".into(),
-                    )
+                std::os::unix::fs::symlink(target, &dest).map_err(|error| {
+                    host_error(&error, "E_FILESYSTEM_MOUNT_ERROR: failed creating symlink")
                 })?;
             }
             other => {
                 return Err(Error::AgentDiagnostic(format!(
                     "E_FILESYSTEM_MOUNT_ERROR: unsupported dir_ref entry kind `{other}`"
-                )));
+                ))
+                .into());
             }
         }
     }
@@ -3352,6 +3466,20 @@ fn make_tree_readonly(dir: &Path) -> std::io::Result<()> {
                 0o444
             };
             fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn make_directories_writable(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // `file_type` does not follow a symlink, so nothing outside the tree is changed.
+        if entry.file_type()?.is_dir() {
+            make_directories_writable(&entry.path())?;
         }
     }
     Ok(())
@@ -3441,6 +3569,41 @@ mod tests {
         .err()
         .expect("must reject RepoTree media type on generic artifact_file");
         assert!(format!("{err:?}").contains("E_FILESYSTEM_MOUNT_ERROR"));
+    }
+
+    #[test]
+    fn a_dropped_workspace_leaves_no_files_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"note";
+        let id = digest(bytes);
+        fs::write(dir.path().join(id.strip_prefix("sha256:").unwrap()), bytes).unwrap();
+        let args = json!({
+            "context": {
+                "filesystem": {
+                    "cwd": ".",
+                    "entries": {
+                        "docs/deep/note.txt": {
+                            "kind": "artifact_file",
+                            "access": "read_only",
+                            "source": format!("artifact:{id}@text/plain:{}", bytes.len()),
+                        }
+                    }
+                }
+            }
+        });
+        let workspace = materialize(
+            &args,
+            Some(dir.path()),
+            None,
+            Instant::now() + std::time::Duration::from_secs(30),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        let root = workspace.root_path.clone();
+        assert!(root.join("docs/deep/note.txt").is_file());
+        drop(workspace);
+        assert!(!root.exists());
     }
 
     #[test]
@@ -4898,5 +5061,58 @@ for bad_req in (
         assert_eq!(argv[3], "--output-schema");
         assert_eq!(argv[4], schema_arg.to_string_lossy());
         assert_eq!(argv[5], "literal-{proxy_url}-untouched");
+    }
+
+    #[test]
+    fn a_host_tool_that_cannot_be_checked_leaves_the_call_unresolved() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = directory.path().join("tool");
+        assert!(!installed_helper(&tool).unwrap());
+        fs::write(&tool, "").unwrap();
+        assert!(installed_helper(&tool).unwrap());
+
+        // The operating system refuses to look up a name of this length.
+        let error = installed_helper(&directory.path().join("x".repeat(300))).unwrap_err();
+        assert!(super::super::context::undecided(&error.into()));
+    }
+
+    #[test]
+    fn a_refused_mount_fails_the_call_and_an_unreadable_one_stays_resumable() {
+        let artifacts = tempfile::tempdir().unwrap();
+        let declared = digest(b"expected");
+        let blob = artifacts
+            .path()
+            .join(declared.strip_prefix("sha256:").unwrap());
+        let args = json!({"context": {"filesystem": {"cwd": ".", "entries": {"notes.txt": {
+            "kind": "artifact_file",
+            "access": "read_only",
+            "source": format!("artifact:{declared}@text/plain:8"),
+        }}}}});
+        let failure = || {
+            let result = materialize(
+                &args,
+                Some(artifacts.path()),
+                None,
+                Instant::now() + std::time::Duration::from_secs(30),
+                &AtomicBool::new(false),
+            );
+            match result {
+                Err(reducer::Error::NotDispatched(source)) => *source,
+                Err(error) => panic!("unexpected error: {error:?}"),
+                Ok(_) => panic!("the mount must be refused"),
+            }
+        };
+        assert!(matches!(failure(), reducer::Error::HostUnavailable(_)));
+        fs::write(&blob, b"tampered").unwrap();
+        let mismatch = failure();
+        assert!(!mismatch.stops_teardown());
+        assert!(matches!(
+            mismatch,
+            reducer::Error::Connector(Error::AgentDiagnostic(message)) if message.contains("mismatch")
+        ));
+        assert!(matches!(
+            super::super::context::not_dispatched(Error::Cancelled),
+            reducer::Error::Connector(Error::Cancelled)
+        ));
     }
 }

@@ -18,6 +18,7 @@ mod memory;
 mod model;
 mod monitor;
 pub mod package;
+pub mod runtime;
 mod steps;
 mod tool_preview;
 mod tools;
@@ -27,6 +28,7 @@ pub mod value;
 pub use authority::{
     INSPECT_CANDIDATE, OwnerGroups, candidate_observation_matches, distinct_signers,
 };
+pub use expression::valid_refined_string;
 pub use model::{Compilation, Ir, Opcode, SourceMap, Trust, Type, Value};
 pub use steps::{is_nfc_path, unicode_case_fold};
 pub use tool_preview::legacy_tool_preview;
@@ -180,6 +182,42 @@ pub fn valid_git_sha(value: &str) -> bool {
         && hex
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Normalize a canonical (`sha1:`/`sha256:`) or raw lowercase hex (40/64-char)
+/// Git object ID into its canonical digest spelling for signed bindings.
+pub fn canonical_git_sha(value: &str) -> Option<String> {
+    if valid_git_sha(value) {
+        return Some(value.to_owned());
+    }
+    let lower_hex = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    match value.len() {
+        40 if lower_hex(value) => Some(format!("sha1:{value}")),
+        64 if lower_hex(value) => Some(format!("sha256:{value}")),
+        _ => None,
+    }
+}
+
+/// Checks the signing syntax for an Identifier input.
+pub fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+#[cfg(test)]
+#[test]
+fn identifier_uses_signing_syntax() {
+    for valid in ["a", "0", "_", "-", ".", "Az09_.-"] {
+        assert!(valid_identifier(valid), "{valid:?}");
+    }
+    for invalid in ["", "two words", "é", "a/b", "a\n"] {
+        assert!(!valid_identifier(invalid), "{invalid:?}");
+    }
 }
 
 /// Compiler-known types for policy values without a source declaration.

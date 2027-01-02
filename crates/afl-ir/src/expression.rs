@@ -130,11 +130,20 @@ impl<'s> Compiler<'s> {
         expression: &'s Expression<'s>,
         ty: &Type,
     ) -> Result<Value> {
-        let mut value = self.expr(scope, expression)?;
+        let value = self.expr(scope, expression)?;
+        Self::expected_value(scope, value, ty, expression.span)
+    }
+
+    pub(crate) fn expected_value(
+        scope: &mut Scope,
+        mut value: Value,
+        ty: &Type,
+        span: Span,
+    ) -> Result<Value> {
         if value.escaped_entry_handle {
             return Err(error(
                 "E0407",
-                expression.span,
+                span,
                 "arm-local EntryHandle cannot escape its concurrent arm",
             ));
         }
@@ -155,29 +164,36 @@ impl<'s> Compiler<'s> {
                 } else {
                     None
                 };
-                let canonical = canonical.ok_or_else(|| {
-                    error(
-                        "E0201",
-                        expression.span,
-                        format!("invalid {domain} literal"),
-                    )
-                })?;
+                let canonical = canonical
+                    .ok_or_else(|| error("E0201", span, format!("invalid {domain} literal")))?;
                 value.expression = json!({"literal": canonical});
-            } else if !domain_literal(domain, text) {
-                return Err(error(
-                    "E0201",
-                    expression.span,
-                    format!("invalid {domain} literal"),
-                ));
+            } else if !valid_refined_string(domain, text) {
+                return Err(error("E0201", span, format!("invalid {domain} literal")));
             }
             value.ty = ty.clone();
         }
-        expect(&value, ty, expression.span)?;
-        Ok(Self::coerce(value, ty))
+        Self::resolve_empty_type(&mut value, ty);
+        expect(&value, ty, span)?;
+        Ok(Self::coerce(scope, value, ty))
     }
 
-    fn coerce(mut value: Value, ty: &Type) -> Value {
-        if &value.ty != ty && ty.contains_union() {
+    fn resolve_empty_type(value: &mut Value, ty: &Type) {
+        resolve_empty(&mut value.ty, ty, &value.expression);
+        if let Some(fields) = ty.fields() {
+            for (name, field) in &mut value.fields {
+                if let Some(ty) = fields.get(name) {
+                    Self::resolve_empty_type(field, ty);
+                }
+            }
+        }
+    }
+
+    fn coerce(scope: &mut Scope, mut value: Value, ty: &Type) -> Value {
+        if &value.ty != ty && (ty.contains_union() || value.ty.contains_union()) {
+            if coercion_can_fail(&value.ty, ty) {
+                scope.depend_on(value.trust);
+                value.traps = true;
+            }
             value.expression = json!({"coerce": {
                 "type": ty, "from": value.ty, "expression": value.expression
             }});
@@ -192,11 +208,20 @@ impl<'s> Compiler<'s> {
         scope: &mut Scope,
         expression: &'s Expression<'s>,
     ) -> Result<Value> {
+        self.expr_with_result(scope, expression, None)
+    }
+
+    pub(crate) fn expr_with_result(
+        &mut self,
+        scope: &mut Scope,
+        expression: &'s Expression<'s>,
+        result: Option<&Type>,
+    ) -> Result<Value> {
         let span = expression.span;
         let value = match &expression.kind {
             ExpressionKind::Literal(literal) => literal_value(*literal, span)?,
             ExpressionKind::Name(name) => self.name(scope, name)?,
-            ExpressionKind::Group(inner) => self.expr(scope, inner)?,
+            ExpressionKind::Group(inner) => self.expr_with_result(scope, inner, result)?,
             ExpressionKind::Tuple(items) | ExpressionKind::List(items) => {
                 let values = items
                     .iter()
@@ -343,7 +368,7 @@ impl<'s> Compiler<'s> {
                     if matches!(operator, BinaryOperator::And | BinaryOperator::Or) && rhs.traps {
                         scope.depend_on(value.trust);
                     }
-                    value = self.binary(value, operator, rhs, item.operator.span)?;
+                    value = self.binary(scope, value, operator, rhs, item.operator.span)?;
                     if value.traps {
                         scope.depend_on(value.trust);
                     }
@@ -424,7 +449,9 @@ impl<'s> Compiler<'s> {
                     value
                 }
             }
-            ExpressionKind::Dispatch(dispatch) => self.pure_dispatch(scope, dispatch, span)?,
+            ExpressionKind::Dispatch(dispatch) => {
+                self.pure_dispatch(scope, dispatch, span, result)?
+            }
             _ => {
                 return Err(error(
                     "E0201",
@@ -441,6 +468,7 @@ impl<'s> Compiler<'s> {
 
     fn binary(
         &self,
+        scope: &mut Scope,
         mut lhs: Value,
         op: BinaryOperator,
         mut rhs: Value,
@@ -460,7 +488,7 @@ impl<'s> Compiler<'s> {
         let (name, ty, traps) = match op {
             Within => {
                 let (operation, target) = self.check_within(&lhs, &rhs, span)?;
-                lhs = Self::coerce(lhs, &target);
+                lhs = Self::coerce(scope, lhs, &target);
                 (operation, boolean, false)
             }
             Is if lhs.ty == Type::Receipt && rhs.ty == text => ("receipt_is", boolean, false),
@@ -523,11 +551,13 @@ impl<'s> Compiler<'s> {
                 ));
             }
         };
-        if matches!(name, "eq" | "ne") {
-            if lhs.ty.accepts(&rhs.ty) {
-                rhs = Self::coerce(rhs, &lhs.ty);
+        if matches!(name, "eq" | "ne") && lhs.ty != rhs.ty {
+            // Prefer the union representation so the concrete operand selects an arm.
+            let prefer_left = lhs.ty.contains_union() || !rhs.ty.contains_union();
+            if lhs.ty.accepts(&rhs.ty) && (!rhs.ty.accepts(&lhs.ty) || prefer_left) {
+                rhs = Self::coerce(scope, rhs, &lhs.ty);
             } else {
-                lhs = Self::coerce(lhs, &rhs.ty);
+                lhs = Self::coerce(scope, lhs, &rhs.ty);
             }
         }
         let mut value = Value::new(
@@ -644,7 +674,130 @@ fn string_domain(domain: &str) -> bool {
     matches!(domain, catalog::REPO | catalog::SHA | catalog::BRANCH)
 }
 
-fn domain_literal(domain: &str, value: &str) -> bool {
+fn resolve_empty(ty: &mut Type, declared: &Type, expression: &Json) {
+    match (ty, declared) {
+        (ty, Type::Union(variants)) => {
+            let mut matching = variants.iter().filter_map(|variant| {
+                let mut candidate = ty.clone();
+                resolve_empty(&mut candidate, variant, expression);
+                variant.accepts(&candidate).then_some(candidate)
+            });
+            if let Some(candidate) = matching.next()
+                && matching.next().is_none()
+            {
+                *ty = candidate;
+            }
+        }
+        (Type::List(item), Type::List(declared)) => {
+            if let Some(items) = expression["list"].as_array() {
+                if items.is_empty() && **item == Type::Empty {
+                    item.clone_from(declared);
+                }
+                for expression in items {
+                    resolve_empty(item, declared, expression);
+                }
+            }
+        }
+        (Type::Optional(item), Type::Optional(declared)) => {
+            if **item == Type::Empty && expression.get("literal").is_some_and(Json::is_null) {
+                item.clone_from(declared);
+            } else if let Some(inner) = expression.get("some") {
+                resolve_empty(item, declared, inner);
+            }
+        }
+        (Type::Tuple(items), Type::Tuple(declared)) => {
+            if let Some(expressions) = expression["tuple"].as_array() {
+                for ((item, declared), expression) in
+                    items.iter_mut().zip(declared).zip(expressions)
+                {
+                    resolve_empty(item, declared, expression);
+                }
+            }
+        }
+        (Type::Record(fields) | Type::Schema(_, fields), declared) => {
+            if let Some(declared) = declared.fields() {
+                for (name, field) in fields {
+                    if let (Some(declared), Some(expression)) =
+                        (declared.get(name), expression["record"].get(name))
+                    {
+                        resolve_empty(field, declared, expression);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn coercion_can_fail(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        (Type::Union(arms), Type::Union(variants)) => arms
+            .iter()
+            .any(|arm| union_coercion_can_fail(arm, variants)),
+        (Type::Union(_), Type::Optional(item)) if item.accepts(from) => {
+            coercion_can_fail(from, item)
+        }
+        (Type::Union(arms), _) => arms.iter().any(|arm| coercion_can_fail(arm, to)),
+        (Type::Optional(item), Type::Union(variants)) if **item == Type::Empty => {
+            variants
+                .iter()
+                .filter(|arm| matches!(arm, Type::Optional(_)))
+                .count()
+                != 1
+        }
+        (_, Type::Union(variants)) => union_coercion_can_fail(from, variants),
+        (Type::List(item), Type::List(_)) | (Type::Optional(item), Type::Optional(_))
+            if **item == Type::Empty =>
+        {
+            false
+        }
+        (Type::List(from), Type::List(to)) | (Type::Optional(from), Type::Optional(to)) => {
+            coercion_can_fail(from, to)
+        }
+        (_, Type::Optional(item)) if item.accepts(from) => coercion_can_fail(from, item),
+        (Type::Tuple(from), Type::Tuple(to)) => from
+            .iter()
+            .zip(to)
+            .any(|(from, to)| coercion_can_fail(from, to)),
+        _ => from.fields().zip(to.fields()).is_some_and(|(from, to)| {
+            from.iter().any(|(name, field)| {
+                to.get(name)
+                    .is_some_and(|target| coercion_can_fail(field, target))
+            })
+        }),
+    }
+}
+
+fn union_coercion_can_fail(from: &Type, variants: &[Type]) -> bool {
+    // Runtime coercion selects an exact member before considering compatible ones.
+    if variants.contains(from) {
+        return false;
+    }
+    let mut matching = variants.iter().filter(|arm| arm.accepts(from));
+    matching
+        .next()
+        .is_none_or(|arm| matching.next().is_some() || coercion_can_fail(from, arm))
+}
+
+#[cfg(test)]
+#[test]
+fn lifting_into_an_ambiguous_optional_union_taints_the_continuation() {
+    let int = Type::scalar("Int");
+    let from = Type::list(int.clone());
+    let to = Type::Optional(Box::new(Type::Union(vec![
+        Type::list(Type::Union(vec![int.clone(), Type::scalar("Text")])),
+        Type::list(Type::Union(vec![int, Type::scalar("Identifier")])),
+    ])));
+    let value = Value::new(from, Trust::Untrusted, json!({"ref": "in.raw"}));
+    let mut scope = Scope::default();
+    let widened = Compiler::coerce(&mut scope, value, &to);
+    assert!(widened.traps);
+    assert!(scope.dependent_continuation);
+    assert_eq!(scope.pc, Trust::Untrusted);
+}
+
+/// Validate a string against its fully qualified refinement name.
+pub fn valid_refined_string(domain: &str, value: &str) -> bool {
     let segment = |s: &str| {
         !s.is_empty()
             && s != "."
@@ -657,13 +810,132 @@ fn domain_literal(domain: &str, value: &str) -> bool {
             .split_once('/')
             .is_some_and(|(owner, repo)| segment(owner) && segment(repo)),
         catalog::BRANCH => {
-            value.split('/').all(segment) && !value.contains("..") && !value.ends_with(".lock")
+            value != "HEAD"
+                && !value.starts_with('-')
+                && !value.contains("..")
+                && !value.ends_with('.')
+                && value
+                    .split('/')
+                    .all(|part| segment(part) && !part.starts_with('.') && !part.ends_with(".lock"))
         }
+        "@std/types@1.Email" => {
+            value.len() <= 254
+                && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+                && value.split_once('@').is_some_and(|(local, domain)| {
+                    local.len() <= 64
+                        && local.split('.').all(|part| {
+                            !part.is_empty()
+                                && part.chars().all(|c| {
+                                    c.is_alphanumeric() || "!#$%&'*+/=?^_`{|}~-".contains(c)
+                                })
+                        })
+                        && domain.contains('.')
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && !label.starts_with('-')
+                                && !label.ends_with('-')
+                                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+                        })
+                        && valid_email_domain_length(domain)
+                })
+        }
+        "@std/types@1.Slug" => {
+            value.len() <= 128
+                && value.split('-').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+        }
+        "@std/types@1.DateIso" => valid_date_iso(value),
         _ => false,
     }
+}
+
+fn valid_email_domain_length(domain: &str) -> bool {
+    // A nonnumeric suffix keeps URL parsing from treating the domain as IPv4.
+    let Ok(url::Host::Domain(ascii)) = url::Host::parse(&format!("{domain}.a")) else {
+        return false;
+    };
+    ascii.strip_suffix(".a").is_some_and(|domain| {
+        domain.len() <= 253
+            && domain
+                .split('.')
+                .all(|label| !label.is_empty() && label.len() <= 63)
+    })
+}
+
+fn valid_date_iso(value: &str) -> bool {
+    if value.len() != 10
+        || !value.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+    {
+        return false;
+    }
+    let year = value[..4].parse::<u16>().unwrap();
+    let month = value[5..7].parse::<u8>().unwrap();
+    let day = value[8..].parse::<u8>().unwrap();
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year != 0 && (1..=days).contains(&day)
 }
 
 fn stringify(ty: &Type) -> bool {
     matches!(ty, Type::Scalar(s) if matches!(s.as_str(), "Text" | "Int" | "Bool" | "Duration" |
         "Principal" | "Digest" | "Uri" | "Identifier") || s.starts_with("@std/types@1.") || string_domain(s))
+}
+
+#[cfg(test)]
+#[test]
+fn annotations_fill_only_empty_parts_of_inferred_types() {
+    let list = |item| Type::List(Box::new(item));
+    let record =
+        |items, label| Type::Record([("items".into(), items), ("label".into(), label)].into());
+    let (int, text, identifier) = (
+        Type::scalar("Int"),
+        Type::scalar("Text"),
+        Type::scalar("Identifier"),
+    );
+    for (inferred, declared, expression, resolved) in [
+        (
+            list(Type::Empty),
+            list(int.clone()),
+            json!({"list": []}),
+            list(int.clone()),
+        ),
+        (
+            record(list(Type::Empty), identifier.clone()),
+            record(list(int.clone()), text.clone()),
+            json!({"record": {"items": {"list": []}, "label": {"ref": "run.id"}}}),
+            record(list(int), identifier.clone()),
+        ),
+        (
+            identifier.clone(),
+            text,
+            json!({"ref": "run.id"}),
+            identifier,
+        ),
+    ] {
+        let mut ty = inferred;
+        resolve_empty(&mut ty, &declared, &expression);
+        assert_eq!(ty, resolved);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn email_checks_ascii_domain_length() {
+    let label = "a".repeat(63);
+    let email = |last| format!("a@é.{label}.{label}.{label}.{}", "a".repeat(last));
+    assert!(valid_refined_string("@std/types@1.Email", &email(53)));
+    assert!(!valid_refined_string("@std/types@1.Email", &email(54)));
 }

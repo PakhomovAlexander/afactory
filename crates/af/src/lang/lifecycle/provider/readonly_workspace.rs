@@ -217,7 +217,14 @@ where
             if !tracker.can_cover_next_turn(call.pin.ceiling.tokens) {
                 return Err(afl_engine::storage::Error::Budget.into());
             }
-            let reply = tracker.record_turn(run_turn(arguments.clone(), Some(&turn_schema)))?;
+            let turn = match run_turn(arguments.clone(), Some(&turn_schema)) {
+                // An earlier turn already reached the provider.
+                Err(reducer::Error::NotDispatched(source)) if turn_index > 0 => {
+                    return Err(*source);
+                }
+                turn => turn,
+            };
+            let reply = tracker.record_turn(turn)?;
             let action = reply
                 .get("action")
                 .and_then(Value::as_str)
@@ -1582,6 +1589,50 @@ mod tests {
             !matches!(err, reducer::Error::ObservedProviderUsage { .. }),
             "failed turn without observed usage must preserve unknown spend"
         );
+
+        // Case 3: Turn 2 is refused before its process starts. Turn 1 already reached the
+        // provider, so the call must stay unresolved. A refused first turn launched nothing.
+        // Only the usage that the first turn reported is known then.
+        let reported = Allowance {
+            cost_microusd: 0,
+            tokens: 50,
+        };
+        for (refused_turn, first_usage) in [(0, None), (1, None), (1, Some(reported))] {
+            let turn = AtomicUsize::new(0);
+            let err = dispatch_turns(
+                dir.path(),
+                &call,
+                args.clone(),
+                &result_schema,
+                Instant::now() + Duration::from_secs(30),
+                65_536,
+                100,
+                || Ok(()),
+                |_, _| {
+                    if turn.fetch_add(1, Ordering::SeqCst) == refused_turn {
+                        return Err(super::super::context::not_dispatched(
+                            Error::InvalidArguments,
+                        ));
+                    }
+                    let reply = json!({
+                        "action": "inspect",
+                        "tool": "list_files",
+                        "path": null,
+                        "pattern": null,
+                        "result": null
+                    });
+                    Ok((reply, first_usage))
+                },
+            )
+            .unwrap_err();
+            let observed = match &err {
+                reducer::Error::ObservedProviderUsage { usage, .. } => Some(*usage),
+                _ => None,
+            };
+            assert_eq!(observed, first_usage, "{err:?}");
+            let not_started = matches!(err, reducer::Error::NotDispatched(_));
+            assert_eq!(not_started, refused_turn == 0, "{err:?}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, atomic::AtomicBool},
@@ -37,7 +37,8 @@ use sha2::{Digest, Sha256};
 
 use super::local_git::binding_error;
 use super::{
-    LoadedPin, Result, State, digest, host, local_git, open_regular, provider, publication, refused,
+    LoadedPin, Result, State, digest, host, io_failure, local_git, open_regular, provider,
+    publication, refused,
 };
 
 const BENCH_RUN_SUITE: &str = "@af/bench@1.run_suite@1";
@@ -92,6 +93,45 @@ pub(super) struct Configuration {
     settlement_sources: BTreeMap<String, BTreeMap<String, PathBuf>>,
     #[serde(default)]
     local_worker: Option<LocalWorkerConfiguration>,
+}
+
+#[derive(Default)]
+pub(super) struct AdmittedRepositories {
+    pub(super) all: bool,
+    pub(super) specific_lower: BTreeSet<String>,
+}
+
+impl AdmittedRepositories {
+    pub(super) fn insert(&mut self, repo: &str) {
+        self.specific_lower.insert(repo.to_ascii_lowercase());
+    }
+
+    pub(super) fn record_subscription_scope(
+        &mut self,
+        repository: Option<&str>,
+        allowed_repositories: &BTreeSet<String>,
+    ) {
+        match repository {
+            Some(repo) => {
+                if allowed_repositories.is_empty()
+                    || allowed_repositories
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(repo))
+                {
+                    self.insert(repo);
+                }
+            }
+            None => {
+                if allowed_repositories.is_empty() {
+                    self.all = true;
+                } else {
+                    for repo in allowed_repositories {
+                        self.insert(repo);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -176,6 +216,49 @@ impl Configuration {
         &self.local_repositories
     }
 
+    pub(super) fn admitted_repositories(&self) -> AdmittedRepositories {
+        let mut admitted = AdmittedRepositories::default();
+        for repo in self.github_publication.keys() {
+            admitted.insert(repo);
+        }
+        for repo in self.local_repositories.keys() {
+            admitted.insert(repo);
+        }
+        for repo in &self.readonly_github_repositories {
+            admitted.insert(repo);
+        }
+        for repo in self.settlement_sources.keys() {
+            admitted.insert(repo);
+        }
+        for connector in self.connectors.values() {
+            for repo in &connector.repositories {
+                admitted.insert(repo);
+            }
+        }
+        for provider in self.providers.values() {
+            for repo in provider.repositories() {
+                admitted.insert(repo);
+            }
+        }
+        if let Some(harness) = &self.bench_harness {
+            for repo in &harness.repositories {
+                admitted.insert(repo);
+            }
+        }
+        for sub in self.codex_subscriptions.values() {
+            admitted
+                .record_subscription_scope(sub.repository.as_deref(), &sub.allowed_repositories);
+        }
+        for agy in self.antigravity.values() {
+            admitted
+                .record_subscription_scope(agy.repository.as_deref(), &agy.allowed_repositories);
+        }
+        for claude in self.claude_subscriptions.values() {
+            admitted.insert(claude.repository());
+        }
+        admitted
+    }
+
     fn clock_contract_for(
         &self,
         operation: &str,
@@ -254,7 +337,7 @@ impl CallbackGateway {
         #[cfg(not(test))]
         host::check_root_directories(&self.database)?;
         let file = open_regular(&self.database)?;
-        let metadata = file.metadata().map_err(refused)?;
+        let metadata = file.metadata().map_err(io_failure)?;
         if !cfg!(test) && (metadata.uid() != 0 || metadata.mode() & 0o022 != 0) {
             return Err(refused(
                 "AFL callback gateway requires a host-controlled database",
@@ -484,7 +567,8 @@ impl Adapter for RegisteredConnector<'_> {
         let Some(payload) = payload else {
             return Ok(SuspendResumeOutcome::Pending);
         };
-        let value = serde_json::from_slice(&payload)?;
+        let value =
+            serde_json::from_slice(&payload).map_err(|_| af_connector::Error::InvalidResult)?;
         self.connector.validate_result(call.operation, &value)?;
         Ok(SuspendResumeOutcome::Completed(value))
     }
@@ -544,7 +628,7 @@ impl ConnectorConfiguration {
             .get("recipient")
     }
 
-    fn verify_executable(&self) -> Result<()> {
+    pub(super) fn verify_executable(&self) -> Result<()> {
         verify_executable_file(&self.executable, &self.executable_digest)
     }
 
@@ -592,7 +676,7 @@ pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -
     #[cfg(not(test))]
     host::check_root_directories(executable)?;
     let mut file = open_regular(executable)?;
-    let metadata = file.metadata().map_err(refused)?;
+    let metadata = file.metadata().map_err(io_failure)?;
     if !cfg!(test) && metadata.uid() != 0 {
         return Err(refused(format!(
             "AFL connector requires a host-controlled executable: '{}' is owned by uid {}, expected uid 0",
@@ -617,7 +701,7 @@ pub(super) fn verify_executable_file(executable: &Path, expected_digest: &str) -
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
-        let len = file.read(&mut buffer).map_err(refused)?;
+        let len = file.read(&mut buffer).map_err(io_failure)?;
         if len == 0 {
             break;
         }
@@ -677,7 +761,7 @@ fn validate_bench_signing_key(
     if !path.is_absolute() {
         return Err(invalid());
     }
-    let canonical = fs::canonicalize(path).map_err(|_| invalid())?;
+    let canonical = host::canonicalize(path).map_err(io_failure)?;
     if canonical != path {
         return Err(invalid());
     }
@@ -694,16 +778,14 @@ fn validate_bench_signing_key(
         }
     }
     let file = open_regular(&canonical)?;
-    let metadata = file.metadata().map_err(|_| invalid())?;
+    let metadata = file.metadata().map_err(io_failure)?;
     if metadata.uid() != nix::unistd::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
         return Err(refused(
             "benchmark harness signing key must be owner-only (0600 or 0400)",
         ));
     }
     let mut raw = Vec::new();
-    file.take(129)
-        .read_to_end(&mut raw)
-        .map_err(|_| invalid())?;
+    file.take(129).read_to_end(&mut raw).map_err(io_failure)?;
     let seed: [u8; 32] = if raw.len() == 32 {
         raw.try_into().map_err(|_| invalid())?
     } else {
@@ -852,6 +934,31 @@ fn compute_trusted_report_digest(
     let canonical = afl_ir::binding::canonical(&preimage)
         .map_err(|_| reducer::Error::Invalid("invalid benchmark measurement report"))?;
     Ok(digest(canonical.as_bytes()))
+}
+
+fn binding_io_error(error: io::Error) -> reducer::Error {
+    binding_error(io_failure(error))
+}
+
+fn benchmark_file_error(
+    error: super::Failure,
+    detail: &'static str,
+    program_started: bool,
+) -> reducer::Error {
+    if !program_started && error.unavailable {
+        binding_error(error)
+    } else {
+        reducer::Error::Invalid(detail)
+    }
+}
+
+fn benchmark_mount_error(error: af_connector::Error) -> reducer::Error {
+    match error {
+        error @ af_connector::Error::MountUnavailable => {
+            reducer::Error::HostUnavailable(error.to_string())
+        }
+        error => reducer::Error::Connector(error),
+    }
 }
 
 /// Host declaration for `@af/bench@1.run_suite@1` and `@af/bench@1.run_patch@1`.
@@ -1053,6 +1160,17 @@ struct BenchHarnessAdapter<'a> {
     toolchain_directories: Vec<PathBuf>,
 }
 
+fn benchmark_directory(path: &Path, detail: &'static str) -> reducer::Result<PathBuf> {
+    let file_error = |error| benchmark_file_error(io_failure(error), detail, false);
+    if !path.is_absolute()
+        || host::canonicalize(path).map_err(file_error)? != path
+        || !fs::metadata(path).map_err(file_error)?.is_dir()
+    {
+        return Err(reducer::Error::Invalid(detail));
+    }
+    Ok(path.to_path_buf())
+}
+
 impl BenchHarnessAdapter<'_> {
     fn resolve_repo(&self, call: &Call<'_>) -> reducer::Result<PathBuf> {
         let repo_ref = call
@@ -1066,36 +1184,26 @@ impl BenchHarnessAdapter<'_> {
                 .ok_or(reducer::Error::Invalid(
                     "missing admitted benchmark repository mount",
                 ))?;
-        let canonical = fs::canonicalize(configured_root)
-            .map_err(|_| reducer::Error::Invalid("missing admitted benchmark repository mount"))?;
-        if !configured_root.is_absolute() || canonical != *configured_root || !canonical.is_dir() {
-            return Err(reducer::Error::Invalid(
-                "invalid admitted benchmark repository mount",
-            ));
-        }
-        Ok(canonical)
+        benchmark_directory(
+            configured_root,
+            "invalid admitted benchmark repository mount",
+        )
     }
 
     fn resolve_toolchain_mounts(&self, call_dir: &Path) -> reducer::Result<Vec<ReadOnlyMount>> {
         let mut mounts = Vec::with_capacity(self.toolchain_directories.len());
         for (index, dir) in self.toolchain_directories.iter().enumerate() {
-            let canonical = fs::canonicalize(dir).map_err(|_| {
-                reducer::Error::Invalid("missing admitted benchmark toolchain directory")
-            })?;
-            if !dir.is_absolute() || canonical != *dir || !canonical.is_dir() {
-                return Err(reducer::Error::Invalid(
-                    "invalid admitted benchmark toolchain directory",
-                ));
-            }
+            let canonical =
+                benchmark_directory(dir, "invalid admitted benchmark toolchain directory")?;
             if paths_overlap(&canonical, call_dir) {
                 return Err(reducer::Error::Invalid(
                     "benchmark toolchain overlaps private invocation files",
                 ));
             }
-            mounts.push(ReadOnlyMount::directory(
-                format!("toolchain_{index}"),
-                canonical,
-            )?);
+            mounts.push(
+                ReadOnlyMount::directory(format!("toolchain_{index}"), canonical)
+                    .map_err(benchmark_mount_error)?,
+            );
         }
         Ok(mounts)
     }
@@ -1129,33 +1237,39 @@ impl BenchHarnessAdapter<'_> {
                 .join(format!("local-diff-{run_hash}-{digest_hex}")),
         ];
         if let Some(dir) = &self.artifact_directory {
-            let canonical_dir = fs::canonicalize(dir)
-                .map_err(|_| reducer::Error::Invalid("invalid benchmark artifact directory"))?;
-            if !dir.is_absolute() || canonical_dir != *dir || !canonical_dir.is_dir() {
-                return Err(reducer::Error::Invalid(
-                    "invalid benchmark artifact directory",
-                ));
-            }
+            let canonical_dir = benchmark_directory(dir, "invalid benchmark artifact directory")?;
             candidates.push(canonical_dir.join(digest_hex));
         }
+        let missing = || reducer::Error::HostUnavailable("missing benchmark patch artifact".into());
+        let noncanonical = || reducer::Error::Invalid("non-canonical benchmark patch artifact");
+        let unreadable =
+            |error| benchmark_file_error(error, "unreadable benchmark patch artifact", false);
         let patch_path = candidates
             .into_iter()
-            .find(|path| fs::symlink_metadata(path).is_ok())
-            .ok_or(reducer::Error::Invalid("missing benchmark patch artifact"))?;
-        let canonical_patch = fs::canonicalize(&patch_path)
-            .map_err(|_| reducer::Error::Invalid("missing benchmark patch artifact"))?;
+            .find_map(|path| match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => Some(Err(noncanonical())),
+                Ok(_) => Some(Ok(path)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => Some(Err(unreadable(io_failure(error)))),
+            })
+            .transpose()?
+            .ok_or_else(missing)?;
+        let canonical_patch = fs::canonicalize(&patch_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                missing()
+            } else {
+                unreadable(io_failure(error))
+            }
+        })?;
         if canonical_patch != patch_path {
-            return Err(reducer::Error::Invalid(
-                "non-canonical benchmark patch artifact",
-            ));
+            return Err(noncanonical());
         }
-        let source_file = open_regular(&canonical_patch)
-            .map_err(|_| reducer::Error::Invalid("missing benchmark patch artifact"))?;
+        let source_file = open_regular(&canonical_patch).map_err(unreadable)?;
         let mut bytes = Vec::new();
         source_file
             .take(reference.size.saturating_add(1))
             .read_to_end(&mut bytes)
-            .map_err(|_| reducer::Error::Invalid("unreadable benchmark patch artifact"))?;
+            .map_err(|error| unreadable(io_failure(error)))?;
         if bytes.len() as u64 != reference.size || digest(&bytes) != reference.digest {
             return Err(reducer::Error::Invalid(
                 "benchmark patch artifact digest mismatch",
@@ -1165,8 +1279,7 @@ impl BenchHarnessAdapter<'_> {
         // and derive both the SCM_RIGHTS FD (freshly opened at offset 0) and the mounted
         // patch path from this exact snapshot.
         let patch_inputs = call_dir.join(BENCH_PATCH_INPUTS);
-        fs::create_dir(&patch_inputs)
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark patch input dir"))?;
+        fs::create_dir(&patch_inputs).map_err(binding_io_error)?;
         let snapshot_path = patch_inputs.join(BENCH_INCREMENTAL_PATCH);
         {
             let mut snapshot_writer = fs::OpenOptions::new()
@@ -1174,18 +1287,17 @@ impl BenchHarnessAdapter<'_> {
                 .create_new(true)
                 .mode(0o600)
                 .open(&snapshot_path)
-                .map_err(|_| reducer::Error::Invalid("failed to create patch snapshot"))?;
+                .map_err(binding_io_error)?;
             snapshot_writer
                 .write_all(&bytes)
                 .and_then(|()| snapshot_writer.sync_all())
-                .map_err(|_| reducer::Error::Invalid("failed to write patch snapshot"))?;
+                .map_err(binding_io_error)?;
         }
         fs::set_permissions(&snapshot_path, fs::Permissions::from_mode(0o400))
-            .map_err(|_| reducer::Error::Invalid("failed to lock patch snapshot"))?;
-        let canonical_snapshot = fs::canonicalize(&snapshot_path)
-            .map_err(|_| reducer::Error::Invalid("missing patch snapshot"))?;
+            .map_err(binding_io_error)?;
+        let canonical_snapshot = fs::canonicalize(&snapshot_path).map_err(binding_io_error)?;
         let snapshot_file = open_regular(&canonical_snapshot)
-            .map_err(|_| reducer::Error::Invalid("unreadable patch snapshot"))?;
+            .map_err(|error| benchmark_file_error(error, "unreadable patch snapshot", false))?;
         let mount_ref = if patch_ref.len() <= 128 {
             Some(patch_ref.to_owned())
         } else {
@@ -1197,8 +1309,10 @@ impl BenchHarnessAdapter<'_> {
             reference.size,
             mount_ref,
             snapshot_file,
-        )?;
-        let ro_mount = ReadOnlyMount::file("patch", canonical_snapshot)?;
+        )
+        .map_err(benchmark_mount_error)?;
+        let ro_mount =
+            ReadOnlyMount::file("patch", canonical_snapshot).map_err(benchmark_mount_error)?;
         Ok((unix_mount, ro_mount, bytes))
     }
 
@@ -1214,24 +1328,39 @@ impl BenchHarnessAdapter<'_> {
             .join(format!("benchmark-diff-v1-{}", &key["sha256:".len()..]))
     }
 
-    fn prior_diff(path: &Path) -> reducer::Result<Option<Vec<u8>>> {
+    fn prior_diff(path: &Path, program_started: bool) -> reducer::Result<Option<Vec<u8>>> {
         match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(reducer::Error::Invalid("unreadable benchmark predecessor")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(benchmark_file_error(
+                    io_failure(error),
+                    "unreadable benchmark predecessor",
+                    program_started,
+                ));
+            }
             Ok(_) => {}
         }
         let mut bytes = Vec::new();
         open_regular(path)
-            .map_err(|_| reducer::Error::Invalid("invalid benchmark predecessor"))?
+            .map_err(|error| {
+                benchmark_file_error(error, "invalid benchmark predecessor", program_started)
+            })?
             .take(af_connector::MAX_DIFF as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| reducer::Error::Invalid("unreadable benchmark predecessor"))?;
+            .map_err(|error| {
+                benchmark_file_error(
+                    io_failure(error),
+                    "unreadable benchmark predecessor",
+                    program_started,
+                )
+            })?;
         if bytes.len() > af_connector::MAX_DIFF {
             return Err(reducer::Error::Invalid("oversized benchmark predecessor"));
         }
         Ok(Some(bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_trial(
         &self,
         call: &Call<'_>,
@@ -1240,17 +1369,20 @@ impl BenchHarnessAdapter<'_> {
         scratch: &Path,
         patch: &[u8],
         deadline: Instant,
+        started: &mut bool,
     ) -> reducer::Result<(BenchmarkTree, Vec<u8>)> {
         let origin = benchmark_commit(&call.arguments["origin_base_sha"])?;
         let base = benchmark_commit(&call.arguments["base_ref"])?;
         let prior_diff = if base == origin {
             None
         } else {
-            Self::prior_diff(&self.lineage_path(call, effect, base))?
+            Self::prior_diff(&self.lineage_path(call, effect, base), false)?
         };
         let pack_base = if prior_diff.is_some() { origin } else { base };
-        local_git::verify_program(&self.git)
-            .map_err(|_| reducer::Error::Invalid("invalid benchmark Git executable"))?;
+        local_git::verify_program(&self.git).map_err(|error| {
+            benchmark_file_error(error, "invalid benchmark Git executable", false)
+        })?;
+        *started = true;
         let capture_pack = |base| {
             af_source_git::Repo::open(repo, Path::new("/dev/null"))
                 .capture_commit_snapshot_pack(
@@ -1436,10 +1568,13 @@ impl BenchHarnessAdapter<'_> {
         }
         Ok(())
     }
-}
 
-impl Adapter for BenchHarnessAdapter<'_> {
-    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+    fn dispatch_bench(
+        &self,
+        call: &Call<'_>,
+        effect: &EffectRequest,
+        started: &mut bool,
+    ) -> reducer::Result<Value> {
         if call.pin.kind != DispatchKind::Local
             || call.provider.is_some()
             || !is_bench_harness_op(call.operation)
@@ -1476,21 +1611,20 @@ impl Adapter for BenchHarnessAdapter<'_> {
         let call_dir = tempfile::Builder::new()
             .prefix("af-bench-call-")
             .tempdir()
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark call dir"))?;
+            .map_err(binding_io_error)?;
         fs::set_permissions(call_dir.path(), fs::Permissions::from_mode(0o700))
-            .map_err(|_| reducer::Error::Invalid("failed to secure benchmark call dir"))?;
-        let canonical_call_dir = fs::canonicalize(call_dir.path())
-            .map_err(|_| reducer::Error::Invalid("failed to canonicalize benchmark call dir"))?;
+            .map_err(binding_io_error)?;
+        let canonical_call_dir = fs::canonicalize(call_dir.path()).map_err(binding_io_error)?;
         let work_dir = canonical_call_dir.join("work");
         let artifact_out_dir = canonical_call_dir.join("artifact_out");
         fs::create_dir(&work_dir)
             .and_then(|()| fs::set_permissions(&work_dir, fs::Permissions::from_mode(0o700)))
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark work dir"))?;
+            .map_err(binding_io_error)?;
         fs::create_dir(&artifact_out_dir)
             .and_then(|()| {
                 fs::set_permissions(&artifact_out_dir, fs::Permissions::from_mode(0o700))
             })
-            .map_err(|_| reducer::Error::Invalid("failed to create benchmark artifact_out dir"))?;
+            .map_err(binding_io_error)?;
 
         // Enforce strict non-overlap between per-invocation writable dirs and the trusted
         // harness boundary (evaluator executable, candidate executable, & host-only signing key).
@@ -1515,6 +1649,15 @@ impl Adapter for BenchHarnessAdapter<'_> {
         let toolchain_mounts = self.resolve_toolchain_mounts(&canonical_call_dir)?;
         let deadline = Instant::now() + call.timeout;
 
+        // Both operations store their results there after the run.
+        let directory = self
+            .artifact_directory
+            .as_ref()
+            .ok_or(reducer::Error::Invalid(
+                "missing benchmark artifact directory",
+            ))?;
+        benchmark_directory(directory, "invalid benchmark artifact directory")?;
+
         let mut patch_unix_mount = None;
         let mut patch_ro_mount = None;
         let mut trial = None;
@@ -1523,8 +1666,11 @@ impl Adapter for BenchHarnessAdapter<'_> {
             let branch = call.arguments["branch"]
                 .as_str()
                 .ok_or(reducer::Error::Invalid("missing benchmark branch"))?;
-            local_git::verify_program(&self.git)
-                .map_err(|_| reducer::Error::Invalid("invalid benchmark Git executable"))?;
+            local_git::verify_program(&self.git).map_err(|error| {
+                benchmark_file_error(error, "invalid benchmark Git executable", false)
+            })?;
+            // A failed or interrupted Git process does not prove a refusal.
+            *started = true;
             let (commit, tree, pack) = af_source_git::Repo::open(&repo, Path::new("/dev/null"))
                 .capture_branch_snapshot_pack(
                     &self.git,
@@ -1568,6 +1714,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
                 &canonical_call_dir,
                 &bytes,
                 deadline,
+                started,
             )?);
         }
         let repo_mount = ReadOnlyMount::directory(
@@ -1621,6 +1768,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
                 cand_args.push("--patch");
                 cand_args.push(patch_path);
             }
+            *started = true;
             let cand_output = ConfinedInvocation {
                 program: candidate_exe,
                 ro_mounts: &cand_ro_mounts,
@@ -1722,8 +1870,12 @@ impl Adapter for BenchHarnessAdapter<'_> {
                     .mode(0o400)
                     .open(&path)
                     .and_then(|mut file| file.write_all(diff))
-                    .map_err(|_| {
-                        reducer::Error::Invalid("failed to stage cumulative benchmark diff")
+                    .map_err(|error| {
+                        benchmark_file_error(
+                            io_failure(error),
+                            "failed to stage cumulative benchmark diff",
+                            self.candidate_executable.is_some(),
+                        )
                     })?;
                 // Both evaluator input files share the patch mount's existing slot.
                 // The candidate's separate file mount still exposes only the incremental patch.
@@ -1758,8 +1910,12 @@ impl Adapter for BenchHarnessAdapter<'_> {
                         .mode(0o400)
                         .open(patch_inputs.join("tree.json"))
                         .and_then(|mut file| file.write_all(&descriptor.bytes))
-                        .map_err(|_| {
-                            reducer::Error::Invalid("failed to stage benchmark tree descriptor")
+                        .map_err(|error| {
+                            benchmark_file_error(
+                                io_failure(error),
+                                "failed to stage benchmark tree descriptor",
+                                self.candidate_executable.is_some(),
+                            )
                         })?;
                     let path = mount.guest_path().join("tree.json");
                     let path = path.to_str().ok_or(reducer::Error::Invalid(
@@ -1784,6 +1940,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
         let remaining_timeout = deadline
             .checked_duration_since(Instant::now())
             .ok_or(reducer::Error::Connector(af_connector::Error::TimedOut))?;
+        *started = true;
         let mut output = self.connector.invoke_with_mounts(
             Invocation {
                 operation: call.operation,
@@ -1965,7 +2122,7 @@ impl Adapter for BenchHarnessAdapter<'_> {
             if tree.base_sha != tree.commit_sha {
                 let path = self.lineage_path(call, effect, &tree.commit_sha);
                 if host::write_new(&path, &diff).is_err()
-                    && Self::prior_diff(&path)?.as_deref() != Some(diff.as_slice())
+                    && Self::prior_diff(&path, true)?.as_deref() != Some(diff.as_slice())
                 {
                     return Err(reducer::Error::Invalid(
                         "conflicting benchmark candidate lineage",
@@ -1978,6 +2135,20 @@ impl Adapter for BenchHarnessAdapter<'_> {
         self.commit_output_artifacts(verified)?;
         drop(call_dir);
         Ok(output)
+    }
+}
+
+impl Adapter for BenchHarnessAdapter<'_> {
+    fn dispatch(&self, call: &Call<'_>, effect: &EffectRequest) -> reducer::Result<Value> {
+        let mut started = false;
+        self.dispatch_bench(call, effect, &mut started)
+            .map_err(|error| {
+                if started {
+                    error
+                } else {
+                    reducer::Error::NotDispatched(Box::new(error))
+                }
+            })
     }
 }
 
@@ -2157,7 +2328,9 @@ fn admitted_readonly_git_root(
     pin: &LoadedPin,
     repository: &str,
 ) -> Result<Option<PathBuf>> {
-    if let Some(repo_cfg) = config.local_repositories.get(repository) {
+    if host.permits_host_sinks(pin.unsafe_local)
+        && let Some(repo_cfg) = config.local_repositories.get(repository)
+    {
         return Ok(Some(
             fs::canonicalize(repo_cfg.repository()).map_err(refused)?,
         ));
@@ -2203,21 +2376,23 @@ fn admitted_readonly_github(
         return Ok(None);
     }
     if host.bound_grant.is_some() && super::readonly_connectors::valid_repo_slug(repository) {
-        if let Some(publication) = config.github_publication.get(repository) {
-            let dir = publication.readonly_gh_config_dir().map(Path::to_path_buf);
-            let allow_ambient = dir.is_none();
-            return super::readonly_connectors::verify_admitted_gh(
-                publication.gh(),
-                dir,
-                allow_ambient,
-            )
-            .map(Some);
-        }
-        if let Some(gh) = config.readonly_github_gh.as_deref() {
-            let dir = config.readonly_github_gh_config_dir.clone();
-            let allow_ambient = dir.is_none();
-            return super::readonly_connectors::verify_admitted_gh(gh, dir, allow_ambient)
+        if host.permits_host_sinks(pin.unsafe_local) {
+            if let Some(publication) = config.github_publication.get(repository) {
+                let dir = publication.readonly_gh_config_dir().map(Path::to_path_buf);
+                let allow_ambient = dir.is_none();
+                return super::readonly_connectors::verify_admitted_gh(
+                    publication.gh(),
+                    dir,
+                    allow_ambient,
+                )
                 .map(Some);
+            }
+            if let Some(gh) = config.readonly_github_gh.as_deref() {
+                let dir = config.readonly_github_gh_config_dir.clone();
+                let allow_ambient = dir.is_none();
+                return super::readonly_connectors::verify_admitted_gh(gh, dir, allow_ambient)
+                    .map(Some);
+            }
         }
         for candidate in [Path::new("/usr/local/bin/gh"), Path::new("/usr/bin/gh")] {
             if candidate.exists() {
@@ -2307,6 +2482,10 @@ impl BoundExecution {
             }
             return Ok(());
         };
+        let host_sinks_permitted = host.permits_host_sinks(pin.unsafe_local);
+        let admitted_local_repo = host_sinks_permitted
+            .then(|| config.local_repositories.get(&run.repository))
+            .flatten();
         let mut operations = BTreeMap::new();
         let mut providers = BTreeMap::new();
         let mut clock_contracts = BTreeMap::new();
@@ -2370,12 +2549,7 @@ impl BoundExecution {
                         })?;
                     providers.insert(
                         id.into(),
-                        route.declaration(
-                            id,
-                            run,
-                            pin,
-                            config.local_repositories.get(&run.repository),
-                        )?,
+                        route.declaration(id, run, pin, admitted_local_repo)?,
                     );
                 } else if let Some(env_provider) = pin
                     .environment
@@ -2428,12 +2602,7 @@ impl BoundExecution {
                         })?;
                     providers.insert(
                         id.into(),
-                        route.declaration(
-                            id,
-                            run,
-                            pin,
-                            config.local_repositories.get(&run.repository),
-                        )?,
+                        route.declaration(id, run, pin, admitted_local_repo)?,
                     );
                 } else if pin.environment.provider(id).is_some_and(|provider| {
                     provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
@@ -2453,18 +2622,18 @@ impl BoundExecution {
                         .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.into())))?;
                     providers.insert(
                         id.into(),
-                        route.declaration(
-                            id,
-                            run,
-                            pin,
-                            config.local_repositories.get(&run.repository),
-                        )?,
+                        route.declaration(id, run, pin, admitted_local_repo)?,
                     );
                 } else if let Some(provider) = config
                     .providers
                     .get(id)
                     .filter(|config| config.applies(&run.repository))
                 {
+                    if !host_sinks_permitted {
+                        return Err(refused(format!(
+                            "unsafe local trust cannot bind host-admitted HTTPS provider `{id}` without host `allow_unsafe_local_trust = true`"
+                        )));
+                    }
                     if let Some(bound) =
                         host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
                         && let Some(env_provider) = pin.environment.provider(id)
@@ -2480,11 +2649,7 @@ impl BoundExecution {
                     }
                     providers.insert(
                         id.to_owned(),
-                        provider.declaration(
-                            id,
-                            pin,
-                            config.local_repositories.get(&run.repository),
-                        )?,
+                        provider.declaration(id, pin, admitted_local_repo)?,
                     );
                 }
             }
@@ -2521,6 +2686,12 @@ impl BoundExecution {
                     .get(&run.repository)
                     .filter(|registration| registration.handles(operation))
                 {
+                    if !host_sinks_permitted {
+                        return Err(refused(format!(
+                            "unsafe local trust cannot bind host-admitted GitHub publication `{operation}` for `{}` without host `allow_unsafe_local_trust = true`",
+                            run.repository
+                        )));
+                    }
                     operations.insert(
                         operation.to_owned(),
                         registration.declaration(&run.repository, operation)?,
@@ -2539,6 +2710,12 @@ impl BoundExecution {
                 }
             } else if local_git::handles(operation) {
                 if let Some(repository) = config.local_repositories.get(&run.repository) {
+                    if !host_sinks_permitted {
+                        return Err(refused(format!(
+                            "unsafe local trust cannot bind host-admitted local repository `{}` for `{operation}` without host `allow_unsafe_local_trust = true`",
+                            run.repository
+                        )));
+                    }
                     operations.insert(
                         operation.to_owned(),
                         repository.declaration(&run.repository, operation)?,
@@ -2550,10 +2727,13 @@ impl BoundExecution {
                     .as_ref()
                     .filter(|harness| harness.repositories.contains(&run.repository))
                 {
-                    let local_repo = config
-                        .local_repositories
-                        .get(&run.repository)
-                        .map(|repo| (run.repository.as_str(), repo));
+                    if !host_sinks_permitted {
+                        return Err(refused(format!(
+                            "unsafe local trust cannot bind host-admitted benchmark harness `{operation}` without host `allow_unsafe_local_trust = true`"
+                        )));
+                    }
+                    let local_repo =
+                        admitted_local_repo.map(|repo| (run.repository.as_str(), repo));
                     operations.insert(
                         operation.to_owned(),
                         harness.declaration(operation, local_repo)?,
@@ -2564,6 +2744,11 @@ impl BoundExecution {
                 .get(operation)
                 .filter(|connector| connector.repositories.contains(&run.repository))
             {
+                if !host_sinks_permitted {
+                    return Err(refused(format!(
+                        "unsafe local trust cannot bind host-admitted connector `{operation}` without host `allow_unsafe_local_trust = true`"
+                    )));
+                }
                 operations.insert(operation.to_owned(), connector.declaration(operation)?);
             }
         }
@@ -2718,6 +2903,10 @@ impl BoundExecution {
         } else {
             None
         };
+        let host_sinks_permitted = host.permits_host_sinks(pin.unsafe_local);
+        let admitted_local_repo = host_sinks_permitted
+            .then(|| config.local_repositories.get(&run.repository))
+            .flatten();
         let bench_operations: Vec<(&str, &OperationPin)> = self
             .policy
             .operations
@@ -2730,6 +2919,11 @@ impl BoundExecution {
         let bench_harness = if bench_operations.is_empty() {
             None
         } else {
+            if !host_sinks_permitted {
+                return Err(refused(
+                    "unsafe local trust cannot open host-admitted benchmark harness without host `allow_unsafe_local_trust = true`",
+                ));
+            }
             let harness = config
                 .bench_harness
                 .as_ref()
@@ -2739,10 +2933,7 @@ impl BoundExecution {
                         bench_operations[0].0.into(),
                     ))
                 })?;
-            let local_repo = config
-                .local_repositories
-                .get(&run.repository)
-                .map(|repo| (run.repository.as_str(), repo));
+            let local_repo = admitted_local_repo.map(|repo| (run.repository.as_str(), repo));
             let mut live_pin = None;
             for (operation, pinned) in &bench_operations {
                 let live = harness.declaration(operation, local_repo)?;
@@ -2763,10 +2954,8 @@ impl BoundExecution {
             ))
         };
         let local_git = if local_operations.is_empty() {
-            let repository = config
-                .local_repositories
-                .get(&run.repository)
-                .unwrap_or_else(|| local_git::Configuration::read_only_git());
+            let repository =
+                admitted_local_repo.unwrap_or_else(|| local_git::Configuration::read_only_git());
             Some(local_git::LocalGit {
                 config: repository,
                 repository: &run.repository,
@@ -2774,6 +2963,11 @@ impl BoundExecution {
                 run: &run.run_id,
             })
         } else {
+            if !host_sinks_permitted {
+                return Err(refused(
+                    "unsafe local trust cannot open host-admitted local repository without host `allow_unsafe_local_trust = true`",
+                ));
+            }
             let repository = config
                 .local_repositories
                 .get(&run.repository)
@@ -2794,6 +2988,11 @@ impl BoundExecution {
         for (operation, pinned) in &self.policy.operations {
             if pinned.kind != DispatchKind::RemoteMutation {
                 continue;
+            }
+            if !host_sinks_permitted {
+                return Err(refused(format!(
+                    "unsafe local trust cannot open host-admitted GitHub publication `{operation}` without host `allow_unsafe_local_trust = true`"
+                )));
             }
             let registration = config
                 .github_publication
@@ -2821,6 +3020,11 @@ impl BoundExecution {
         let connectors = connector_operations
             .into_iter()
             .map(|(operation, pinned)| {
+                if !host_sinks_permitted {
+                    return Err(refused(format!(
+                        "unsafe local trust cannot open host-admitted connector `{operation}` without host `allow_unsafe_local_trust = true`"
+                    )));
+                }
                 let declaration = config
                     .connectors
                     .get(operation)
@@ -2871,12 +3075,7 @@ impl BoundExecution {
                         pin.unsafe_local,
                     )
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = route.declaration(
-                    id,
-                    run,
-                    pin,
-                    config.local_repositories.get(&run.repository),
-                )?;
+                let live = route.declaration(id, run, pin, admitted_local_repo)?;
                 if &live != pinned {
                     return Err(refused(
                         "AFL subscription route differs from the signed run",
@@ -2909,12 +3108,7 @@ impl BoundExecution {
                 let route = host
                     .resolve_antigravity(id, env_provider, wants_readonly_ws, pin.unsafe_local)
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = route.declaration(
-                    id,
-                    run,
-                    pin,
-                    config.local_repositories.get(&run.repository),
-                )?;
+                let live = route.declaration(id, run, pin, admitted_local_repo)?;
                 if &live != pinned {
                     return Err(refused("AFL Antigravity route differs from the signed run"));
                 }
@@ -2944,12 +3138,7 @@ impl BoundExecution {
                     .claude_subscriptions
                     .get(id)
                     .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
-                let live = route.declaration(
-                    id,
-                    run,
-                    pin,
-                    config.local_repositories.get(&run.repository),
-                )?;
+                let live = route.declaration(id, run, pin, admitted_local_repo)?;
                 if &live != pinned {
                     return Err(refused(
                         "AFL Claude subscription route differs from the signed run",
@@ -2975,7 +3164,12 @@ impl BoundExecution {
                     ),
                 );
             } else {
-                let repository = config.local_repositories.get(&run.repository);
+                if !host_sinks_permitted {
+                    return Err(refused(format!(
+                        "unsafe local trust cannot open host-admitted HTTPS provider `{id}` without host `allow_unsafe_local_trust = true`"
+                    )));
+                }
+                let repository = admitted_local_repo;
                 let config = config
                     .providers
                     .get(id)
@@ -3186,6 +3380,11 @@ fn bind_delegated_reads(
             }) else {
                 continue;
             };
+            if !host.permits_host_sinks(parent.unsafe_local) {
+                return Err(refused(format!(
+                    "unsafe local trust cannot bind delegated host connector `{operation}` without host `allow_unsafe_local_trust = true`"
+                )));
+            }
             if !child
                 .trust
                 .allows_workflow_operation(workflow, repository, operation)
@@ -3298,10 +3497,7 @@ impl Host for Runtime<'_> {
 
     fn revoked(&self) -> reducer::Result<BTreeSet<String>> {
         if self.publication.is_some() {
-            return self
-                .host
-                .publication_revocations()
-                .map_err(|error| reducer::Error::Reference(error.message));
+            return self.host.publication_revocations().map_err(binding_error);
         }
         Ok(self.host.revoked_principals.clone())
     }
@@ -3319,7 +3515,13 @@ impl Host for Runtime<'_> {
             self.max_slew_ppm,
             self.allow_unsafe_local_trust,
         )
-        .map_err(|error| reducer::Error::Compile(error.message))?;
+        .map_err(|error| {
+            if error.unavailable {
+                reducer::Error::HostUnavailable(error.message)
+            } else {
+                reducer::Error::Compile(error.message)
+            }
+        })?;
         Ok(PinnedSubrun {
             program: pin.program,
             policy: pin.policy,
@@ -3428,17 +3630,8 @@ impl Host for Runtime<'_> {
                 )));
             }
             if run.run_id != self.root_run_id {
-                let store = self
-                    .state
-                    .store(false)
-                    .map_err(|err| reducer::Error::Reference(err.message))?;
-                let admitted_root = afl_engine::approval::admitted_root_id(&store, &run.run_id)
-                    .map_err(|err| {
-                        reducer::Error::Reference(format!(
-                            "failed to validate subrun lineage for `{}`: {err}",
-                            run.run_id
-                        ))
-                    })?;
+                let store = afl_engine::storage::Store::open(self.state.store_path())?;
+                let admitted_root = afl_engine::approval::admitted_root_id(&store, &run.run_id)?;
                 if admitted_root != self.root_run_id {
                     return Err(reducer::Error::Reference(format!(
                         "subrun `{}` belongs to root `{admitted_root}`, not `{}`",
@@ -3476,7 +3669,8 @@ impl Host for Runtime<'_> {
                 Some(&run.repository),
                 required_mode,
             )
-            .map_err(reducer::Error::Reference)?;
+            // The owner can grant access again, so this is no verdict on the call.
+            .map_err(reducer::Error::HostUnavailable)?;
         }
         if let Some(id) = call.provider {
             if let Some((adapter, _)) = self.subscriptions.get(id) {
@@ -3492,6 +3686,16 @@ impl Host for Runtime<'_> {
                 .providers
                 .get(id)
                 .ok_or_else(|| reducer::Error::AdapterUnavailable(call.operation.into()))?;
+            if let Some(placement) = call.placement.filter(|_| adapter.local_only())
+                && self
+                    .pool_env
+                    .resolve_pool(placement)?
+                    .pool
+                    .effective_dispatch_mode()
+                    == afl_engine::pool::PoolDispatchMode::Remote
+            {
+                return Err(reducer::Error::Invalid(provider::LOCAL_ONLY));
+            }
             return adapter.authorize(self.trust, run, call);
         }
         if call.pin.kind == DispatchKind::RemoteMutation {
@@ -3583,8 +3787,18 @@ impl Host for Runtime<'_> {
     }
 
     fn memory_snapshot_limit(&self, call: &Call<'_>) -> usize {
-        call.provider
-            .and_then(|id| self.providers.get(id))
+        let Some(id) = call.provider else {
+            return 1024 * 1024;
+        };
+        // `authorize` refuses a call whose limit cannot be computed.
+        if let Some((adapter, _)) = self.subscriptions.get(id) {
+            return adapter.call_request_limit(call).unwrap_or(0);
+        }
+        if let Some((adapter, _)) = self.antigravity.get(id) {
+            return adapter.call_request_limit(call).unwrap_or(0);
+        }
+        self.providers
+            .get(id)
             .map_or(1024 * 1024, |(adapter, _)| adapter.max_request_bytes())
     }
 
@@ -3651,7 +3865,7 @@ impl Host for Runtime<'_> {
         match bytes.as_slice() {
             b"true" | b"true\n" => Ok(true),
             b"false" | b"false\n" => Ok(false),
-            _ => Err(unavailable()),
+            _ => Err(reducer::Error::Invalid("settlement source content")),
         }
     }
 
@@ -3748,8 +3962,13 @@ pub(super) fn fixture_clock() -> reducer::Result<Option<ClockEvidence>> {
     let Some(path) = std::env::var_os("AF_TEST_AFL_CLOCK_FILE") else {
         return Ok(None);
     };
-    let bytes = fs::read(path).map_err(|_| reducer::Error::Deadline)?;
+    let bytes = fs::read(path).map_err(clock_unavailable)?;
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+/// A clock that cannot be read says nothing about a deadline, so the run stays resumable.
+fn clock_unavailable<E>(_: E) -> reducer::Error {
+    reducer::Error::HostUnavailable("clock".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -3761,12 +3980,12 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
         .and_then(|seconds| seconds.checked_mul(1_000))
         .and_then(|ms| ms.checked_add(u64::try_from(boot.tv_nsec).ok()? / 1_000_000))
         .ok_or(reducer::Error::Deadline)?;
-    let observed_utc_ms = super::now().map_err(|_| reducer::Error::Deadline)?;
+    let observed_utc_ms = super::now().map_err(clock_unavailable)?;
     let utc_upper_ms = observed_utc_ms
         .checked_add(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
-    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map_err(|_| reducer::Error::Deadline)?;
+    let boot_id =
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(clock_unavailable)?;
     let utc_lower_ms = observed_utc_ms
         .checked_sub(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
@@ -3788,7 +4007,7 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
     let boot_id = macos_boot_id()?;
     // Darwin's CLOCK_MONOTONIC_RAW includes sleep and is unaffected by frequency adjustments.
     let boot = clock_gettime(ClockId::from_raw(nix::libc::CLOCK_MONOTONIC_RAW))
-        .map_err(|_| reducer::Error::Deadline)?;
+        .map_err(clock_unavailable)?;
     let boot_ms = u64::try_from(boot.tv_sec())
         .ok()
         .and_then(|seconds| seconds.checked_mul(1_000))
@@ -3800,7 +4019,7 @@ fn read_clock(utc_error_ms: u32) -> reducer::Result<ClockSample> {
             ms.checked_add(nanos / 1_000_000)
         })
         .ok_or(reducer::Error::Deadline)?;
-    let observed_utc_ms = super::now().map_err(|_| reducer::Error::Deadline)?;
+    let observed_utc_ms = super::now().map_err(clock_unavailable)?;
     let utc_upper_ms = observed_utc_ms
         .checked_add(i64::from(utc_error_ms))
         .ok_or(reducer::Error::Deadline)?;
@@ -3836,9 +4055,9 @@ fn macos_boot_id() -> reducer::Result<String> {
         128,
     )
     .into_result()
-    .map_err(|_| reducer::Error::Deadline)?;
+    .map_err(clock_unavailable)?;
     if !output.status.success() || output.truncation.is_truncated() || output.stderr_held {
-        return Err(reducer::Error::Deadline);
+        return Err(clock_unavailable("boot session"));
     }
     parse_macos_boot_id(&output.stdout)
 }
@@ -3873,6 +4092,196 @@ mod tests {
     use super::*;
     use afl_engine::publication::{MERGE, OPEN};
     use serde_json::json;
+
+    #[test]
+    fn benchmark_mount_errors_preserve_resumability() {
+        assert!(matches!(
+            benchmark_mount_error(af_connector::Error::MountUnavailable),
+            reducer::Error::HostUnavailable(_)
+        ));
+        assert!(matches!(
+            benchmark_mount_error(af_connector::Error::InvalidDeclaration),
+            reducer::Error::Connector(af_connector::Error::InvalidDeclaration)
+        ));
+    }
+
+    #[test]
+    fn benchmark_directory_distinguishes_missing_paths_from_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("missing");
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        let detail = "invalid benchmark directory";
+        assert!(matches!(
+            benchmark_directory(&missing, detail),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        assert!(matches!(
+            benchmark_directory(&link, detail),
+            Err(reducer::Error::Invalid("invalid benchmark directory"))
+        ));
+    }
+
+    fn with_bench_patch_dispatch(
+        check: impl FnOnce(&Path, &Path, &dyn Fn() -> reducer::Result<Value>),
+    ) {
+        use afl_engine::storage::{ConsumerBinding, EffectKey, FrameKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state_dir = root.join("state");
+        fs::create_dir(&state_dir).unwrap();
+        let schema = json!({"type": "object"});
+        let schema_digest = af_connector::schema_digest(&schema).unwrap();
+        let protocol = Protocol::rc1(schema_digest.clone(), schema_digest.clone()).unwrap();
+        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let operation = Operation::new(
+            ToolDescriptor {
+                name: BENCH_RUN_PATCH.into(),
+                args_schema_digest: schema_digest,
+                args_schema: schema.as_object().unwrap().clone(),
+                effect_class: EffectClass::ReadOnly,
+                max_result_bytes: 4096,
+            },
+            &schema,
+        )
+        .unwrap();
+        let pin = OperationPin {
+            adapter_digest: digest(b"benchmark adapter"),
+            authority_instance_id: "bench-harness:local".into(),
+            kind: DispatchKind::Local,
+            ceiling: Allowance {
+                cost_microusd: 0,
+                tokens: 0,
+            },
+        };
+        let adapter = BenchHarnessAdapter {
+            connector: Connector::new(executable.clone(), protocol, [operation]).unwrap(),
+            executable,
+            candidate_executable: None,
+            signing_key: None,
+            anchor: BenchHarnessAnchor {
+                verifying_key: [0; 32],
+                adapter_digest: pin.adapter_digest.clone(),
+                harness_integrity_digest: digest(b"evaluator"),
+                metric_directions: BTreeMap::from([(
+                    "latency".into(),
+                    MetricDirection::LowerIsBetter,
+                )]),
+            },
+            trust: None,
+            state_dir: state_dir.clone(),
+            git: PathBuf::from("/usr/bin/git"),
+            repository_roots: BTreeMap::from([("local/example".into(), root.clone())]),
+            artifact_directory: Some(root),
+            toolchain_directories: Vec::new(),
+        };
+        let frame = FrameKey::new("fk1:trial").unwrap();
+        let effect = EffectRequest {
+            key: EffectKey {
+                authority_instance_id: pin.authority_instance_id.clone(),
+                effect_id: "trial".into(),
+            },
+            run_id: "fixture".into(),
+            frame: frame.clone(),
+            idempotency_key: "trial".into(),
+            consumer: ConsumerBinding {
+                op_id: BENCH_RUN_PATCH.into(),
+                args_jcs: b"{}".to_vec(),
+            },
+        };
+        let patch_digest = digest(b"patch");
+        let arguments = json!({
+            "repo_ref": "local/example",
+            "metric": "latency",
+            "patch_ref": format!("artifact:{patch_digest}@text/x-patch:5"),
+        });
+        let call = Call {
+            workspace_access: None,
+            frame: &frame,
+            operation: BENCH_RUN_PATCH,
+            arguments: &arguments,
+            provider: None,
+            pin: &pin,
+            timeout: std::time::Duration::from_secs(1),
+            tools: &[],
+            read_only: true,
+            result_type: &Value::Null,
+            cancellation: &AtomicBool::new(false),
+            memory_bindings: Vec::new(),
+            memory_snapshots: Vec::new(),
+            placement: None,
+            pool_target: None,
+            local_launch_lock: None,
+        };
+        let run_digest = digest(effect.run_id.as_bytes());
+        let artifact = state_dir.join(format!(
+            "local-patch-{}-{}",
+            &run_digest[7..],
+            &patch_digest[7..]
+        ));
+        let dispatch = || adapter.dispatch(&call, &effect);
+        check(&state_dir, &artifact, &dispatch);
+    }
+
+    #[test]
+    fn missing_bench_patch_is_resumable() {
+        with_bench_patch_dispatch(|_, artifact, dispatch| {
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::HostUnavailable(_))
+            ));
+            std::os::unix::fs::symlink(artifact.with_extension("missing"), artifact).unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::Invalid("non-canonical benchmark patch artifact"))
+            ));
+        });
+    }
+
+    #[test]
+    fn bench_patch_dispatch_distinguishes_mismatch_from_unavailable_storage() {
+        with_bench_patch_dispatch(|state_dir, artifact, dispatch| {
+            fs::write(artifact, b"Patch").unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::Invalid("benchmark patch artifact digest mismatch"))
+            ));
+            fs::remove_file(artifact).unwrap();
+            fs::remove_dir(state_dir).unwrap();
+            fs::write(state_dir, b"not a directory").unwrap();
+            assert!(matches!(
+                dispatch(),
+                Err(reducer::Error::NotDispatched(error))
+                    if matches!(*error, reducer::Error::HostUnavailable(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn benchmark_host_file_errors_are_resumable_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("file");
+        fs::write(&blocked, b"not a directory").unwrap();
+        let path = blocked.join("snapshot");
+        assert!(matches!(
+            BenchHarnessAdapter::prior_diff(&path, false),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        assert!(matches!(
+            BenchHarnessAdapter::prior_diff(&path, true),
+            Err(reducer::Error::Invalid("unreadable benchmark predecessor"))
+        ));
+        assert!(
+            validate_bench_signing_key(&path, &[0; 32])
+                .unwrap_err()
+                .unavailable
+        );
+    }
 
     #[test]
     fn clock_rejects_invalid_calibration() {
@@ -5785,6 +6194,7 @@ tokens = 0
                 dir.path(),
                 distinct_patch,
                 deadline,
+                &mut false,
             )
             .unwrap();
         assert!(retained_origin.len() < 4096);
@@ -5947,6 +6357,7 @@ tokens = 0
                 scratch.path(),
                 b"",
                 Instant::now() + Duration::from_secs(30),
+                &mut false,
             )
             .unwrap();
         let subject = afl_engine::publication::Subject {
@@ -6060,12 +6471,13 @@ tokens = 0
             "tampered patch artifact must fail closed"
         );
 
-        // 3. Missing patch artifact fails closed before launching the harness.
+        // 3. Missing patch artifact can be retried before launching the harness.
         fs::remove_file(&patch_file).unwrap();
-        assert!(
-            real_adapter.dispatch(&patch_call, &effect_req).is_err(),
-            "missing patch artifact must fail closed"
-        );
+        assert!(matches!(
+            real_adapter.dispatch(&patch_call, &effect_req),
+            Err(reducer::Error::NotDispatched(error))
+                if matches!(*error, reducer::Error::HostUnavailable(_))
+        ));
 
         // 4. Staged output artifact verification rejects missing/mismatched/oversized files.
         let staging = tempfile::tempdir().unwrap();
@@ -7465,13 +7877,6 @@ int main(int argc, char **argv) {
 
     #[test]
     fn clock_contract_binding_and_runtime_enforcement() {
-        use afl_engine::{
-            approval::{KeyQuorum, Proof, TrustAnchor},
-            reducer::clock::{RetentionCheckInput, check_retention_safety},
-        };
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use ed25519_dalek::{Signer, SigningKey};
-
         let watch_op = "@af/github@2.fetch_issue@2";
         let contract = ClockContract {
             max_clock_rate_error_ppm: 50_000,
@@ -7566,6 +7971,21 @@ int main(int argc, char **argv) {
                 .is_err()
         );
 
+        with_fixture_runtime(watch_op, Some(contract), None, |runtime| {
+            assert_runtime_clock_contract(&runtime, watch_op, contract);
+        });
+    }
+
+    fn with_fixture_runtime(
+        watch_op: &str,
+        contract: Option<ClockContract>,
+        publication: Option<&publication::Configuration>,
+        check: impl FnOnce(Runtime<'_>),
+    ) {
+        use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey};
+
         // Runtime::clock_contract surfaces the pinned contract and enforces retention safety.
         let key = SigningKey::from_bytes(&[7; 32]);
         let pubkey = format!(
@@ -7621,10 +8041,14 @@ protected_paths = []
             },
         };
         let trust = VerifiedTrust::verify(&doc, &anchor, 1_796_000_000_000).unwrap();
-        let host = host::Host::default();
+        let mut host = host::Host::default();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap().join("settled");
-        let sources = BTreeMap::from([("issue_settled".into(), path.clone())]);
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("settled");
+        if publication.is_some() {
+            host.publication_revocation_file = Some(root.join("host/admission.toml"));
+        }
+        let sources = BTreeMap::from([("issue_settled".into(), path)]);
         let state = State(dir.path().into());
         let runtime = Runtime {
             state: &state,
@@ -7658,25 +8082,130 @@ protected_paths = []
             subscriptions: BTreeMap::new(),
             antigravity: BTreeMap::new(),
             claude_subscriptions: BTreeMap::new(),
-            publication: None,
+            publication: publication.map(|config| publication::GitHubPublication {
+                config,
+                repository: "org/app",
+                local_git: None,
+                state: &state,
+                host: &host,
+            }),
             bench_harness: None,
-            clock_contracts: BTreeMap::from([(watch_op, contract)]),
+            clock_contracts: contract
+                .into_iter()
+                .map(|contract| (watch_op, contract))
+                .collect(),
             settlement_sources: &sources,
             response: None,
         };
+        check(runtime);
+    }
+
+    #[test]
+    fn subrun_pin_reopen_preserves_clock_unavailability() {
+        const PROBE: &str = "AF_TEST_AFL_SUBRUN_CLOCK_PROBE";
+        let Some(clock) = std::env::var_os(PROBE) else {
+            let dir = tempfile::tempdir().unwrap();
+            let clock = dir.path().join("clock");
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let test = format!("{module}::subrun_pin_reopen_preserves_clock_unavailability");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(PROBE, &clock)
+                .env("AF_TEST_AFL_CLOCK_FILE", &clock)
+                .env_remove("AF_TEST_AFL_UTC_MS")
+                .env_remove("AF_TEST_AFL_NOW_MS")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+
+        with_fixture_runtime("@af/github@2.fetch_issue@2", None, None, |runtime| {
+            let root = &runtime.state.0;
+            let source = root.join("child.afl");
+            let env = root.join("env.toml");
+            let trust = root.join("trust.toml");
+            fs::write(
+                &source,
+                "afl 1\nworkflow fixture { outputs { done: true } }\n",
+            )
+            .unwrap();
+            let loaded =
+                afl_ir::package::load(&source, afl_ir::package::LockMode::Generate).unwrap();
+            fs::write(root.join("afl.lock"), loaded.lock_bytes()).unwrap();
+            let env_bytes = b"schema = \"afl-env/1\"\n[runtime]\nmax_slew_ppm = 100500\n";
+            fs::write(&env, env_bytes).unwrap();
+            fs::write(&trust, b"").unwrap();
+            let pin = super::super::Pin {
+                schema: "afl/pin@1".into(),
+                source,
+                env,
+                trust,
+                policy: None,
+                source_digest: loaded.source_digest(),
+                ir_digest: digest(b"fixture IR"),
+                closure_digest: loaded.closure_digest().into(),
+                environment_digest: digest(env_bytes),
+                trust_digest: runtime.trust.digest().into(),
+                trust_document_digest: digest(b""),
+                policy_digest: None,
+            };
+            let bytes = serde_json::to_vec(&pin).unwrap();
+            let id = digest(&bytes);
+            runtime.state.put("pin", &id, &bytes).unwrap();
+            assert!(matches!(
+                runtime.subrun(&id),
+                Err(reducer::Error::HostUnavailable(message)) if message.contains("clock")
+            ));
+            fs::write(clock, b"invalid clock evidence").unwrap();
+            assert!(matches!(
+                runtime.subrun(&id),
+                Err(reducer::Error::Compile(_))
+            ));
+        });
+    }
+
+    fn assert_runtime_clock_contract(
+        runtime: &Runtime<'_>,
+        watch_op: &str,
+        contract: ClockContract,
+    ) {
+        use afl_engine::reducer::clock::{RetentionCheckInput, check_retention_safety};
+
+        let path = &runtime.settlement_sources["issue_settled"];
+        let bad_pin = b"invalid child pin locator";
+        let child = digest(bad_pin);
+        assert!(matches!(
+            runtime.subrun(&child),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        runtime.state.put("pin", &child, bad_pin).unwrap();
+        assert!(matches!(
+            runtime.subrun(&child),
+            Err(reducer::Error::Compile(_))
+        ));
+
         assert!(matches!(
             runtime.settled_observation("issue_settled"),
             Err(reducer::Error::SettlementUnavailable(_))
         ));
         for (content, expected) in [("false\n", false), ("true", true)] {
-            fs::write(&path, content).unwrap();
+            fs::write(path, content).unwrap();
             assert_eq!(
                 runtime.settled_observation("issue_settled").unwrap(),
                 expected
             );
         }
-        fs::write(&path, "false\ntrailing").unwrap();
-        assert!(runtime.settled_observation("issue_settled").is_err());
+        fs::write(path, "false\ntrailing").unwrap();
+        assert!(matches!(
+            runtime.settled_observation("issue_settled"),
+            Err(reducer::Error::Invalid("settlement source content"))
+        ));
         assert_eq!(runtime.clock_contract(watch_op), Some(contract));
         assert_eq!(runtime.clock_contract("@std/notify@1.send@1"), None);
         let enforced = check_retention_safety(&RetentionCheckInput {
@@ -7690,6 +8219,44 @@ protected_paths = []
             contract: runtime.clock_contract(watch_op).unwrap(),
         });
         assert!(matches!(enforced, Err(reducer::Error::Deadline)));
+    }
+
+    #[test]
+    fn publication_revocation_refresh_distinguishes_admission_file_errors() {
+        let config = serde_json::from_value(json!({
+            "branches": ["main"],
+            "gh": "/usr/bin/gh",
+            "git": "/usr/bin/git",
+            "publisher_login": "publisher",
+            "publisher_key": "fixture"
+        }))
+        .unwrap();
+
+        with_fixture_runtime(
+            "@af/github@2.fetch_issue@2",
+            None,
+            Some(&config),
+            |runtime| {
+                let path = runtime.host.publication_revocation_file.as_ref().unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::HostUnavailable(_))
+                ));
+                let parent = path.parent().unwrap();
+                fs::write(parent, b"not a directory").unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::HostUnavailable(_))
+                ));
+                fs::remove_file(parent).unwrap();
+                fs::create_dir(parent).unwrap();
+                fs::write(path, b"[invalid").unwrap();
+                assert!(matches!(
+                    runtime.revoked(),
+                    Err(reducer::Error::Reference(_))
+                ));
+            },
+        );
     }
 
     #[test]
@@ -7746,5 +8313,447 @@ protected_paths = []
         let zero = effective_run_ceiling(&config, &make_host(Some(0)));
         assert_eq!(zero.cost_microusd, 0);
         assert_eq!(zero.tokens, 500_000);
+    }
+
+    #[test]
+    fn unsafe_local_without_host_consent_cannot_bind_host_admitted_sinks() {
+        use afl_engine::approval::{KeyQuorum, Proof, TrustAnchor};
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state_dir = root.join("state");
+        fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = State(state_dir);
+
+        let schema_id = af_connector::schema_digest(&json!({})).unwrap();
+        let args_schema = json!({"type": "object"});
+        let result_schema = json!({"type": "object"});
+        let dummy_digest = format!("sha256:{}", "0".repeat(64));
+
+        let env_toml = r#"schema = "afl-env/1"
+
+[runtime]
+max_slew_ppm = 100500
+
+[providers.prod_api]
+backend = "codex"
+endpoint = "https://api.prod.invalid/v1/responses"
+model = "gpt-5"
+reasoning_effort = "medium"
+max_attempt_cost_usd = 0.25
+budget_enforcement = "hard"
+credential_ref = "prod://api"
+"#;
+        let env_path = root.join("env.toml");
+        fs::write(&env_path, env_toml).unwrap();
+        let policy_path = root.join("policy.toml");
+        fs::write(
+            &policy_path,
+            "schema = \"afl/policy@9\"\nallowed_repos = [\"org/prod\"]\nallowed_metrics = [\"p99\"]\n",
+        )
+        .unwrap();
+
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let pubkey = format!(
+            "ed25519:{}",
+            af_contracts::hex::encode(key.verifying_key().as_bytes())
+        );
+
+        let make_dev_trust = |workflow: &str, allowed_ops: &[&str], packages_toml: &str| {
+            let ops_list = allowed_ops
+                .iter()
+                .map(|op| format!("\"{op}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = format!(
+                r#"schema = "afl-trust/1"
+serial = 1
+expires_at = "2100-01-01T00:00:00Z"
+
+[principals."principal:afl-local-dev"]
+pubkey = "{pubkey}"
+
+[owners]
+local_dev = ["principal:afl-local-dev"]
+
+[workflows.{workflow}]
+repositories = ["org/prod"]
+allowed_ops = [{ops_list}]
+allow_self_approval = false
+quorum_group = "local_dev"
+minimum_quorum = 1
+required_groups = []
+protected_paths = []
+{packages_toml}"#
+            );
+            let preimage = VerifiedTrust::signing_bytes(&body).unwrap();
+            let proof = Proof {
+                signer: "dev".into(),
+                signature: format!(
+                    "ed25519:{}",
+                    URL_SAFE_NO_PAD.encode(key.sign(&preimage).to_bytes())
+                ),
+            };
+            let mut table: toml::Table = toml::from_str(&body).unwrap();
+            for field in ["root_signatures", "policy_admin_signatures"] {
+                table.insert(field.into(), toml::Value::try_from([&proof]).unwrap());
+            }
+            let signed = toml::to_string(&table).unwrap();
+            let quorum = || KeyQuorum {
+                threshold: 1,
+                keys: BTreeMap::from([("dev".into(), pubkey.clone())]),
+            };
+            let anchor = TrustAnchor {
+                minimum_serial: 1,
+                roots: quorum(),
+                policy_admins: quorum(),
+            };
+            let dev_doc = toml::to_string(&json!({
+                "schema": "afl/unsafe-local-trust@1",
+                "anchor": anchor,
+                "trust": signed,
+            }))
+            .unwrap();
+            let path = root.join(format!("dev-trust-{workflow}.toml"));
+            fs::write(&path, dev_doc).unwrap();
+            path
+        };
+
+        let mut host: host::Host = serde_json::from_value(json!({
+            "allow_unsafe_local_trust": false,
+            "execution": {
+                "clock": { "max_slew_ppm": 100500, "utc_error_ms": 50 },
+                "run_ceiling": { "cost_microusd": 1000000, "tokens": 100000 },
+                "providers": {
+                    "prod_api": {
+                        "harness": {
+                            "executable": root.join("bin"),
+                            "executable_digest": dummy_digest,
+                            "authority_instance_id": "prod-api",
+                            "repositories": ["org/prod"],
+                            "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id.clone()).unwrap(),
+                            "operation": {
+                                "name": "@std/agent@1.run@1",
+                                "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                                "args_schema": args_schema,
+                                "effect_class": "inference",
+                                "max_result_bytes": 512
+                            },
+                            "result_schema": result_schema,
+                            "ceiling": { "cost_microusd": 250000, "tokens": 10000 }
+                        },
+                        "environment_digest": digest(env_toml.as_bytes()),
+                        "endpoint": {
+                            "hostname": "api.prod.invalid",
+                            "address": "127.0.0.1",
+                            "port": 443,
+                            "path": "/v1/responses"
+                        },
+                        "credential_ref": "prod://api",
+                        "minisign_secret_key": root.join("secret"),
+                        "minisign_public_key": "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3",
+                        "max_request_bytes": 4096,
+                        "max_response_bytes": 512,
+                        "max_output_tokens": 512,
+                        "hard_cost_cap_microusd": 250000
+                    }
+                },
+                "github_publication": {
+                    "org/prod": {
+                        "branches": ["main"],
+                        "gh": "/usr/bin/gh",
+                        "git": "/usr/bin/git",
+                        "publisher_login": "af-bot",
+                        "publisher_key": pubkey,
+                        "open": {
+                            "gh_config_dir": root.join("gh-open"),
+                            "signing_key": root.join("pub.key")
+                        },
+                        "merge": {
+                            "gh_config_dir": root.join("gh-merge"),
+                            "login": "af-merger",
+                            "git_repository": root.join("repo")
+                        }
+                    }
+                },
+                "local_repositories": {
+                    "org/prod": {
+                        "repository": root.join("repo"),
+                        "git": "/usr/bin/git",
+                        "branches": ["main"],
+                        "changed_paths": ["src/lib.rs"]
+                    }
+                },
+                "bench_harness": {
+                    "executable": root.join("bench"),
+                    "executable_digest": dummy_digest,
+                    "authority_instance_id": "prod-bench",
+                    "repositories": ["org/prod"],
+                    "verifying_key": pubkey,
+                    "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id.clone()).unwrap(),
+                    "run_suite": {
+                        "name": "@af/bench@1.run_suite@1",
+                        "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                        "args_schema": args_schema,
+                        "effect_class": "sandbox_exec",
+                        "max_result_bytes": 512
+                    },
+                    "run_suite_result_schema": result_schema,
+                    "run_patch": {
+                        "name": "@af/bench@1.run_patch@1",
+                        "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                        "args_schema": args_schema,
+                        "effect_class": "sandbox_exec",
+                        "max_result_bytes": 512
+                    },
+                    "run_patch_result_schema": result_schema,
+                    "ceiling": { "cost_microusd": 0, "tokens": 0 }
+                },
+                "connectors": {
+                    "@af/github@2.fetch_issue@2": {
+                        "executable": root.join("conn"),
+                        "executable_digest": dummy_digest,
+                        "authority_instance_id": "prod-conn",
+                        "repositories": ["org/prod"],
+                        "protocol": af_connector::protocol::Protocol::rc1(schema_id.clone(), schema_id).unwrap(),
+                        "operation": {
+                            "name": "@af/github@2.fetch_issue@2",
+                            "args_schema_digest": af_connector::schema_digest(&args_schema).unwrap(),
+                            "args_schema": args_schema,
+                            "effect_class": "read_only",
+                            "max_result_bytes": 512
+                        },
+                        "result_schema": result_schema,
+                        "ceiling": { "cost_microusd": 0, "tokens": 0 }
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        host.bound_grant = Some(crate::auth::BoundUserGrant {
+            grant_id: "grant-user".into(),
+            run_id: "run-1".into(),
+            reserved_tokens: 100_000,
+            reserved_cost_microusd: None,
+            strict_token_ceiling: false,
+            mode: crate::auth::GrantMode::All,
+            providers: vec!["*".into()],
+            repositories: Vec::new(),
+            expires_at_ms: None,
+        });
+
+        let mut permissive_loader = host::Host::default();
+        permissive_loader.allow_unsafe_local_trust = true;
+
+        let assert_refused = |workflow: &str,
+                              source: &str,
+                              allowed_ops: &[&str],
+                              packages_toml: &str,
+                              expected_fragment: &str| {
+            let wf_dir = root.join(workflow);
+            fs::create_dir_all(&wf_dir).unwrap();
+            let wf_path = wf_dir.join(format!("{workflow}.afl"));
+            fs::write(&wf_path, source).unwrap();
+            let loaded_pkg =
+                afl_ir::package::load(&wf_path, afl_ir::package::LockMode::Generate).unwrap();
+            fs::write(wf_dir.join("afl.lock"), loaded_pkg.lock_bytes()).unwrap();
+            let trust_path = make_dev_trust(workflow, allowed_ops, packages_toml);
+            let trust_bytes = fs::read_to_string(&trust_path).unwrap();
+            // Layer A independently refuses non-grant-scoped / host-repo dev trust.
+            assert!(
+                host.verify(&trust_bytes, true, 1_700_000_000_000).is_err(),
+                "Layer A must refuse {workflow} dev trust on strict host"
+            );
+            // Even if an unsafe_local pin reaches BoundExecution::bind, Layer B MUST
+            // independently refuse every host-admitted sink!
+            let pin = LoadedPin::load(
+                wf_path,
+                env_path.clone(),
+                trust_path,
+                Some(policy_path.clone()),
+                None,
+                |bytes| permissive_loader.verify(bytes, true, 1_700_000_000_000),
+            )
+            .expect("permissive test loader builds unsafe_local pin");
+            assert!(pin.unsafe_local);
+            let mut run = RunContext {
+                run_id: format!("run-{workflow}"),
+                pin_digest: format!("sha256:{}", "a".repeat(64)),
+                trust_digest: pin.trust.digest().to_owned(),
+                trust_serial: 1,
+                workflow: workflow.into(),
+                repository: "org/prod".into(),
+                inputs_digest: format!("sha256:{}", "b".repeat(64)),
+                started_by: "principal:afl-local-dev".into(),
+                on_behalf_of: "principal:afl-local-dev".into(),
+            };
+            let err = BoundExecution::bind(&state, &mut run, &pin, &host).expect_err(
+                "Layer B must refuse host sink when unsafe_local && !allow_unsafe_local_trust",
+            );
+            assert_eq!(
+                err.exit, 3,
+                "unexpected exit for {workflow}: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains(expected_fragment),
+                "expected `{expected_fragment}` for {workflow}, got: {}",
+                err.message
+            );
+        };
+
+        // 1) Host-admitted HTTPS provider refused.
+        assert_refused(
+            "https_sink",
+            r#"afl 1
+workflow https_sink {
+  limits { max_active_wall: 5m, max_wall: 10m, max_cost_usd: 1 }
+  agent a {
+    provider: env.prod_api
+    timeout: 1m
+    read_only: true
+    result_schema: "@std/agent@1/ReviewReport"
+  }
+  context c { include: [], max_tokens: 512, on_overflow: fail }
+  step r = agent.run(agent: a, context: c)
+  outputs { ok: true }
+}
+"#,
+            &["@std/agent@1.run@1"],
+            r#"
+[packages."@std/agent@1"]
+allowed_ops = ["run"]
+allowed_effect_classes = ["sandbox_exec"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted HTTPS provider `prod_api`",
+        );
+
+        // 2) Host-admitted local_repositories refused.
+        assert_refused(
+            "git_sink",
+            r#"afl 1
+import "@af/git@1" as git
+workflow git_sink {
+  limits { max_active_wall: 5m, max_wall: 10m }
+  step s = call git.snapshot_repo@1(repo: "org/prod", branch: "main", timeout: 1m)
+  outputs { ok: true }
+}
+"#,
+            &["@af/git@1.snapshot_repo@1"],
+            r#"
+[packages."@af/git@1"]
+allowed_ops = ["snapshot_repo"]
+allowed_effect_classes = ["read_only"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted local repository `org/prod`",
+        );
+
+        // 3) Host-admitted connector refused.
+        assert_refused(
+            "conn_sink",
+            r#"afl 1
+import "@af/github@2" as gh
+workflow conn_sink {
+  limits { max_active_wall: 5m, max_wall: 10m }
+  step i = call gh.fetch_issue@2(repo: "org/prod", issue_number: 1, timeout: 1m)
+  outputs { ok: true }
+}
+"#,
+            &["@af/github@2.fetch_issue@2"],
+            r#"
+[packages."@af/github@2"]
+allowed_ops = ["fetch_issue"]
+allowed_effect_classes = ["read_only"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted connector `@af/github@2.fetch_issue@2`",
+        );
+
+        // 4) Host-admitted GitHub publication sink refused.
+        assert_refused(
+            "pub_sink",
+            r#"afl 1
+import "@af/git@1" as git
+workflow pub_sink {
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+    head: git.Sha
+    pr: Int<1..999999>
+  }
+  limits { max_active_wall: 5m, max_wall: 10m }
+  step snap = call git.fetch_pr@1(repo: in.repo, pr_number: in.pr, head_sha: in.head, timeout: 1m)
+  step gate = decide(
+    choice: ["merge", "reject"],
+    authorized_choices: ["merge"],
+    quorum: 1 of policy.local_dev,
+    exclude: [snap.contributors, run.started_by],
+    expires: 1m,
+    bind: [in.repo, in.pr, snap.base_branch, snap.base_sha, in.head, snap.diff_digest]
+  )
+  require gate is "merge" else cancel("rejected")
+  step m = call git.merge@1(
+    repo: in.repo,
+    pr_number: in.pr,
+    base_branch: snap.base_branch,
+    base_sha: snap.base_sha,
+    head_sha: in.head,
+    diff_digest: snap.diff_digest,
+    endorse_with: gate,
+    timeout: 1m
+  )
+  outputs { ok: true }
+}
+"#,
+            &[
+                "@af/git@1.fetch_pr@1",
+                "@std/control@1.decide@1",
+                "@af/git@1.merge@1",
+            ],
+            r#"
+[packages."@std/control@1"]
+allowed_ops = ["decide"]
+allowed_effect_classes = ["pure"]
+max_output_trust = "VerifiedOp"
+
+[packages."@af/git@1"]
+allowed_ops = ["fetch_pr", "merge"]
+allowed_effect_classes = ["read_only", "reconcilable_mutation"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted GitHub publication `@af/git@1.merge@1`",
+        );
+
+        // 5) Host-admitted benchmark harness sink refused.
+        assert_refused(
+            "bench_sink",
+            r#"afl 1
+import "@af/bench@1" as bench
+workflow bench_sink {
+  policy { allowed_metrics: List<Identifier> }
+  inputs { metric: Identifier within policy.allowed_metrics }
+  limits { max_active_wall: 5m, max_wall: 10m }
+  step b = call bench.run_suite@1(
+    repo_ref: "org/prod",
+    branch: "main",
+    metric: in.metric,
+    timeout: 1m
+  ) with approval(policy.local_dev, quorum: 1, expires: 1m)
+  outputs { ok: true }
+}
+"#,
+            &["@af/bench@1.run_suite@1"],
+            r#"
+[packages."@af/bench@1"]
+allowed_ops = ["run_suite"]
+allowed_effect_classes = ["sandbox_exec"]
+max_output_trust = "VerifiedOp"
+"#,
+            "host-admitted benchmark harness `@af/bench@1.run_suite@1`",
+        );
     }
 }

@@ -1,0 +1,21 @@
+- Cancel AFL runs when a pending decision expires and run their terminal teardown.
+- Continue AFL teardown after step failures and preserve the original terminal outcome.
+- Include the recorded run ID when `af lang start` refuses to advance a run.
+- Run AFL cleanups in pure workflows and reached nested blocks, including after resume.
+- Restart AFL runs whose workflow uses an obligation or a grant, and check the calls and registrations that teardown bodies made.
+- Settle an expired AFL approval once when several processes resume the run, and match a publication call before reporting its approval as expired.
+- Keep AFL runs resumable after a lost clock reading, or a host file or stored object that cannot be read or written.
+- Keep an AFL run resumable when the base branch moves while its approval to open a pull request is pending.
+- Restart AFL runs with registrations made in decision hooks, bounded loops, monitors, unanimous grants and settled obligations.
+- Issue an AFL grant in a parallel arm when its request hook writes to memory.
+- Fail an AFL run when a local adapter refuses a call before it started anything, such as a stored patch that does not match its digest.
+- Finish an interrupted AFL teardown after a failed call or monitor poll without trying it again, and report the original failure.
+- Fail an AFL run on a memory request that can never succeed, on stored memory that is not valid JSON or too large for an agent call, or a repository snapshot or checkout that is refused before it starts.
+- Fail an AFL agent call, and run the teardown, when it is refused before a provider process or request started, such as a mounted artifact that does not match its digest.
+- Refuse a remote worker pool for the AFL providers that only run locally before the call is reserved, and capture agent memory within the limit of the called Codex or Antigravity provider.
+- Fail a suspended AFL call, and run the teardown, when its external callback is not valid JSON.
+- Escalate an AFL publication decision when a recorded denial leaves too few eligible approvers after a resume.
+- Refuse an AFL migration to a program with a cleanup where the engine cannot run it.
+- Keep the user grant of an AFL run reserved until its teardown has finished, so a denied run can be resumed.
+- Keep an AFL run resumable when required checks are unmet, or the pull request changed, while its merge approval is pending.
+- Keep an AFL run resumable when a stored publication record has an unsupported format, or a host tool or directory cannot be checked.

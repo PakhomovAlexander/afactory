@@ -46,6 +46,8 @@ pub enum Error {
     Approval(#[from] approval::Error),
     #[error(transparent)]
     Store(#[from] crate::storage::Error),
+    #[error(transparent)]
+    Host(Box<crate::reducer::Error>),
     #[error("invalid publication {0}")]
     Invalid(&'static str),
     #[error("cannot read complete local Git evidence")]
@@ -66,6 +68,12 @@ pub enum Error {
     WrongPullRequest,
     #[error("missing or invalid signed run report")]
     Report,
+}
+
+fn recorded_shape() -> Error {
+    Error::Host(Box::new(crate::reducer::Error::Invalid(
+        crate::reducer::RECORDED_SHAPE,
+    )))
 }
 
 /// Fresh host evidence after preflight. The bound governs authorization and
@@ -125,28 +133,34 @@ impl GateEvidence {
     }
 
     pub(crate) fn validate_checkpoint(bytes: &[u8]) -> Result<Self> {
-        let gate: Self =
-            serde_json::from_slice(bytes).map_err(|_| Error::Invalid("gate checkpoint"))?;
-        if canonical(&gate)? != bytes
-            || !oid(&gate.commit_sha)
-            || !af_contracts::is_digest(&gate.diff_digest)
-        {
-            return Err(Error::Invalid("gate checkpoint"));
-        }
-        gate.verify_contents()?;
+        let gate: Self = serde_json::from_slice(bytes).map_err(|_| recorded_shape())?;
+        gate.verify_contents(|| {
+            if canonical(&gate)? != bytes
+                || !oid(&gate.commit_sha)
+                || !af_contracts::is_digest(&gate.diff_digest)
+            {
+                return Err(Error::Invalid("gate checkpoint"));
+            }
+            Ok(())
+        })?;
         Ok(gate)
     }
 
     fn verify(&self, subject: &Subject, git: &GitEvidence) -> Result<()> {
-        if self.commit_sha != subject.head_sha || self.diff_digest != git.diff_digest {
-            return Err(Error::Invalid("gate evidence"));
-        }
-        self.verify_contents()
+        self.verify_contents(|| {
+            if self.commit_sha != subject.head_sha || self.diff_digest != git.diff_digest {
+                return Err(Error::Invalid("gate evidence"));
+            }
+            Ok(())
+        })
     }
 
-    fn verify_contents(&self) -> Result<()> {
-        if self.schema != "afl/publication-gate@1"
-            || !af_contracts::is_digest(&self.review_digest)
+    fn verify_contents(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.schema != "afl/publication-gate@1" {
+            return Err(recorded_shape());
+        }
+        check()?;
+        if !af_contracts::is_digest(&self.review_digest)
             || !af_contracts::is_digest(&self.evaluation_digest)
         {
             return Err(Error::Invalid("gate evidence"));
@@ -403,8 +417,8 @@ impl Publication<'_> {
                 let bytes = store
                     .checkpoint(&run.run_id, gate_frame)?
                     .ok_or(Error::Invalid("missing gate checkpoint"))?;
-                let gate: GateEvidence = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Invalid("gate checkpoint"))?;
+                let gate: GateEvidence =
+                    serde_json::from_slice(&bytes).map_err(|_| recorded_shape())?;
                 gate.verify(subject, &git)?;
                 if bytes != canonical(&gate)? {
                     return Err(Error::Invalid("gate checkpoint encoding"));
@@ -438,6 +452,7 @@ impl Publication<'_> {
                 if pr.number != number
                     || pr.subject.repository != subject.repository
                     || pr.subject.base_branch != subject.base_branch
+                    || !pr.open
                 {
                     return Err(Error::WrongPullRequest);
                 }
@@ -484,8 +499,32 @@ impl Publication<'_> {
         admission: &Admission<'_>,
         remote: &mut impl Remote,
     ) -> Result<PreparedDecision> {
-        let spec = self.bind_decision(store, spec, admission, remote, &|| Ok(()))?;
-        Ok(approval::prepare(store, &spec, admission)?)
+        let recorded = decision_recorded(store, &spec)?;
+        let binding = self.bind_decision(store, spec.clone(), admission, remote, &|| Ok(()));
+        let (spec, pr) = recheck_binding(binding, recorded, || decision_recorded(store, &spec))?;
+        let recorded = recorded || decision_recorded(store, &spec)?;
+        let check_expiry = |store: &Store, prepared: &PreparedDecision| -> Result<bool> {
+            // Another process may have settled the decision that was recorded above.
+            if let Some((_, status)) = store.decision(&prepared.key()?)? {
+                prepared.check_pending_expiry(&status, admission.now_ms)?;
+                return Ok(status == DecisionStatus::Denied);
+            }
+            Ok(false)
+        };
+        let denied = if recorded {
+            let prepared = approval::validate(store, &spec, admission)?;
+            check_expiry(store, &prepared)?
+        } else {
+            false
+        };
+        if let Some(pr) = pr.filter(|_| !denied) {
+            recheck_binding(remote.check_merge(&pr), recorded, || {
+                decision_recorded(store, &spec)
+            })?;
+        }
+        let prepared = approval::prepare(store, &spec, admission)?;
+        check_expiry(store, &prepared)?;
+        Ok(prepared)
     }
 
     /// Prepare a lifecycle decision, preserving its original expiry on resume.
@@ -499,9 +538,42 @@ impl Publication<'_> {
         timing: &PublicationTiming<'_>,
     ) -> Result<PreparedDecision> {
         let initial = timing.sample()?;
-        let spec = self.bind_decision(store, spec, &initial.admission(), remote, &|| {
-            timing.sample().map(drop)
-        })?;
+        let recorded = decision_recorded(store, &spec)?;
+        let binding =
+            self.bind_decision(store, spec.clone(), &initial.admission(), remote, &|| {
+                timing.sample().map(drop)
+            });
+        let (spec, pr) = recheck_binding(binding, recorded, || decision_recorded(store, &spec))?;
+        let recorded = recorded || decision_recorded(store, &spec)?;
+        if let Some(pr) = &pr {
+            let denied = if recorded {
+                // Read the recorded binding and expiry before checking merge readiness.
+                let sample = timing.sample()?;
+                if let Target::Merge { report, .. } = self.target {
+                    report.check_opening_authority(&sample)?;
+                }
+                let prepared = approval::prepare_relative(
+                    store,
+                    spec.clone(),
+                    &sample.admission(),
+                    sample.observed_utc_ms,
+                    ttl_ms,
+                    false,
+                )?;
+                matches!(
+                    store.decision(&prepared.key()?)?,
+                    Some((_, DecisionStatus::Denied))
+                )
+            } else {
+                false
+            };
+            if !denied {
+                recheck_binding(remote.check_merge(pr), recorded, || {
+                    decision_recorded(store, &spec)
+                })?;
+            }
+            timing.sample()?;
+        }
         let sample = timing.sample()?;
         if let Target::Merge { report, .. } = self.target {
             report.check_opening_authority(&sample)?;
@@ -523,19 +595,12 @@ impl Publication<'_> {
         admission: &Admission<'_>,
         remote: &mut impl Remote,
         check_clock: &dyn Fn() -> Result<()>,
-    ) -> Result<DecisionSpec> {
+    ) -> Result<(DecisionSpec, Option<PullRequest>)> {
         let run = approval::requester::read_root_run(store, &spec.run_id, admission.trust)?;
         let current = self.current(store, &run, admission, remote)?;
         check_clock()?;
         self.check_base(remote)?;
         check_clock()?;
-        if let Some(pr) = &current.pr {
-            if !pr.open {
-                return Err(Error::WrongPullRequest);
-            }
-            remote.check_merge(pr)?;
-            check_clock()?;
-        }
         let choice = if current.pr.is_some() {
             "merge"
         } else {
@@ -552,7 +617,7 @@ impl Publication<'_> {
                 .filter(|p| policy.sole_operator.as_ref() != Some(p)),
         );
         spec.consumer = current.consumer;
-        Ok(spec)
+        Ok((spec, current.pr))
     }
 
     fn check_base(&self, remote: &mut impl Remote) -> Result<()> {
@@ -561,6 +626,80 @@ impl Publication<'_> {
         }
         Ok(())
     }
+
+    /// Check the current consumer without reserving or dispatching a publication.
+    pub fn check_pending_consumer(
+        &self,
+        store: &Store,
+        prepared: &PreparedDecision,
+        live: &LiveAdmission<'_>,
+        remote: &mut impl Remote,
+    ) -> Result<()> {
+        let admission = live.admission();
+        let run =
+            approval::requester::read_root_run(store, &prepared.key()?.run_id, admission.trust)?;
+        approval::check_run(&run, admission.trust, admission.revoked, admission.now_ms)?;
+        let current = self
+            .current(store, &run, &admission, remote)
+            .map_err(binding_error)?;
+        self.check_base(remote).map_err(binding_error)?;
+        check_consumer(prepared, &current, &run, &admission)?;
+        if let Target::Merge { report, .. } = self.target {
+            report.check_opening_authority(live)?;
+        }
+        Ok(())
+    }
+}
+
+fn decision_recorded(store: &Store, spec: &DecisionSpec) -> Result<bool> {
+    let recorded = store
+        .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)?
+        .is_some();
+    if !recorded && store.checkpoint(&spec.run_id, &spec.frame)?.is_some() {
+        return Err(Error::Approval(approval::Error::Store(
+            crate::storage::Error::Conflict("decision checkpoint"),
+        )));
+    }
+    Ok(recorded)
+}
+
+fn recheck_binding<T>(
+    result: Result<T>,
+    recorded: bool,
+    recheck: impl FnOnce() -> Result<bool>,
+) -> Result<T> {
+    let Err(error) = result else {
+        return result;
+    };
+    let recorded_now = recheck()?;
+    Err(if recorded || recorded_now {
+        binding_error(error)
+    } else {
+        error
+    })
+}
+
+fn binding_error(error: Error) -> Error {
+    match error {
+        Error::BaseMoved
+        | Error::HeadMoved
+        | Error::WrongPullRequest
+        | Error::Invalid("gate evidence") => approval::Error::Binding.into(),
+        Error::RequiredChecksUnmet => Error::Host(Box::new(
+            crate::reducer::Error::HostUnavailable(error.to_string()),
+        )),
+        error => error,
+    }
+}
+
+fn check_consumer(
+    prepared: &PreparedDecision,
+    current: &Current,
+    run: &approval::RunContext,
+    admission: &Admission<'_>,
+) -> Result<()> {
+    prepared.check_consumer(&current.consumer, run, admission.trust)?;
+    Ok(prepared.check_github_exclusions(run, &current.sponsors, admission.trust)?)
 }
 
 fn resolve(admission: &Admission<'_>, logins: BTreeSet<String>) -> Result<BTreeSet<String>> {
@@ -594,7 +733,21 @@ pub struct Approval<'a> {
     pub signed: &'a SignedDecision,
 }
 
-fn effect_key(pin: &str, run_id: &str, frame: &FrameKey) -> (EffectKey, String) {
+/// A publication whose approval has no answer yet, with everything its read-only check needs.
+pub struct PendingConsumer<'a> {
+    pub store: &'a Store,
+    pub call: crate::reducer::execution::PublicationCall<'a>,
+    pub prepared: &'a PreparedDecision,
+    pub admission: LiveAdmission<'a>,
+}
+
+impl PendingConsumer<'_> {
+    pub fn check(&self, publication: &Publication<'_>, remote: &mut impl Remote) -> Result<()> {
+        publication.check_pending_consumer(self.store, self.prepared, &self.admission, remote)
+    }
+}
+
+pub(crate) fn effect_key(pin: &str, run_id: &str, frame: &FrameKey) -> (EffectKey, String) {
     let effect_id = digest(frame.as_str().as_bytes());
     let idem = digest(format!("afl/git-effect@1\0{pin}\0{run_id}\0{effect_id}").as_bytes());
     (
@@ -658,6 +811,25 @@ impl<'a> PublicationTiming<'a> {
         self.deadline = Some(deadline);
     }
 
+    pub(crate) fn last_now_ms(&self) -> Option<i64> {
+        self.last.get().map(|(_, now_ms)| now_ms)
+    }
+
+    pub(crate) fn child<'b>(
+        &self,
+        read: &'b dyn Fn() -> Result<LiveAdmission<'b>>,
+    ) -> PublicationTiming<'b> {
+        PublicationTiming {
+            read,
+            deadline: self.deadline,
+            last: Cell::new(self.last.get()),
+        }
+    }
+
+    pub(crate) fn sync_from(&self, other: &PublicationTiming<'_>) {
+        self.last.set(other.last.get());
+    }
+
     pub fn sample(&self) -> Result<LiveAdmission<'a>> {
         let sample = (self.read)()?;
         if self
@@ -703,10 +875,12 @@ impl Publication<'_> {
             let Some(bytes) = store.checkpoint(&run.run_id, &checkpoint)? else {
                 return Ok(None);
             };
-            let dispatch: Dispatch = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::Invalid("dispatch checkpoint"))?;
-            if dispatch.schema != "afl/git-dispatch@1"
-                || dispatch.decision_digest != decision_digest
+            let dispatch: Dispatch =
+                serde_json::from_slice(&bytes).map_err(|_| recorded_shape())?;
+            if dispatch.schema != "afl/git-dispatch@1" {
+                return Err(recorded_shape());
+            }
+            if dispatch.decision_digest != decision_digest
                 || canonical(&dispatch)? != bytes
                 || !self.matches_dispatch(&dispatch.mutation, &idem)?
             {
@@ -720,15 +894,13 @@ impl Publication<'_> {
             {
                 return Err(Error::Invalid("publication receipt"));
             }
-            let dispatch =
-                load_dispatch(store)?.ok_or(Error::Invalid("missing dispatch checkpoint"))?;
+            let dispatch = load_dispatch(store)?.ok_or_else(recorded_shape)?;
             if let Mutation::Open { target } = &dispatch.mutation {
                 RunReport::from_body(&target.body)?
                     .check_publisher(publisher.ok_or(Error::Report)?, admission.trust)?;
             }
             if let EffectState::Completed(bytes) = state {
-                return serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Invalid("effect receipt"));
+                return serde_json::from_slice(&bytes).map_err(|_| recorded_shape());
             }
             if let Target::Merge { report, .. } = self.target {
                 report.check_merge_claim(store, &idem, remote.merge_identity()?.as_deref())?;
@@ -737,37 +909,48 @@ impl Publication<'_> {
         }
 
         timing.sample()?;
-        let current = self.current(store, &run, admission, remote)?;
+        let current = self
+            .current(store, &run, admission, remote)
+            .map_err(binding_error)?;
         timing.sample()?;
-        self.check_base(remote)?;
-        timing.sample()?;
+        self.check_base(remote).map_err(binding_error)?;
+        let preflight = timing.sample()?;
+
+        let check_pending_expiry = |store: &Store, sample: &LiveAdmission<'_>| -> Result<()> {
+            let (_, status) = store
+                .decision(approval.key)?
+                .ok_or(approval::Error::Binding)?;
+            approval::check_run(&run, sample.trust, &sample.revoked, sample.now_ms)?;
+            Ok(prepared.check_live_expiry(&status, sample)?)
+        };
         let merge_actor = if let Some(pr) = &current.pr {
-            if !pr.open {
-                return Err(Error::WrongPullRequest);
+            check_consumer(&prepared, &current, &run, &preflight.admission())?;
+            if let Target::Merge { report, .. } = self.target {
+                report.check_opening_authority(&preflight)?;
             }
-            remote.check_merge(pr)?;
+            check_pending_expiry(store, &preflight)?;
+            remote.check_merge(pr).map_err(binding_error)?;
             timing.sample()?;
             remote.merge_identity()?
         } else {
             None
         };
-
-        let check = |sample: &LiveAdmission<'_>| -> Result<()> {
+        let check = |store: &Store, sample: &LiveAdmission<'_>| -> Result<()> {
             let admission = sample.admission();
-            prepared.check_consumer(&current.consumer, &run, admission.trust)?;
-            prepared.check_github_exclusions(&run, &current.sponsors, admission.trust)?;
+            check_consumer(&prepared, &current, &run, &admission)?;
+            if let Target::Merge { report, .. } = self.target {
+                report.check_opening_authority(sample)?;
+            }
+            check_pending_expiry(store, sample)?;
             if !prepared.verify(choice, approval.signed, &run, &admission)? {
                 return Err(Error::Invalid("publication approval"));
             }
             prepared.check_observed_issuance(sample.observed_utc_ms)?;
-            if let Target::Merge { report, .. } = self.target {
-                report.check_opening_authority(sample)?;
-            }
             Ok(())
         };
         let observation_started = Instant::now();
         let sampled = timing.sample()?;
-        check(&sampled)?;
+        check(store, &sampled)?;
         let mutation = if let Some(pr) = current.pr.clone() {
             Mutation::Merge {
                 target: MergeMutation {
@@ -801,10 +984,11 @@ impl Publication<'_> {
             Target::Open { .. } => MAX_OPEN_DISPATCH_AGE,
             Target::Merge { .. } => MAX_DISPATCH_AGE,
         };
-        let authorize_send = || {
+        let authorize_send = |store: &Store| {
             let live = timing.sample()?;
-            check(&live)?;
+            check(store, &live)?;
             let final_sample = timing.sample()?;
+            check_pending_expiry(store, &final_sample)?;
             prepared.remaining_ms(final_sample.now_ms)?;
             approval::check_run(
                 &run,
@@ -832,7 +1016,7 @@ impl Publication<'_> {
         };
         // Signing can take time. Persist the newly signed bytes and consume the
         // vote together, so a crash before this point leaves no dispatch to reuse.
-        let reserving = authorize_send()?;
+        let reserving = authorize_send(store)?;
         let outcome = approval::consume_with_checkpoint(
             store,
             approval::Consumption {
@@ -849,10 +1033,7 @@ impl Publication<'_> {
         let approval::Outcome::Approved(reservation) = outcome else {
             return Err(Error::Invalid("publication approval"));
         };
-        let request = store
-            .effect(&key)?
-            .ok_or(Error::Invalid("missing reservation"))?
-            .0;
+        let request = store.effect(&key)?.ok_or_else(recorded_shape)?.0;
         if let Target::Merge { report, .. } = self.target {
             if reservation == Reservation::Send {
                 report.claim_merge(store, &request.idempotency_key, merge_actor.as_deref())?;
@@ -873,7 +1054,7 @@ impl Publication<'_> {
                     {
                         return Err(crate::storage::Error::RunFenced.into());
                     }
-                    authorize_send().map(drop)
+                    authorize_send(store).map(drop)
                 })
                 .or_else(uncertain)?;
         }
@@ -930,8 +1111,7 @@ impl Mutation {
 }
 
 fn matches_recorded_vote(store: &Store, approval: &Approval<'_>) -> Result<bool> {
-    let saved = approval::inspect_receipt(store, approval.key)?
-        .ok_or(Error::Invalid("decision receipt"))?;
+    let saved = approval::inspect_receipt(store, approval.key)?.ok_or_else(recorded_shape)?;
     Ok(canonical(&saved)? == canonical(approval.signed)?)
 }
 

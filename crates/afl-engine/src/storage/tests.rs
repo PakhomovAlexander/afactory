@@ -3268,3 +3268,20 @@ with open(sys.argv[1], 'rb+') as f:
     other_conn.execute_batch("COMMIT;").unwrap();
     drop(other_conn);
 }
+
+#[test]
+fn decoded_frame_and_scope_keys_are_validated() {
+    let scope = super::MemoryScopeKey::for_run("run").unwrap();
+    let frame = FrameKey::new("fk1:step").unwrap();
+    let encoded = serde_json::to_string(&(&frame, &scope)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<(FrameKey, super::MemoryScopeKey)>(&encoded).unwrap(),
+        (frame, scope)
+    );
+    for frame in ["", "step", "fk1:"] {
+        assert!(serde_json::from_value::<FrameKey>(frame.into()).is_err());
+    }
+    for scope in ["", "sha256:", "sha256:AB"] {
+        assert!(serde_json::from_value::<super::MemoryScopeKey>(scope.into()).is_err());
+    }
+}

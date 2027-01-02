@@ -79,6 +79,10 @@ pub(in crate::lang::lifecycle) struct Configuration {
 }
 
 impl Configuration {
+    pub(in crate::lang::lifecycle) fn repository(&self) -> &str {
+        &self.repository
+    }
+
     pub(in crate::lang::lifecycle) fn declaration(
         &self,
         id: &str,
@@ -272,7 +276,11 @@ impl ClaudeSubscription<'_> {
         self
     }
 
-    fn verify_live_grant(&self, call: &Call<'_>) -> reducer::Result<()> {
+    fn verify_live_grant(
+        &self,
+        call: &Call<'_>,
+        preparation: &context::Preparation,
+    ) -> reducer::Result<()> {
         if let Some(grant) = &self.live_grant {
             if grant.strict_token_ceiling {
                 return Err(Error::AgentDiagnostic(format!(
@@ -284,7 +292,7 @@ impl ClaudeSubscription<'_> {
             if call.pin.ceiling.tokens == 0 {
                 return Err(afl_engine::storage::Error::Budget.into());
             }
-            grant.verify_active(call)?;
+            preparation.authority(grant.verify_active(call))?;
         }
         Ok(())
     }
@@ -349,9 +357,10 @@ impl ClaudeSubscription<'_> {
         deadline: Instant,
         request_limit: usize,
         schema_override: Option<&Value>,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = self.config;
-        self.verify_live_grant(call)?;
+        self.verify_live_grant(call, preparation)?;
         let prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
@@ -375,34 +384,32 @@ impl ClaudeSubscription<'_> {
         let schema = serde_json::to_string(active_schema)?;
         let total_request_bytes = prompt.len().saturating_add(schema.len());
         if total_request_bytes > request_limit {
-            return Err(Error::AgentDiagnostic(format!(
+            return Err(context::not_dispatched(Error::AgentDiagnostic(format!(
                 "[E_PROMPT_TOO_LARGE] provider `{}` prompt+schema ({total_request_bytes} bytes) exceeded request_limit ({request_limit} bytes)",
                 self.id
-            ))
-            .into());
+            ))));
         }
         if schema.len() > MAX_SCHEMA_ARGUMENT_BYTES {
-            return Err(Error::AgentDiagnostic(format!(
+            return Err(context::not_dispatched(Error::AgentDiagnostic(format!(
                 "[E_PROMPT_TOO_LARGE] provider `{}` result_schema ({} bytes) exceeded CLI argument limit ({MAX_SCHEMA_ARGUMENT_BYTES} bytes)",
                 self.id,
                 schema.len()
-            ))
-            .into());
+            ))));
         }
         if af_telemetry::redact::prompt_carries_auth_material(&prompt) {
-            return Err(Error::AgentDiagnostic(format!(
+            return Err(context::not_dispatched(Error::AgentDiagnostic(format!(
                 "[E_REDACT_AUTH_MATERIAL] provider `{}` prompt matched auth-material redaction filter (content redacted)",
                 self.id
-            ))
-            .into());
+            ))));
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
             .verify_installation()
-            .map_err(|err| reducer::Error::Reference(err.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         // An empty private directory: neither a checkout nor the caller's TMPDIR is in reach.
         let scratch = tempfile::tempdir_in(&config.claude_config_dir)
             .map_err(|_| Error::ConfinementUnavailable)?;
+        preparation.finish();
         let login = run_supervised_captured_bounded_until(
             self.command(scratch.path())?
                 .args(["auth", "status", "--json"]),
@@ -425,7 +432,7 @@ impl ClaudeSubscription<'_> {
         // Revalidate the exact bound grant after the login probe completes and immediately
         // before launching `-p` inference with the private prompt. Return zero observed usage
         // for this unlaunched turn so multi-turn callers preserve usage from earlier turns.
-        if let Err(err) = self.verify_live_grant(call) {
+        if let Err(err) = self.verify_live_grant(call, preparation) {
             return Err(reducer::Error::ObservedProviderUsage {
                 source: Box::new(err),
                 usage: Allowance {
@@ -651,42 +658,51 @@ impl Adapter for ClaudeSubscription<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        super::require_mediated_tools(call)?;
-        let deadline = Instant::now()
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
-        let input_limit = self.input_limit(call)?;
-        let request_limit = self.request_limit(input_limit)?;
-        if let Some(implementer) = &self.config.implementer {
-            let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
-            return implementer.dispatch_turns(
-                repository,
-                call,
-                call.arguments.clone(),
-                deadline,
-                request_limit,
-                |arguments, schema| {
-                    self.run_cli_turn(call, &arguments, deadline, request_limit, schema)
-                },
-            );
-        }
-        if !call.read_only || !call.tools.is_empty() {
-            return Err(Error::PermitDenied.into());
-        }
-        let mut arguments = call.arguments.clone();
-        context::prepare_for_subscription(
-            self.id,
-            self.config.artifact_directory.as_deref(),
-            &mut arguments,
-            request_limit,
-            self.local_git.as_ref(),
-        )?;
-        match call.workspace_access {
-            None | Some("none" | "readonly") => {
-                self.run_cli_turn(call, &arguments, deadline, request_limit, None)
+        context::prepare_then_run(call.cancellation, |preparation| {
+            super::require_mediated_tools(call)?;
+            let deadline = Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?;
+            let input_limit = self.input_limit(call)?;
+            let request_limit = self.request_limit(input_limit)?;
+            if let Some(implementer) = &self.config.implementer {
+                let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
+                return implementer.dispatch_turns(
+                    repository,
+                    call,
+                    call.arguments.clone(),
+                    deadline,
+                    request_limit,
+                    |arguments, schema| {
+                        self.run_cli_turn(
+                            call,
+                            &arguments,
+                            deadline,
+                            request_limit,
+                            schema,
+                            preparation,
+                        )
+                    },
+                );
             }
-            Some(_) => Err(Error::InvalidDeclaration.into()),
-        }
+            if !call.read_only || !call.tools.is_empty() {
+                return Err(Error::PermitDenied.into());
+            }
+            let mut arguments = call.arguments.clone();
+            context::prepare_for_subscription(
+                self.id,
+                self.config.artifact_directory.as_deref(),
+                &mut arguments,
+                request_limit,
+                self.local_git.as_ref(),
+            )?;
+            match call.workspace_access {
+                None | Some("none" | "readonly") => {
+                    self.run_cli_turn(call, &arguments, deadline, request_limit, None, preparation)
+                }
+                Some(_) => Err(Error::InvalidDeclaration.into()),
+            }
+        })
     }
 }
 
@@ -1484,64 +1500,74 @@ mod tests {
         adapter: &ClaudeSubscription<'_>,
         call: &Call<'_>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        let deadline = Instant::now()
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
-        let input_limit = adapter.input_limit(call)?;
-        let request_limit = adapter.request_limit(input_limit)?;
-        let arguments = call.arguments.clone();
-        let readonly_ws = adapter
-            .config
-            .readonly_workspace
-            .as_deref()
-            .ok_or(Error::InvalidDeclaration)?;
-        super::super::antigravity::verify_readonly_workspace(readonly_ws, false)
-            .map_err(|err| reducer::Error::Reference(err.message))?;
-        let derived_schema = match &adapter.config.result_schema {
-            Some(_) => None,
-            None => Some(
-                super::super::json_schema_from_ir_type(call.result_type).map_err(|msg| {
-                    Error::AgentDiagnostic(format!(
-                        "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
-                        adapter.id
-                    ))
-                })?,
-            ),
-        };
-        let result_schema = adapter
-            .config
-            .result_schema
-            .as_ref()
-            .or(derived_schema.as_ref())
-            .ok_or(Error::InvalidDeclaration)?;
-        let optional_wire_format = if derived_schema.is_some() {
-            super::super::OptionalWireFormat::BareNullable
-        } else {
-            super::super::OptionalWireFormat::Configured
-        };
-        let per_turn_ceiling = adapter
-            .config
-            .max_input_tokens
-            .checked_add(adapter.config.max_output_tokens)
-            .ok_or(afl_engine::storage::Error::Budget)?;
-        let max_turns =
-            super::super::readonly_workspace::effective_turns(adapter.config.max_readonly_turns)
-                .map_err(|_| Error::InvalidDeclaration)?;
-        super::super::readonly_workspace::dispatch_turns_with_limit(
-            readonly_ws,
-            call,
-            arguments,
-            result_schema,
-            optional_wire_format,
-            deadline,
-            request_limit,
-            per_turn_ceiling,
-            max_turns,
-            || adapter.verify_live_grant(call),
-            |turn_args, schema| {
-                adapter.run_cli_turn(call, &turn_args, deadline, request_limit, schema)
-            },
-        )
+        context::prepare_then_run(call.cancellation, |preparation| {
+            let deadline = Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?;
+            let input_limit = adapter.input_limit(call)?;
+            let request_limit = adapter.request_limit(input_limit)?;
+            let arguments = call.arguments.clone();
+            let readonly_ws = adapter
+                .config
+                .readonly_workspace
+                .as_deref()
+                .ok_or(Error::InvalidDeclaration)?;
+            super::super::antigravity::verify_readonly_workspace(readonly_ws, false)
+                .map_err(|err| reducer::Error::Reference(err.message))?;
+            let derived_schema = match &adapter.config.result_schema {
+                Some(_) => None,
+                None => Some(
+                    super::super::json_schema_from_ir_type(call.result_type).map_err(|msg| {
+                        Error::AgentDiagnostic(format!(
+                            "[E_SCHEMA_MISMATCH] cannot derive provider JSON Schema for `{}`: {msg}",
+                            adapter.id
+                        ))
+                    })?,
+                ),
+            };
+            let result_schema = adapter
+                .config
+                .result_schema
+                .as_ref()
+                .or(derived_schema.as_ref())
+                .ok_or(Error::InvalidDeclaration)?;
+            let optional_wire_format = if derived_schema.is_some() {
+                super::super::OptionalWireFormat::BareNullable
+            } else {
+                super::super::OptionalWireFormat::Configured
+            };
+            let per_turn_ceiling = adapter
+                .config
+                .max_input_tokens
+                .checked_add(adapter.config.max_output_tokens)
+                .ok_or(afl_engine::storage::Error::Budget)?;
+            let max_turns = super::super::readonly_workspace::effective_turns(
+                adapter.config.max_readonly_turns,
+            )
+            .map_err(|_| Error::InvalidDeclaration)?;
+            super::super::readonly_workspace::dispatch_turns_with_limit(
+                readonly_ws,
+                call,
+                arguments,
+                result_schema,
+                optional_wire_format,
+                deadline,
+                request_limit,
+                per_turn_ceiling,
+                max_turns,
+                || adapter.verify_live_grant(call, preparation),
+                |turn_args, schema| {
+                    adapter.run_cli_turn(
+                        call,
+                        &turn_args,
+                        deadline,
+                        request_limit,
+                        schema,
+                        preparation,
+                    )
+                },
+            )
+        })
     }
 
     #[test]

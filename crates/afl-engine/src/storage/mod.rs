@@ -112,6 +112,7 @@ pub enum Error {
 
 /// Run-independent spelling produced by the reducer for a structural frame.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub struct FrameKey(String);
 
 impl FrameKey {
@@ -129,6 +130,14 @@ impl FrameKey {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for FrameKey {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::new(value)
     }
 }
 
@@ -556,6 +565,47 @@ impl Store {
         Ok(())
     }
 
+    /// Settle an expired nonce and its cancelling frame in one commit.
+    pub(crate) fn expire_decision_with_checkpoint(
+        &mut self,
+        key: &DecisionKey,
+        now_ms: i64,
+        frame: &FrameKey,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        let tx = self.writer()?;
+        if migration::run_fence_status_tx(&tx, &key.run_id)? != RunFenceStatus::Unfenced {
+            return Err(Error::RunFenced);
+        }
+        if read_checkpoint(&tx, &key.run_id, frame)?.is_some()
+            || tx.execute(
+                "UPDATE decisions AS d SET revoked = 1
+                 WHERE run_id = ?1 AND frame_key = ?2 AND step_id = ?3 AND nonce = ?4
+                   AND revoked = 0 AND expires_at_ms <= ?5
+                   AND NOT EXISTS (SELECT 1 FROM decision_uses AS u
+                       WHERE u.run_id = d.run_id AND u.frame_key = d.frame_key
+                         AND u.step_id = d.step_id AND u.nonce = d.nonce)",
+                params![
+                    key.run_id,
+                    key.frame.as_str(),
+                    key.step_id,
+                    key.nonce,
+                    now_ms
+                ],
+            )? != 1
+        {
+            return Ok(false);
+        }
+        insert_checkpoint(&tx, &key.run_id, frame, bytes)?;
+        tx.commit()?;
+        self.observe(
+            &key.run_id,
+            RunCommit::Decision(key, DecisionChange::Revoked),
+        );
+        self.observe(&key.run_id, RunCommit::Checkpoint(frame));
+        Ok(true)
+    }
+
     pub fn checkpoint(&self, run_id: &str, frame: &FrameKey) -> Result<Option<Vec<u8>>> {
         read_checkpoint(self.connection(), run_id, frame)
     }
@@ -572,6 +622,9 @@ impl Store {
             if saved != decision || read_preimage(&tx, key)?.as_deref() != Some(preimage) {
                 return Err(Error::Conflict("decision instance"));
             }
+        } else if read_checkpoint(&tx, &key.run_id, &key.frame)?.is_some() {
+            // An expiry may have removed the current nonce since the frame was read.
+            return Err(Error::Conflict("decision checkpoint"));
         } else if tx.execute(
             "INSERT INTO decisions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL)
              ON CONFLICT (run_id, frame_key, step_id) WHERE revoked <> 1 DO NOTHING",
@@ -1651,4 +1704,118 @@ fn bind_receipt(
         return Err(Error::ReceiptUsed);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+
+    #[test]
+    fn expiry_competes_with_consumption_and_denial_across_store_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let mut expirer = Store::create(&path).unwrap();
+        let mut voter = Store::open(&path).unwrap();
+        let header = RunHeader {
+            pin_digest: format!("sha256:{}", "a".repeat(64)),
+            bytes: b"{}".to_vec(),
+        };
+        let checkpoint = br#"{"schema":"afl/structural-checkpoint@7","control":{"transition":"cancelled","value":"decide_expired"}}"#;
+        for winner in ["expiry", "consume", "deny"] {
+            expirer.record_run(winner, &header).unwrap();
+            let key = DecisionKey {
+                run_id: winner.into(),
+                frame: FrameKey::new("fk1:vote").unwrap(),
+                step_id: "vote".into(),
+                nonce: "a".repeat(64),
+            };
+            let consumer = ConsumerBinding {
+                op_id: crate::approval::STRUCTURAL_DECISION_OP.into(),
+                args_jcs: b"{}".to_vec(),
+            };
+            let pending = PendingDecision {
+                key: key.clone(),
+                expires_at_ms: 10,
+                consuming_choice: "approve".into(),
+                consumer: consumer.clone(),
+            };
+            expirer.record_pending_decision(&pending, b"{}").unwrap();
+            let effect = EffectRequest {
+                key: EffectKey {
+                    authority_instance_id: "test".into(),
+                    effect_id: winner.into(),
+                },
+                run_id: winner.into(),
+                frame: key.frame.clone(),
+                idempotency_key: winner.into(),
+                consumer: consumer.clone(),
+            };
+            let receipt = DecisionReceipt {
+                receipt_id: format!("sha256:{}", "b".repeat(64)),
+                signed_bytes: b"{}".to_vec(),
+                decision: key.clone(),
+                pin_digest: header.pin_digest.clone(),
+                expires_at_ms: pending.expires_at_ms,
+                prepared_choice: pending.consuming_choice,
+                consumer,
+            };
+            let expire = |store: &mut Store, now| {
+                store
+                    .expire_decision_with_checkpoint(&key, now, &key.frame, checkpoint)
+                    .unwrap()
+            };
+            assert!(!expire(&mut expirer, 9));
+            if winner == "expiry" {
+                assert!(expire(&mut expirer, 10));
+                let bytes = voter.checkpoint(winner, &key.frame).unwrap().unwrap();
+                assert_eq!(
+                    crate::reducer::checkpoint_cancellation(&bytes)
+                        .unwrap()
+                        .as_deref(),
+                    Some("decide_expired")
+                );
+                assert!(matches!(
+                    voter.consume_and_reserve(&receipt, &effect, 9, None, None),
+                    Err(Error::StaleDecision)
+                ));
+                assert!(matches!(
+                    voter.deny_decision(&key, 9, b"{}"),
+                    Err(Error::StaleDecision)
+                ));
+                assert_eq!(
+                    voter.decision(&key).unwrap().unwrap().1,
+                    DecisionStatus::Revoked
+                );
+                assert!(voter.effect(&effect.key).unwrap().is_none());
+            } else {
+                if winner == "consume" {
+                    assert_eq!(
+                        voter
+                            .consume_and_reserve(&receipt, &effect, 9, None, None)
+                            .unwrap(),
+                        Reservation::Send
+                    );
+                } else {
+                    voter.deny_decision(&key, 9, b"{}").unwrap();
+                }
+                let settled = voter.decision(&key).unwrap().unwrap().1;
+                assert!(!expire(&mut expirer, 10));
+                assert_eq!(expirer.decision(&key).unwrap().unwrap().1, settled);
+                assert!(expirer.checkpoint(winner, &key.frame).unwrap().is_none());
+            }
+            // A settled decision does not hide that the run has moved elsewhere.
+            voter
+                .connection()
+                .execute(
+                    "INSERT INTO migrations VALUES (?1, ?1, ?1 || '-target', 'old', 'new', 'step',
+                        'owner', 1, 'cutover_pending', NULL, 1, 1, NULL)",
+                    [winner],
+                )
+                .unwrap();
+            assert!(matches!(
+                expirer.expire_decision_with_checkpoint(&key, 10, &key.frame, checkpoint),
+                Err(Error::RunFenced)
+            ));
+        }
+    }
 }

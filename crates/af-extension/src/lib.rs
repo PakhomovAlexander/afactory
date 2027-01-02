@@ -316,6 +316,17 @@ impl Connector {
             .validate_arguments(value)
     }
 
+    /// Check before a launch that the arguments fit the one message that carries a call.
+    pub fn check_call_size(&self, operation: &str, arguments: &Value) -> Result<(), Error> {
+        let call = Call {
+            operation: operation.into(),
+            arguments: arguments.clone(),
+            mounts: vec![],
+            permits: vec![nonce()?],
+        };
+        write_frame(&mut Vec::new(), &HostMessage::Call(call)).map_err(|_| Error::InvalidArguments)
+    }
+
     pub fn invoke(&self, invocation: Invocation<'_>) -> Result<Value, Error> {
         self.invoke_using(invocation, confinement::command)
     }

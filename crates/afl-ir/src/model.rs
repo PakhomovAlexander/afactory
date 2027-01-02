@@ -469,7 +469,7 @@ fn present_tool_contract<'de, D: serde::Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Opcode {
     pub path: String,
@@ -477,7 +477,7 @@ pub struct Opcode {
     pub operands: Json,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
     pub from: String,
@@ -625,9 +625,33 @@ impl Ir {
 }
 
 const IDENTITY_OPCODES: &[&str] = &[
-    "policy", "limits", "memory", "outputs", "context", "monitor", "let", "require", "escalate",
-    "decide", "call", "subflow", "branch", "match", "cleanup", "hook", "parallel", "revise", "for",
-    "for_each", "emit", "yield", "continue", "break", "abort",
+    "policy",
+    "limits",
+    "memory",
+    "outputs",
+    "context",
+    "monitor",
+    "let",
+    "require",
+    "escalate",
+    "decide",
+    "call",
+    "subflow",
+    "branch",
+    "match",
+    "cleanup",
+    "hook",
+    "parallel",
+    "revise",
+    "for",
+    "for_each",
+    "emit",
+    "yield",
+    "continue",
+    "break",
+    "abort",
+    "grant",
+    "obligation",
 ];
 
 fn monitor_operands(value: &Json) -> bool {

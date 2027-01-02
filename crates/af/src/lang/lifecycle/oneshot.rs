@@ -14,7 +14,7 @@ use std::{
 };
 
 use afl_engine::{
-    approval::{self, KeyQuorum, Proof, VerifiedTrust},
+    approval::{self, KeyQuorum, Proof, RunContext, VerifiedTrust},
     storage::Store,
 };
 use afl_ir::package::{self, LockMode};
@@ -32,7 +32,7 @@ use crate::auth::{
 
 use super::{
     Inputs, LoadedPin, Result, State, TERMINAL_FRAME, advance, cluster_slot, digest, emit,
-    execution, finish, host, invalid, now, observed_outcome, provider, refused,
+    execution, finish, host, invalid, now, observed_outcome, provider, refused, terminal,
 };
 
 #[derive(Debug, Args)]
@@ -360,12 +360,7 @@ fn ensure_lock_for_run(
     allow_unsafe_local: bool,
     has_bound_grant: bool,
 ) -> Result<()> {
-    let require_lock = || {
-        package::load(workflow, LockMode::Require).map_err(|err| super::Failure {
-            exit: super::super::load_exit(&err),
-            message: err.to_string(),
-        })
-    };
+    let require_lock = || package::load(workflow, LockMode::Require).map_err(super::load_failure);
 
     // Strict signed runs (and unauthorized runs) must never create or rewrite `afl.lock`.
     if !allow_unsafe_local || !has_bound_grant {
@@ -379,10 +374,7 @@ fn ensure_lock_for_run(
         return Ok(());
     }
 
-    let generated = package::load(workflow, LockMode::Generate).map_err(|err| super::Failure {
-        exit: super::super::load_exit(&err),
-        message: err.to_string(),
-    })?;
+    let generated = package::load(workflow, LockMode::Generate).map_err(super::load_failure)?;
     let expected = generated.lock_bytes();
     super::super::scaffold::write_lock(workflow, &expected)
         .map_err(|err| refused(format!("cannot write afl.lock: {err}")))?;
@@ -422,6 +414,8 @@ fn synthesize_scoped_trust(
             let op_name = rest.split('@').next().unwrap_or(rest);
             let effect = if pkg == "@std/agent@1" {
                 "sandbox_exec"
+            } else if pkg == "@std/control@1" {
+                "pure"
             } else {
                 "read_only"
             };
@@ -507,22 +501,59 @@ protected_paths = []
     Ok(path)
 }
 
+fn synthesize_empty_policy(dir: &Path) -> Result<PathBuf> {
+    let path = dir.join("ephemeral-policy.toml");
+    fs::write(&path, "schema = \"afl/policy@9\"\n").map_err(refused)?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    Ok(path)
+}
+
+fn synthesized_local_owners() -> afl_ir::OwnerGroups {
+    let mut owners = BTreeMap::new();
+    owners.insert(
+        "local_dev".to_string(),
+        BTreeSet::from(["principal:afl-local-dev".to_string()]),
+    );
+    owners
+}
+
+fn should_bind_user_grant(
+    required_providers: &[String],
+    has_trust: bool,
+    has_grant: bool,
+    approve_once: bool,
+) -> bool {
+    !required_providers.is_empty() || !has_trust || has_grant || approve_once
+}
+
+fn resolve_inspection_owners(
+    trust_path: Option<&Path>,
+    grant_bound_opt_in: bool,
+) -> Result<afl_ir::OwnerGroups> {
+    let Some(path) = trust_path else {
+        return Ok(synthesized_local_owners());
+    };
+    let canonical = fs::canonicalize(path).map_err(refused)?;
+    let bytes = super::read_text(&canonical)?;
+    let host = host::Host::load()?;
+    let (verified, _unsafe_local) =
+        host.verify_for_preflight(&bytes, grant_bound_opt_in, now()?)?;
+    Ok(verified.owners().clone())
+}
+
 fn inspect_workflow_requirements(
     workflow: &Path,
     env_path: &Path,
     lock_mode: LockMode<'_>,
+    pinned_owners: &afl_ir::OwnerGroups,
 ) -> Result<(String, Vec<String>, Vec<String>, bool)> {
-    let loaded = package::load(workflow, lock_mode).map_err(|err| super::Failure {
-        exit: super::super::load_exit(&err),
-        message: err.to_string(),
-    })?;
+    let loaded = package::load(workflow, lock_mode).map_err(super::load_failure)?;
     let env_bytes = fs::read_to_string(env_path).map_err(refused)?;
     let environment = super::super::config::parse_environment(&env_bytes).map_err(refused)?;
-    let empty_owners = BTreeMap::new();
     let program = afl_engine::reducer::Program::compile_pinned(
         &loaded,
         &workflow.to_string_lossy(),
-        &empty_owners,
+        pinned_owners,
     )
     .map_err(invalid)?;
     let ir = program.ir();
@@ -530,7 +561,9 @@ fn inspect_workflow_requirements(
     let mut ops = BTreeSet::new();
     let mut strictly_read_only = true;
     for op in &ir.opcodes {
-        if op.op == "call" && op.operands["harness"] == "afl-harness@1" {
+        if op.op == "decide" {
+            ops.insert(approval::STRUCTURAL_DECISION_OP.to_string());
+        } else if op.op == "call" && op.operands["harness"] == "afl-harness@1" {
             ops.insert("@std/agent@1.run@1".to_string());
             if let Some(alias) = provider::alias(&op.operands["args"]["provider"])
                 && let Some(prov) = environment.provider(alias)
@@ -765,6 +798,19 @@ pub(super) fn reconcile_bound_grant_for_run(
     }
 }
 
+pub(super) fn settle_ended_grant(
+    store: &Store,
+    state: &State,
+    context: &RunContext,
+    grant: Option<&BoundUserGrant>,
+) {
+    if let Some(grant) = grant
+        && matches!(terminal(store, context), Ok(Some(_)))
+    {
+        let _ = reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, true);
+    }
+}
+
 fn collect_step_traces(store: &Store, run_id: &str) -> Vec<TraceStep> {
     let Ok(Some(snapshot)) = store.inspect_run(run_id) else {
         return Vec::new();
@@ -814,8 +860,12 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     } else {
         LockMode::Generate
     };
+    let pinned_owners = resolve_inspection_owners(
+        args.trust.as_deref(),
+        args.grant.is_some() || args.approve_once,
+    )?;
     let (workflow_id, required_providers, required_ops, strictly_read_only) =
-        inspect_workflow_requirements(&workflow, &env_path, inspect_lock_mode)?;
+        inspect_workflow_requirements(&workflow, &env_path, inspect_lock_mode, &pinned_owners)?;
     let required_mode = if strictly_read_only {
         GrantMode::ReadOnly
     } else {
@@ -824,9 +874,12 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
 
     // Atomically reserve a run slot & bounded allowance via Session Grant, Standing/YOLO, or --approve-once.
 
-    let mut bound_grant: Option<BoundUserGrant> = if !required_providers.is_empty()
-        || args.trust.is_none()
-    {
+    let mut bound_grant: Option<BoundUserGrant> = if should_bind_user_grant(
+        &required_providers,
+        args.trust.is_some(),
+        args.grant.is_some(),
+        args.approve_once,
+    ) {
         let providers_query = if required_providers.is_empty() {
             vec!["*".to_string()]
         } else {
@@ -891,7 +944,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     // Setup phase before any dispatch: if anything fails here, release the unlaunched reservation.
     let setup = (|| -> Result<(LoadedPin, String, afl_engine::approval::RunContext, Store, Option<super::super::otlp::Export>, host::Host)> {
         let (trust_path, allow_unsafe) = match &args.trust {
-            Some(path) => (fs::canonicalize(path).map_err(refused)?, false),
+            Some(path) => (fs::canonicalize(path).map_err(refused)?, bound_grant.is_some()),
             None => (
                 synthesize_scoped_trust(
                     durable_inputs.path(),
@@ -903,12 +956,18 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
                 true,
             ),
         };
-        ensure_lock_for_run(&workflow, allow_unsafe, bound_grant.is_some())?;
-        let policy_path = args
-            .policy
-            .as_deref()
-            .map(|p| fs::canonicalize(p).map_err(refused))
-            .transpose()?;
+        ensure_lock_for_run(&workflow, args.trust.is_none(), bound_grant.is_some())?;
+        let policy_path = match args.policy.as_deref() {
+            Some(p) => Some(fs::canonicalize(p).map_err(refused)?),
+            None if bound_grant.is_some()
+                && required_ops
+                    .iter()
+                    .any(|op| op == approval::STRUCTURAL_DECISION_OP) =>
+            {
+                Some(synthesize_empty_policy(durable_inputs.path())?)
+            }
+            None => None,
+        };
 
         let mut host = host::Host::load()?;
         if let Some(grant) = &bound_grant {
@@ -989,22 +1048,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     let slot = match cluster_slot::Slot::open(&state, &mut store, &context, &host) {
         Ok(slot) => slot,
         Err(error) => {
-            if let Some(grant) = &bound_grant {
-                let is_terminal = store
-                    .inspect_run(&context.run_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                    .is_some();
-                if is_terminal {
-                    let _ = reconcile_bound_grant_for_run(
-                        &state.store_path(),
-                        grant,
-                        &context.run_id,
-                        true,
-                    );
-                }
-            }
+            settle_ended_grant(&store, &state, &context, bound_grant.as_ref());
             return Err(refused(format!(
                 "AFL run {}: {}",
                 context.run_id, error.message
@@ -1026,92 +1070,80 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     let status_doc = match advance_res {
         Ok(doc) => doc,
         Err(err) => {
-            if let Some(grant) = &bound_grant {
-                let is_terminal = store
-                    .inspect_run(&context.run_id)
-                    .ok()
-                    .flatten()
-                    .and_then(|snapshot| observed_outcome(&store, &snapshot).ok().flatten())
-                    .is_some();
-                if is_terminal {
-                    reconcile_bound_grant_for_run(
-                        &state.store_path(),
-                        grant,
-                        &context.run_id,
-                        true,
-                    )?;
-                }
+            settle_ended_grant(&store, &state, &context, bound_grant.as_ref());
+            return Err(err.for_run(&context.run_id));
+        }
+    };
+
+    // The run is recorded, so every error below has to name it.
+    let report = || -> Result<TraceRecord> {
+        let finished_at_ms = now()?;
+        let usage = if let Some(grant) = &bound_grant {
+            let is_terminal = terminal(&store, &context)?.is_some();
+            reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, is_terminal)?
+                .expect("reconcile returns queried usage on Ok")
+                .trace
+        } else {
+            query_run_usage(&state.store_path(), &context.run_id)?.trace
+        };
+
+        // Persist durable per-run trace directory under `~/.local/state/af/afl/runs/<run_id>/`.
+        let run_dir = state.0.join("runs").join(&context.run_id);
+        fs::create_dir_all(&run_dir).map_err(refused)?;
+        let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
+        fs::write(run_dir.join("inputs.json"), inputs.bytes.as_bytes()).map_err(refused)?;
+
+        let steps = collect_step_traces(&store, &context.run_id);
+        let trace_record = TraceRecord {
+            schema: "afl/trace@1".into(),
+            af_version: env!("CARGO_PKG_VERSION").into(),
+            run_id: context.run_id.clone(),
+            workflow_id: context.workflow.clone(),
+            pin_digest: pin_id.clone(),
+            grant_id: bound_grant.as_ref().map(|g| g.grant_id.clone()),
+            status: status_doc.status.into(),
+            started_at_ms,
+            finished_at_ms,
+            duration_ms: finished_at_ms.saturating_sub(started_at_ms),
+            usage,
+            outputs: status_doc.outputs.clone(),
+            reason: status_doc.reason.clone(),
+            steps,
+        };
+        let trace_path = run_dir.join("trace.json");
+        let trace_bytes = serde_json::to_string_pretty(&trace_record).map_err(invalid)?;
+        fs::write(&trace_path, &trace_bytes).map_err(refused)?;
+
+        if let Some(out_path) = &args.out {
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                fs::create_dir_all(parent).map_err(refused)?;
             }
-            return Err(err);
+            fs::write(out_path, &trace_bytes).map_err(refused)?;
         }
-    };
 
-    let finished_at_ms = now()?;
-    let is_terminal = matches!(
-        status_doc.status,
-        "succeeded" | "failed" | "cancelled" | "escalated"
-    );
-    let usage = if let Some(grant) = &bound_grant {
-        reconcile_bound_grant_for_run(&state.store_path(), grant, &context.run_id, is_terminal)?
-            .expect("reconcile returns queried usage on Ok")
-            .trace
-    } else {
-        query_run_usage(&state.store_path(), &context.run_id)?.trace
-    };
-
-    // Persist durable per-run trace directory under `~/.local/state/af/afl/runs/<run_id>/`.
-    let run_dir = state.0.join("runs").join(&context.run_id);
-    fs::create_dir_all(&run_dir).map_err(refused)?;
-    let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
-    fs::write(run_dir.join("inputs.json"), inputs.bytes.as_bytes()).map_err(refused)?;
-
-    let steps = collect_step_traces(&store, &context.run_id);
-    let trace_record = TraceRecord {
-        schema: "afl/trace@1".into(),
-        af_version: env!("CARGO_PKG_VERSION").into(),
-        run_id: context.run_id.clone(),
-        workflow_id: context.workflow.clone(),
-        pin_digest: pin_id.clone(),
-        grant_id: bound_grant.as_ref().map(|g| g.grant_id.clone()),
-        status: status_doc.status.into(),
-        started_at_ms,
-        finished_at_ms,
-        duration_ms: finished_at_ms.saturating_sub(started_at_ms),
-        usage,
-        outputs: status_doc.outputs.clone(),
-        reason: status_doc.reason.clone(),
-        steps,
-    };
-    let trace_path = run_dir.join("trace.json");
-    let trace_bytes = serde_json::to_string_pretty(&trace_record).map_err(invalid)?;
-    fs::write(&trace_path, &trace_bytes).map_err(refused)?;
-
-    if let Some(out_path) = &args.out {
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent).map_err(refused)?;
+        if let Some(export) = export {
+            export.send(&state.store_path(), &store, &context.run_id);
         }
-        fs::write(out_path, &trace_bytes).map_err(refused)?;
-    }
 
-    if let Some(export) = export {
-        export.send(&state.store_path(), &store, &context.run_id);
-    }
-
-    let summary_human = format!(
-        "Run {} [{}] ({} ms, {})\n  trace: {}\n{}",
-        context.run_id,
-        trace_record.status,
-        trace_record.duration_ms,
-        format_usage_summary(&trace_record.usage),
-        trace_path.display(),
-        serde_json::to_string_pretty(&trace_record.outputs).unwrap_or_default(),
-    );
-    emit(args.json, &trace_record, &summary_human)?;
+        let summary_human = format!(
+            "Run {} [{}] ({} ms, {})\n  trace: {}\n{}",
+            context.run_id,
+            trace_record.status,
+            trace_record.duration_ms,
+            format_usage_summary(&trace_record.usage),
+            trace_path.display(),
+            serde_json::to_string_pretty(&trace_record.outputs).unwrap_or_default(),
+        );
+        emit(args.json, &trace_record, &summary_human)?;
+        Ok(trace_record)
+    };
+    let trace_record = report().map_err(|error| error.for_run(&context.run_id))?;
     let exit_code = oneshot_exit_code(&trace_record.status);
     if exit_code != 0 {
         return Err(super::Failure {
             exit: exit_code,
             message: String::new(),
+            unavailable: false,
         });
     }
     Ok(())
@@ -1511,5 +1543,134 @@ mod tests {
         assert_eq!(fs::read(&simple_lock).unwrap(), v1_lock);
         assert!(ensure_lock_for_run(&simple_wf, true, true).is_err());
         assert_eq!(fs::read(&simple_lock).unwrap(), v1_lock);
+    }
+
+    #[test]
+    fn inc02_inspect_workflow_requirements_compiles_pinned_decide_groups_and_rejects_undefined_groups()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join("afl.env.toml");
+        fs::write(
+            &env_path,
+            "schema = \"afl-env/1\"\n\n[runtime]\nmax_slew_ppm = 100500\n",
+        )
+        .unwrap();
+
+        // 1) Local `decide(quorum: 1 of policy.local_dev)` passes preflight inspection with synthesized_local_owners.
+        let local_decide_wf = dir.path().join("local-decide.afl");
+        fs::write(
+            &local_decide_wf,
+            r#"afl 1
+workflow local_decide_demo {
+  limits { max_wall: 5m, max_active_wall: 30s }
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.local_dev,
+    expires: 1m
+  )
+  outputs { ok: true }
+}
+"#,
+        )
+        .unwrap();
+        let local_owners = synthesized_local_owners();
+        let (wf_id, _providers, ops, _ro) = inspect_workflow_requirements(
+            &local_decide_wf,
+            &env_path,
+            LockMode::Generate,
+            &local_owners,
+        )
+        .expect("policy.local_dev must pass preflight inspection");
+        assert_eq!(wf_id, "local_decide_demo");
+        assert!(ops.iter().any(|op| op == approval::STRUCTURAL_DECISION_OP));
+
+        // 2) Undefined owner group STILL fails closed with E0406 during preflight inspection!
+        let bad_decide_wf = dir.path().join("bad-decide.afl");
+        fs::write(
+            &bad_decide_wf,
+            r#"afl 1
+workflow bad_decide_demo {
+  limits { max_wall: 5m, max_active_wall: 30s }
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.nonexistent_group,
+    expires: 1m
+  )
+  outputs { ok: true }
+}
+"#,
+        )
+        .unwrap();
+        let err = inspect_workflow_requirements(
+            &bad_decide_wf,
+            &env_path,
+            LockMode::Generate,
+            &local_owners,
+        )
+        .expect_err("undefined policy group must fail closed");
+        assert_eq!(err.exit, 1);
+        assert!(
+            err.message.contains("E0406"),
+            "expected E0406 for undefined policy group, got: {}",
+            err.message
+        );
+
+        // 3) Explicit pinned owners permit custom groups while rejecting missing groups.
+        let mut custom_owners = afl_ir::OwnerGroups::new();
+        custom_owners.insert(
+            "nonexistent_group".into(),
+            BTreeSet::from(["principal:maintainer@example.com".into()]),
+        );
+        let (custom_wf_id, _, custom_ops, _) = inspect_workflow_requirements(
+            &bad_decide_wf,
+            &env_path,
+            LockMode::Generate,
+            &custom_owners,
+        )
+        .expect("explicitly defined pinned owner group must pass preflight inspection");
+        assert_eq!(custom_wf_id, "bad_decide_demo");
+        assert!(
+            custom_ops
+                .iter()
+                .any(|op| op == approval::STRUCTURAL_DECISION_OP)
+        );
+
+        // 4) Unsafe local trust passed without grant opt-in must still fail closed.
+        let dev_trust = synthesize_scoped_trust(
+            dir.path(),
+            "local_decide_demo",
+            "local/dev",
+            &[approval::STRUCTURAL_DECISION_OP.to_string()],
+            None,
+        )
+        .unwrap();
+        assert!(
+            resolve_inspection_owners(Some(&dev_trust), false).is_err(),
+            "unsafe local trust without grant opt-in must be refused"
+        );
+        let verified_owners = resolve_inspection_owners(Some(&dev_trust), true)
+            .expect("grant-bound unsafe local trust should verify for preflight owner extraction");
+        assert!(verified_owners.contains_key("local_dev"));
+    }
+
+    #[test]
+    fn approve_once_aligns_preflight_opt_in_with_grant_binding_for_providerless_dev_trust() {
+        // Explicit `--trust` on a provider-less workflow with `--approve-once` MUST enter the
+        // grant-binding path so preflight (`args.grant.is_some() || args.approve_once`) and setup
+        // stay consistent.
+        assert!(should_bind_user_grant(&[], true, false, true));
+        assert!(should_bind_user_grant(&[], true, true, false));
+        assert!(should_bind_user_grant(&[], false, false, false));
+        assert!(should_bind_user_grant(
+            &["codex".into()],
+            true,
+            false,
+            false
+        ));
+        // Signed `--trust` on a provider-less workflow without `--grant` or `--approve-once`
+        // does not require a user grant.
+        assert!(!should_bind_user_grant(&[], true, false, false));
     }
 }

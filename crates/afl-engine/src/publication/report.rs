@@ -220,21 +220,32 @@ impl RunReport {
         Ok((frame, binding))
     }
 
+    pub(super) fn load_merge_claim(&self, store: &Store) -> Result<Option<Vec<u8>>> {
+        let frame = super::replay::merge_claim_frame(&self.payload.effect_id)?;
+        Ok(store.checkpoint(&self.payload.run.run_id, &frame)?)
+    }
+
+    pub(super) fn check_merge_claim_bytes(
+        &self,
+        recorded: Option<&[u8]>,
+        effect: &str,
+        actor: Option<&str>,
+    ) -> Result<()> {
+        let (_, binding) = self.merge_claim(effect, actor)?;
+        if recorded != Some(binding.as_bytes()) {
+            return Err(Error::AmbiguousEffect);
+        }
+        Ok(())
+    }
+
     pub(super) fn check_merge_claim(
         &self,
         store: &Store,
         effect: &str,
         actor: Option<&str>,
     ) -> Result<()> {
-        let (frame, binding) = self.merge_claim(effect, actor)?;
-        if store
-            .checkpoint(&self.payload.run.run_id, &frame)?
-            .as_deref()
-            != Some(binding.as_bytes())
-        {
-            return Err(Error::AmbiguousEffect);
-        }
-        Ok(())
+        let recorded = self.load_merge_claim(store)?;
+        self.check_merge_claim_bytes(recorded.as_deref(), effect, actor)
     }
 
     pub(super) fn check_merge_dispatch(&self, store: &Store, pr: &PullRequest) -> Result<()> {
@@ -544,7 +555,10 @@ pub(super) fn prepare_report(
     payload.verify(&observed, &current.consumer)?;
     payload.check_distinct_publisher(publisher.public_key, admission.trust)?;
     let bytes = payload.signing_bytes()?;
-    let signature = (publisher.sign)(&bytes).map_err(|_| Error::Report)?;
+    let signature = (publisher.sign)(&bytes).map_err(|error| match error {
+        error @ Error::Host(_) => error,
+        _ => Error::Report,
+    })?;
     verify_signature(publisher.public_key, &signature, &bytes)?;
     let report = payload.attach(signature)?;
     Ok(OpenMutation {

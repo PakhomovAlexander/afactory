@@ -5355,7 +5355,8 @@ workflow parallel_approval {{
         ("approve", 3, "succeeded", 2, 2, 4, false),
         ("reject", 3, "cancelled", 1, 1, 4, false),
         ("approve", 15, "succeeded", 1, 1, 4, false),
-        ("approve", 15, "escalated", 1, 1, 4, true),
+        // An unknown outcome is not an error yet, so no error hook runs, as in a real run.
+        ("approve", 15, "escalated", 1, 1, 4, false),
         ("approve", 15, "escalated", 1, 1, 10, false),
         ("approve", 15, "recovered", 1, 0, 4, true),
     ] {

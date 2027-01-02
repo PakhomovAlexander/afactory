@@ -2,9 +2,8 @@
 //! clock calibration and signing are supplied by the trusted embedding host.
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::AtomicBool,
+    sync::{Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -17,7 +16,7 @@ pub use super::clock::{
     check_retention_safety, effective_local_ppm, err_local, err_remote,
 };
 use super::clock::{elapsed_local, inflate_local};
-use super::{Error, Program, Result};
+use super::{Error, Program, Result, RunBinding};
 pub use crate::storage::{Allowance, ClockEvidence};
 use crate::{
     approval::{
@@ -181,8 +180,10 @@ pub fn capture_memory_snapshots(
                 .memory_kv_entries_bounded(&scope, &binding.name, entry_budget)?
                 .into_iter()
                 .map(|(key_bytes, entry)| {
-                    let key: Value = serde_json::from_slice(&key_bytes)?;
-                    let value: Value = serde_json::from_slice(&entry.value)?;
+                    let key: Value = serde_json::from_slice(&key_bytes)
+                        .map_err(|_| Error::Invalid("stored memory kv key"))?;
+                    let value: Value = serde_json::from_slice(&entry.value)
+                        .map_err(|_| Error::Invalid("stored memory kv value"))?;
                     Ok(json!({
                         "key": key,
                         "value": value,
@@ -194,7 +195,8 @@ pub fn capture_memory_snapshots(
                 .memory_event_log_ordered_bounded(&scope, &binding.name, entry_budget)?
                 .into_iter()
                 .map(|entry| {
-                    let payload: Value = serde_json::from_slice(&entry.payload)?;
+                    let payload: Value = serde_json::from_slice(&entry.payload)
+                        .map_err(|_| Error::Invalid("stored memory event_log payload"))?;
                     Ok(json!({
                         "seq": entry.seq,
                         "payload": payload,
@@ -414,7 +416,7 @@ pub struct PinnedSubrun {
     pub env: Value,
 }
 
-pub trait Host {
+pub trait Host: Sync {
     fn trust(&self) -> &VerifiedTrust;
     fn clock(&self) -> Result<ClockSample>;
     fn revoked(&self) -> Result<BTreeSet<String>>;
@@ -558,6 +560,13 @@ pub trait PublicationAdapter {
         Err(Error::AdapterUnavailable(call.operation.into()))
     }
 
+    /// Check the live consumer of a decision that still waits for its answer.
+    /// This reads only; a changed consumer is `approval::Error::Binding`.
+    fn check_pending_consumer(
+        &self,
+        pending: &crate::publication::PendingConsumer<'_>,
+    ) -> Result<()>;
+
     fn publish(
         &self,
         store: &mut Store,
@@ -567,7 +576,7 @@ pub trait PublicationAdapter {
     ) -> Result<Value>;
 }
 
-pub trait Adapter {
+pub trait Adapter: Sync {
     /// An independently admitted subscription adapter can reserve tokens without
     /// allocating metered provider dollars. Ordinary provider adapters need both ceilings.
     fn uses_token_only_budget(&self) -> bool {
@@ -829,7 +838,7 @@ impl Program {
         policy: &Value,
         execution: &ExecutionPolicy,
     ) -> Result<RunContext> {
-        self.bind(inputs, policy)?;
+        self.bind_with_run(inputs, policy, &json!({}), RunBinding::Admitted(&run))?;
         run.workflow.clone_from(&self.ir.workflow_id);
         run.inputs_digest = hash(&canonical(inputs)?);
         run.pin_digest = hash(&self.execution_pin_bytes(&run, inputs, policy, execution)?);
@@ -883,7 +892,7 @@ impl Program {
         policy: &Value,
         pin: &ExecutionPolicy,
         host: &dyn Host,
-        owner: Option<&RefCell<SubrunCoordinator>>,
+        owner: Option<&Mutex<SubrunCoordinator>>,
     ) -> Result<super::Outcome> {
         let run = read_root_run(store, run_id, host.trust())?;
         if run != self.execution_context(run.clone(), inputs, policy, pin)? {
@@ -895,7 +904,8 @@ impl Program {
                 .map(|provider| (provider, provider))
                 .collect::<BTreeMap<_, _>>(),
         )?;
-        let mut state = self.bind(inputs, policy)?;
+        let mut state =
+            self.bind_with_run(inputs, policy, &json!({}), RunBinding::Admitted(&run))?;
         state.values.insert("env".into(), env);
         self.execute_bound(store, run, state, pin, host, owner)
     }
@@ -912,7 +922,12 @@ impl Program {
         if &run != binding.run || run.workflow != self.ir.workflow_id {
             return Err(Error::PinMismatch);
         }
-        let state = self.bind_with_env(binding.inputs, binding.policy, binding.env)?;
+        let state = self.bind_with_run(
+            binding.inputs,
+            binding.policy,
+            binding.env,
+            RunBinding::Admitted(&run),
+        )?;
         self.execute_bound(store, run, state, binding.execution, host, None)
     }
 
@@ -931,7 +946,7 @@ impl Program {
         mut state: super::State,
         pin: &ExecutionPolicy,
         host: &dyn Host,
-        owner: Option<&RefCell<SubrunCoordinator>>,
+        owner: Option<&Mutex<SubrunCoordinator>>,
     ) -> Result<super::Outcome> {
         let limits = self
             .execution_limits()
@@ -963,18 +978,12 @@ impl Program {
         } else {
             execution.with_admission(store, |_, _, _| Ok(()))?;
         }
-        state.bind_actor(&execution.run, host.trust().owners())?;
+        state.bind_owners(host.trust().owners())?;
         let result = self.reduce(store, &run_id, state, None, Some(&execution));
         if let Some(coordinator) = coordinator
-            && matches!(&result, Err(Error::Deadline | Error::Approval(_)))
+            && let Err(error) = &result
         {
-            crate::subrun::local::cancel_root(
-                store,
-                &run_id,
-                "parent deadline or cancellation",
-                settlement_time(host.clock()?.evidence, &pin.origin, pin.max_slew_ppm)?,
-                Some(&mut coordinator.borrow_mut()),
-            )?;
+            execution.settle_root_error(store, coordinator, error)?;
         }
         result
     }
@@ -1057,7 +1066,7 @@ pub(crate) fn reconcile_revoked_subruns_with_owner(
     revoked: &BTreeSet<String>,
     pin: &ExecutionPolicy,
     clock: ClockEvidence,
-    owner: Option<&RefCell<SubrunCoordinator>>,
+    owner: Option<&Mutex<SubrunCoordinator>>,
 ) -> Result<()> {
     let operation = crate::subrun::SUBRUN_OP_ID;
     if !(revoked.contains(&run.started_by) || revoked.contains(&run.on_behalf_of))
@@ -1070,12 +1079,13 @@ pub(crate) fn reconcile_revoked_subruns_with_owner(
     let _lease = store
         .subrun_execution_lease()?
         .ok_or(Error::SubrunCapacity)?;
+    let mut guard = owner.map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     crate::subrun::local::cancel_root(
         store,
         &run.run_id,
         "parent requester revoked",
         settled_at_ms,
-        owner.map(RefCell::borrow_mut).as_deref_mut(),
+        guard.as_deref_mut(),
     )?;
     Ok(())
 }
@@ -1176,6 +1186,41 @@ pub(super) fn resolve_max_cost_usd(limits: &Value, state: &super::State) -> Resu
 }
 
 impl Execution<'_> {
+    /// Settle the children of a root that is cancelled or past its deadline. After a lost or
+    /// regressing clock reading the root can still resume, so its children stay as they are.
+    pub(super) fn settle_root_error(
+        &self,
+        store: &mut Store,
+        coordinator: &Mutex<SubrunCoordinator>,
+        error: &Error,
+    ) -> Result<()> {
+        let ended = match error {
+            Error::Approval(_) => true,
+            Error::Deadline => {
+                self.host
+                    .cancellation()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || self
+                        .record_clock(store)
+                        .is_ok_and(|(clock, _)| self.clock_remaining(&clock).is_err())
+            }
+            _ => false,
+        };
+        if ended {
+            let mut guard = coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::subrun::local::cancel_root(
+                store,
+                &self.run.run_id,
+                "parent deadline or cancellation",
+                self.settlement_time()?,
+                Some(&mut *guard),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn settlement_time(&self) -> Result<i64> {
         settlement_time(
             self.host.clock()?.evidence,
@@ -1316,9 +1361,12 @@ impl Execution<'_> {
         ))
     }
 
-    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, ClockEvidence, Duration)> {
+    pub(super) fn record_clock(
+        &self,
+        store: &mut Store,
+    ) -> Result<(RunClock, (i64, ClockEvidence))> {
         // Persist the observation before any refusal, including a wall deadline.
-        let (clock, (utc, now)) = store.update_run_clock(
+        store.update_run_clock(
             &self
                 .subruns
                 .as_ref()
@@ -1326,7 +1374,10 @@ impl Execution<'_> {
                 .unwrap_or(&self.run)
                 .run_id,
             |saved, wait, monitor| self.observe_clock(saved, self.host.clock()?, wait, monitor),
-        )?;
+        )
+    }
+
+    fn clock_remaining(&self, clock: &RunClock) -> Result<Duration> {
         let elapsed = u64::try_from(clock.elapsed_ms).map_err(|_| Error::Deadline)?;
         let remaining = self
             .wall_ms
@@ -1337,7 +1388,8 @@ impl Execution<'_> {
             let deadline = scope.wall_deadline_ms.min(
                 scope
                     .coordinator
-                    .borrow()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .local_active_deadline(&self.run.run_id)
                     .unwrap_or(i64::MAX),
             );
@@ -1347,7 +1399,12 @@ impl Execution<'_> {
             Some(remaining)
         }
         .ok_or(Error::Deadline)?;
-        Ok((utc, now, Duration::from_millis(remaining)))
+        Ok(Duration::from_millis(remaining))
+    }
+
+    fn clock_bounds(&self, store: &mut Store) -> Result<(i64, ClockEvidence, Duration)> {
+        let (clock, (utc, now)) = self.record_clock(store)?;
+        Ok((utc, now, self.clock_remaining(&clock)?))
     }
 
     pub(super) fn time(&self, store: &mut Store) -> Result<(i64, Duration)> {
@@ -1452,14 +1509,20 @@ impl Execution<'_> {
         call: &Call<'_>,
         saved: Option<&RunClock>,
     ) -> std::result::Result<crate::publication::LiveAdmission<'_>, crate::publication::Error> {
+        use crate::publication::Error as PublicationError;
+
+        let publication_error = |error: Error, context| match error {
+            Error::Approval(error) => PublicationError::Approval(error),
+            Error::Store(error) => PublicationError::Store(error),
+            Error::Deadline => PublicationError::Deadline,
+            error if error.stops_teardown() => PublicationError::Host(Box::new(error)),
+            _ => PublicationError::Invalid(context),
+        };
         self.authorize(call)
-            .map_err(|_| crate::publication::Error::Invalid("live operation authority"))?;
-        let saved = saved.ok_or(crate::publication::Error::Invalid("publication clock"))?;
-        self.sample_admission(saved).map_err(|error| match error {
-            Error::Approval(error) => crate::publication::Error::Approval(error),
-            Error::Deadline => crate::publication::Error::Deadline,
-            _ => crate::publication::Error::Invalid("live admission"),
-        })
+            .map_err(|error| publication_error(error, "live operation authority"))?;
+        let saved = saved.ok_or(PublicationError::Invalid("publication clock"))?;
+        self.sample_admission(saved)
+            .map_err(|error| publication_error(error, "live admission"))
     }
 
     pub(super) fn authorize(&self, call: &Call<'_>) -> Result<()> {

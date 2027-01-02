@@ -29,7 +29,7 @@ use super::{AGENT, ProviderAdapter, Route, context, refused};
 use crate::lang::{
     config::{BudgetEnforcement, Provider},
     lifecycle::{
-        digest,
+        digest, io_failure,
         local_git::{APPLY, CHECK, SourceBinding},
         open_regular,
     },
@@ -101,7 +101,7 @@ impl Configuration {
         #[cfg(not(test))]
         crate::lang::lifecycle::host::check_root_directories(&self.profile.join("config.toml"))?;
         super::check_host_file(&self.profile.join("config.toml"))?;
-        Profile::stage(&self.profile).map_err(refused)
+        Profile::stage(&self.profile).map_err(io_failure)
     }
 
     fn verify_entrypoint(&self) -> super::Result<()> {
@@ -114,7 +114,7 @@ impl Configuration {
         #[cfg(not(test))]
         crate::lang::lifecycle::host::check_root_directories(&self.entrypoint)?;
         let file = open_regular(&self.entrypoint)?;
-        let metadata = file.metadata().map_err(refused)?;
+        let metadata = file.metadata().map_err(io_failure)?;
         if !cfg!(test) && metadata.uid() != 0 {
             return Err(refused(format!(
                 "AFL Kimi CLI entrypoint must be host-controlled: '{}' is owned by uid {}, expected uid 0",
@@ -164,6 +164,7 @@ impl Configuration {
         call: &Call<'_>,
         mut arguments: Value,
         deadline: Instant,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = adapter.config;
         let patch = (!call.read_only)
@@ -215,14 +216,17 @@ impl Configuration {
         adapter.materialize_memory_context(call, &mut arguments)?;
         let max_output_tokens = adapter.output_tokens(call)?;
         arguments["max_output_tokens"] = json!(max_output_tokens);
-        operation.validate_arguments(&arguments)?;
+        operation
+            .validate_arguments(&arguments)
+            .map_err(context::not_dispatched)?;
         let schema = if patch.is_some() {
             json!({"type":"object", "additionalProperties":false, "required":["patch"],
                 "properties":{"patch":{"type":"string","minLength":1}}})
         } else {
-            read_only_schema(call.result_type)?
+            read_only_schema(call.result_type).map_err(context::not_dispatched)?
         };
-        let mut instructions = super::messages(&arguments, false)?
+        let mut instructions = super::messages(&arguments, false)
+            .map_err(context::not_dispatched)?
             .into_iter()
             .map(|message| message.content)
             .collect::<Vec<_>>()
@@ -237,36 +241,38 @@ impl Configuration {
         let prompt = serde_json::to_string(&request)?;
         let input_limit = arguments["context"]["max_tokens"]
             .as_u64()
-            .ok_or(Error::InvalidArguments)?;
+            .ok_or_else(|| context::not_dispatched(Error::InvalidArguments))?;
 
-        self.verify_entrypoint()
-            .map_err(|error| reducer::Error::Reference(error.message))?;
+        config
+            .harness
+            .verify_executable()
+            .and_then(|()| self.verify_entrypoint())
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         let private = tempfile::Builder::new()
             .prefix("af-kimi-afl-")
             .tempdir()
             .map_err(|_| Error::ConfinementUnavailable)?;
         let staged = self
             .profile()
-            .and_then(|profile| {
-                profile
-                    .stage_for_broker(
-                        &adapter.settings.model,
-                        &adapter.settings.endpoint,
-                        private.path(),
-                    )
-                    .map_err(refused)
-            })
-            .map_err(|error| reducer::Error::Reference(error.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?
+            .stage_for_broker(
+                &adapter.settings.model,
+                &adapter.settings.endpoint,
+                private.path(),
+            )
+            // The error does not say whether the host or the profile failed.
+            .map_err(reducer::Error::HostUnavailable)?;
         let cli = command("kimi", &prompt, Some(&staged.alias))
             .and_then(|command| command.resolve().map_err(|error| error.to_string()))
-            .map_err(|_| Error::InvalidArguments)?;
-        let arguments = bind_prompt(arguments, &cli, config.max_request_bytes, input_limit)?;
+            .map_err(|_| context::not_dispatched(Error::InvalidArguments))?;
+        let arguments = bind_prompt(arguments, &cli, config.max_request_bytes, input_limit)
+            .map_err(context::not_dispatched)?;
         fs::write(private.path().join("bridge.cjs"), BRIDGE)
             .map_err(|_| Error::ConfinementUnavailable)?;
         let runtime = &config.harness.executable;
         let modules = self
             .modules()
-            .map_err(|error| reducer::Error::Reference(error.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         let mut command = node_prompt(
             runtime,
             &self.entrypoint,
@@ -292,7 +298,13 @@ impl Configuration {
             config.endpoint.clone(),
             config.environment_digest.clone(),
             staged.bearer.clone(),
-        )?;
+        )
+        // Only the credential was read just now, and the operator can still correct it.
+        .map_err(|error| {
+            reducer::Error::HostUnavailable(format!(
+                "the Kimi profile credential is unusable: {error}"
+            ))
+        })?;
         let permit = adapter.inference_permit(&arguments, deadline, max_output_tokens)?;
         let invocation = Invocation {
             operation: AGENT,
@@ -304,6 +316,7 @@ impl Configuration {
             cancellation: call.cancellation,
         };
         let mut capture = Capture::default();
+        preparation.finish();
         let execution = permit.native(&invocation, runtime, |scope| {
             run(&mut command, scope, &mut capture, &self.binding, |request| {
                 let body = admitted_body(&request, &endpoint, &staged.upstream_model, input_limit, scope)?;
@@ -430,7 +443,7 @@ impl ModuleBudget {
     ) -> super::Result<()> {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = fs::symlink_metadata(directory).map_err(refused)?;
+        let metadata = fs::symlink_metadata(directory).map_err(io_failure)?;
         let host_owned = |metadata: &fs::Metadata| {
             metadata.mode() & 0o022 == 0 && (cfg!(test) || metadata.uid() == 0)
         };
@@ -447,13 +460,13 @@ impl ModuleBudget {
                 "AFL Kimi CLI modules must be host-controlled directories and regular files",
             ));
         }
-        for child in fs::read_dir(directory).map_err(refused)? {
+        for child in fs::read_dir(directory).map_err(io_failure)? {
             self.entries = self
                 .entries
                 .checked_sub(1)
                 .ok_or_else(|| refused("Kimi CLI module count exceeds its bound"))?;
-            let path = child.map_err(refused)?.path();
-            let metadata = fs::symlink_metadata(&path).map_err(refused)?;
+            let path = child.map_err(io_failure)?.path();
+            let metadata = fs::symlink_metadata(&path).map_err(io_failure)?;
             if metadata.is_dir() {
                 self.read(root, &path, files)?;
                 continue;
@@ -478,7 +491,7 @@ fn bounded_digest(file: fs::File, limit: u64) -> super::Result<(u64, String)> {
     let mut reader = file.take(limit + 1);
     let mut buffer = [0u8; 64 * 1024];
     loop {
-        let count = reader.read(&mut buffer).map_err(refused)?;
+        let count = reader.read(&mut buffer).map_err(io_failure)?;
         if count == 0 {
             break;
         }

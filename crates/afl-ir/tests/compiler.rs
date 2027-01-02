@@ -17,6 +17,419 @@ fn reject(source: &str, expected: &str) {
     );
 }
 
+#[test]
+fn step_hook_memory_writes_require_an_unbarriered_target() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_write {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 1h, max_wall: 1h }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  hook record EVENT(target: TARGET) for hook_write {
+    step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)
+  }
+  REGION
+  step outside = call ready()
+}
+"#;
+    for event in ["on_step_start", "on_step_complete", "on_error"] {
+        for region in [
+            "step batch = parallel(max_concurrency: 2) {\n  work: call ready()\n  peer: call ready()\n}",
+            "step batch = parallel(max_concurrency: 2) {\n  work: optional(grace: 1s) call ready()\n  peer: call ready()\n}",
+            "step batch = for_each item in in.items with (max_items: 2, parallel: 2) {\n  step work = call ready()\n  yield work\n}",
+        ] {
+            let source = source.replace("EVENT", event).replace("REGION", region);
+            reject(&source.replace("TARGET", "work"), "E0407");
+            verify(&source.replace("TARGET", "outside"));
+        }
+    }
+}
+
+#[test]
+fn step_hook_guards_taint_the_same_continuation_as_require() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_guard {
+  inputs { proceed: Bool, divisor: Int }
+  limits { max_active_wall: 5m, max_wall: 5m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  HOOK
+  step work = call ready()
+  GUARD
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+  step later = call ready()
+}
+"#;
+    let require = r#"require in.proceed else cancel("stop")"#;
+    reject(
+        &source.replace("HOOK", "").replace("GUARD", require),
+        "E0401",
+    );
+    for event in ["on_step_start", "on_step_complete"] {
+        let hook =
+            |target| format!("hook gate {event}(target: {target}) for hook_guard {{ {require} }}");
+        let source = source.replace("GUARD", "");
+        reject(&source.replace("HOOK", &hook("work")), "E0401");
+        verify(&source.replace("HOOK", &hook("later")));
+    }
+
+    let forward = source
+        .replace("HOOK", "")
+        .replace("GUARD", "")
+        .replace(
+            "step work = call ready()",
+            r#"step work = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }"#,
+        )
+        .replace(
+            "  step later = call ready()",
+            "  step later = call ready()\n  hook gate on_exhaust(target: work) for hook_guard { GUARD }",
+        );
+    reject(&forward.replace("GUARD", require), "E0401");
+    verify(&forward.replace("GUARD", r#"require true else cancel("stop")"#));
+    reject(&forward.replace("GUARD", "let n = 1 / in.divisor"), "E0401");
+    verify(&forward.replace("GUARD", "let n = in.divisor"));
+}
+
+#[test]
+fn forward_exhaust_hook_checks_nested_memory_bindings_by_path() {
+    let hook = "local/hook";
+    for operands in [
+        serde_json::json!({ "memory": "local/kv" }),
+        serde_json::json!({ "memory": [{ "path": "local/kv" }] }),
+    ] {
+        let opcodes = [("local/hook/read", &operands)];
+        assert!(afl_ir::Ir::exhaust_hook_captures_bound(
+            hook,
+            opcodes,
+            |path| path == "local/kv"
+        ));
+        assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+            hook,
+            opcodes,
+            |_| false
+        ));
+        for missing in ["kv", "other/kv"] {
+            assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+                hook,
+                opcodes,
+                |path| path == missing
+            ));
+        }
+    }
+}
+
+#[test]
+fn forward_exhaust_hook_checks_literal_named_record_fields() {
+    let compiled = verify(
+        r#"afl 1
+workflow exhaust_capture {
+  let early = 1
+  step work = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  hook remember on_exhaust(target: work) for exhaust_capture {
+    let r = { literal: early }
+  }
+}
+"#,
+    );
+    let opcodes = || {
+        compiled
+            .ir
+            .opcodes
+            .iter()
+            .map(|op| (op.path.as_str(), &op.operands))
+    };
+    assert!(afl_ir::Ir::exhaust_hook_captures_bound(
+        "remember",
+        opcodes(),
+        |path| path == "early"
+    ));
+    assert!(!afl_ir::Ir::exhaust_hook_captures_bound(
+        "remember",
+        opcodes(),
+        |_| false
+    ));
+}
+
+#[test]
+fn enclosing_exhaust_hooks_check_revise_arms() {
+    let source = r#"afl 1
+workflow arm_exhaust {
+  inputs { proceed: Bool }
+  policy { items: List<Text> }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  REGION
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+}
+"#;
+    let hook = "hook gate on_exhaust(target: work) for arm_exhaust { HOOK_BODY }";
+    let revise = r#"revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }"#;
+    let write = r#"step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)"#;
+    verify(
+        &source
+            .replace("REGION", &format!("{hook}\n  step work = {revise}"))
+            .replace("HOOK_BODY", write),
+    );
+    for region in [
+        format!("step batch = parallel(max_concurrency: 2) {{ work: {revise} }}"),
+        format!(
+            "step batch = parallel(max_concurrency: 2) {{ work: optional(grace: 1s) {revise} }}"
+        ),
+        format!(
+            "step batch = for_each item in policy.items with (max_items: 2, parallel: 2) {{\n  step work = {revise}\n  yield work.count\n}}"
+        ),
+    ] {
+        let guard = r#"require in.proceed else cancel("stop")"#;
+        let earlier = source.replace("REGION", &format!("{hook}\n  {region}"));
+        reject(&earlier.replace("HOOK_BODY", write), "E0407");
+        reject(&earlier.replace("HOOK_BODY", guard), "E0401");
+        verify(&earlier.replace("HOOK_BODY", "let witness = true"));
+        // A hook declared later fires only for a loop in its own block.
+        let later = source.replace("REGION", &format!("{region}\n  {hook}"));
+        for body in [write, guard, "let witness = true"] {
+            verify(&later.replace("HOOK_BODY", body));
+        }
+    }
+}
+
+#[test]
+fn trusted_step_hook_guards_preserve_trust_for_later_writes() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow hook_guard {
+  inputs { enabled: Bool }
+  policy { allowed: Bool }
+  limits { max_active_wall: 5m, max_wall: 5m }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: VerifiedOp }
+  hook gate EVENT(FILTER) for hook_guard {
+    require policy.allowed else cancel("stop")
+  }
+  step work = call ready()
+  step write = call kv.put(key: "k", value: "trusted", timeout: 1s)
+}
+"#;
+    for event in ["on_step_start", "on_step_complete"] {
+        let source = source.replace("EVENT", event);
+        verify(&source.replace("FILTER", ""));
+        verify(&source.replace("FILTER", "true"));
+        reject(&source.replace("FILTER", "in.enabled"), "E0401");
+    }
+}
+
+#[test]
+fn inline_approval_completion_hook_guards_the_consuming_call() {
+    let source = r#"afl 1
+import "@af/bench@1" as bench
+workflow approval_guard {
+  policy { allowed_metrics: List<Identifier> }
+  inputs { proceed: Bool, metric: Identifier within policy.allowed_metrics }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  HOOK
+  step observed = call bench.run_suite@1(
+    repo_ref: "acme/repo"
+    branch: "main"
+    metric: in.metric
+    timeout: 1s
+  ) with approval(policy.owners, quorum: 1, exclude: [run.started_by], expires: 1s)
+}
+"#;
+    verify(&source.replace("HOOK", ""));
+    reject(
+        &source.replace(
+            "HOOK",
+            r#"hook gate on_step_complete() for approval_guard { require in.proceed else cancel("stop") }"#,
+        ),
+        "E0401",
+    );
+}
+
+#[test]
+fn step_hooks_inside_hooks_do_not_conflict_with_concurrent_steps() {
+    let source = r#"afl 1
+subflow ready() -> Bool { emit true }
+workflow nested_hook_write {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  memory log : EventLog<Text> { scope: run, min_trust: Untrusted }
+  hook outer on_step_start(target: go) for nested_hook_write {
+    hook unused on_step_complete(target: work) for nested_hook_write {
+      step append = call log.append_entry(idempotency_key: frame_key(), entry: "seen", timeout: 1s)
+    }
+    step batch = for_each item in in.items with (max_items: 2, parallel: 2) {
+      step work = call ready()
+      yield work
+    }
+  }
+  step go = call ready()
+}
+"#;
+    verify(source);
+    reject(&source.replace("entry: \"seen\"", "entry: true"), "E0201");
+}
+
+#[test]
+fn annotated_tuple_resolves_empty_literals() {
+    let artifact = verify(
+        r#"afl 1
+workflow empty_tuple {
+  let pair: (List<Int>, Optional<Text>) = ([], none)
+}
+"#,
+    );
+    assert_eq!(
+        artifact.ir.opcodes[0].operands["ty"],
+        serde_json::json!({
+            "kind": "tuple",
+            "value": [
+                {"kind": "list", "value": {"kind": "scalar", "value": "Int"}},
+                {"kind": "optional", "value": {"kind": "scalar", "value": "Text"}}
+            ]
+        })
+    );
+}
+
+#[test]
+fn empty_tuple_literal_selects_a_unique_union_member() {
+    let source = r#"afl 1
+workflow union_tuple {
+  let pair: (List<Int>, Bool) | Text = ([], true)
+}
+"#;
+    let artifact = verify(source);
+    let value = &artifact.ir.opcodes[0].operands;
+    assert_eq!(
+        value["expression"]["coerce"]["from"],
+        value["ty"]["value"][0]
+    );
+    reject(&source.replace("| Text", "| (List<Text>, Bool)"), "E0201");
+    reject(
+        &source.replace(
+            "  let pair: (List<Int>, Bool) | Text = ([], true)",
+            "  let inferred = ([], true)\n  let pair: (List<Int>, Bool) | Text = inferred",
+        ),
+        "E0201",
+    );
+}
+
+#[test]
+fn annotation_preserves_the_inferred_type_of_empty_indexing() {
+    let artifact = verify(
+        r#"afl 1
+workflow empty_index {
+  let inferred = [][0]
+  let x: Int = [][0]
+}
+"#,
+    );
+    let ops = &artifact.ir.opcodes;
+    assert_eq!(ops[0].operands["ty"], serde_json::json!({"kind": "empty"}));
+    assert_eq!(ops[0].operands, ops[1].operands);
+}
+
+#[test]
+fn union_comparisons_coerce_the_right_operand_in_both_orders() {
+    let artifact = verify(
+        r#"afl 1
+workflow union_compare {
+  inputs { a: Text | Int, b: Int | Text }
+  let eq_ab = in.a == in.b
+  let eq_ba = in.b == in.a
+  let ne_ab = in.a != in.b
+  let ne_ba = in.b != in.a
+}
+"#,
+    );
+    for (path, op, lhs, rhs) in [
+        ("eq_ab", "eq", "in.a", "in.b"),
+        ("eq_ba", "eq", "in.b", "in.a"),
+        ("ne_ab", "ne", "in.a", "in.b"),
+        ("ne_ba", "ne", "in.b", "in.a"),
+    ] {
+        let opcode = artifact
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == path)
+            .unwrap();
+        let expression = &opcode.operands["expression"];
+        assert_eq!(expression["binary"], op);
+        assert_eq!(expression["lhs"]["ref"], lhs);
+        assert_eq!(expression["rhs"]["coerce"]["expression"]["ref"], rhs);
+    }
+}
+
+#[test]
+fn only_fallible_union_coercions_taint_the_continuation() {
+    for (target, trust) in [
+        (
+            "List<Int | Text> | List<Int | Identifier> | Bool",
+            "Untrusted",
+        ),
+        ("List<Int | Text> | Bool", "Top"),
+        ("List<Int> | List<Int | Text> | Bool", "Top"),
+    ] {
+        let artifact = verify(&format!(
+            r#"afl 1
+workflow coercion_trust {{
+  inputs {{ raw: List<Int> | Bool }}
+  let selected = branch true {{
+    true => {{
+      let widened: {target} = in.raw
+      emit true
+    }}
+    else => {{ emit false }}
+  }}
+  let later = true
+  outputs {{ continued: later }}
+}}
+"#
+        ));
+        assert_eq!(artifact.ir.outputs[0]["value"]["trust"], trust);
+    }
+}
+
+#[test]
+fn widening_an_empty_reference_preserves_continuation_trust() {
+    for (empty, target) in [("none", "Optional<Int | Text>"), ("[]", "List<Int | Text>")] {
+        let artifact = verify(&format!(
+            r#"afl 1
+workflow empty_coercion_trust {{
+  inputs {{ flag: Bool }}
+  let n = branch in.flag {{
+    true => {{ emit {empty} }}
+    else => {{ emit {empty} }}
+  }}
+  let widened: {target} = n
+  let later = true
+  outputs {{ continued: later }}
+}}
+"#
+        ));
+        assert_eq!(artifact.ir.outputs[0]["value"]["trust"], "Top", "{empty}");
+    }
+}
+
+#[test]
+fn branch_literals_follow_git_name_rules() {
+    let source = r#"afl 1
+import "@af/git@1" as git
+workflow branch_names {
+  let branch_name: git.Branch = "feature/-v1"
+}
+"#;
+    verify(source);
+    for name in ["HEAD", "-feature"] {
+        reject(&source.replace("feature/-v1", name), "E0201");
+    }
+}
+
 fn tagged() -> String {
     MISSING.replace(
         "choice: [\"ok\"]",
@@ -316,6 +729,49 @@ workflow supported_names {
 }
 
 #[test]
+fn subflow_emits_use_the_declared_result_type() {
+    let artifact = verify(
+        r#"afl 1
+subflow names() -> List<Int> {
+  emit []
+}
+subflow as_text(x: Identifier | Text) -> Text {
+  emit branch true {
+    true => { emit x }
+    else => { emit "fallback" }
+  }
+}
+workflow subflow_results {
+  inputs { raw: Identifier | Text }
+  limits { max_active_wall: 1m, max_wall: 1m }
+  step listed = call names()
+  step converted = call as_text(x: in.raw)
+  outputs { list_out: listed, text_out: converted }
+}
+"#,
+    );
+    let emit = |path: &str| {
+        &artifact
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path == path && op.op == "emit")
+            .unwrap()
+            .operands
+    };
+    let int_list = serde_json::json!({"kind": "list", "value": {"kind": "scalar", "value": "Int"}});
+    let text = serde_json::json!({"kind": "scalar", "value": "Text"});
+    assert_eq!(emit("listed/$exit")["ty"], int_list);
+    let branch = emit("converted/$exit");
+    assert_eq!(branch["ty"], text);
+    let arms = branch["expression"]["dispatch"].as_array().unwrap();
+    let nested = arms.iter().find(|op| op["op"] == "emit").unwrap();
+    assert_eq!(nested["operands"]["expression"]["coerce"]["type"], text);
+    assert_eq!(artifact.ir.outputs[0]["value"]["ty"], int_list);
+    assert_eq!(artifact.ir.outputs[1]["value"]["ty"], text);
+}
+
+#[test]
 fn resource_checks_include_retries_grace_and_decision_expiry() {
     reject(
         &QUICKSTART.replace("max_wall: 26h", "max_wall: 24h"),
@@ -327,6 +783,57 @@ fn resource_checks_include_retries_grace_and_decision_expiry() {
         "E0701",
     );
     reject(&tagged().replace(", timeout: 2m", ""), "E0702");
+}
+
+#[test]
+fn wall_limit_diagnostics_report_both_configured_limits() {
+    let source = r#"afl 1
+workflow simple_v4 {
+  limits {
+    max_wall: 1m
+    max_active_wall: 2m
+  }
+  outputs { ok: true }
+}
+"#;
+    let errors = compile("test.afl", source).unwrap_err();
+    let diagnostic = &errors.diagnostics[0];
+    assert_eq!(diagnostic.code, "E0701", "{errors:#?}");
+    assert_eq!(
+        diagnostic.message,
+        "max_active_wall (120000ms) exceeds max_wall (60000ms)"
+    );
+
+    let source = r#"afl 1
+workflow entity_with_org_ns {
+  policy {
+    org_ns: Text
+  }
+  limits {
+    max_active_wall: 30s
+    max_wall: 2m
+  }
+  memory kv : KeyValue<Text, Text> {
+    scope: entity("e1")
+    min_trust: VerifiedOp
+  }
+  step r = call kv.get(key: "k", timeout: 1m)
+  outputs { found: r.found }
+}
+"#;
+    let errors = compile("test.afl", source).unwrap_err();
+    let diagnostic = &errors.diagnostics[0];
+    assert_eq!(diagnostic.code, "E0701", "{errors:#?}");
+    assert!(
+        diagnostic
+            .message
+            .starts_with("critical path requires 60000ms active and 0ms wait")
+    );
+    assert!(
+        diagnostic
+            .message
+            .ends_with("with max_active_wall 30000ms and max_wall 120000ms")
+    );
 }
 
 #[test]
@@ -1627,6 +2134,21 @@ workflow simple_v5 {
 }
 
 #[test]
+fn an_obligation_is_part_of_the_identity_ir() {
+    let artifact = verify(
+        r#"afl 1
+workflow obliged {
+  obligation release(on: always) { let witness = true }
+  outputs { ok: true }
+}
+"#,
+    );
+    let current = serde_json::to_string(&artifact.ir).unwrap();
+    let parsed = afl_ir::Ir::parse_identity(&current).unwrap();
+    assert!(parsed.opcodes.iter().any(|op| op.op == "obligation"));
+}
+
+#[test]
 fn monitor_grant_round_trips_in_current_ir_and_prior_versions_are_refused() {
     let artifact = verify(include_str!(
         "../../afl-lang/tests/fixtures/podcast-episode.afl"
@@ -2352,9 +2874,7 @@ workflow bench_untrusted_branch_patch {
     reject(untrusted_branch_to_run_patch, "E0401");
 }
 
-#[test]
-fn triage_untrusted_enforces_endorsement_and_keeps_text_task_output() {
-    let source = r#"afl 1
+const TRIAGE_SOURCE: &str = r#"afl 1
 import "@std/types@1" as std
 import "@std/agent@1" as std_agent
 
@@ -2404,6 +2924,32 @@ workflow triage_flow {
     decision: next.choice
   }
 }"#;
+
+#[test]
+fn decision_binds_a_union_that_its_consumer_takes() {
+    let source = TRIAGE_SOURCE.replace("topic: Text", "topic: Identifier | Text");
+    let artifact = verify(&source);
+    let decision = artifact
+        .ir
+        .opcodes
+        .iter()
+        .find(|op| op.path == "approve")
+        .unwrap();
+    let topic = &decision.operands["consumer_binding"]["args"]["topic"];
+    assert_eq!(topic["type"]["kind"], "union");
+    assert_eq!(topic["expression"]["ref"], "in.topic");
+    reject(
+        &source.replace(
+            "in.topic, in.sponsor_fee_cents",
+            "in.episode_slug, in.sponsor_fee_cents",
+        ),
+        "E0506",
+    );
+}
+
+#[test]
+fn triage_untrusted_enforces_endorsement_and_keeps_text_task_output() {
+    let source = TRIAGE_SOURCE;
     let artifact = verify(source);
     let call = artifact
         .ir
@@ -2850,6 +3396,31 @@ workflow parent_wf {{
         &ok.replace("child_max_wall: 600s", "child_max_wall: 60s"),
         "E0701",
     );
+
+    // The longest duration, twice, does not fit the wait bound.
+    let overflow = ok
+        .replace(
+            "child_admission_wait: 60s",
+            "child_admission_wait: 9223372036854775807ms",
+        )
+        .replace(
+            "parent_slot_reacquire_wait: 30s",
+            "parent_slot_reacquire_wait: 9223372036854775807ms",
+        );
+    for (source, message) in [
+        (
+            overflow.replace("max_wall: 690s", "max_wall: 119s"),
+            "max_active_wall (120000ms) exceeds max_wall (119000ms)",
+        ),
+        (
+            overflow,
+            "wall wait bound overflow with max_active_wall 120000ms and max_wall 690000ms",
+        ),
+    ] {
+        let errors = compile("test.afl", &source).unwrap_err();
+        assert_eq!(errors.diagnostics[0].code, "E0701", "{errors:#?}");
+        assert_eq!(errors.diagnostics[0].message, message);
+    }
 }
 
 #[test]
@@ -3053,6 +3624,114 @@ workflow grant_ok {
 }
 
 #[test]
+fn monitor_handler_hooks_charge_each_event() {
+    let source = r#"afl 1
+import "@af/calendar@1" as cal
+import "@std/notify@1" as notify
+workflow monitor_hooks {
+  limits { max_active_wall: 7s, max_wall: 10s }
+  monitor watch_event {
+    watch: cal.event_status@1(event_id: "observed", timeout: 1s)
+    mode: on_tick
+    every: 1s
+    max_events: 3
+    on_event(ev) {
+      HANDLER
+    }
+  }
+}
+"#;
+    let exhaust = r#"hook exhausted on_exhaust(target: search) for monitor_hooks {
+        step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+      }
+      step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+        continue { count: 1 }
+      }"#;
+    let drain = r#"hook finish on_drain() for monitor_hooks {
+        step alert = call notify.send@1(recipient: policy.owners, message: "drain", timeout: 1s)
+      }"#;
+    for (handler, active) in [(exhaust, "6s"), (drain, "7s")] {
+        let source = source
+            .replace("HANDLER", handler)
+            .replace("max_active_wall: 7s", &format!("max_active_wall: {active}"));
+        let below = if active == "7s" { "6999ms" } else { "5999ms" };
+        reject(&source.replace(active, below), "E0701");
+        verify(&source);
+    }
+}
+
+#[test]
+fn workflow_start_hook_counts_toward_target_subflow_limits() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+subflow scoped() -> Bool {
+  limits { max_active_wall: 2s, max_wall: 2s }
+  memory kv : KeyValue<Text, Text> { scope: run, min_trust: Untrusted }
+  step work = call kv.get(key: "k", timeout: 1s)
+  emit work.found
+}
+workflow scoped_start {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  hook starting on_step_start(target: work) for scoped_start {
+    step alert = call notify.send@1(recipient: policy.owners, message: "starting", timeout: 1s)
+  }
+  step local = call scoped()
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(source);
+
+    let repeated = source.replace(
+        "  emit work.found",
+        "  step again = call kv.get(key: \"k\", timeout: 1s)\n  emit work.found",
+    );
+    for (registration, limit, below) in [
+        ("on_step_start(target: work)", "3s", "2999ms"),
+        ("on_step_complete(target: work)", "3s", "2999ms"),
+        ("on_step_complete(target: local)", "2s", "1999ms"),
+        ("on_step_start()", "4s", "3999ms"),
+        ("on_step_complete()", "4s", "3999ms"),
+        ("on_step_start(true)", "4s", "3999ms"),
+        ("on_step_complete(true)", "4s", "3999ms"),
+    ] {
+        let source = repeated.replace("on_step_start(target: work)", registration);
+        let limits = |active| format!("max_active_wall: {active}, max_wall: {limit}");
+        let original = "max_active_wall: 2s, max_wall: 2s";
+        reject(&source.replace(original, &limits(below)), "E0701");
+        verify(&source.replace(original, &limits(limit)));
+    }
+
+    let approval = r#"afl 1
+import "@af/bench@1" as bench
+import "@std/notify@1" as notify
+subflow scoped(metric: Identifier) -> Bool {
+  limits { max_active_wall: 2s, max_wall: 3s }
+  step work = call bench.run_suite@1(
+    repo_ref: "acme/repo", branch: "main", metric: metric, timeout: 1s
+  ) with approval(policy.owners, quorum: 1, exclude: [run.started_by], expires: 1s)
+  emit true
+}
+workflow scoped_start {
+  policy { allowed_metrics: List<Identifier> }
+  inputs { metric: Identifier within policy.allowed_metrics }
+  limits { max_active_wall: 1m, max_wall: 2m }
+  hook requested on_decision_requested(target: work) for scoped_start {
+    step alert = call notify.send@1(recipient: policy.owners, message: "requested", timeout: 1s)
+  }
+  step local = call scoped(metric: in.metric)
+}
+"#;
+    reject(
+        &approval.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(approval);
+}
+
+#[test]
 fn nested_drain_hooks_count_each_epoch_toward_compiled_limits() {
     let source = r#"afl 1
 import "@std/notify@1" as notify
@@ -3082,6 +3761,88 @@ workflow drain_epochs {
     reject(
         &source.replace("max_active_wall: 1m", "max_active_wall: 5s"),
         "E0701",
+    );
+}
+
+#[test]
+fn targeted_exhaust_hooks_charge_each_possible_target_execution() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow exhaust_epochs {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 2s, max_wall: 2s }
+  hook exhausted on_exhaust(target: search) for exhaust_epochs {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step batch = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 2s", "max_active_wall: 1999ms"),
+        "E0701",
+    );
+    verify(source);
+}
+
+#[test]
+fn targeted_exhaust_hooks_add_bounds_for_all_matching_targets() {
+    let source = r#"afl 1
+import "@std/notify@1" as notify
+workflow exhaust_targets {
+  inputs { items: List<Text> }
+  limits { max_active_wall: 4s, max_wall: 4s }
+  hook exhausted on_exhaust(target: search) for exhaust_targets {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step first = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+  step second = for_each item in in.items with (max_items: 2) {
+    step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+      continue { count: 1 }
+    }
+    yield search.count
+  }
+}
+"#;
+    reject(
+        &source.replace("max_active_wall: 4s", "max_active_wall: 3999ms"),
+        "E0701",
+    );
+    verify(source);
+}
+
+#[test]
+fn subflow_exhaust_hook_bound_ignores_targets_outside_the_subflow() {
+    verify(
+        r#"afl 1
+import "@std/notify@1" as notify
+subflow scoped() -> Int {
+  limits { max_active_wall: 1s, max_wall: 1s }
+  hook exhausted on_exhaust(target: search) for scoped_exhaust {
+    step alert = call notify.send@1(recipient: policy.owners, message: "exhausted", timeout: 1s)
+  }
+  step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  emit search.count
+}
+workflow scoped_exhaust {
+  limits { max_active_wall: 1m, max_wall: 1m }
+  step search = revise(initial: { count: 0 }, max_iterations: 1, on_exhaust: emit_state) state {
+    continue { count: 1 }
+  }
+  step result = call scoped()
+}
+"#,
     );
 }
 
@@ -3923,4 +4684,52 @@ fn tools_release_baseline_preserves_both_pinned_linux_diagnostics() {
         let current = serde_json::to_value(compile(file, source).unwrap_err()).unwrap();
         assert_eq!(current["diagnostics"][0]["code"], "tools.contract_required");
     }
+}
+
+#[test]
+fn explicit_exclude_run_started_by_is_preserved_at_index_one_and_deduplicated() {
+    let compile_excludes = |exclude_clause: &str| {
+        let source = format!(
+            r#"afl 1
+workflow explicit_exclude_demo {{
+  limits {{ max_wall: 5m, max_active_wall: 30s }}
+  step gate = decide(
+    choice: ["approve", "deny"],
+    authorized_choices: ["approve"],
+    quorum: 1 of policy.owners,{exclude_clause}
+    expires: 1m
+  )
+  outputs {{ ok: true }}
+}}
+"#
+        );
+        let artifact = verify(&source);
+        let decide = artifact
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.op == "decide" && op.path == "gate")
+            .expect("decide opcode");
+        decide.operands["authority"]["exclude"]
+            .as_array()
+            .expect("exclude array")
+            .clone()
+    };
+
+    // 1) Implicit default only: single sentinel at index 0.
+    let implicit_only = compile_excludes("");
+    assert_eq!(implicit_only.len(), 1);
+    assert_eq!(implicit_only[0]["expression"]["ref"], "run.started_by");
+
+    // 2) Explicit author `exclude: [run.started_by]` lands at index 1 (distinct from implicit index 0).
+    let explicit_once = compile_excludes("\n    exclude: [run.started_by],");
+    assert_eq!(explicit_once.len(), 2);
+    assert_eq!(explicit_once[0]["expression"]["ref"], "run.started_by");
+    assert_eq!(explicit_once[1]["expression"]["ref"], "run.started_by");
+
+    // 3) Duplicate author entries deduplicate against index >= 1 only.
+    let explicit_twice = compile_excludes("\n    exclude: [run.started_by, run.started_by],");
+    assert_eq!(explicit_twice.len(), 2);
+    assert_eq!(explicit_twice[0]["expression"]["ref"], "run.started_by");
+    assert_eq!(explicit_twice[1]["expression"]["ref"], "run.started_by");
 }

@@ -11,7 +11,10 @@ use std::{
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
-    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -51,11 +54,11 @@ struct Service {
     move_head: bool,
     blocking_rule: Option<&'static str>,
     kill: bool,
-    advance_on_base: Option<(Rc<Cell<i64>>, i64)>,
-    on_ref_read: Option<Box<dyn FnMut()>>,
+    advance_on_base: Option<(Arc<AtomicI64>, i64)>,
+    on_ref_read: Option<Box<dyn FnMut() + Send>>,
     expected_head_filter: Option<String>,
-    on_merge_compare: Option<Box<dyn FnMut()>>,
-    advance_after_push: Option<(Rc<Cell<i64>>, i64)>,
+    on_merge_compare: Option<Box<dyn FnMut() + Send>>,
+    advance_after_push: Option<(Arc<AtomicI64>, i64)>,
 }
 
 impl Service {
@@ -82,7 +85,7 @@ impl GitHubIo for Service {
     fn get(&mut self, endpoint: &str) -> Result<Value, PublicationError> {
         if let Some((_, branch)) = endpoint.split_once("/git/ref/heads/") {
             if let Some((elapsed, increment)) = self.advance_on_base.take() {
-                elapsed.set(elapsed.get() + increment);
+                elapsed.fetch_add(increment, Ordering::Relaxed);
             }
             if let Some(hook) = &mut self.on_ref_read {
                 hook();
@@ -200,7 +203,7 @@ impl GitHubIo for Service {
             &["update-ref", full_ref, &subject.head_sha, &"0".repeat(40)],
         );
         if let Some((elapsed, increment)) = self.advance_after_push.take() {
-            elapsed.set(elapsed.get() + increment);
+            elapsed.fetch_add(increment, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -576,6 +579,365 @@ fn publish_open(
 }
 
 #[test]
+fn publication_prepare_checks_recorded_open_decisions() {
+    check_open_preparation(false);
+}
+
+#[test]
+fn publication_prepare_relative_checks_recorded_open_decisions() {
+    check_open_preparation(true);
+}
+
+fn check_open_preparation(relative: bool) {
+    let directory = tempdir().unwrap();
+    let setup = setup(directory.path());
+    let mut store = Store::create(directory.path().join("store")).unwrap();
+    let mut service = setup.service();
+    let frame = FrameKey::new("fk1:open").unwrap();
+    let gate = FrameKey::new("fk1:gate").unwrap();
+    let publication = setup.open(&frame, &gate);
+    let ttl_ms = 60_000;
+    let spec = publication_spec(&setup, &mut store, false, ttl_ms);
+    let mut prepare = |store: &mut Store, now_ms| {
+        let mut remote = GitHub::new(REPO, &mut service);
+        if relative {
+            let sample = || {
+                Ok(LiveAdmission {
+                    trust: &setup.trust,
+                    revoked: BTreeSet::new(),
+                    now_ms,
+                    observed_utc_ms: now_ms,
+                })
+            };
+            publication.prepare_relative(
+                store,
+                spec.clone(),
+                &mut remote,
+                ttl_ms,
+                true,
+                &PublicationTiming::new(&sample, None),
+            )
+        } else {
+            let admission = Admission {
+                now_ms,
+                ..setup.admission()
+            };
+            publication.prepare(store, spec.clone(), &admission, &mut remote)
+        }
+    };
+    let set_base = |base: &str| {
+        git(directory.path(), &["update-ref", "refs/heads/main", base]);
+    };
+
+    set_base("candidate^");
+    assert!(matches!(
+        prepare(&mut store, NOW),
+        Err(PublicationError::BaseMoved)
+    ));
+    assert!(
+        store
+            .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)
+            .unwrap()
+            .is_none()
+    );
+
+    set_base(&setup.subject.base_sha);
+    let prepared = prepare(&mut store, NOW).unwrap();
+    let key = prepared.key().unwrap();
+    let expires = prepared.expires_at_ms();
+    for (now_ms, base_moved) in [(NOW, true), (expires, false), (expires, true)] {
+        set_base(if base_moved {
+            "candidate^"
+        } else {
+            &setup.subject.base_sha
+        });
+        let error = prepare(&mut store, now_ms).unwrap_err();
+        let expected = match (&error, base_moved, relative) {
+            (PublicationError::Approval(Error::Binding), true, _)
+            | (PublicationError::Approval(Error::PendingExpired), false, false) => true,
+            // The reducer needs the decision and the time to expire it.
+            (PublicationError::Approval(Error::PendingExpiry(decision, at_ms)), false, true) => {
+                **decision == key && *at_ms == now_ms
+            }
+            _ => false,
+        };
+        assert!(expected, "{error:?}");
+        assert_eq!(
+            approval::inspect(&store, &key).unwrap().1,
+            DecisionStatus::Pending
+        );
+    }
+}
+
+/// Lets another process change the decision while the issue is read, then moves the base.
+struct RacingService<'a> {
+    service: &'a mut Service,
+    race: Option<Box<dyn FnOnce() + 'a>>,
+}
+
+impl GitHubIo for RacingService<'_> {
+    fn get(&mut self, endpoint: &str) -> Result<Value, PublicationError> {
+        self.service.get(endpoint)
+    }
+
+    fn post(&mut self, endpoint: &str, body: &Value) -> Result<Value, PublicationError> {
+        self.service.post(endpoint, body)
+    }
+
+    fn publisher_login(&mut self) -> Result<String, PublicationError> {
+        self.service.publisher_login()
+    }
+
+    fn issue_actors(
+        &mut self,
+        repo: &str,
+        issue: i64,
+    ) -> Result<BTreeSet<String>, PublicationError> {
+        if let Some(race) = self.race.take() {
+            race();
+        }
+        self.service.issue_actors(repo, issue)
+    }
+
+    fn push_create(
+        &mut self,
+        _: &Subject,
+        _: &str,
+        _: &dyn Fn() -> Result<(), PublicationError>,
+    ) -> Result<(), PublicationError> {
+        unreachable!("preparation does not push")
+    }
+}
+
+#[test]
+fn a_decision_recorded_during_a_remote_read_keeps_the_run_resumable() {
+    for (relative, checkpoint) in [(false, false), (true, false), (false, true), (true, true)] {
+        let directory = tempdir().unwrap();
+        let setup = setup(directory.path());
+        let path = directory.path().join("store");
+        let mut store = Store::create(&path).unwrap();
+        let mut service = setup.service();
+        let mut other_service = setup.service();
+        let frame = FrameKey::new("fk1:open").unwrap();
+        let gate = FrameKey::new("fk1:gate").unwrap();
+        let publication = setup.open(&frame, &gate);
+        let ttl_ms = 60_000;
+        let spec = publication_spec(&setup, &mut store, false, ttl_ms);
+        let race = || {
+            let mut other = Store::open(&path).unwrap();
+            if checkpoint {
+                other
+                    .record_checkpoint(&spec.run_id, &spec.frame, b"{}")
+                    .unwrap();
+            } else {
+                publication
+                    .prepare(
+                        &mut other,
+                        spec.clone(),
+                        &setup.admission(),
+                        &mut GitHub::new(REPO, &mut other_service),
+                    )
+                    .unwrap();
+            }
+            git(
+                directory.path(),
+                &["update-ref", "refs/heads/main", "candidate^"],
+            );
+        };
+        let mut racing = RacingService {
+            service: &mut service,
+            race: Some(Box::new(race)),
+        };
+        let mut remote = GitHub::new(REPO, &mut racing);
+        let result = if relative {
+            let sample = || {
+                Ok(LiveAdmission {
+                    trust: &setup.trust,
+                    revoked: BTreeSet::new(),
+                    now_ms: NOW,
+                    observed_utc_ms: NOW,
+                })
+            };
+            publication.prepare_relative(
+                &mut store,
+                spec.clone(),
+                &mut remote,
+                ttl_ms,
+                true,
+                &PublicationTiming::new(&sample, None),
+            )
+        } else {
+            publication.prepare(&mut store, spec.clone(), &setup.admission(), &mut remote)
+        };
+        let expected = match &result {
+            Err(PublicationError::Approval(Error::Binding)) => !checkpoint,
+            Err(PublicationError::Approval(Error::Store(
+                afl_engine::storage::Error::Conflict("decision checkpoint"),
+            ))) => checkpoint,
+            _ => false,
+        };
+        assert!(expected, "relative={relative} {checkpoint}: {result:?}");
+    }
+}
+
+#[test]
+fn publication_reports_a_committed_expiry_before_reading_the_moved_base() {
+    let directory = tempdir().unwrap();
+    let setup = setup(directory.path());
+    let mut store = Store::create(directory.path().join("store")).unwrap();
+    let mut service = setup.service();
+    let frame = FrameKey::new("fk1:open").unwrap();
+    let gate = FrameKey::new("fk1:gate").unwrap();
+    let publication = setup.open(&frame, &gate);
+    let ttl_ms = 60_000;
+    let spec = publication_spec(&setup, &mut store, false, ttl_ms);
+    // Another process expired the decision and committed this checkpoint.
+    store
+        .record_checkpoint(&spec.run_id, &spec.frame, b"{}")
+        .unwrap();
+    git(
+        directory.path(),
+        &["update-ref", "refs/heads/main", "candidate^"],
+    );
+    let sample = || {
+        Ok(LiveAdmission {
+            trust: &setup.trust,
+            revoked: BTreeSet::new(),
+            now_ms: NOW,
+            observed_utc_ms: NOW,
+        })
+    };
+    let mut remote = GitHub::new(REPO, &mut service);
+    let relative = publication.prepare_relative(
+        &mut store,
+        spec.clone(),
+        &mut remote,
+        ttl_ms,
+        false,
+        &PublicationTiming::new(&sample, None),
+    );
+    let absolute = publication.prepare(&mut store, spec, &setup.admission(), &mut remote);
+    for result in [relative, absolute] {
+        assert!(
+            matches!(
+                result,
+                Err(PublicationError::Approval(Error::Store(
+                    afl_engine::storage::Error::Conflict("decision checkpoint")
+                )))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn publication_checks_live_binding_before_expiry_without_a_vote() {
+    let directory = tempdir().unwrap();
+    let setup = setup(directory.path());
+    let mut store = Store::create(directory.path().join("store")).unwrap();
+    let mut service = setup.service();
+    let frame = FrameKey::new("fk1:open").unwrap();
+    let gate = FrameKey::new("fk1:gate").unwrap();
+    let target = setup.open(&frame, &gate);
+    let spec = publication_spec(&setup, &mut store, false, 100);
+    let prepared = target
+        .prepare(
+            &mut store,
+            spec,
+            &setup.admission(),
+            &mut GitHub::new(REPO, &mut service),
+        )
+        .unwrap();
+    let key = prepared.key().unwrap();
+    let live = LiveAdmission {
+        trust: &setup.trust,
+        revoked: BTreeSet::new(),
+        now_ms: prepared.expires_at_ms(),
+        observed_utc_ms: prepared.expires_at_ms(),
+    };
+    let changed_frame = FrameKey::new("fk1:other").unwrap();
+    let changed = setup.open(&changed_frame, &gate);
+    let mut check = |target: &Publication<'_>| -> Result<(), PublicationError> {
+        target.check_pending_consumer(
+            &store,
+            &prepared,
+            &live,
+            &mut GitHub::new(REPO, &mut service),
+        )?;
+        let (_, status) = approval::inspect(&store, &key)?;
+        Ok(prepared.check_pending_expiry(&status, live.now_ms)?)
+    };
+    assert!(matches!(
+        check(&changed),
+        Err(PublicationError::Approval(Error::Binding))
+    ));
+    assert!(matches!(
+        check(&target),
+        Err(PublicationError::Approval(Error::PendingExpired))
+    ));
+    // A clock before the issue time is wrong, so it must not expire the decision.
+    let vote = signed(&prepared, "open_pr", |bytes| {
+        vec![proof(OWNER, &setup.fixture.owner, bytes)]
+    });
+    let regressed = || {
+        Ok(LiveAdmission {
+            trust: &setup.trust,
+            revoked: BTreeSet::new(),
+            now_ms: prepared.expires_at_ms(),
+            observed_utc_ms: NOW - 1,
+        })
+    };
+    let result = target.publish(
+        &mut store,
+        Approval {
+            key: &key,
+            choice: "open_pr",
+            signed: &vote,
+        },
+        &setup.admission(),
+        None,
+        &mut GitHub::new(REPO, &mut service),
+        &PublicationTiming::new(&regressed, None),
+    );
+    assert!(
+        matches!(result, Err(PublicationError::Approval(Error::Expired))),
+        "{result:?}"
+    );
+    // A revoked requester is a trust error, also when the decision has expired.
+    let revoked = || {
+        Ok(LiveAdmission {
+            trust: &setup.trust,
+            revoked: BTreeSet::from([OWNER.into()]),
+            now_ms: prepared.expires_at_ms(),
+            observed_utc_ms: prepared.expires_at_ms(),
+        })
+    };
+    let result = target.publish(
+        &mut store,
+        Approval {
+            key: &key,
+            choice: "open_pr",
+            signed: &vote,
+        },
+        &setup.admission(),
+        None,
+        &mut GitHub::new(REPO, &mut service),
+        &PublicationTiming::new(&revoked, None),
+    );
+    assert!(
+        matches!(result, Err(PublicationError::Approval(Error::Trust(_)))),
+        "{result:?}"
+    );
+    assert_eq!(
+        approval::inspect(&store, &key).unwrap().1,
+        DecisionStatus::Pending
+    );
+    assert!(approval::inspect_receipt(&store, &key).unwrap().is_none());
+    assert!(store.list_run_effects(&key.run_id).unwrap().is_empty());
+    assert!(!service.pr_path().exists());
+}
+
+#[test]
 fn publication_verifies_immediately_with_observed_issuance() {
     publish_with_controlled_clock(false);
 }
@@ -594,13 +956,13 @@ fn publish_with_controlled_clock(interrupt_before_reservation: bool) {
     let frame = FrameKey::new("fk1:open").unwrap();
     let gate = FrameKey::new("fk1:gate").unwrap();
     let publication = setup.open(&frame, &gate);
-    let elapsed = Rc::new(Cell::new(30_000_i64));
+    let elapsed = Arc::new(AtomicI64::new(30_000_i64));
     let unavailable = Cell::new(false);
     let sample = || {
         if unavailable.get() {
             return Err(PublicationError::Deadline);
         }
-        let elapsed = elapsed.get();
+        let elapsed = elapsed.load(Ordering::Relaxed);
         Ok(LiveAdmission {
             trust: &setup.trust,
             revoked: BTreeSet::new(),
@@ -656,7 +1018,7 @@ fn publish_with_controlled_clock(interrupt_before_reservation: bool) {
             &timing,
         )
     };
-    elapsed.set(31_000);
+    elapsed.store(31_000, Ordering::Relaxed);
     if interrupt_before_reservation {
         assert!(matches!(
             publish(&mut store, &mut service),
@@ -671,10 +1033,10 @@ fn publish_with_controlled_clock(interrupt_before_reservation: bool) {
         drop(store);
         store = Store::open(&path).unwrap();
         unavailable.set(false);
-        elapsed.set(31_001);
+        elapsed.store(31_001, Ordering::Relaxed);
     }
     service.advance_on_base = Some((elapsed.clone(), 2));
-    let dispatch_time = NOW + elapsed.get() + 2;
+    let dispatch_time = NOW + elapsed.load(Ordering::Relaxed) + 2;
     assert_eq!(
         publish(&mut store, &mut service).unwrap(),
         Receipt::Open { number: 42 }
@@ -733,14 +1095,14 @@ fn refuse_projected_expiry(after_push: bool) {
     let (prepared, signed) =
         approve_publication(&setup, &mut store, &publication, &mut service, false, 1000);
     let key = prepared.key().unwrap();
-    let elapsed = Rc::new(Cell::new(0_i64));
+    let elapsed = Arc::new(AtomicI64::new(0_i64));
     if after_push {
-        service.advance_after_push = Some((Rc::clone(&elapsed), 950));
+        service.advance_after_push = Some((Arc::clone(&elapsed), 950));
     } else {
-        service.advance_on_base = Some((Rc::clone(&elapsed), 950));
+        service.advance_on_base = Some((Arc::clone(&elapsed), 950));
     }
     let sample = || {
-        let elapsed = elapsed.get();
+        let elapsed = elapsed.load(Ordering::Relaxed);
         Ok(LiveAdmission {
             trust: &setup.trust,
             revoked: BTreeSet::new(),
@@ -769,11 +1131,13 @@ fn refuse_projected_expiry(after_push: bool) {
             &timing,
         )
     };
-    assert!(matches!(
-        publish(&mut store, &mut service),
-        Err(PublicationError::Approval(Error::Expired)),
-    ));
-    assert_eq!(elapsed.get(), 950);
+    // Only an unused vote can still end the run as an expired decision.
+    match publish(&mut store, &mut service) {
+        Err(PublicationError::Approval(Error::Expired)) => assert!(after_push),
+        Err(PublicationError::Approval(Error::PendingExpired)) => assert!(!after_push),
+        result => panic!("unexpected publication result: {result:?}"),
+    }
+    assert_eq!(elapsed.load(Ordering::Relaxed), 950);
     assert!(!service.pr_path().exists());
     let branches = git(
         directory.path(),
@@ -813,10 +1177,10 @@ fn publication_refuses_clock_rollback_during_approval_preparation() {
     let gate = FrameKey::new("fk1:gate").unwrap();
     let publication = setup.open(&frame, &gate);
     let spec = publication_spec(&setup, &mut store, false, 60_000);
-    let elapsed = Rc::new(Cell::new(0));
+    let elapsed = Arc::new(AtomicI64::new(0));
     service.advance_on_base = Some((elapsed.clone(), 1));
     let sample = || {
-        let elapsed = elapsed.get();
+        let elapsed = elapsed.load(Ordering::Relaxed);
         Ok(LiveAdmission {
             trust: &setup.trust,
             revoked: BTreeSet::new(),
@@ -835,7 +1199,7 @@ fn publication_refuses_clock_rollback_during_approval_preparation() {
         ),
         Err(PublicationError::Deadline)
     ));
-    assert_eq!(elapsed.get(), 1);
+    assert_eq!(elapsed.load(Ordering::Relaxed), 1);
     assert!(
         store
             .current_decision_key(&spec.run_id, &spec.frame, &spec.step_id)
@@ -848,8 +1212,10 @@ fn publication_refuses_clock_rollback_during_approval_preparation() {
 enum OpenInterruption {
     PreflightRollback,
     SigningDelay,
+    SigningHostUnavailable,
     BeforePushDelay,
     BeforePrDelay,
+    BeforePrHostUnavailable,
 }
 
 #[test]
@@ -859,8 +1225,10 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
     for interruption in [
         PreflightRollback,
         SigningDelay,
+        SigningHostUnavailable,
         BeforePushDelay,
         BeforePrDelay,
+        BeforePrHostUnavailable,
     ] {
         let directory = tempdir().unwrap();
         let setup = setup(directory.path());
@@ -879,33 +1247,38 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             120_000,
         );
         let key = prepared.key().unwrap();
-        let observed = Rc::new(Cell::new(NOW + 10));
-        let bound = Rc::new(Cell::new(NOW + 20));
-        let refs = Rc::new(Cell::new(0));
+        let observed = Arc::new(AtomicI64::new(NOW + 10));
+        let bound = Arc::new(AtomicI64::new(NOW + 20));
+        let refs = Arc::new(AtomicI64::new(0));
         service.on_ref_read = Some(Box::new({
             let (observed, bound, refs) = (observed.clone(), bound.clone(), refs.clone());
             move || {
-                let count = refs.get() + 1;
-                refs.set(count);
+                let count = refs.fetch_add(1, Ordering::Relaxed) + 1;
                 match (interruption, count) {
                     (PreflightRollback, 1) => {
-                        observed.set(NOW + 5);
-                        bound.set(NOW + 21);
+                        observed.store(NOW + 5, Ordering::Relaxed);
+                        bound.store(NOW + 21, Ordering::Relaxed);
                     }
                     (BeforePushDelay, 2) | (BeforePrDelay, 4) => {
-                        observed.set(NOW + 91_010);
-                        bound.set(NOW + 91_020);
+                        observed.store(NOW + 91_010, Ordering::Relaxed);
+                        bound.store(NOW + 91_020, Ordering::Relaxed);
                     }
                     _ => {}
                 }
             }
         }));
         let sample = || {
+            if matches!(interruption, BeforePrHostUnavailable) && refs.load(Ordering::Relaxed) >= 4
+            {
+                return Err(PublicationError::Host(Box::new(
+                    afl_engine::reducer::Error::HostUnavailable("revocations".into()),
+                )));
+            }
             Ok(LiveAdmission {
                 trust: &setup.trust,
                 revoked: BTreeSet::new(),
-                now_ms: bound.get(),
-                observed_utc_ms: observed.get(),
+                now_ms: bound.load(Ordering::Relaxed),
+                observed_utc_ms: observed.load(Ordering::Relaxed),
             })
         };
         let sign_attempts = Cell::new(0);
@@ -915,9 +1288,14 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             public_key: &pubkey(&setup.fixture.admin),
             sign: &|bytes| {
                 sign_attempts.set(sign_attempts.get() + 1);
+                if matches!(interruption, SigningHostUnavailable) {
+                    return Err(PublicationError::Host(Box::new(
+                        afl_engine::reducer::Error::HostUnavailable("signing key".into()),
+                    )));
+                }
                 if matches!(interruption, SigningDelay) {
-                    observed.set(NOW + 91_010);
-                    bound.set(NOW + 91_020);
+                    observed.store(NOW + 91_010, Ordering::Relaxed);
+                    bound.store(NOW + 91_020, Ordering::Relaxed);
                 }
                 Ok(proof(ADMIN, &setup.fixture.admin, bytes).signature)
             },
@@ -937,13 +1315,26 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
             )
         };
 
-        assert!(
-            matches!(
-                publish(&mut store, &mut service),
-                Err(PublicationError::Deadline)
-            ),
-            "{interruption:?}"
-        );
+        let result = publish(&mut store, &mut service);
+        let unavailable = match interruption {
+            BeforePrHostUnavailable => Some("revocations"),
+            SigningHostUnavailable => Some("signing key"),
+            _ => None,
+        };
+        if let Some(unavailable) = unavailable {
+            assert!(matches!(
+                result,
+                Err(PublicationError::Host(error)) if matches!(
+                    error.as_ref(),
+                    afl_engine::reducer::Error::HostUnavailable(state) if state == unavailable
+                )
+            ));
+        } else {
+            assert!(
+                matches!(result, Err(PublicationError::Deadline)),
+                "{interruption:?}"
+            );
+        }
         assert!(!service.pr_path().exists(), "{interruption:?}");
         assert_eq!(
             sign_attempts.get(),
@@ -958,10 +1349,16 @@ fn publication_refuses_rollback_and_stale_open_dispatch() {
         let before_restart = branches();
         assert_eq!(
             before_restart.lines().count(),
-            usize::from(matches!(interruption, BeforePrDelay)),
+            usize::from(matches!(
+                interruption,
+                BeforePrDelay | BeforePrHostUnavailable
+            )),
         );
         let status = approval::inspect(&store, &key).unwrap().1;
-        if matches!(interruption, BeforePushDelay | BeforePrDelay) {
+        if matches!(
+            interruption,
+            BeforePushDelay | BeforePrDelay | BeforePrHostUnavailable
+        ) {
             assert!(matches!(status, DecisionStatus::Consumed { .. }));
             drop(store);
             let mut store = Store::open(&store_path).unwrap();
@@ -1021,10 +1418,12 @@ fn publication_merge_rechecks_opening_revocation_and_dispatch_age() {
         let (prepared, signed) =
             approve_publication(&setup, &mut store, &merge, &mut service, true, 60_000);
         let key = prepared.key().unwrap();
-        let comparisons = Rc::new(Cell::new(0));
+        let comparisons = Arc::new(AtomicI64::new(0));
         service.on_merge_compare = Some(Box::new({
             let comparisons = comparisons.clone();
-            move || comparisons.set(comparisons.get() + 1)
+            move || {
+                comparisons.fetch_add(1, Ordering::Relaxed);
+            }
         }));
         let merge_run = approval::read_run(&store, &key.run_id, &setup.trust).unwrap();
         assert!(
@@ -1041,7 +1440,7 @@ fn publication_merge_rechecks_opening_revocation_and_dispatch_age() {
                 )
                 .unwrap()
         );
-        let interrupted = || comparisons.get() >= compare_to_interrupt;
+        let interrupted = || comparisons.load(Ordering::Relaxed) >= compare_to_interrupt;
         let sample = || {
             let now_ms = if interrupted() && !revoke {
                 NOW + 6_000
@@ -1231,7 +1630,7 @@ fn publication_signs_observed_dispatch_and_keeps_conservative_expiry_on_replay()
             Some(&publisher),
             &mut GitHub::new(REPO, &mut service),
         ),
-        Err(PublicationError::Approval(Error::Expired))
+        Err(PublicationError::Approval(Error::PendingExpired))
     ));
     assert_eq!(signatures.get(), 0);
     assert!(!service.pr_path().exists());
@@ -1448,6 +1847,41 @@ fn publish_and_observe(lose_reply: bool) {
         Receipt::Open { number: 42 }
     );
 
+    // A newer version can use a record that this one cannot, so the run stays resumable.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let saved: Vec<u8> = db
+        .query_row(
+            "SELECT checkpoint FROM checkpoints WHERE frame_key LIKE 'fk1:git-publication/%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let write = |bytes: &[u8]| {
+        let changed = db
+            .execute(
+                "UPDATE checkpoints SET checkpoint = ?1
+                 WHERE frame_key LIKE 'fk1:git-publication/%'",
+                [bytes],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+    let mut newer: Value = serde_json::from_slice(&saved).unwrap();
+    newer["schema"] = json!("afl/git-dispatch@2");
+    for unusable in [
+        b"{".to_vec(),
+        af_contracts::canonical_json::canonicalize(&newer).unwrap(),
+    ] {
+        write(&unusable);
+        let error = publish_open(&setup, &mut store, &mut service, &prepared, &signed).unwrap_err();
+        assert!(
+            matches!(&error, PublicationError::Host(source) if source.stops_teardown()),
+            "{error:?}"
+        );
+    }
+    write(&saved);
+    drop(db);
+
     let frame = FrameKey::new("fk1:merge").unwrap();
     let publication = Publication {
         repo: &setup.directory,
@@ -1482,7 +1916,7 @@ fn publish_and_observe(lose_reply: bool) {
             None,
             &mut GitHub::new(REPO, &mut service)
         ),
-        Err(PublicationError::WrongPullRequest)
+        Err(PublicationError::Approval(approval::Error::Binding))
     ));
     let mut moved = pr.clone();
     moved["head"]["sha"] = json!(git(directory.path(), &["rev-parse", "candidate^"]));
@@ -1496,7 +1930,7 @@ fn publish_and_observe(lose_reply: bool) {
             None,
             &mut GitHub::new(REPO, &mut service)
         ),
-        Err(PublicationError::HeadMoved)
+        Err(PublicationError::Approval(approval::Error::Binding))
     ));
     fs::write(service.pr_path(), serde_json::to_vec(&pr).unwrap()).unwrap();
     for rule in ["pull_request", "merge_queue"] {
@@ -1530,7 +1964,8 @@ fn publish_and_observe(lose_reply: bool) {
             None,
             &mut GitHub::new(REPO, &mut service)
         ),
-        Err(PublicationError::RequiredChecksUnmet)
+        Err(PublicationError::Host(error))
+            if error.stops_teardown() && error.to_string().contains("RequiredChecksUnmet")
     ));
     service.checks = true;
     if lose_reply {
@@ -1748,8 +2183,8 @@ fn assert_racing_ref_is_rejected(move_base: bool) {
 
 struct RecoveryHost<'a> {
     trust: &'a VerifiedTrust,
-    service: std::cell::RefCell<Service>,
-    lookups: Cell<usize>,
+    service: Mutex<Service>,
+    lookups: AtomicUsize,
     head_filter: String,
     cancellation: std::sync::atomic::AtomicBool,
 }
@@ -1820,6 +2255,13 @@ impl afl_engine::reducer::execution::PublicationAdapter for RecoveryHost<'_> {
         panic!("recovery must not prepare a new approval")
     }
 
+    fn check_pending_consumer(
+        &self,
+        _: &afl_engine::publication::PendingConsumer<'_>,
+    ) -> afl_engine::reducer::Result<()> {
+        panic!("recovery must not check a new approval")
+    }
+
     fn publish(
         &self,
         _: &mut Store,
@@ -1835,8 +2277,8 @@ impl afl_engine::reducer::execution::PublicationAdapter for RecoveryHost<'_> {
         _: &afl_engine::reducer::execution::Call<'_>,
         lookup: &afl_engine::publication::PublicationLookup<'_>,
     ) -> afl_engine::reducer::Result<Option<Receipt>> {
-        self.lookups.set(self.lookups.get() + 1);
-        let mut service = self.service.borrow_mut();
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        let mut service = self.service.lock().unwrap();
         service.expected_head_filter = Some(self.head_filter.clone());
         lookup
             .observe(&mut GitHub::new(REPO, &mut *service))
@@ -2226,8 +2668,8 @@ fn completed_publication_cutover_replays_the_original_receipt() {
             let branch = service.pr()["head"]["ref"].as_str().unwrap().to_owned();
             let host = RecoveryHost {
                 trust: &setup.trust,
-                service: std::cell::RefCell::new(setup.service()),
-                lookups: Cell::new(0),
+                service: Mutex::new(setup.service()),
+                lookups: AtomicUsize::new(0),
                 head_filter: format!("head=PakhomovAlexander%3A{}", branch.replace('/', "%2F")),
                 cancellation: Default::default(),
             };
@@ -2279,7 +2721,7 @@ fn completed_publication_cutover_replays_the_original_receipt() {
                     );
                 }
             }
-            assert_eq!(host.lookups.get(), 3);
+            assert_eq!(host.lookups.load(Ordering::Relaxed), 3);
         }
         if !matches!(
             case,

@@ -114,6 +114,11 @@ pub(crate) fn path_text(path: &Path<'_>) -> String {
         .join(".")
 }
 
+pub(crate) fn within(path: &str, parent: &str) -> bool {
+    path.strip_prefix(parent)
+        .is_some_and(|tail| tail.starts_with('/'))
+}
+
 pub(crate) fn expect(value: &Value, ty: &Type, span: Span) -> Result<()> {
     if ty.accepts(&value.ty) {
         return Ok(());
@@ -125,6 +130,7 @@ pub(crate) fn expect(value: &Value, ty: &Type, span: Span) -> Result<()> {
     ))
 }
 
+#[derive(Clone)]
 pub(crate) struct Subflow<'s> {
     pub params: &'s [Node<Field<'s>>],
     pub result: &'s TypeNode<'s>,
@@ -134,6 +140,7 @@ pub(crate) struct Subflow<'s> {
 
 type TypeNode<'s> = afl_lang::ast::Type<'s>;
 
+#[derive(Clone)]
 pub(crate) struct Compiler<'s> {
     pub tools_selected: bool,
     pub legacy_tools: Option<BTreeMap<String, Json>>,
@@ -147,6 +154,10 @@ pub(crate) struct Compiler<'s> {
     pub stack: Vec<&'s str>,
     pub decisions: BTreeMap<String, Decision>,
     pub hook_bounds: BTreeMap<String, Bound>,
+    pub step_hooks: Vec<crate::control::StepHook<'s>>,
+    pub forward_exhaust_scopes: Vec<crate::control::ForwardExhaustScope<'s>>,
+    pub in_hook: bool,
+    pub checking_exhaust_guard: bool,
     pub owners: Option<&'s OwnerGroups>,
     pub trust: Option<&'s crate::trust::VerifiedTrust>,
     pub file: &'s str,
@@ -244,6 +255,10 @@ pub(crate) fn compile_inner<'s>(
         stack: Vec::new(),
         decisions: BTreeMap::new(),
         hook_bounds: BTreeMap::new(),
+        step_hooks: Vec::new(),
+        forward_exhaust_scopes: Vec::new(),
+        in_hook: false,
+        checking_exhaust_guard: false,
         owners,
         trust,
         file,
@@ -786,6 +801,13 @@ impl<'s> Compiler<'s> {
         )?;
         let active = duration(required(props, "max_active_wall", limit_span, "E0701")?)?;
         let wall = duration(required(props, "max_wall", limit_span, "E0701")?)?;
+        if active > wall {
+            return Err(error(
+                "E0701",
+                limit_span,
+                format!("max_active_wall ({active}ms) exceeds max_wall ({wall}ms)"),
+            ));
+        }
         let max_subrun_depth = props
             .get("max_subrun_depth")
             .map(|value| {
@@ -953,7 +975,15 @@ impl<'s> Compiler<'s> {
             .checked_add(bound.child_admission_wait_ms)
             .and_then(|v| v.checked_add(bound.child_suspended_ms))
             .and_then(|v| v.checked_add(bound.parent_slot_reacquire_wait_ms))
-            .ok_or_else(|| error("E0701", limit_span, "wall wait bound overflow"))?;
+            .ok_or_else(|| {
+                error(
+                    "E0701",
+                    limit_span,
+                    format!(
+                        "wall wait bound overflow with max_active_wall {active}ms and max_wall {wall}ms"
+                    ),
+                )
+            })?;
         if active < bound.active_ms
             || active
                 .checked_add(total_wait_ms)
@@ -963,7 +993,8 @@ impl<'s> Compiler<'s> {
                 "E0701",
                 limit_span,
                 format!(
-                    "critical path requires {}ms active and {}ms wait (decide: {}ms, child_admission: {}ms, child_suspended: {}ms, parent_reacquire: {}ms)",
+                    "critical path requires {}ms active and {}ms wait (decide: {}ms, child_admission: {}ms, child_suspended: {}ms, parent_reacquire: {}ms) \
+                     with max_active_wall {active}ms and max_wall {wall}ms",
                     bound.active_ms,
                     total_wait_ms,
                     bound.wait_ms,
@@ -1000,13 +1031,34 @@ impl<'s> Compiler<'s> {
             return Ok(bound);
         }
         let step_count = bound.steps;
+        let in_region = |path: &str| prefix.is_empty() || within(path, prefix);
+        let epochs = |path: &str| {
+            self.opcodes
+                .iter()
+                .filter(|parent| in_region(&parent.path))
+                .try_fold(1u64, |count, parent| {
+                    let epochs = match parent.op.as_str() {
+                        "for_each" | "for" | "revise" if within(path, &parent.path) => parent
+                            .operands["upper_bound"]
+                            .as_u64()
+                            .expect("compiled loop bound"),
+                        "monitor"
+                            if parent.operands["handler_path"]
+                                .as_str()
+                                .is_some_and(|handler| within(path, handler)) =>
+                        {
+                            parent.operands["max_events_upper"]
+                                .as_u64()
+                                .expect("compiled monitor event bound")
+                        }
+                        _ => 1,
+                    };
+                    count.checked_mul(epochs)
+                })
+        };
         for op in self.opcodes.iter().filter(|op| {
             op.op == "hook"
-                && (prefix.is_empty()
-                    || op
-                        .path
-                        .strip_prefix(prefix)
-                        .is_some_and(|tail| tail.starts_with('/')))
+                && (in_region(&op.path) || self.step_hooks.iter().any(|hook| hook.path == op.path))
         }) {
             let location = &self.spans[&op.path];
             let span = Span {
@@ -1018,12 +1070,55 @@ impl<'s> Compiler<'s> {
             }
             let event = op.operands["event"].as_str().expect("verified hook event");
             let target = op.operands["target"].as_str();
+            let decision_matches = |path: &str, target: &str| {
+                path.strip_suffix("/approval")
+                    .unwrap_or(path)
+                    .rsplit('/')
+                    .next()
+                    == Some(target)
+            };
             let fires = match (event, target) {
+                ("on_decision_requested", Some(target)) if !in_region(&op.path) => self
+                    .decisions
+                    .keys()
+                    .filter(|path| in_region(path) && decision_matches(path, target))
+                    .try_fold(0u64, |count, path| count.checked_add(epochs(path)?))
+                    .ok_or_else(|| error("E0701", span, "hook firing bound overflows"))?,
+                ("on_decision_requested" | "on_exhaust", _) | (_, Some(_))
+                    if !in_region(&op.path) =>
+                {
+                    let overflow = || error("E0701", span, "hook firing bound overflows");
+                    self.opcodes
+                        .iter()
+                        .filter(|step| {
+                            in_region(&step.path)
+                                && target.is_none_or(|target| {
+                                    step.path.rsplit('/').next() == Some(target)
+                                })
+                                && match event {
+                                    "on_decision_requested" => step.op == "decide",
+                                    "on_exhaust" => {
+                                        matches!(step.op.as_str(), "monitor" | "revise" | "grant")
+                                    }
+                                    _ => step.is_step(),
+                                }
+                                && !self.opcodes.iter().any(|op| {
+                                    in_region(&op.path)
+                                        && matches!(
+                                            op.op.as_str(),
+                                            "hook" | "cleanup" | "obligation"
+                                        )
+                                        && within(&step.path, &op.path)
+                                })
+                        })
+                        .try_fold(0u64, |count, step| count.checked_add(epochs(&step.path)?))
+                        .ok_or_else(overflow)?
+                }
                 ("on_decision_requested", Some(target)) => {
                     let mut decisions = self
                         .decisions
                         .iter()
-                        .filter(|(path, _)| path.rsplit('/').next() == Some(target));
+                        .filter(|(path, _)| decision_matches(path, target));
                     let decision = decisions.next();
                     if workflow.is_some() && (decision.is_none() || decisions.next().is_some()) {
                         return Err(error(
@@ -1040,19 +1135,29 @@ impl<'s> Compiler<'s> {
                 }
                 ("on_budget_threshold", _) => 1,
                 ("on_exhaust", Some(target)) => {
-                    if workflow.is_some()
-                        && !self.opcodes.iter().any(|op| {
-                            matches!(op.op.as_str(), "monitor" | "revise" | "grant")
-                                && op.path.rsplit('/').next() == Some(target)
-                        })
-                    {
+                    let mut fires = None::<u64>;
+                    let overflow = || error("E0701", span, "exhaust hook firing bound overflows");
+                    for target in self.opcodes.iter().filter(|op| {
+                        matches!(op.op.as_str(), "monitor" | "revise" | "grant")
+                            && op.path.rsplit('/').next() == Some(target)
+                            && in_region(&op.path)
+                    }) {
+                        let epochs = epochs(&target.path).ok_or_else(overflow)?;
+                        fires = Some(
+                            fires
+                                .unwrap_or(0)
+                                .checked_add(epochs)
+                                .ok_or_else(overflow)?,
+                        );
+                    }
+                    if workflow.is_some() && fires.is_none() {
                         return Err(error(
                             "E0301",
                             span,
                             "on_exhaust hook target must identify a monitor, revise or grant",
                         ));
                     }
-                    1
+                    fires.unwrap_or(1)
                 }
                 (_, target) => {
                     if workflow.is_some()
@@ -1070,30 +1175,9 @@ impl<'s> Compiler<'s> {
             // An iteration can register a drain hook even if it executes no
             // calls of its own. Account for every enclosing loop's epochs.
             let fires = if event == "on_drain" {
-                let registrations = self
-                    .opcodes
-                    .iter()
-                    .filter(|parent| {
-                        matches!(parent.op.as_str(), "for_each" | "for" | "revise")
-                            && op
-                                .path
-                                .strip_prefix(&parent.path)
-                                .is_some_and(|tail| tail.starts_with('/'))
-                            && (prefix.is_empty()
-                                || parent
-                                    .path
-                                    .strip_prefix(prefix)
-                                    .is_some_and(|tail| tail.starts_with('/')))
-                    })
-                    .try_fold(1u64, |count, parent| {
-                        let epochs = parent.operands["upper_bound"]
-                            .as_u64()
-                            .expect("compiled loop bound");
-                        count.checked_mul(epochs)
-                    })
-                    .ok_or_else(|| {
-                        error("E0701", span, "drain hook registration bound overflows")
-                    })?;
+                let registrations = epochs(&op.path).ok_or_else(|| {
+                    error("E0701", span, "drain hook registration bound overflows")
+                })?;
                 fires.max(registrations)
             } else {
                 fires
@@ -1101,6 +1185,52 @@ impl<'s> Compiler<'s> {
             bound = bound.add(self.hook_bounds[&op.path].multiply(fires, span)?, span)?;
         }
         Ok(bound)
+    }
+}
+
+impl Ir {
+    /// Check whether a forward exhaustion hook can capture its external bindings.
+    pub fn exhaust_hook_captures_bound<'a>(
+        hook: &str,
+        opcodes: impl IntoIterator<Item = (&'a str, &'a Json)>,
+        bound: impl Fn(&str) -> bool,
+    ) -> bool {
+        fn references_bound(value: &Json, hook: &str, bound: &impl Fn(&str) -> bool) -> bool {
+            if let Some(path) = value.get("ref").and_then(Json::as_str) {
+                let root = path.split('.').next().unwrap_or(path);
+                return within(root, hook) || root.starts_with("$expression") || bound(root);
+            }
+            match value {
+                Json::Object(fields) if fields.len() == 1 && fields.contains_key("literal") => true,
+                Json::Object(fields) => fields.iter().all(|(key, value)| {
+                    if matches!(key.as_str(), "args" | "fields" | "record")
+                        && let Some(fields) = value.as_object()
+                    {
+                        fields
+                            .values()
+                            .all(|value| references_bound(value, hook, bound))
+                    } else {
+                        references_bound(value, hook, bound)
+                    }
+                }),
+                Json::Array(items) => items.iter().all(|item| references_bound(item, hook, bound)),
+                _ => true,
+            }
+        }
+        opcodes
+            .into_iter()
+            .filter(|(path, _)| *path == hook || within(path, hook))
+            .all(|(_, operands)| {
+                let memory_bound = |path: &str| within(path, hook) || bound(path);
+                let memory = &operands["memory"];
+                memory.as_str().is_none_or(memory_bound)
+                    && memory.as_array().is_none_or(|items| {
+                        items
+                            .iter()
+                            .all(|item| item["path"].as_str().is_none_or(memory_bound))
+                    })
+                    && references_bound(operands, hook, &bound)
+            })
     }
 }
 

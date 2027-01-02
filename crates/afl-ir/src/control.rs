@@ -5,7 +5,7 @@ use serde_json::{Value as Json, json};
 
 use crate::compiler::{
     Compiler, check_range, duration, expect, integer, only, properties, required, string,
-    type_range,
+    type_range, within,
 };
 use crate::expression::{literal_value, unify};
 use crate::model::{Bound, Edge, Scope};
@@ -26,6 +26,21 @@ enum ExitMode {
     Revise,
 }
 
+#[derive(Clone)]
+pub(crate) struct StepHook<'s> {
+    pub(crate) path: String,
+    event: &'s str,
+    target: Option<&'s str>,
+    write: Option<Span>,
+    continuation: Option<Trust>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ForwardExhaustScope<'s> {
+    parent: String,
+    later: &'s [Statement<'s>],
+}
+
 impl<'s> Compiler<'s> {
     pub(crate) fn edge(&mut self, from: &str, to: &str) {
         self.edges.push(Edge {
@@ -40,9 +55,33 @@ impl<'s> Compiler<'s> {
         prefix: &str,
         statements: &'s [Statement<'s>],
     ) -> Result<Bound> {
+        let forward_count = self.forward_exhaust_scopes.len();
+        let result = self.compile_statements(scope, prefix, statements);
+        self.forward_exhaust_scopes.truncate(forward_count);
+        result
+    }
+
+    fn compile_statements(
+        &mut self,
+        scope: &mut Scope,
+        prefix: &str,
+        statements: &'s [Statement<'s>],
+    ) -> Result<Bound> {
+        let hook_count = self.step_hooks.len();
+        let forward_count = self.forward_exhaust_scopes.len();
+        let last_exhaust_hook = statements.iter().rposition(|stmt| {
+            matches!(&stmt.kind, StatementKind::Hook { event, .. } if event.kind == "on_exhaust")
+        });
         let mut bound = Bound::default();
         let mut previous: Option<String> = None;
         for (index, stmt) in statements.iter().enumerate() {
+            self.forward_exhaust_scopes.truncate(forward_count);
+            if last_exhaust_hook.is_some_and(|last| index < last) {
+                self.forward_exhaust_scopes.push(ForwardExhaustScope {
+                    parent: prefix.into(),
+                    later: &statements[index + 1..],
+                });
+            }
             let path = join(prefix, &format!("${index}"));
             let (entry, exit, cost) = match &stmt.kind {
                 StatementKind::Let { name, ty, value } => {
@@ -78,7 +117,7 @@ impl<'s> Compiler<'s> {
                 }
                 StatementKind::Step { name, step } => {
                     let path = join(prefix, name.kind);
-                    let (value, cost) = self.step(scope, &path, step)?;
+                    let (value, cost) = self.step_with_hooks(scope, &path, step)?;
                     bind(scope, name, value)?;
                     let approval = format!("{path}/approval");
                     let entry = if self.spans.contains_key(&approval) {
@@ -106,6 +145,7 @@ impl<'s> Compiler<'s> {
                 StatementKind::Monitor(monitor) => {
                     let path = join(prefix, monitor.name.kind);
                     let cost = self.monitor(scope, &path, monitor, stmt.span)?;
+                    self.apply_exhaust_hooks(scope, &path)?;
                     (path.clone(), path, cost)
                 }
                 StatementKind::Tool(tool) => {
@@ -142,8 +182,14 @@ impl<'s> Compiler<'s> {
                     (path.clone(), path, Bound::default())
                 }
                 StatementKind::Dispatch(dispatch) => {
-                    let (_, bound) =
-                        self.dispatch(scope, &path, dispatch, stmt.span, ExitMode::Statement)?;
+                    let (_, bound) = self.dispatch(
+                        scope,
+                        &path,
+                        dispatch,
+                        stmt.span,
+                        ExitMode::Statement,
+                        None,
+                    )?;
                     (path.clone(), path, bound)
                 }
                 StatementKind::Cleanup {
@@ -163,9 +209,12 @@ impl<'s> Compiler<'s> {
                     let mut nested = scope.clone();
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
+                    nested.deferred_outbox = false;
                     nested.loop_depth += 1;
+                    nested.memory_accesses.clear();
+                    nested.hook_accesses.clear();
                     self.emit(&path, "cleanup", json!({"on": "always"}), stmt.span)?;
-                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    let (_, cost, _) = self.detached_block(&mut nested, &path, body)?;
                     bound = bound.add(cost, stmt.span)?;
                     continue;
                 }
@@ -194,7 +243,10 @@ impl<'s> Compiler<'s> {
                     let mut nested = scope.clone();
                     nested.pc = Trust::Untrusted;
                     nested.restrict_decisions = true;
+                    nested.deferred_outbox = false;
                     nested.loop_depth += 1;
+                    nested.memory_accesses.clear();
+                    nested.hook_accesses.clear();
                     let path = join(prefix, name.kind);
                     self.emit(
                         &path,
@@ -202,7 +254,7 @@ impl<'s> Compiler<'s> {
                         json!({"name": name.kind, "on": on_mode}),
                         stmt.span,
                     )?;
-                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    let (_, cost, _) = self.detached_block(&mut nested, &path, body)?;
                     scope.obligations.insert(name.kind.to_owned());
                     bound = bound.add(cost, stmt.span)?;
                     continue;
@@ -214,12 +266,13 @@ impl<'s> Compiler<'s> {
                     workflow,
                     body,
                 } => {
-                    let mut nested = scope.clone();
-                    nested.pc = Trust::Untrusted;
-                    nested.restrict_decisions = true;
-                    nested.loop_depth += 1;
-                    nested.memory_accesses.clear();
-                    nested.hook_accesses.clear();
+                    let mut nested = hook_scope(scope);
+                    // Save the compiler state for a separate continuation analysis.
+                    let continuation_check = matches!(
+                        event.kind,
+                        "on_step_start" | "on_step_complete" | "on_exhaust"
+                    )
+                    .then(|| (self.clone(), nested.clone()));
                     let mut target = None;
                     let mut predicate = Json::Null;
                     match filter {
@@ -266,10 +319,56 @@ impl<'s> Compiler<'s> {
                         operands["filter"] = predicate;
                     }
                     self.emit(&path, "hook", operands, stmt.span)?;
-                    let (_, cost, _) = self.block(&mut nested, &path, body)?;
+                    if event.kind == "on_drain" {
+                        nested.deferred_outbox = false;
+                    }
+                    let (_, cost, exits) = self.hook_block(&mut nested, &path, body)?;
+                    if !self.in_hook
+                        && matches!(
+                            event.kind,
+                            "on_step_start"
+                                | "on_step_complete"
+                                | "on_error"
+                                | "on_exhaust"
+                                | "on_timeout"
+                                | "on_decision_requested"
+                        )
+                    {
+                        let continuation = if (nested.dependent_continuation || exits)
+                            && let Some((mut compiler, mut control)) = continuation_check
+                        {
+                            control.pc = Trust::Top;
+                            let filter_trust = if let Some(HookFilter::Expression(expr)) = filter {
+                                compiler
+                                    .expected_expr(&mut control, expr, &Type::scalar("Bool"))?
+                                    .trust
+                            } else {
+                                Trust::Top
+                            };
+                            if event.kind == "on_exhaust"
+                                && !compiler.has_guard(&control, &path, body)
+                            {
+                                None
+                            } else {
+                                compiler.hook_block(&mut control, &path, body)?;
+                                Some(control.pc.meet(filter_trust))
+                            }
+                        } else {
+                            None
+                        };
+                        self.step_hooks.push(StepHook {
+                            path: path.clone(),
+                            event: event.kind,
+                            target,
+                            write: crate::memory::hook_write(&nested.memory_accesses),
+                            continuation,
+                        });
+                    }
                     self.hook_bounds.insert(path, cost);
-                    scope.hook_accesses.push(nested.memory_accesses);
-                    scope.hook_accesses.extend(nested.hook_accesses);
+                    if !self.in_hook {
+                        scope.hook_accesses.push(nested.memory_accesses);
+                        scope.hook_accesses.extend(nested.hook_accesses);
+                    }
                     continue;
                 }
             };
@@ -279,8 +378,180 @@ impl<'s> Compiler<'s> {
             previous = Some(exit);
             bound = bound.add(cost, stmt.span)?;
         }
+        self.step_hooks.truncate(hook_count);
         crate::memory::check_hook_accesses(&scope.memory_accesses, &scope.hook_accesses)?;
         Ok(bound)
+    }
+
+    fn detached_block(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        body: &'s Block<'s>,
+    ) -> Result<(Option<Value>, Bound, bool)> {
+        let hooks = std::mem::take(&mut self.step_hooks);
+        let forward = std::mem::take(&mut self.forward_exhaust_scopes);
+        let result = self.block(scope, path, body);
+        self.step_hooks = hooks;
+        self.forward_exhaust_scopes = forward;
+        result
+    }
+
+    fn hook_block(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        body: &'s Block<'s>,
+    ) -> Result<(Option<Value>, Bound, bool)> {
+        let in_hook = std::mem::replace(&mut self.in_hook, true);
+        let result = self.detached_block(scope, path, body);
+        self.in_hook = in_hook;
+        result
+    }
+
+    fn apply_exhaust_hooks(&self, scope: &mut Scope, path: &str) -> Result<()> {
+        if self.in_hook {
+            return Ok(());
+        }
+        let Some(op) = self.opcodes.iter().find(|op| op.path == path) else {
+            return Ok(());
+        };
+        let continues = op.operands["on_exhaust"] == "emit_state"
+            || op.operands["on_exhaust"]["action"] == "emit_state";
+        let check_writes = op.op == "revise" && (scope.concurrent_depth > 0 || scope.optional_arm);
+        if !continues && !check_writes {
+            return Ok(());
+        }
+        let (parent, target) = path.rsplit_once('/').unwrap_or(("", path));
+        for hook in self.step_hooks.iter().filter(|hook| {
+            hook.event == "on_exhaust" && hook.target.is_none_or(|name| name == target)
+        }) {
+            if check_writes {
+                crate::memory::check_hook_write_in_arm(scope, hook.write)?;
+            }
+            if continues && let Some(pc) = hook.continuation {
+                scope.depend_on(pc);
+            }
+        }
+
+        // A hook declared later fires only for a trigger in its own block.
+        for stmt in self
+            .forward_exhaust_scopes
+            .iter()
+            .filter(|forward| forward.parent == parent)
+            .flat_map(|forward| forward.later)
+        {
+            let StatementKind::Hook {
+                name,
+                event,
+                filter,
+                body,
+                ..
+            } = &stmt.kind
+            else {
+                continue;
+            };
+            if event.kind != "on_exhaust"
+                || matches!(filter, Some(HookFilter::Properties(props)) if !props.iter().any(|prop| {
+                    prop.kind.name.kind == "target"
+                        && matches!(&prop.kind.value.kind, ExpressionKind::Name(name) if name.kind == target)
+                }))
+            {
+                continue;
+            }
+            let mut compiler = self.clone();
+            let mut control = hook_scope(scope);
+            control.pc = Trust::Top;
+            let filter_trust = if let Some(HookFilter::Expression(expr)) = filter {
+                let Ok(value) = compiler.expected_expr(&mut control, expr, &Type::scalar("Bool"))
+                else {
+                    continue;
+                };
+                value.trust
+            } else {
+                Trust::Top
+            };
+            let path = join(parent, name.kind);
+            let guard = continues && compiler.has_guard(&control, &path, body);
+            if (guard || check_writes) && compiler.hook_block(&mut control, &path, body).is_ok() {
+                if check_writes {
+                    crate::memory::check_hook_write_in_arm(
+                        scope,
+                        crate::memory::hook_write(&control.memory_accesses),
+                    )?;
+                }
+                if guard {
+                    scope.depend_on(control.pc.meet(filter_trust));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Use expression continuation analysis to detect traps while ignoring ordinary
+    /// step completion as a source of guards.
+    fn has_guard(&self, scope: &Scope, hook: &str, body: &'s Block<'s>) -> bool {
+        let mut compiler = self.clone();
+        compiler.checking_exhaust_guard = true;
+        let mut scope = scope.clone();
+        if compiler.hook_block(&mut scope, hook, body).is_err() {
+            return false;
+        }
+        scope.dependent_continuation
+            || compiler.opcodes.iter().any(|op| {
+                within(&op.path, hook) && matches!(op.op.as_str(), "require" | "escalate" | "abort")
+            })
+    }
+
+    pub(crate) fn depend_on_completion(&self, scope: &mut Scope, pc: Trust, dependent: bool) {
+        if self.checking_exhaust_guard && !dependent {
+            scope.pc = scope.pc.meet(pc);
+        } else {
+            scope.depend_on(pc);
+        }
+    }
+
+    fn step_with_hooks(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        step: &'s Step<'s>,
+    ) -> Result<(Value, Bound)> {
+        if matches!(
+            &step.kind,
+            StepKind::Call {
+                approval: Some(_),
+                ..
+            }
+        ) {
+            let approval = join(path, "approval");
+            self.apply_step_hooks(scope, &approval, true)?;
+            self.apply_step_hooks(scope, &approval, false)?;
+        }
+        self.apply_step_hooks(scope, path, true)?;
+        let result = self.step(scope, path, step)?;
+        self.apply_step_hooks(scope, path, false)?;
+        if matches!(step.kind, StepKind::Revise { .. }) {
+            self.apply_exhaust_hooks(scope, path)?;
+        }
+        Ok(result)
+    }
+
+    fn apply_step_hooks(&self, scope: &mut Scope, path: &str, before: bool) -> Result<()> {
+        let target = path.rsplit('/').next().expect("step path");
+        for hook in self.step_hooks.iter().filter(|hook| {
+            matches!(
+                hook.event,
+                "on_step_start" | "on_step_complete" | "on_error"
+            ) && (hook.event == "on_step_start") == before
+                && hook.target.is_none_or(|name| name == target)
+        }) {
+            crate::memory::check_hook_write_in_arm(scope, hook.write)?;
+            if let Some(pc) = hook.continuation {
+                scope.depend_on(pc);
+            }
+        }
+        Ok(())
     }
 
     fn prove_choice(&mut self, scope: &mut Scope, condition: &'s Expression<'s>) -> Result<()> {
@@ -321,6 +592,16 @@ impl<'s> Compiler<'s> {
         path: &str,
         block: &'s Block<'s>,
     ) -> Result<(Option<Value>, Bound, bool)> {
+        self.block_with_result(scope, path, block, None)
+    }
+
+    pub(crate) fn block_with_result(
+        &mut self,
+        scope: &mut Scope,
+        path: &str,
+        block: &'s Block<'s>,
+        result: Option<&Type>,
+    ) -> Result<(Option<Value>, Bound, bool)> {
         let bound = self.statements(scope, path, &block.kind.statements)?;
         let Some(exit) = &block.kind.exit else {
             return Ok((None, bound, false));
@@ -328,7 +609,7 @@ impl<'s> Compiler<'s> {
         let exit_path = join(path, "$exit");
         let (value, extra, terminal) = match &exit.kind {
             Exit::Emit(expr) | Exit::Yield(expr) => {
-                let value = self.expr(scope, expr)?;
+                let mut value = self.expr_with_result(scope, expr, result)?;
                 if !value.ty.bindable() {
                     return Err(error(
                         "E0502",
@@ -342,6 +623,10 @@ impl<'s> Compiler<'s> {
                         exit.span,
                         "arm-local EntryHandle cannot escape its concurrent arm",
                     ));
+                }
+                if let Some(ty) = result {
+                    value = Self::expected_value(scope, value, ty, expr.span)?;
+                    set_result_type(&mut value, ty);
                 }
                 let op = if matches!(exit.kind, Exit::Yield(_)) {
                     "yield"
@@ -384,8 +669,14 @@ impl<'s> Compiler<'s> {
                 (None, Bound::default(), true)
             }
             Exit::ReviseDispatch(dispatch) => {
-                let (value, cost) =
-                    self.dispatch(scope, &exit_path, dispatch, exit.span, ExitMode::Revise)?;
+                let (value, cost) = self.dispatch(
+                    scope,
+                    &exit_path,
+                    dispatch,
+                    exit.span,
+                    ExitMode::Revise,
+                    None,
+                )?;
                 (value, cost, true)
             }
         };
@@ -400,6 +691,7 @@ impl<'s> Compiler<'s> {
         dispatch: &'s Dispatch<'s>,
         span: Span,
         mode: ExitMode,
+        result_type: Option<&Type>,
     ) -> Result<(Option<Value>, Bound)> {
         let subject = self.expr(scope, &dispatch.subject)?;
         let mut fallthrough = scope.pc.meet(subject.trust);
@@ -455,7 +747,8 @@ impl<'s> Compiler<'s> {
                     json!({"fallback": true})
                 }
             };
-            let (value, cost, terminal) = self.block(&mut nested, &arm_path, body)?;
+            let (value, cost, terminal) =
+                self.block_with_result(&mut nested, &arm_path, body, result_type)?;
             if let Some((pc, state)) = nested.back_edge {
                 scope.join_back_edge(pc, state);
             }
@@ -477,7 +770,7 @@ impl<'s> Compiler<'s> {
             continuation = continuation.meet(nested.pc);
             dependent |= nested.dependent_continuation;
             spent.extend(nested.spent);
-            if scope.concurrent_depth > 0 {
+            if scope.deferred_outbox {
                 crate::memory::check_read_after_write_in_barrier(
                     &scope.memory_accesses[..prior_access_count],
                     &nested.memory_accesses,
@@ -501,7 +794,7 @@ impl<'s> Compiler<'s> {
             ));
         }
         if dependent || mode == ExitMode::Revise {
-            scope.depend_on(continuation);
+            self.depend_on_completion(scope, continuation, dependent);
         }
         scope.spent = spent;
         self.opcodes[opcode].operands = json!({"subject": subject, "arms": wire_arms});
@@ -592,6 +885,7 @@ impl<'s> Compiler<'s> {
         scope: &mut Scope,
         dispatch: &'s Dispatch<'s>,
         span: Span,
+        result_type: Option<&Type>,
     ) -> Result<Value> {
         // Pure expressions carry their own nested IR so their identity is independent
         // of source byte offsets and the enclosing statement can still short circuit.
@@ -602,7 +896,14 @@ impl<'s> Compiler<'s> {
         let mut pure = scope.clone();
         pure.dependent_continuation = false;
         pure.pure = true;
-        let (value, _) = self.dispatch(&mut pure, &path, dispatch, span, ExitMode::Value)?;
+        let (value, _) = self.dispatch(
+            &mut pure,
+            &path,
+            dispatch,
+            span,
+            ExitMode::Value,
+            result_type,
+        )?;
         let ops = self.opcodes.split_off(op_start);
         let edges = self.edges.split_off(edge_start);
         let mut result = value.expect("value dispatch is total");
@@ -623,7 +924,7 @@ impl<'s> Compiler<'s> {
         match &step.kind {
             StepKind::Dispatch(dispatch) => {
                 let (value, bound) =
-                    self.dispatch(scope, path, dispatch, step.span, ExitMode::Value)?;
+                    self.dispatch(scope, path, dispatch, step.span, ExitMode::Value, None)?;
                 Ok((value.expect("value dispatch is total"), bound))
             }
             StepKind::Parallel {
@@ -689,6 +990,7 @@ impl<'s> Compiler<'s> {
         let mut spent = BTreeSet::new();
         let mut bound = Bound::default();
         let mut pc = scope.pc;
+        let mut dependent = false;
         let mut wire_arms = Vec::new();
         let mut arm_accesses = Vec::new();
         let mut arm_hook_accesses = Vec::new();
@@ -700,7 +1002,8 @@ impl<'s> Compiler<'s> {
             nested.deferred_outbox = true;
             nested.concurrent_depth = scope.concurrent_depth + 1;
             nested.optional_arm = scope.optional_arm || arm.kind.optional.is_some();
-            let (mut value, mut cost) = self.step(&mut nested, &arm_path, &arm.kind.step)?;
+            let (mut value, mut cost) =
+                self.step_with_hooks(&mut nested, &arm_path, &arm.kind.step)?;
             if !value.ty.bindable() {
                 return Err(error(
                     "E0502",
@@ -737,6 +1040,7 @@ impl<'s> Compiler<'s> {
                 }
             }
             pc = pc.meet(nested.pc);
+            dependent |= nested.dependent_continuation;
             // This serial upper bound is valid for any allowed lane schedule.
             bound = bound.add(cost, arm.span)?;
             fields.insert(arm.kind.name.kind.into(), value);
@@ -748,7 +1052,7 @@ impl<'s> Compiler<'s> {
         crate::memory::check_parallel_hook_accesses(&arm_accesses, &arm_hook_accesses)?;
         let prior_access_count = scope.memory_accesses.len();
         for accesses in arm_accesses {
-            if scope.concurrent_depth > 0 {
+            if scope.deferred_outbox {
                 crate::memory::check_read_after_write_in_barrier(
                     &scope.memory_accesses[..prior_access_count],
                     &accesses,
@@ -759,7 +1063,7 @@ impl<'s> Compiler<'s> {
         for hooks in arm_hook_accesses {
             scope.hook_accesses.extend(hooks);
         }
-        scope.depend_on(pc);
+        self.depend_on_completion(scope, pc, dependent);
         scope.spent.extend(spent);
         self.opcodes[opcode].operands =
             json!({"max_concurrency": max_concurrency, "fail_fast": fail_fast, "arms": wire_arms});
@@ -840,9 +1144,9 @@ impl<'s> Compiler<'s> {
             return Err(error("E0305", body.span, "revise requires a total exit"));
         }
         if max > 0 {
-            scope.depend_on(nested.pc);
+            self.depend_on_completion(scope, nested.pc, nested.dependent_continuation);
         }
-        if scope.concurrent_depth > 0 {
+        if scope.deferred_outbox {
             crate::memory::check_read_after_write_in_barrier(
                 &scope.memory_accesses,
                 &nested.memory_accesses,
@@ -1018,7 +1322,7 @@ impl<'s> Compiler<'s> {
                 &nested.hook_accesses,
             )?;
         }
-        if scope.concurrent_depth > 0 {
+        if scope.deferred_outbox {
             crate::memory::check_read_after_write_in_barrier(
                 &scope.memory_accesses,
                 &nested.memory_accesses,
@@ -1032,7 +1336,11 @@ impl<'s> Compiler<'s> {
         }
         scope.memory_accesses.extend(nested.memory_accesses);
         scope.hook_accesses.extend(nested.hook_accesses);
-        scope.depend_on(if max == 0 { selector } else { nested.pc });
+        self.depend_on_completion(
+            scope,
+            if max == 0 { selector } else { nested.pc },
+            max > 0 && nested.dependent_continuation,
+        );
         Ok((
             under_pc(value, scope.pc).reference(path),
             bound.multiply(max, span)?,
@@ -1111,6 +1419,17 @@ enum Loop<'s> {
     },
 }
 
+fn hook_scope(scope: &Scope) -> Scope {
+    let mut nested = scope.clone();
+    nested.pc = Trust::Untrusted;
+    nested.dependent_continuation = false;
+    nested.restrict_decisions = true;
+    nested.loop_depth += 1;
+    nested.memory_accesses.clear();
+    nested.hook_accesses.clear();
+    nested
+}
+
 fn loop_scope(scope: &Scope, selector: Trust) -> Scope {
     let mut nested = scope.clone();
     nested.loop_depth += 1;
@@ -1132,6 +1451,17 @@ fn bind(scope: &mut Scope, name: &Name<'_>, value: Value) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn set_result_type(value: &mut Value, ty: &Type) {
+    value.ty.clone_from(ty);
+    if let Some(fields) = ty.fields() {
+        for (name, field) in &mut value.fields {
+            if let Some(ty) = fields.get(name) {
+                set_result_type(field, ty);
+            }
+        }
+    }
 }
 
 fn under_pc(mut value: Value, pc: Trust) -> Value {
@@ -1180,5 +1510,158 @@ impl Coverage {
             || (matches!(ty, Type::Optional(_))
                 && self.values.contains("some")
                 && self.values.contains("null"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn drain_hook_in_parallel_uses_immediate_memory_results() {
+        let compiled = crate::compile(
+            "drain.afl",
+            r#"afl 1
+workflow arm_drain {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2, fail_fast: true) {
+    worker: branch true {
+      true => {
+        hook drained on_drain() for arm_drain {
+          step drain_put = call kv.put(key: frame_key(), value: "drained", timeout: 1m)
+          let drain_version: Int = drain_put.version
+        }
+        emit true
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .unwrap();
+        let put = compiled
+            .ir
+            .opcodes
+            .iter()
+            .find(|op| op.path.ends_with("/drain_put"))
+            .unwrap();
+        assert_eq!(put.operands["deferred"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn parallel_teardown_reads_after_arm_write() {
+        crate::compile(
+            "cleanup.afl",
+            r#"afl 1
+workflow cleanup_reads {
+  limits { max_active_wall: 20m, max_wall: 20m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2) {
+    worker: branch true {
+      true => {
+        step arm_put = call kv.put(key: frame_key(), value: "written", timeout: 1m)
+        cleanup(on: always) {
+          step cleanup_get = call kv.get(key: frame_key(), timeout: 1m)
+          hook cleanup_drain on_drain() for cleanup_reads {
+            step drain_get = call kv.get(key: frame_key(), timeout: 1m)
+          }
+        }
+        obligation finish(on: always) {
+          step obligation_get = call kv.get(key: frame_key(), timeout: 1m)
+          hook obligation_drain on_drain() for cleanup_reads {
+            step drain_get = call kv.get(key: frame_key(), timeout: 1m)
+          }
+        }
+        emit true
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parallel_cleanup_reads_after_its_own_write() {
+        crate::compile(
+            "cleanup.afl",
+            r#"afl 1
+workflow cleanup_writes {
+  limits { max_active_wall: 20m, max_wall: 20m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2) {
+    worker: branch true {
+      true => {
+        hook read_on_drain on_drain() for cleanup_writes {
+          step arm_get = call kv.get(key: frame_key(), timeout: 1m)
+        }
+        obligation finish(on: always) {
+          step obligation_put = call kv.put(key: frame_key(), value: "written", timeout: 1m)
+          step obligation_get = call kv.get(key: frame_key(), timeout: 1m)
+        }
+        cleanup(on: always) {
+          step cleanup_put = call kv.put(key: frame_key(), value: "written", timeout: 1m)
+          step cleanup_get = call kv.get(key: frame_key(), timeout: 1m)
+          step checked = branch true {
+            true => {
+              step branch_get = call kv.get(key: frame_key(), timeout: 1m)
+              emit branch_get.found
+            }
+            else => { emit false }
+          }
+        }
+        emit true
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parallel_arm_rejects_read_after_write() {
+        let err = crate::compile(
+            "parallel.afl",
+            r#"afl 1
+workflow arm_reads {
+  limits { max_active_wall: 10m, max_wall: 10m }
+  memory kv : KeyValue<Identifier, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step joined = parallel(max_concurrency: 2) {
+    worker: branch true {
+      true => {
+        step arm_put = call kv.put(key: frame_key(), value: "written", timeout: 1m)
+        step arm_get = call kv.get(key: frame_key(), timeout: 1m)
+        emit arm_get.found
+      }
+      else => { emit false }
+    }
+  }
+  outputs { done: joined.worker }
+}
+"#,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err.diagnostics[0].code, "E0407");
     }
 }

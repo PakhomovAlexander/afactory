@@ -851,7 +851,7 @@ impl<'s> Compiler<'s> {
             operands["placement"] = json!(format!("env.{pool}"));
         }
         self.emit(path, "call", operands, span)?;
-        scope.depend_on(completion);
+        self.depend_on_completion(scope, completion, false);
         Ok((result, bound))
     }
 
@@ -982,7 +982,7 @@ impl<'s> Compiler<'s> {
             }),
             span,
         )?;
-        scope.depend_on(completion);
+        self.depend_on_completion(scope, completion, false);
         Ok((result, bound))
     }
 
@@ -1280,7 +1280,7 @@ impl<'s> Compiler<'s> {
             }),
             span,
         )?;
-        scope.depend_on(completion);
+        self.depend_on_completion(scope, completion, false);
         Ok((
             result,
             Bound {
@@ -1725,7 +1725,7 @@ impl<'s> Compiler<'s> {
         }
         self.emit(path, "call", operands, span)?;
         let result = Value::new(schema, completion.meet(scope.pc), Json::Null).reference(path);
-        scope.depend_on(completion);
+        self.depend_on_completion(scope, completion, false);
         Ok((result, bound))
     }
 
@@ -2073,14 +2073,14 @@ impl<'s> Compiler<'s> {
         if let Some(policy) = scope.values.get("policy") {
             nested.values.insert("policy".into(), policy.clone());
         }
+        let expected = self.resolve_type(result)?;
         self.stack.push(name);
         self.emit(path, "subflow", json!({"name": name, "args": args}), span)?;
-        let compiled = self.block(&mut nested, path, body);
+        let compiled = self.block_with_result(&mut nested, path, body, Some(&expected));
         self.stack.pop();
         let (result_value, bound, _) = compiled?;
         let value =
             result_value.ok_or_else(|| error("E0301", body.span, "subflow must emit a result"))?;
-        let expected = self.resolve_type(result)?;
         expect(&value, &expected, body.span)?;
         check_range(&value, type_range(result)?, body.span)?;
         if !expected.bindable() {
@@ -2104,7 +2104,7 @@ impl<'s> Compiler<'s> {
             local_bound,
             body.span,
         )?;
-        if scope.concurrent_depth > 0 {
+        if scope.deferred_outbox {
             crate::memory::check_read_after_write_in_barrier(
                 &scope.memory_accesses,
                 &nested.memory_accesses,

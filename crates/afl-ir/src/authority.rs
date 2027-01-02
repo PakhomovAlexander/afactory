@@ -284,7 +284,7 @@ impl<'s> Compiler<'s> {
             .collect::<Result<BTreeMap<_, _>>>()?;
         let mut actual = named.values().cloned().collect::<Vec<_>>();
         actual.sort_by_cached_key(Json::to_string);
-        if decision.bind != actual {
+        if !covers(&decision.bind, &actual) {
             // Offer a byte edit only for a single missing reference. Compare the
             // entire typed binding multiset before proposing to widen the decision.
             if let Some(bind_span) = decision.bind_span
@@ -476,7 +476,10 @@ impl<'s> Compiler<'s> {
                     _ => {}
                 }
             }
-            if !values
+            // Keep index 0 strictly as the compiler's implicit `run.started_by`
+            // sentinel so an explicit author `exclude: [run.started_by]` lands
+            // at index >= 1 and is never conflated with the implicit default.
+            if !values[1..]
                 .iter()
                 .any(|prior| prior.expression == value.expression)
             {
@@ -616,6 +619,33 @@ fn binding(value: &Value, span: Span) -> Result<Json> {
     Ok(json!({"type": value.ty, "expression": value.expression}))
 }
 
+/// Match each consumer binding with one decision binding. A union argument that the consumer takes
+/// as a concrete type is still signed in that type, and is covered by its typed source.
+fn covers(bind: &[Json], actual: &[Json]) -> bool {
+    let mut open = bind.to_vec();
+    let mut take = |binding: &Json| {
+        open.iter()
+            .position(|candidate| candidate == binding)
+            .map(|index| open.swap_remove(index))
+            .is_some()
+    };
+    let rest: Vec<_> = actual.iter().filter(|binding| !take(binding)).collect();
+    rest.into_iter().all(|binding| {
+        let coerce = &binding["expression"]["coerce"];
+        contains_union(&coerce["from"])
+            && !contains_union(&coerce["type"])
+            && take(&json!({"type": coerce["from"], "expression": coerce["expression"]}))
+    }) && open.is_empty()
+}
+
+fn contains_union(ty: &Json) -> bool {
+    match ty {
+        Json::Object(fields) => ty["kind"] == "union" || fields.values().any(contains_union),
+        Json::Array(items) => items.iter().any(contains_union),
+        _ => false,
+    }
+}
+
 pub(crate) fn verify_quorum(
     owners: &OwnerGroups,
     group: &str,
@@ -720,4 +750,35 @@ pub fn distinct_signers(slots: &[&BTreeSet<String>], reserved: &BTreeSet<String>
         }
     }
     true
+}
+
+#[cfg(test)]
+#[test]
+fn a_decision_covers_the_union_source_of_a_converted_argument() {
+    let text = json!({"kind": "scalar", "value": "Text"});
+    let union =
+        json!({"kind": "union", "value": [{"kind": "scalar", "value": "Identifier"}, text]});
+    let list = |ty: &Json| json!({"kind": "list", "value": ty});
+    let source = |ty: &Json, name: &str| json!({"type": ty, "expression": {"ref": name}});
+    let converted = |to: &Json, from: &Json, name: &str| {
+        json!({"type": to, "expression": {"coerce": {
+            "type": to, "from": from, "expression": {"ref": name}
+        }}})
+    };
+    let (topic, summary) = (source(&union, "in.topic"), source(&union, "in.summary"));
+    let actual = [
+        converted(&text, &union, "in.topic"),
+        converted(&text, &union, "in.summary"),
+    ];
+    assert!(covers(&actual, &actual));
+    assert!(covers(&[topic.clone(), summary.clone()], &actual));
+    assert!(covers(&[topic.clone(), actual[1].clone()], &actual));
+    assert!(covers(
+        &[source(&list(&union), "in.topics")],
+        &[converted(&list(&text), &list(&union), "in.topics")]
+    ));
+    // Every argument needs its own binding, and nothing else may be bound.
+    assert!(!covers(&[topic.clone(), topic.clone()], &actual));
+    assert!(!covers(std::slice::from_ref(&topic), &actual));
+    assert!(!covers(&[topic, summary.clone(), summary], &actual));
 }

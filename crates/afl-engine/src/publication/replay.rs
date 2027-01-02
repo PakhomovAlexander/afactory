@@ -39,7 +39,7 @@ pub(crate) fn completed_replay(
     result: &[u8],
 ) -> Result<Value> {
     let invalid = || Error::Invalid("completed publication receipt");
-    let receipt: Receipt = serde_json::from_slice(result).map_err(|_| invalid())?;
+    let receipt: Receipt = serde_json::from_slice(result).map_err(|_| recorded_shape())?;
     if canonical(&receipt)? != result {
         return Err(invalid());
     }
@@ -61,16 +61,17 @@ pub(crate) fn completed_replay(
 
 /// A checked, already reserved publication. The adapter can only look up this mutation.
 pub struct PublicationLookup<'a> {
-    store: &'a Store,
     dispatch: Dispatch,
+    merge_claim: Option<Vec<u8>>,
+    _lifetime: std::marker::PhantomData<&'a ()>,
 }
 
 impl PublicationLookup<'_> {
     pub fn observe(&self, remote: &mut impl Remote) -> Result<Option<Receipt>> {
         let mut observe = || {
             if let Mutation::Merge { target } = &self.dispatch.mutation {
-                RunReport::from_body(&target.pr.body)?.check_merge_claim(
-                    self.store,
+                RunReport::from_body(&target.pr.body)?.check_merge_claim_bytes(
+                    self.merge_claim.as_deref(),
                     &target.idempotency_key,
                     remote.merge_identity()?.as_deref(),
                 )?;
@@ -84,14 +85,21 @@ impl PublicationLookup<'_> {
     }
 }
 
-pub(crate) fn lookup_dispatch<'a>(
-    store: &'a Store,
+pub(crate) fn lookup_dispatch(
+    store: &Store,
     run: &approval::RunContext,
     effect: &EffectRequest,
-) -> Result<PublicationLookup<'a>> {
+) -> Result<PublicationLookup<'static>> {
+    let dispatch = dispatch_replay(store, &run.pin_digest, &run.workflow, effect)?;
+    let merge_claim = if let Mutation::Merge { target } = &dispatch.mutation {
+        RunReport::from_body(&target.pr.body)?.load_merge_claim(store)?
+    } else {
+        None
+    };
     Ok(PublicationLookup {
-        store,
-        dispatch: dispatch_replay(store, &run.pin_digest, &run.workflow, effect)?,
+        dispatch,
+        merge_claim,
+        _lifetime: std::marker::PhantomData,
     })
 }
 
@@ -103,18 +111,24 @@ fn dispatch_replay(
 ) -> Result<Dispatch> {
     let invalid = || Error::Invalid("completed publication evidence");
     let run = approval::recorded_run(store, &effect.run_id)?;
-    let key = store.effect_decision(&effect.key)?.ok_or_else(invalid)?;
+    let key = store
+        .effect_decision(&effect.key)?
+        .ok_or_else(recorded_shape)?;
+    let (pending, _) = store.decision(&key)?.ok_or_else(recorded_shape)?;
     let (decision, status) = approval::inspect(store, &key)?;
-    let (pending, _) = store.decision(&key)?.ok_or_else(invalid)?;
-    let vote = approval::inspect_receipt(store, &key)?.ok_or_else(invalid)?;
+    let vote = approval::inspect_receipt(store, &key)?.ok_or_else(recorded_shape)?;
     let signed = vote.canonical_preimage_jcs.as_bytes();
-    let preimage: Value = serde_json::from_slice(signed).map_err(|_| invalid())?;
+    let preimage: Value = serde_json::from_slice(signed).map_err(|_| recorded_shape())?;
     let binding: Value =
-        serde_json::from_slice(&effect.consumer.args_jcs).map_err(|_| invalid())?;
+        serde_json::from_slice(&effect.consumer.args_jcs).map_err(|_| recorded_shape())?;
     let dispatch_bytes = store
         .checkpoint(&effect.run_id, &dispatch_frame(&effect.key)?)?
-        .ok_or_else(invalid)?;
-    let dispatch: Dispatch = serde_json::from_slice(&dispatch_bytes).map_err(|_| invalid())?;
+        .ok_or_else(recorded_shape)?;
+    let dispatch: Dispatch =
+        serde_json::from_slice(&dispatch_bytes).map_err(|_| recorded_shape())?;
+    if dispatch.schema != "afl/git-dispatch@1" {
+        return Err(recorded_shape());
+    }
     // Consumption already authenticated the vote. Replay checks its durable
     // binding without reopening the approval window or approaching the remote.
     if vote.signatures.is_empty()
@@ -130,7 +144,6 @@ fn dispatch_replay(
         || decision.signing_bytes(&pending.consuming_choice)? != signed
         || binding["consumer_frame"] != effect.frame.as_str()
         || binding["workflow"] != workflow
-        || dispatch.schema != "afl/git-dispatch@1"
         || canonical(&dispatch)? != dispatch_bytes
         || dispatch.decision_digest != digest(&canonical(&vote)?)
     {

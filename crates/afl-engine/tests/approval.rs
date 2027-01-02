@@ -353,7 +353,7 @@ fn reference_requires_distinct_current_signers_for_protected_paths() {
             "expired",
             &late
         ),
-        Err(Error::Expired)
+        Err(Error::PendingExpired)
     ));
     assert_eq!(
         consume(
@@ -435,6 +435,76 @@ fn signed_denial_is_durable_and_cannot_endorse_the_consumer() {
         ),
         Err(Error::Store(afl_engine::storage::Error::StaleDecision))
     ));
+}
+
+#[test]
+fn a_decision_whose_frame_has_a_checkpoint_is_not_prepared_again() {
+    let fixture = Fixture::new();
+    let trust = fixture.trust();
+    let revoked = BTreeSet::new();
+    let admission = Admission {
+        trust: &trust,
+        revoked: &revoked,
+        now_ms: NOW,
+    };
+    let dir = tempdir().unwrap();
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let run = run(&trust, true);
+    start(&mut store, &fixture, &run, &admission);
+    let spec = spec(&run, &["src/lib.rs"]);
+    // Another process expired the decision and committed this checkpoint.
+    store
+        .record_checkpoint(&run.run_id, &spec.frame, b"{}")
+        .unwrap();
+    let result = approval::prepare(&mut store, &spec, &admission);
+    assert!(
+        matches!(
+            result,
+            Err(Error::Store(afl_engine::storage::Error::Conflict(
+                "decision checkpoint"
+            )))
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn an_expired_decision_of_a_revoked_requester_is_a_trust_error() {
+    let fixture = Fixture::new();
+    let trust = fixture.trust();
+    let none = BTreeSet::new();
+    let admission = Admission {
+        trust: &trust,
+        revoked: &none,
+        now_ms: NOW,
+    };
+    let dir = tempdir().unwrap();
+    let mut store = Store::create(dir.path().join("store.sqlite")).unwrap();
+    let run = run(&trust, true);
+    start(&mut store, &fixture, &run, &admission);
+    let spec = spec(&run, &["src/lib.rs"]);
+    let prepared = approval::prepare(&mut store, &spec, &admission).unwrap();
+    let vote = signed(&prepared, "open_pr", |bytes| {
+        vec![proof(OWNER, &fixture.owner, bytes)]
+    });
+    let requester = BTreeSet::from([run.on_behalf_of.clone()]);
+    let mut consume_expired = |revoked: &BTreeSet<String>| {
+        consume(
+            &mut store,
+            &prepared,
+            "open_pr",
+            &vote,
+            &spec.consumer,
+            "open",
+            &Admission {
+                trust: &trust,
+                revoked,
+                now_ms: spec.expires_at_ms,
+            },
+        )
+    };
+    assert!(matches!(consume_expired(&none), Err(Error::PendingExpired)));
+    assert!(matches!(consume_expired(&requester), Err(Error::Trust(_))));
 }
 
 #[test]

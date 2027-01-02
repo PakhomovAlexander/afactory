@@ -57,6 +57,45 @@ fn benchmark_snapshot_packs_exclude_history_and_enforce_the_output_limit() {
     assert!(!fixture.repo_path().join(".git/shallow").exists());
 }
 
+/// A shallow clone lacks the parents of its tip. A snapshot of that tip does not need them.
+#[test]
+fn a_snapshot_without_history_can_be_captured_from_a_shallow_clone() {
+    use std::{
+        path::Path,
+        sync::atomic::AtomicBool,
+        time::{Duration, Instant},
+    };
+
+    let fixture = Fixture::new();
+    fixture.write("input", b"parent");
+    fixture.commit_all("parent");
+    fixture.write("input", b"tip");
+    let tip = fixture.commit_all("tip");
+    let tree = fixture.git(&["rev-parse", "HEAD^{tree}"]);
+    let clone = fixture.home_path().join("shallow");
+    let origin = format!("file://{}", fixture.repo_path().display());
+    let target = clone.to_str().unwrap();
+    fixture.git(&["clone", "-q", "--depth", "1", "-b", "main", &origin, target]);
+
+    let cancel = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let limit = 64 * 1024 * 1024;
+    let source = || af_source_git::Repo::open(&clone, fixture.home_path());
+    let git = Path::new("git");
+    let (commit, snapshot_tree, roots, pack) = source()
+        .capture_repo_snapshot(git, (Some("main"), None), Some(0), limit, deadline, &cancel)
+        .unwrap();
+    assert_eq!(commit, tip.trim());
+    assert_eq!(snapshot_tree, tree.trim());
+    assert_eq!(roots, [commit.clone()]);
+    assert_eq!(u32::from_be_bytes(pack[8..12].try_into().unwrap()), 3);
+
+    let (commit, branch_tree, _) = source()
+        .capture_branch_snapshot_pack(git, "main", limit, deadline, &cancel)
+        .unwrap();
+    assert_eq!((commit.as_str(), branch_tree), (tip.trim(), snapshot_tree));
+}
+
 fn workspace_root() -> std::path::PathBuf {
     std::env::var_os("AF_WORKSPACE_ROOT")
         .map(std::path::PathBuf::from)

@@ -1,6 +1,7 @@
 //! Repository-scoped host registrations for the signed Git publication sink.
 
 use std::{
+    borrow::Borrow,
     collections::BTreeSet,
     fs,
     os::unix::fs::MetadataExt,
@@ -26,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    LoadedPin, Result, State, digest, host,
+    LoadedPin, Result, State, digest, failure, host, io_failure,
     local_git::{LocalGit, verify_program},
     open_regular, read_text, refused,
 };
@@ -146,16 +147,13 @@ impl GitHubPublication<'_> {
         Ok(())
     }
 
-    fn with_target<T>(
+    fn with_target<T, S: Borrow<Store>>(
         &self,
         call: &PublicationCall<'_>,
-        store: &mut Store,
+        store: S,
         deadline: Instant,
-        action: impl FnOnce(
-            &mut Store,
-            &Publication<'_>,
-            &mut GitHub<'_, HostGitHub<'_>>,
-        ) -> reducer::Result<T>,
+        record_patch: bool,
+        action: impl FnOnce(S, &Publication<'_>, &mut GitHub<'_, HostGitHub<'_>>) -> reducer::Result<T>,
     ) -> reducer::Result<T> {
         let timing = call.timing;
         let invocation = call.call;
@@ -172,7 +170,7 @@ impl GitHubPublication<'_> {
         }
         private_path(directory, true)?;
         for program in [&self.config.gh, &self.config.git] {
-            verify_program(program).map_err(host_error)?;
+            verify_program(program).map_err(failure)?;
         }
         if self.config.gh.file_name().is_none_or(|name| name != "gh") {
             return Err(reducer::Error::Invalid("publication gh executable name"));
@@ -190,6 +188,7 @@ impl GitHubPublication<'_> {
                 .ok_or(reducer::Error::Invalid("publication gate frame"))?;
             let issue = number(invocation, "issue_number")?;
             let bytes = store
+                .borrow()
                 .checkpoint(self.local_git()?.run, gate_frame)?
                 .ok_or(reducer::Error::Invalid("publication gate checkpoint"))?;
             let evidence: GateEvidence = serde_json::from_slice(&bytes)?;
@@ -209,9 +208,11 @@ impl GitHubPublication<'_> {
             {
                 return Err(reducer::Error::Invalid("compiled publication Git subject"));
             }
-            self.state
-                .put("patch", &git.diff_digest, &patch)
-                .map_err(host_error)?;
+            if record_patch {
+                self.state
+                    .put("patch", &git.diff_digest, &patch)
+                    .map_err(failure)?;
+            }
             let mut io = HostGitHub {
                 login,
                 push_repo: Some(snapshot.path()),
@@ -243,10 +244,7 @@ impl GitHubPublication<'_> {
             .merge
             .as_ref()
             .ok_or(reducer::Error::Invalid("merge registration"))?;
-        let repo = &merge.git_repository;
-        if !repo.is_absolute() || fs::canonicalize(repo).ok().as_ref() != Some(repo) {
-            return Err(reducer::Error::Invalid("publication Git object repository"));
-        }
+        let repo = merge_repository(&merge.git_repository)?;
         let pr_number = number(invocation, "pr_number")?;
         if !invocation.arguments["review_summary"].is_null() {
             return Err(reducer::Error::Invalid(
@@ -275,9 +273,9 @@ impl GitHubPublication<'_> {
             .ok_or(reducer::Error::Invalid("GitHub PR body"))?;
         let envelope = RunReport::from_body(body).map_err(publication_error)?;
         let opening_pin = LoadedPin::reopen(self.state, envelope.pin_digest(), self.host, false)
-            .map_err(host_error)?;
-        let source = read_text(&opening_pin.pin.source).map_err(host_error)?;
-        let ir = opening_pin.publication_ir().map_err(host_error)?;
+            .map_err(failure)?;
+        let source = read_text(&opening_pin.pin.source).map_err(failure)?;
+        let ir = opening_pin.publication_ir().map_err(failure)?;
         let live = timing.sample().map_err(publication_error)?;
         let report = envelope
             .verify(&Verification {
@@ -327,6 +325,21 @@ impl PublicationAdapter for GitHubPublication<'_> {
         ttl_ms: i64,
         record: bool,
     ) -> reducer::Result<PreparedDecision> {
+        let run_id = spec.run_id.clone();
+        let frame = spec.frame.clone();
+        let step_id = spec.step_id.clone();
+        let decision_recorded = |store: &Store| -> reducer::Result<bool> {
+            let recorded = store
+                .current_decision_key(&run_id, &frame, &step_id)?
+                .is_some();
+            if !recorded && store.checkpoint(&run_id, &frame)?.is_some() {
+                return Err(reducer::Error::Approval(approval::Error::Store(
+                    afl_engine::storage::Error::Conflict("decision checkpoint"),
+                )));
+            }
+            Ok(recorded)
+        };
+        let recorded = decision_recorded(store)?;
         let timing = call.timing;
         timing.sample().map_err(publication_error)?;
         let (login, _) = self.config.account(call.call.operation)?;
@@ -335,15 +348,24 @@ impl PublicationAdapter for GitHubPublication<'_> {
         if let Some(open) = &self.config.open
             && call.call.operation == OPEN
         {
-            private_path(&open.signing_key, false)?;
-            check_report_key(&open.signing_key, &self.config.publisher_key)
-                .map_err(publication_error)?;
+            let result = private_path(&open.signing_key, false).and_then(|()| {
+                check_report_key(&open.signing_key, &self.config.publisher_key)
+                    .map_err(publication_error)
+            });
+            recheck_pending_consumer(result, recorded, || decision_recorded(store))?;
         }
-        self.with_target(call, store, call.deadline, |store, target, remote| {
-            target
-                .prepare_relative(store, spec, remote, ttl_ms, record, timing)
-                .map_err(publication_error)
-        })
+        let result = self.with_target(
+            call,
+            &mut *store,
+            call.deadline,
+            true,
+            |store, target, remote| {
+                target
+                    .prepare_relative(store, spec, remote, ttl_ms, record, timing)
+                    .map_err(publication_error)
+            },
+        );
+        recheck_pending_consumer(result, recorded, || decision_recorded(store))
     }
 
     fn lookup(
@@ -355,7 +377,7 @@ impl PublicationAdapter for GitHubPublication<'_> {
         let (login, directory) = self.config.account(call.operation)?;
         private_path(directory, true)?;
         for program in [&self.config.gh, &self.config.git] {
-            verify_program(program).map_err(host_error)?;
+            verify_program(program).map_err(failure)?;
         }
         if self.config.gh.file_name().is_none_or(|name| name != "gh") {
             return Err(reducer::Error::Invalid("publication gh executable name"));
@@ -382,6 +404,20 @@ impl PublicationAdapter for GitHubPublication<'_> {
             .map_err(publication_error)
     }
 
+    fn check_pending_consumer(
+        &self,
+        pending: &afl_engine::publication::PendingConsumer<'_>,
+    ) -> reducer::Result<()> {
+        self.with_target(
+            &pending.call,
+            pending.store,
+            pending.call.deadline,
+            false,
+            |_, target, remote| pending.check(target, remote).map_err(publication_error),
+        )
+        .map_err(pending_consumer_error)
+    }
+
     fn publish(
         &self,
         store: &mut Store,
@@ -394,23 +430,27 @@ impl PublicationAdapter for GitHubPublication<'_> {
         let timing = call.timing;
         let initial = timing.sample().map_err(publication_error)?;
         let (prepared, status) = approval::inspect(store, approval.key)?;
-        let deadline = if status == DecisionStatus::Pending {
+        let deadline = if status == DecisionStatus::Pending
+            && let Ok(remaining) = prepared.remaining_ms(initial.now_ms)
+        {
             call.deadline
-                .min(Instant::now() + Duration::from_millis(prepared.remaining_ms(initial.now_ms)?))
+                .min(Instant::now() + Duration::from_millis(remaining))
         } else {
             call.deadline
         };
         let open_pin = if call.call.operation == OPEN {
             let run = approval::read_run(store, &approval.key.run_id, admission.trust)?;
-            let bytes = self.state.get("pin", &run.pin_digest).map_err(host_error)?;
-            Some(serde_json::from_str::<Pin>(&bytes)?)
+            Some(read_open_pin(self.state, &run.pin_digest, status)?)
         } else {
             None
         };
         let open = self.config.open.as_ref().zip(open_pin.as_ref());
         let sign = |bytes: &[u8]| {
             let (config, _) = open.ok_or(Error::Report)?;
-            private_path(&config.signing_key, false).map_err(|_| Error::Report)?;
+            private_path(&config.signing_key, false).map_err(|error| match error {
+                reducer::Error::HostUnavailable(_) => Error::Host(Box::new(error)),
+                _ => Error::Report,
+            })?;
             sign_report(&config.signing_key, bytes)
         };
         let publisher = open.map(|(_, pin)| Publisher {
@@ -419,8 +459,15 @@ impl PublicationAdapter for GitHubPublication<'_> {
             public_key: &self.config.publisher_key,
             sign: &sign,
         });
-        let receipt = self
-            .with_target(call, store, deadline, |store, target, remote| {
+        let key = approval.key;
+        let mut entered = false;
+        let result = self.with_target(
+            call,
+            &mut *store,
+            deadline,
+            true,
+            |store, target, remote| {
+                entered = true;
                 target
                     .publish(
                         store,
@@ -430,15 +477,18 @@ impl PublicationAdapter for GitHubPublication<'_> {
                         remote,
                         timing,
                     )
-                    .map_err(publication_error)
-            })
-            .map_err(|error| {
-                if matches!(error, reducer::Error::UnknownOutcome(_)) {
-                    reducer::Error::UnknownOutcome(call.call.frame.as_str().to_owned())
-                } else {
-                    error
-                }
-            })?;
+                    .map_err(|error| match error {
+                        Error::AmbiguousEffect => {
+                            reducer::Error::UnknownOutcome(call.call.frame.as_str().to_owned())
+                        }
+                        error => publication_error(error),
+                    })
+            },
+        );
+        let receipt = recheck_pending_consumer(result, !entered, || {
+            let (_, status) = approval::inspect(store, key)?;
+            Ok(status == DecisionStatus::Pending)
+        })?;
         #[cfg(test)]
         if fs::remove_file(self.state.0.join("stop-after-publication-result")).is_ok() {
             std::process::exit(99);
@@ -447,9 +497,22 @@ impl PublicationAdapter for GitHubPublication<'_> {
     }
 }
 
+fn read_open_pin(state: &State, pin_digest: &str, status: DecisionStatus) -> reducer::Result<Pin> {
+    let result = state
+        .get("pin", pin_digest)
+        .map_err(failure)
+        .and_then(|bytes| serde_json::from_str(&bytes).map_err(Into::into));
+    if status == DecisionStatus::Pending {
+        result.map_err(pending_consumer_error)
+    } else {
+        result
+    }
+}
+
 fn private_path(path: &Path, directory: bool) -> reducer::Result<()> {
     let invalid = || reducer::Error::Invalid("private AFL publication credentials");
-    if !path.is_absolute() || fs::canonicalize(path).map_err(|_| invalid())? != path {
+    let access_error = |error| failure(io_failure(error));
+    if !path.is_absolute() || host::canonicalize(path).map_err(access_error)? != path {
         return Err(invalid());
     }
     #[cfg(not(test))]
@@ -460,18 +523,18 @@ fn private_path(path: &Path, directory: bool) -> reducer::Result<()> {
             && metadata.uid() == nix::unistd::geteuid().as_raw()
             && metadata.mode() & 0o077 == 0
         {
-            host::check_root_directories(parent).map_err(host_error)?;
+            host::check_root_directories(parent).map_err(failure)?;
         } else {
-            host::check_root_directories(path).map_err(host_error)?;
+            host::check_root_directories(path).map_err(failure)?;
         }
     }
     let metadata = if directory {
-        fs::symlink_metadata(path).map_err(|_| invalid())?
+        fs::symlink_metadata(path).map_err(access_error)?
     } else {
         open_regular(path)
-            .map_err(host_error)?
+            .map_err(failure)?
             .metadata()
-            .map_err(|_| invalid())?
+            .map_err(access_error)?
     };
     if (directory && !metadata.is_dir())
         || metadata.uid() != nix::unistd::geteuid().as_raw()
@@ -495,16 +558,232 @@ fn number(call: &Call<'_>, key: &str) -> reducer::Result<i64> {
         .ok_or(reducer::Error::Invalid("GitHub publication number"))
 }
 
-fn host_error(error: super::Failure) -> reducer::Error {
-    reducer::Error::Reference(error.message)
+fn merge_repository(path: &Path) -> reducer::Result<&Path> {
+    if !path.is_absolute()
+        || host::canonicalize(path).map_err(|error| failure(io_failure(error)))? != path
+    {
+        return Err(reducer::Error::Invalid("publication Git object repository"));
+    }
+    Ok(path)
 }
 
 fn publication_error(error: Error) -> reducer::Error {
     match error {
         Error::Approval(error) => reducer::Error::Approval(error),
         Error::Store(error) => reducer::Error::Store(error),
+        Error::Host(error) => *error,
+        error @ Error::Git => reducer::Error::HostUnavailable(error.to_string()),
         Error::Deadline => reducer::Error::Deadline,
         Error::AmbiguousEffect => reducer::Error::UnknownOutcome("GitHub publication".into()),
         error => reducer::Error::Reference(error.to_string()),
+    }
+}
+
+fn recheck_pending_consumer<T>(
+    result: reducer::Result<T>,
+    preserve_on_error: bool,
+    recheck: impl FnOnce() -> reducer::Result<bool>,
+) -> reducer::Result<T> {
+    let Err(error) = result else {
+        return result;
+    };
+    Err(if preserve_on_error || recheck()? {
+        pending_consumer_error(error)
+    } else {
+        error
+    })
+}
+
+/// Keep the run resumable when live publication state cannot satisfy a pending decision.
+fn pending_consumer_error(error: reducer::Error) -> reducer::Error {
+    match error {
+        reducer::Error::Invalid(_) => approval::Error::Binding.into(),
+        reducer::Error::Reference(message) if message == Error::Report.to_string() => {
+            approval::Error::Binding.into()
+        }
+        reducer::Error::Reference(message) => reducer::Error::HostUnavailable(message),
+        reducer::Error::Connector(error) => reducer::Error::HostUnavailable(error.to_string()),
+        error => error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    use super::*;
+
+    #[test]
+    fn a_decision_recorded_during_the_setup_keeps_the_run_resumable() {
+        for (before, now, resumable) in [
+            (false, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let failed = Err::<(), _>(reducer::Error::Invalid("GitHub PR body"));
+            let error = recheck_pending_consumer(failed, before, || Ok(now)).unwrap_err();
+            assert_eq!(error.stops_teardown(), resumable, "{error:?}");
+        }
+        recheck_pending_consumer(Ok(()), false, || panic!("nothing failed")).unwrap();
+    }
+
+    #[test]
+    fn pending_consumer_errors_preserve_resumability() {
+        for error in [
+            reducer::Error::Invalid("GitHub PR body"),
+            reducer::Error::Invalid("publication snapshot binding"),
+            reducer::Error::Invalid("GitHub publication account"),
+            publication_error(Error::Report),
+        ] {
+            let error = pending_consumer_error(error);
+            assert!(matches!(
+                error,
+                reducer::Error::Approval(approval::Error::Binding)
+            ));
+            assert!(error.stops_teardown());
+        }
+
+        let message = "pin digest does not match";
+        let error = pending_consumer_error(reducer::Error::Reference(message.into()));
+        assert!(matches!(
+            &error,
+            reducer::Error::HostUnavailable(detail) if detail == message
+        ));
+        assert!(error.stops_teardown());
+
+        let connector_error = af_connector::Error::InvalidResult;
+        let message = connector_error.to_string();
+        let error = pending_consumer_error(reducer::Error::Connector(connector_error));
+        assert!(matches!(
+            &error,
+            reducer::Error::HostUnavailable(detail) if detail == &message
+        ));
+        assert!(error.stops_teardown());
+
+        assert!(matches!(
+            pending_consumer_error(approval::Error::Expired.into()),
+            reducer::Error::Approval(approval::Error::Expired)
+        ));
+        assert!(matches!(
+            pending_consumer_error(reducer::Error::Deadline),
+            reducer::Error::Deadline
+        ));
+    }
+
+    #[test]
+    fn git_process_failure_is_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let subject = Subject {
+            repository: "org/app".into(),
+            base_branch: "main".into(),
+            base_sha: "a".repeat(40),
+            head_sha: "b".repeat(40),
+        };
+        let Err(error) = inspect_diff(&dir.path().join("missing"), &subject) else {
+            panic!("Git inspection succeeded with an absent repository");
+        };
+        assert!(matches!(error, Error::Git));
+        assert!(matches!(
+            publication_error(error),
+            reducer::Error::HostUnavailable(_)
+        ));
+    }
+
+    #[test]
+    fn merge_repository_distinguishes_a_missing_path_from_a_symlink_loop() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        assert!(matches!(
+            merge_repository(&repo),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        let dangling = root.join("dangling");
+        symlink(&repo, &dangling).unwrap();
+        assert!(matches!(
+            merge_repository(&dangling),
+            Err(reducer::Error::Reference(_))
+        ));
+
+        symlink(&repo, &repo).unwrap();
+        assert!(matches!(
+            merge_repository(&repo),
+            Err(reducer::Error::Reference(_))
+        ));
+    }
+
+    #[test]
+    fn unavailable_credentials_can_be_retried_but_a_noncanonical_path_is_invalid() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("credentials");
+        assert!(matches!(
+            private_path(&path, true),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        private_path(&path, true).unwrap();
+
+        let alias = root.join("alias");
+        symlink(&path, &alias).unwrap();
+        assert!(matches!(
+            private_path(&alias, true),
+            Err(reducer::Error::Invalid(_))
+        ));
+
+        let dangling = root.join("dangling");
+        symlink(root.join("missing"), &dangling).unwrap();
+        assert!(matches!(
+            private_path(&dangling, true),
+            Err(reducer::Error::Reference(_))
+        ));
+
+        let loop_path = root.join("loop");
+        symlink(&loop_path, &loop_path).unwrap();
+        assert!(matches!(
+            private_path(&loop_path, true),
+            Err(reducer::Error::Reference(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_objects_and_programs_can_be_retried_but_refused_ones_cannot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = State(root.clone());
+        let id = digest(b"pin");
+        let get = || state.get("pin", &id).map_err(failure);
+        assert!(matches!(get(), Err(reducer::Error::HostUnavailable(_))));
+        fs::write(state.object("pin", &id).unwrap(), "changed").unwrap();
+        assert!(matches!(get(), Err(reducer::Error::Reference(_))));
+        assert!(matches!(
+            state.put("pin", &id, b"pin").map_err(failure),
+            Err(reducer::Error::Reference(message)) if message == "pin digest does not match"
+        ));
+        fs::write(state.object("pin", &id).unwrap(), "pin").unwrap();
+        assert_eq!(get().unwrap(), "pin");
+
+        let program = root.join("gh");
+        let verify = |path: &Path| verify_program(path).map_err(failure);
+        assert!(matches!(
+            verify(&program),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
+        fs::write(&program, "").unwrap();
+        assert!(matches!(
+            verify(&program),
+            Err(reducer::Error::Reference(_))
+        ));
+
+        let link = root.join("link");
+        symlink(&program, &link).unwrap();
+        assert!(matches!(
+            read_text(&link).map_err(failure),
+            Err(reducer::Error::Reference(_))
+        ));
+        assert!(matches!(
+            read_text(&root.join("missing")).map_err(failure),
+            Err(reducer::Error::HostUnavailable(_))
+        ));
     }
 }

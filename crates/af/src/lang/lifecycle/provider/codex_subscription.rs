@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::Read,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
@@ -30,6 +30,7 @@ use crate::lang::{
     config::Provider,
     lifecycle::{
         execution::verify_executable_file,
+        host, host_failure, io_failure,
         local_git::{self, APPLY, CHECK},
     },
 };
@@ -256,15 +257,16 @@ impl Configuration {
             )?;
             check_shebang_resolvable(&self.executable)?;
             let metadata = fs::symlink_metadata(&self.codex_home).map_err(|error| {
-                refused(format!(
+                let message = format!(
                     "checking Codex home `{}`: {error}",
                     self.codex_home.display()
-                ))
+                );
+                host_failure(error, message)
             })?;
             let expected_uid = nix::unistd::geteuid().as_raw();
             let mode = metadata.mode() & 0o7777;
             if !self.codex_home.is_absolute()
-                || self.codex_home.canonicalize().map_err(refused)? != self.codex_home
+                || host::canonicalize(&self.codex_home).map_err(io_failure)? != self.codex_home
                 || !metadata.is_dir()
                 || metadata.mode() & 0o077 != 0
                 || metadata.uid() != expected_uid
@@ -319,7 +321,11 @@ impl Subscription<'_> {
         self
     }
 
-    fn verify_live_grant(&self, call: &Call<'_>) -> reducer::Result<()> {
+    fn verify_live_grant(
+        &self,
+        call: &Call<'_>,
+        preparation: &context::Preparation,
+    ) -> reducer::Result<()> {
         if let Some(grant) = &self.live_grant {
             if grant.strict_token_ceiling {
                 return Err(Error::AgentDiagnostic(format!(
@@ -331,7 +337,7 @@ impl Subscription<'_> {
             if call.pin.ceiling.tokens == 0 {
                 return Err(afl_engine::storage::Error::Budget.into());
             }
-            grant.verify_active(call)?;
+            preparation.authority(grant.verify_active(call))?;
         }
         Ok(())
     }
@@ -406,6 +412,11 @@ impl Subscription<'_> {
             .ok_or_else(|| afl_engine::storage::Error::Budget.into())
     }
 
+    /// The bytes one call may send, which also bound the memory captured for it.
+    pub(in super::super) fn call_request_limit(&self, call: &Call<'_>) -> reducer::Result<usize> {
+        self.request_limit(self.input_limit(call)?)
+    }
+
     fn request_limit(&self, input_limit: u64) -> reducer::Result<usize> {
         let token_byte_bound =
             usize::try_from(input_limit.saturating_mul(super::MAX_BYTES_PER_INPUT_TOKEN))
@@ -416,6 +427,7 @@ impl Subscription<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_cli_turn(
         &self,
         call: &Call<'_>,
@@ -424,9 +436,10 @@ impl Subscription<'_> {
         input_limit: u64,
         request_limit: usize,
         schema_override: Option<&Value>,
+        preparation: &context::Preparation,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
         let config = &self.config;
-        self.verify_live_grant(call)?;
+        self.verify_live_grant(call, preparation)?;
         let prompt = messages(arguments, false)?
             .into_iter()
             .map(|message| message.content)
@@ -450,29 +463,28 @@ impl Subscription<'_> {
         let schema = serde_json::to_vec(active_schema)?;
         let total_request_bytes = prompt.len().saturating_add(schema.len());
         if total_request_bytes > request_limit {
-            return Err(Error::AgentDiagnostic(format!(
+            return Err(context::not_dispatched(Error::AgentDiagnostic(format!(
                 "[E_PROMPT_TOO_LARGE] provider `{}` prompt+schema ({total_request_bytes} bytes) exceeded request_limit ({request_limit} bytes)",
                 self.id
-            ))
-            .into());
+            ))));
         }
         if af_telemetry::redact::prompt_carries_auth_material(&prompt) {
-            return Err(Error::AgentDiagnostic(format!(
+            return Err(context::not_dispatched(Error::AgentDiagnostic(format!(
                 "[E_REDACT_AUTH_MATERIAL] provider `{}` prompt matched auth-material redaction filter (content redacted)",
                 self.id
-            ))
-            .into());
+            ))));
         }
         // The installed CLI owns credentials. AF never opens or copies its auth store.
         config
             .verify_installation()
-            .map_err(|err| reducer::Error::Reference(err.message))?;
+            .map_err(|error| context::not_dispatched(crate::lang::lifecycle::failure(error)))?;
         // Use the enrolled profile's private filesystem location, independent of a
         // caller's TMPDIR or a candidate checkout's project configuration.
         let scratch =
             tempfile::tempdir_in(&config.codex_home).map_err(|_| Error::ConfinementUnavailable)?;
         let schema_path = scratch.path().join("schema.json");
         fs::write(&schema_path, &schema).map_err(|_| Error::ConfinementUnavailable)?;
+        preparation.finish();
         let login = run_supervised_captured_bounded_until(
             self.command(scratch.path()).args(["login", "status"]),
             None,
@@ -510,7 +522,7 @@ impl Subscription<'_> {
 
         // Revalidate the exact bound grant after the login probe completes and before
         // materializing workspaces, extracting host auth, or launching inference.
-        if let Err(err) = self.verify_live_grant(call) {
+        if let Err(err) = self.verify_live_grant(call, preparation) {
             return Err(reducer::Error::ObservedProviderUsage {
                 source: Box::new(err),
                 usage: Allowance {
@@ -529,7 +541,13 @@ impl Subscription<'_> {
                 &config.executable,
                 config.code_mode_host_digest.as_deref(),
             )
-            .map_err(Error::AgentDiagnostic)?;
+            .map_err(|error| {
+                if error.unavailable {
+                    crate::lang::lifecycle::failure(error)
+                } else {
+                    Error::AgentDiagnostic(error.message).into()
+                }
+            })?;
         }
         let workspace = super::filesystem::materialize(
             arguments,
@@ -770,7 +788,7 @@ impl Subscription<'_> {
         // confinement probes, immediately before launching Codex inference.
         #[cfg(test)]
         run_before_final_grant_check_hook();
-        if let Err(err) = self.verify_live_grant(call) {
+        if let Err(err) = self.verify_live_grant(call, preparation) {
             if let Some(proxy) = _confined_guard.as_mut() {
                 let _ = proxy.shutdown_and_usage();
             }
@@ -1016,62 +1034,64 @@ impl Adapter for Subscription<'_> {
         call: &Call<'_>,
         _effect: &EffectRequest,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        super::require_mediated_tools(call)?;
-        let deadline = Instant::now()
-            .checked_add(call.timeout)
-            .ok_or(reducer::Error::Deadline)?;
-        let input_limit = self.input_limit(call)?;
-        let request_limit = self.request_limit(input_limit)?;
-        if let Some(implementer) = &self.config.codex_implementer {
-            let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
-            return implementer.dispatch_turns(
-                repository,
-                call,
-                call.arguments.clone(),
-                deadline,
+        context::prepare_then_run(call.cancellation, |preparation| {
+            super::require_mediated_tools(call)?;
+            let deadline = Instant::now()
+                .checked_add(call.timeout)
+                .ok_or(reducer::Error::Deadline)?;
+            let input_limit = self.input_limit(call)?;
+            let request_limit = self.request_limit(input_limit)?;
+            if let Some(implementer) = &self.config.codex_implementer {
+                let repository = self.local_git.ok_or(Error::InvalidDeclaration)?;
+                return implementer.dispatch_turns(
+                    repository,
+                    call,
+                    call.arguments.clone(),
+                    deadline,
+                    request_limit,
+                    |arguments, schema| {
+                        self.run_cli_turn(
+                            call,
+                            &arguments,
+                            deadline,
+                            input_limit,
+                            request_limit,
+                            schema,
+                            preparation,
+                        )
+                    },
+                );
+            }
+            let mut arguments = call.arguments.clone();
+            context::prepare_for_subscription(
+                self.id,
+                self.config.artifact_directory.as_deref(),
+                &mut arguments,
                 request_limit,
-                |arguments, schema| {
-                    self.run_cli_turn(
-                        call,
-                        &arguments,
-                        deadline,
-                        input_limit,
-                        request_limit,
-                        schema,
-                    )
-                },
-            );
-        }
-        let mut arguments = call.arguments.clone();
-        context::prepare_for_subscription(
-            self.id,
-            self.config.artifact_directory.as_deref(),
-            &mut arguments,
-            request_limit,
-            self.local_git.as_ref(),
-        )?;
-        context::append_captured_memory_snapshots_for_subscription(
-            self.id,
-            &mut arguments,
-            &call.memory_bindings,
-            &call.memory_snapshots,
-            request_limit,
-        )?;
-        match call.workspace_access {
-            Some("readonly") if !call.tools.is_empty() => {
-                if arguments
-                    .get("context")
-                    .and_then(|ctx| ctx.get("filesystem"))
-                    .is_some()
-                {
-                    return Err(Error::InvalidDeclaration.into());
-                }
-                let readonly_ws = self
-                    .config
-                    .readonly_workspace
-                    .as_deref()
-                    .ok_or(Error::InvalidDeclaration)?;
-                let derived_schema = match &self.config.result_schema {
+                self.local_git.as_ref(),
+            )?;
+            context::append_captured_memory_snapshots_for_subscription(
+                self.id,
+                &mut arguments,
+                &call.memory_bindings,
+                &call.memory_snapshots,
+                request_limit,
+            )?;
+            match call.workspace_access {
+                Some("readonly") if !call.tools.is_empty() => {
+                    if arguments
+                        .get("context")
+                        .and_then(|ctx| ctx.get("filesystem"))
+                        .is_some()
+                    {
+                        return Err(Error::InvalidDeclaration.into());
+                    }
+                    let readonly_ws = self
+                        .config
+                        .readonly_workspace
+                        .as_deref()
+                        .ok_or(Error::InvalidDeclaration)?;
+                    let derived_schema = match &self.config.result_schema {
                     Some(_) => None,
                     None => Some(super::json_schema_from_ir_type(call.result_type).map_err(
                         |msg| {
@@ -1082,53 +1102,66 @@ impl Adapter for Subscription<'_> {
                         },
                     )?),
                 };
-                let result_schema = self
-                    .config
-                    .result_schema
-                    .as_ref()
-                    .or(derived_schema.as_ref())
-                    .ok_or(Error::InvalidDeclaration)?;
-                let optional_wire_format = if derived_schema.is_some() {
-                    super::OptionalWireFormat::BareNullable
-                } else {
-                    super::OptionalWireFormat::Configured
-                };
-                let per_turn_ceiling = self
-                    .config
-                    .max_input_tokens
-                    .checked_add(self.config.max_output_tokens)
-                    .ok_or(afl_engine::storage::Error::Budget)?;
-                let max_turns =
-                    super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
-                        .map_err(|_| Error::InvalidDeclaration)?;
-                super::readonly_workspace::dispatch_turns_with_limit(
-                    readonly_ws,
+                    let result_schema = self
+                        .config
+                        .result_schema
+                        .as_ref()
+                        .or(derived_schema.as_ref())
+                        .ok_or(Error::InvalidDeclaration)?;
+                    let optional_wire_format = if derived_schema.is_some() {
+                        super::OptionalWireFormat::BareNullable
+                    } else {
+                        super::OptionalWireFormat::Configured
+                    };
+                    let per_turn_ceiling = self
+                        .config
+                        .max_input_tokens
+                        .checked_add(self.config.max_output_tokens)
+                        .ok_or(afl_engine::storage::Error::Budget)?;
+                    let max_turns =
+                        super::readonly_workspace::effective_turns(self.config.max_readonly_turns)
+                            .map_err(|_| Error::InvalidDeclaration)?;
+                    super::antigravity::verify_readonly_workspace(
+                        readonly_ws,
+                        self.config.allow_user_home,
+                    )
+                    .map_err(crate::lang::lifecycle::failure)?;
+                    super::readonly_workspace::dispatch_turns_with_limit(
+                        readonly_ws,
+                        call,
+                        arguments,
+                        result_schema,
+                        optional_wire_format,
+                        deadline,
+                        request_limit,
+                        per_turn_ceiling,
+                        max_turns,
+                        || self.verify_live_grant(call, preparation),
+                        |turn_args, schema| {
+                            self.run_cli_turn(
+                                call,
+                                &turn_args,
+                                deadline,
+                                input_limit,
+                                request_limit,
+                                schema,
+                                preparation,
+                            )
+                        },
+                    )
+                }
+                None | Some("none" | "readonly") => self.run_cli_turn(
                     call,
-                    arguments,
-                    result_schema,
-                    optional_wire_format,
+                    &arguments,
                     deadline,
+                    input_limit,
                     request_limit,
-                    per_turn_ceiling,
-                    max_turns,
-                    || self.verify_live_grant(call),
-                    |turn_args, schema| {
-                        self.run_cli_turn(
-                            call,
-                            &turn_args,
-                            deadline,
-                            input_limit,
-                            request_limit,
-                            schema,
-                        )
-                    },
-                )
+                    None,
+                    preparation,
+                ),
+                Some(_) => Err(Error::InvalidDeclaration.into()),
             }
-            None | Some("none" | "readonly") => {
-                self.run_cli_turn(call, &arguments, deadline, input_limit, request_limit, None)
-            }
-            Some(_) => Err(Error::InvalidDeclaration.into()),
-        }
+        })
     }
 }
 
@@ -1186,94 +1219,103 @@ fn placeholder_id_token_jwt() -> String {
 fn verify_codex_code_mode_host(
     codex_executable: &std::path::Path,
     admitted_digest: Option<&str>,
-) -> std::result::Result<(), String> {
+) -> Result<()> {
     let expected_digest = admitted_digest
         .filter(|d| {
             d.strip_prefix("sha256:")
                 .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         })
-        .ok_or_else(|| {
-            "E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid"
-                .to_owned()
-        })?;
-    let canonical_codex = std::fs::canonicalize(codex_executable).map_err(|_| {
-        format!(
-            "E_HELPER_BINARY_INVALID: cannot canonicalize codex executable `{}`",
-            codex_executable.display()
+        .ok_or_else(|| refused("E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid"))?;
+    let canonical_codex = host::canonicalize(codex_executable).map_err(|error| {
+        host_failure(
+            error,
+            format!(
+                "E_HELPER_BINARY_INVALID: cannot canonicalize codex executable `{}`",
+                codex_executable.display()
+            ),
         )
     })?;
     let dir = canonical_codex.parent().ok_or_else(|| {
-        "E_HELPER_BINARY_MISSING: codex executable has no canonical parent directory".to_owned()
+        refused("E_HELPER_BINARY_MISSING: codex executable has no canonical parent directory")
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir_meta = std::fs::metadata(dir).map_err(|_| {
-            format!(
-                "E_HELPER_BINARY_INVALID: cannot stat canonical parent `{}`",
-                dir.display()
+        let dir_meta = std::fs::metadata(dir).map_err(|error| {
+            host_failure(
+                error,
+                format!(
+                    "E_HELPER_BINARY_INVALID: cannot stat canonical parent `{}`",
+                    dir.display()
+                ),
             )
         })?;
         if dir_meta.uid() != 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: canonical parent `{}` must be root-owned",
                 dir.display()
-            ));
+            )));
         }
         if dir_meta.permissions().mode() & 0o022 != 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: canonical parent `{}` must not be group/world writable",
                 dir.display()
-            ));
+            )));
         }
     }
     let helper = dir.join("codex-code-mode-host");
-    let meta = std::fs::symlink_metadata(&helper).map_err(|_| {
-        format!(
-            "E_HELPER_BINARY_MISSING: required helper `{}` is absent",
-            helper.display()
+    let meta = std::fs::symlink_metadata(&helper).map_err(|error| {
+        host_failure(
+            error,
+            format!(
+                "E_HELPER_BINARY_MISSING: required helper `{}` is absent",
+                helper.display()
+            ),
         )
     })?;
     if !meta.file_type().is_file() {
-        return Err(format!(
+        return Err(refused(format!(
             "E_HELPER_BINARY_INVALID: `{}` must be a regular file (not a symlink/dir)",
             helper.display()
-        ));
+        )));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if meta.uid() != 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: `{}` must be root-owned",
                 helper.display()
-            ));
+            )));
         }
         let mode = meta.permissions().mode();
         if mode & 0o111 == 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: `{}` is not executable",
                 helper.display()
-            ));
+            )));
         }
         if mode & 0o022 != 0 {
-            return Err(format!(
+            return Err(refused(format!(
                 "E_HELPER_BINARY_INVALID: `{}` must not be writable by group or other",
                 helper.display()
-            ));
+            )));
         }
     }
-    let bytes = std::fs::read(&helper).map_err(|_| {
-        format!(
-            "E_HELPER_BINARY_INVALID: failed reading `{}` for digest verification",
-            helper.display()
+    let bytes = std::fs::read(&helper).map_err(|error| {
+        host_failure(
+            error,
+            format!(
+                "E_HELPER_BINARY_INVALID: failed reading `{}` for digest verification",
+                helper.display()
+            ),
         )
     })?;
     if super::digest(&bytes) != expected_digest {
-        return Err(format!(
+        return Err(refused(format!(
             "E_HELPER_BINARY_INVALID: `{}` SHA-256 digest does not match admitted digest",
             helper.display()
-        ));
+        )));
     }
     Ok(())
 }
@@ -1685,10 +1727,34 @@ fn known_interpreter(token: &str) -> Option<&'static str> {
         .find(|&name| name == token)
 }
 
+fn interpreter_resolvable(directories: &[&str], cmd: &str) -> Result<bool> {
+    let mut unreadable = None;
+    for directory in directories {
+        match fs::metadata(Path::new(directory).join(cmd)) {
+            Ok(metadata) if metadata.is_file() && metadata.mode() & 0o111 != 0 => return Ok(true),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => unreadable = Some(error),
+        }
+    }
+    match unreadable {
+        Some(error) => {
+            let message = format!("checking the interpreter of the Codex executable: {error}");
+            // Any broken host directory can be repaired, even a symlink loop.
+            Err(host_failure(io::ErrorKind::Other.into(), message))
+        }
+        None => Ok(false),
+    }
+}
+
 fn check_shebang_resolvable(executable: &Path) -> Result<()> {
     let mut file = crate::lang::lifecycle::open_regular(executable)?;
     let mut header = [0u8; 128];
-    let len = file.read(&mut header).map_err(refused)?;
+    let len = file.read(&mut header).map_err(io_failure)?;
     let bytes = &header[..len];
     let Some(rest) = bytes.strip_prefix(b"#!") else {
         return Ok(());
@@ -1713,19 +1779,19 @@ fn check_shebang_resolvable(executable: &Path) -> Result<()> {
     if cmd.starts_with('-') || cmd.contains('=') || cmd.contains('/') || tokens.next().is_some() {
         return Ok(());
     }
-    let resolvable = ["/usr/bin", "/bin"].iter().any(|dir| {
-        fs::metadata(Path::new(dir).join(cmd))
-            .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
-    });
-    if !resolvable {
+    if !interpreter_resolvable(&["/usr/bin", "/bin"], cmd)? {
         let safe_cmd = match known_interpreter(cmd) {
             Some(known) => format!("`{known}`"),
             None => "the requested interpreter".to_owned(),
         };
-        return Err(refused(format!(
-            "AFL Codex subscription executable '{}' uses a `/usr/bin/env` shebang, but {safe_cmd} is not available under restricted PATH=/usr/bin:/bin. {NATIVE_CODEX_HINT}",
-            executable.display(),
-        )));
+        // An interpreter can be installed again, so its absence at dispatch is a host failure.
+        return Err(host_failure(
+            io::ErrorKind::NotFound.into(),
+            format!(
+                "AFL Codex subscription executable '{}' uses a `/usr/bin/env` shebang, but {safe_cmd} is not available under restricted PATH=/usr/bin:/bin. {NATIVE_CODEX_HINT}",
+                executable.display(),
+            ),
+        ));
     }
     Ok(())
 }
@@ -2133,8 +2199,12 @@ fn codex_subscription_refuses_token_budgeted_grant_before_launch_and_enforces_re
         .unwrap_err();
     assert!(matches!(
         mixed_err,
-        reducer::Error::Connector(Error::AgentDiagnostic(message))
-            if message.contains("filesystem mounts alone")
+        reducer::Error::NotDispatched(source)
+            if matches!(
+                &*source,
+                reducer::Error::Connector(Error::AgentDiagnostic(message))
+                    if message.contains("filesystem mounts alone")
+            )
     ));
     assert!(
         !launch_log.exists(),
@@ -2152,7 +2222,24 @@ fn shebang_precheck_skips_ambiguous_env_option_forms() {
 
     let missing = dir.path().join("env-missing");
     fs::write(&missing, "#!/usr/bin/env nonexistent_afl_interp_999\n").unwrap();
-    assert!(check_shebang_resolvable(&missing).is_err());
+    // The run was admitted with this interpreter, so losing it must leave the run resumable.
+    let resumable = |failure| {
+        let error = context::prepare_then_run(&std::sync::atomic::AtomicBool::new(false), |_| {
+            Err::<(), _>(crate::lang::lifecycle::failure(failure))
+        })
+        .unwrap_err();
+        assert!(matches!(&error, reducer::Error::NotDispatched(source)
+            if matches!(**source, reducer::Error::HostUnavailable(_)) && source.stops_teardown()));
+    };
+    resumable(check_shebang_resolvable(&missing).unwrap_err());
+
+    let unreadable = "x".repeat(300);
+    resumable(interpreter_resolvable(&["/usr/bin"], &unreadable).unwrap_err());
+    let directory = dir.path().to_str().unwrap();
+    std::os::unix::fs::symlink("looped", dir.path().join("looped")).unwrap();
+    resumable(interpreter_resolvable(&[directory], "looped").unwrap_err());
+    // A directory that can be read still decides.
+    assert!(!interpreter_resolvable(&[directory], "absent").unwrap());
 }
 
 #[cfg(test)]

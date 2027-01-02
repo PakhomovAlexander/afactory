@@ -47,7 +47,7 @@ impl Reducer<'_> {
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &mut State,
-        journal: &mut Option<Journal<'_, '_>>,
+        journal: &mut Option<Journal<'_, '_, '_>>,
     ) -> Result<Control> {
         let watch = &step.operands["watch"];
         let watch_op = string(&watch["operation"])?;
@@ -116,31 +116,44 @@ impl Reducer<'_> {
         let until_expr = (!step.operands["until"].is_null()).then_some(&step.operands["until"]);
         let until_uses_event = step.operands["until_uses_event"].as_bool().unwrap_or(false);
         let monitor_frame = state.frame(step.path)?;
+        let mut restored_epochs = 0;
 
         loop {
             let epoch = {
                 let j = journal.as_mut().expect("verified execution journal");
                 let exec = j.execution.as_ref().expect("verified execution");
-                match j.store.monitor_epoch(j.run_id, &monitor_frame)? {
-                    Some(existing) => existing,
-                    None => {
-                        let _ = exec.time(j.store)?;
-                        let now = exec.host.clock()?.evidence;
-                        validate_poll_clock(&now)?;
-                        let anchor_boot_ns =
-                            now.boot_ms.checked_mul(1_000_000).ok_or(Error::Deadline)?;
-                        j.store.init_monitor_epoch(
-                            j.run_id,
-                            &monitor_frame,
-                            mode,
-                            &now.boot_id,
-                            anchor_boot_ns,
-                            now.utc_upper_ms,
-                            now.utc_lower_ms,
-                        )?
-                    }
-                }
+                let run_id = j.run_id;
+                j.store
+                    .with(|store| match store.monitor_epoch(run_id, &monitor_frame)? {
+                        Some(existing) => Ok::<_, Error>(existing),
+                        None => {
+                            let _ = exec.time(store)?;
+                            let now = exec.host.clock()?.evidence;
+                            validate_poll_clock(&now)?;
+                            let anchor_boot_ns =
+                                now.boot_ms.checked_mul(1_000_000).ok_or(Error::Deadline)?;
+                            Ok(store.init_monitor_epoch(
+                                run_id,
+                                &monitor_frame,
+                                mode,
+                                &now.boot_id,
+                                anchor_boot_ns,
+                                now.utc_upper_ms,
+                                now.utc_lower_ms,
+                            )?)
+                        }
+                    })?
             };
+
+            let j = journal.as_mut().expect("verified execution journal");
+            let run_id = j.run_id;
+            for index in restored_epochs..epoch.diff_epoch {
+                let frame = FrameKey::new(format!("{}@{index}", monitor_frame.as_str()))?;
+                if let Some(bytes) = j.store.with(|store| store.checkpoint(run_id, &frame))? {
+                    j.restore_registrations(&bytes)?;
+                }
+            }
+            restored_epochs = epoch.diff_epoch;
 
             match epoch.phase {
                 MonitorPhase::Completed => {
@@ -148,11 +161,22 @@ impl Reducer<'_> {
                 }
                 MonitorPhase::Phase1Idle => {
                     let j = journal.as_mut().expect("verified execution journal");
+                    let poll_frame = FrameKey::new(format!(
+                        "{}#poll@{}",
+                        monitor_frame.as_str(),
+                        epoch.poll_count
+                    ))?;
+                    j.replay_body_failure(&poll_frame)?;
                     let exec = j.execution.as_ref().expect("verified execution");
-                    exec.time(j.store)?;
-                    if let Some(schedule) = &epoch.next_poll_at
-                        && !poll_is_due(schedule, &exec.host.clock()?.evidence)?
-                    {
+                    let due = j.store.with(|store| {
+                        exec.time(store)?;
+                        if let Some(schedule) = &epoch.next_poll_at {
+                            poll_is_due(schedule, &exec.host.clock()?.evidence)
+                        } else {
+                            Ok(true)
+                        }
+                    })?;
+                    if !due && let Some(schedule) = &epoch.next_poll_at {
                         return Err(Error::WaitingMonitor(MonitorWait {
                             frame_key: monitor_frame,
                             poll_count: epoch.poll_count,
@@ -167,8 +191,8 @@ impl Reducer<'_> {
                         self,
                         watch,
                         state,
-                        &monitor_frame,
-                        &epoch,
+                        poll_frame,
+                        (&monitor_frame, &epoch),
                         j,
                         |utc_hi, retries| {
                             if let Some(contract) = contract {
@@ -209,16 +233,19 @@ impl Reducer<'_> {
 
                                 if external_until {
                                     let j = journal.as_mut().expect("verified execution journal");
-                                    j.store.commit_monitor_quiet_poll(
-                                        j.run_id,
-                                        &monitor_frame,
-                                        epoch.poll_count,
-                                        true,
-                                        &digest,
-                                        cursor_utc_ms,
-                                        None,
-                                        Some((MonitorOutcome::Succeeded, None)),
-                                    )?;
+                                    let run_id = j.run_id;
+                                    j.store.with(|store| {
+                                        store.commit_monitor_quiet_poll(
+                                            run_id,
+                                            &monitor_frame,
+                                            epoch.poll_count,
+                                            true,
+                                            &digest,
+                                            cursor_utc_ms,
+                                            None,
+                                            Some((MonitorOutcome::Succeeded, None)),
+                                        )
+                                    })?;
                                     return Ok(Control::Next);
                                 }
 
@@ -226,16 +253,19 @@ impl Reducer<'_> {
                                     let (outcome, reason) =
                                         self.eval_exhaust(&step.operands["on_exhaust"], state)?;
                                     let j = journal.as_mut().expect("verified execution journal");
-                                    j.store.commit_monitor_quiet_poll(
-                                        j.run_id,
-                                        &monitor_frame,
-                                        epoch.poll_count,
-                                        true,
-                                        &digest,
-                                        cursor_utc_ms,
-                                        None,
-                                        Some((outcome, Some(&reason))),
-                                    )?;
+                                    let run_id = j.run_id;
+                                    j.store.with(|store| {
+                                        store.commit_monitor_quiet_poll(
+                                            run_id,
+                                            &monitor_frame,
+                                            epoch.poll_count,
+                                            true,
+                                            &digest,
+                                            cursor_utc_ms,
+                                            None,
+                                            Some((outcome, Some(&reason))),
+                                        )
+                                    })?;
                                     return Ok(outcome_to_control(outcome, reason));
                                 }
 
@@ -243,29 +273,51 @@ impl Reducer<'_> {
                                     epoch.poll_count.checked_add(1).ok_or(Error::Deadline)?;
                                 let j = journal.as_mut().expect("verified execution journal");
                                 let exec = j.execution.as_ref().expect("verified execution");
-                                exec.time(j.store)?;
-                                let next_at = compute_next_poll_at(
-                                    &epoch,
-                                    next_poll_index,
-                                    every_ms,
-                                    &exec.host.clock()?.evidence,
-                                    exec.pin.max_slew_ppm,
-                                )?;
-                                j.store.commit_monitor_quiet_poll(
-                                    j.run_id,
-                                    &monitor_frame,
-                                    epoch.poll_count,
-                                    true,
-                                    &digest,
-                                    cursor_utc_ms,
-                                    Some(&next_at),
-                                    None,
-                                )?;
+                                let run_id = j.run_id;
+                                j.store.with(|store| {
+                                    exec.time(store)?;
+                                    let next_at = compute_next_poll_at(
+                                        &epoch,
+                                        next_poll_index,
+                                        every_ms,
+                                        &exec.host.clock()?.evidence,
+                                        exec.pin.max_slew_ppm,
+                                    )?;
+                                    Ok::<_, Error>(store.commit_monitor_quiet_poll(
+                                        run_id,
+                                        &monitor_frame,
+                                        epoch.poll_count,
+                                        true,
+                                        &digest,
+                                        cursor_utc_ms,
+                                        Some(&next_at),
+                                        None,
+                                    )?)
+                                })?;
                             } else {
                                 // Non-empty diff: atomic Phase-1 -> Phase-2 handoff in one SQLite txn.
                                 let j = journal.as_mut().expect("verified execution journal");
-                                j.store.commit_monitor_diff(
-                                    j.run_id,
+                                let run_id = j.run_id;
+                                j.store.with(|store| {
+                                    store.commit_monitor_diff(
+                                        run_id,
+                                        &monitor_frame,
+                                        epoch.poll_count,
+                                        epoch.diff_epoch,
+                                        &digest,
+                                        cursor_utc_ms,
+                                        &digest,
+                                        &ev_bytes,
+                                    )
+                                })?;
+                            }
+                        }
+                        MonitorMode::OnTick => {
+                            let j = journal.as_mut().expect("verified execution journal");
+                            let run_id = j.run_id;
+                            j.store.with(|store| {
+                                store.commit_monitor_diff(
+                                    run_id,
                                     &monitor_frame,
                                     epoch.poll_count,
                                     epoch.diff_epoch,
@@ -273,21 +325,8 @@ impl Reducer<'_> {
                                     cursor_utc_ms,
                                     &digest,
                                     &ev_bytes,
-                                )?;
-                            }
-                        }
-                        MonitorMode::OnTick => {
-                            let j = journal.as_mut().expect("verified execution journal");
-                            j.store.commit_monitor_diff(
-                                j.run_id,
-                                &monitor_frame,
-                                epoch.poll_count,
-                                epoch.diff_epoch,
-                                &digest,
-                                cursor_utc_ms,
-                                &digest,
-                                &ev_bytes,
-                            )?;
+                                )
+                            })?;
                         }
                     }
                 }
@@ -295,11 +334,11 @@ impl Reducer<'_> {
                     let ev_bytes = epoch
                         .ev_payload
                         .as_ref()
-                        .ok_or(Error::Invalid("missing monitor ev_payload"))?;
+                        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
                     let ev_ref = epoch
                         .ev_payload_ref
                         .as_deref()
-                        .ok_or(Error::Invalid("missing monitor ev_payload_ref"))?;
+                        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
                     if hash(ev_bytes) != ev_ref {
                         return Err(Error::Invalid("monitor ev_payload digest mismatch"));
                     }
@@ -313,33 +352,35 @@ impl Reducer<'_> {
                         .values
                         .insert(event_binding.to_owned(), ev_value);
 
-                    if let Some(handler_path) = handler_path {
-                        match self.block(ops, handler_path, &mut phase2_state, journal)? {
-                            Control::Next => {}
-                            Control::Cancelled(reason) => {
-                                let j = journal.as_mut().expect("verified execution journal");
-                                j.store.complete_monitor_phase2(
-                                    j.run_id,
-                                    &monitor_frame,
-                                    epoch.diff_epoch,
-                                    None,
-                                    Some((MonitorOutcome::Cancelled, Some(&reason))),
-                                )?;
-                                return Ok(Control::Cancelled(reason));
-                            }
-                            Control::Escalated(reason) => {
-                                let j = journal.as_mut().expect("verified execution journal");
-                                j.store.complete_monitor_phase2(
-                                    j.run_id,
-                                    &monitor_frame,
-                                    epoch.diff_epoch,
-                                    None,
-                                    Some((MonitorOutcome::Escalated, Some(&reason))),
-                                )?;
-                                return Ok(Control::Escalated(reason));
-                            }
-                            _ => return Err(Error::Invalid("monitor on_event exit")),
-                        }
+                    let j = journal.as_mut().expect("verified execution journal");
+                    let registration_start = j.registration_counts();
+                    let exit = match handler_path {
+                        Some(path) => self.block(ops, path, &mut phase2_state, journal)?,
+                        None => Control::Next,
+                    };
+                    let j = journal.as_mut().expect("verified execution journal");
+                    let registrations = j.checkpoint_registrations(registration_start)?;
+                    let epoch_frame = phase2_state.frame(step.path)?;
+                    let checkpoint = registrations.as_deref().map(|bytes| (&epoch_frame, bytes));
+                    let terminal = match exit {
+                        Control::Next => None,
+                        Control::Cancelled(reason) => Some((MonitorOutcome::Cancelled, reason)),
+                        Control::Escalated(reason) => Some((MonitorOutcome::Escalated, reason)),
+                        _ => return Err(Error::Invalid("monitor on_event exit")),
+                    };
+                    if let Some((outcome, reason)) = terminal {
+                        let run_id = j.run_id;
+                        j.store.with(|store| {
+                            store.complete_monitor_phase2_with_checkpoint(
+                                run_id,
+                                &monitor_frame,
+                                epoch.diff_epoch,
+                                None,
+                                Some((outcome, Some(&reason))),
+                                checkpoint,
+                            )
+                        })?;
+                        return Ok(outcome_to_control(outcome, reason));
                     }
 
                     let until_satisfied =
@@ -358,13 +399,17 @@ impl Reducer<'_> {
 
                     if until_satisfied {
                         let j = journal.as_mut().expect("verified execution journal");
-                        j.store.complete_monitor_phase2(
-                            j.run_id,
-                            &monitor_frame,
-                            epoch.diff_epoch,
-                            None,
-                            Some((MonitorOutcome::Succeeded, None)),
-                        )?;
+                        let run_id = j.run_id;
+                        j.store.with(|store| {
+                            store.complete_monitor_phase2_with_checkpoint(
+                                run_id,
+                                &monitor_frame,
+                                epoch.diff_epoch,
+                                None,
+                                Some((MonitorOutcome::Succeeded, None)),
+                                checkpoint,
+                            )
+                        })?;
                         return Ok(Control::Next);
                     }
 
@@ -372,33 +417,42 @@ impl Reducer<'_> {
                         let (outcome, reason) =
                             self.eval_exhaust(&step.operands["on_exhaust"], state)?;
                         let j = journal.as_mut().expect("verified execution journal");
-                        j.store.complete_monitor_phase2(
-                            j.run_id,
-                            &monitor_frame,
-                            epoch.diff_epoch,
-                            None,
-                            Some((outcome, Some(&reason))),
-                        )?;
+                        let run_id = j.run_id;
+                        j.store.with(|store| {
+                            store.complete_monitor_phase2_with_checkpoint(
+                                run_id,
+                                &monitor_frame,
+                                epoch.diff_epoch,
+                                None,
+                                Some((outcome, Some(&reason))),
+                                checkpoint,
+                            )
+                        })?;
                         return Ok(outcome_to_control(outcome, reason));
                     }
 
                     let j = journal.as_mut().expect("verified execution journal");
                     let exec = j.execution.as_ref().expect("verified execution");
-                    exec.time(j.store)?;
-                    let next_at = compute_next_poll_at(
-                        &epoch,
-                        epoch.poll_count,
-                        every_ms,
-                        &exec.host.clock()?.evidence,
-                        exec.pin.max_slew_ppm,
-                    )?;
-                    j.store.complete_monitor_phase2(
-                        j.run_id,
-                        &monitor_frame,
-                        epoch.diff_epoch,
-                        Some(&next_at),
-                        None,
-                    )?;
+                    let run_id = j.run_id;
+                    j.store.with(|store| {
+                        exec.time(store)?;
+                        let next_at = compute_next_poll_at(
+                            &epoch,
+                            epoch.poll_count,
+                            every_ms,
+                            &exec.host.clock()?.evidence,
+                            exec.pin.max_slew_ppm,
+                        )?;
+                        Ok::<_, Error>(store.complete_monitor_phase2_with_checkpoint(
+                            run_id,
+                            &monitor_frame,
+                            epoch.diff_epoch,
+                            Some(&next_at),
+                            None,
+                            checkpoint,
+                        )?)
+                    })?;
+                    restored_epochs = completed_events;
                 }
             }
         }
@@ -409,7 +463,7 @@ impl Reducer<'_> {
         until_expr: Option<&Value>,
         until_uses_event: bool,
         state: &State,
-        journal: &Option<Journal<'_, '_>>,
+        journal: &Option<Journal<'_, '_, '_>>,
     ) -> Result<bool> {
         let Some(expr) = until_expr else {
             return Ok(false);
@@ -428,7 +482,7 @@ impl Reducer<'_> {
         &self,
         until_expr: Option<&Value>,
         phase2_state: &State,
-        journal: &Option<Journal<'_, '_>>,
+        journal: &Option<Journal<'_, '_, '_>>,
     ) -> Result<bool> {
         let Some(expr) = until_expr else {
             return Ok(false);
@@ -452,9 +506,7 @@ impl Reducer<'_> {
 }
 
 fn completed_control(epoch: &MonitorEpochState) -> Result<Control> {
-    let outcome = epoch
-        .outcome
-        .ok_or(Error::Invalid("completed monitor outcome"))?;
+    let outcome = epoch.outcome.ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
     let reason = epoch
         .outcome_reason
         .clone()
@@ -503,13 +555,13 @@ fn compute_next_poll_at(
     let boot_id = epoch
         .anchor_boot_id
         .clone()
-        .ok_or(Error::Invalid("monitor anchor_boot_id"))?;
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
     let anchor_boot_ns = epoch
         .anchor_boot_ns
-        .ok_or(Error::Invalid("monitor anchor_boot_ns"))?;
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
     let anchor_utc_ms = epoch
         .anchor_utc_ms
-        .ok_or(Error::Invalid("monitor anchor_utc_ms"))?;
+        .ok_or(Error::Invalid(super::RECORDED_SHAPE))?;
     let elapsed_ms = if now.boot_id == boot_id {
         now.boot_ms
             .checked_sub(anchor_boot_ns / 1_000_000)

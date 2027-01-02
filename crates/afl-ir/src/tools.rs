@@ -171,6 +171,7 @@ pub(crate) fn validate_ir_call(value: &Json, contract: Option<&str>) -> bool {
         && (accepts.is_empty() || value.get("memory").is_none())
 }
 
+#[derive(Clone)]
 pub(crate) enum ToolName {
     Binding(ToolChoice),
     List(Vec<ToolChoice>),
