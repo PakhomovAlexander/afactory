@@ -5723,6 +5723,386 @@ sys.exit(proc.returncode)
             self.assertFalse(sc05_rep["compile"]["passed"])
             self.assertIn("workflow source tool_contract", sc05_rep["compile"]["error"] or "")
 
+    def test_compile_and_json_validators_enforce_rust_int_range_bounds(self):
+        sc01 = HARNESS.SCENARIOS[0]
+        suite01, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc01, 1)
+        self.assertIsNotNone(suite01)
+        u64_max = (1 << 64) - 1
+        u64_over = 1 << 64
+        i64_min = -(1 << 63)
+        i64_under = -(1 << 63) - 1
+
+        def _compile_with_ir(ir_obj: dict[str, Any]) -> dict[str, Any]:
+            ir_copy = dict(ir_obj)
+            ir_copy["ir_digest"] = ""
+            # Compute matching digest using Python json.dumps (which accepts big ints)
+            # to prove validator rejects out-of-range ints EVEN when ir_digest matches!
+            raw_ir_bytes = json.dumps(
+                ir_copy, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            digest = HARNESS.sha256_bytes(raw_ir_bytes)
+            ir_copy["ir_digest"] = digest
+            closure, closure_digest = _make_valid_lock_closure(suite01.workflow_sha256)
+            return {
+                "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
+                "ir": ir_copy,
+                "source_map": {
+                    "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
+                    "source_digest": suite01.workflow_sha256,
+                    "ir_digest": digest,
+                    "spans": {},
+                },
+                "source": suite01.workflow_source,
+                "closure": closure,
+                "package_files": {},
+                "closure_digest": closure_digest,
+            }
+
+        base_ir, _ = _make_valid_identity_ir(sc01.afl)
+
+        # 1. Exact boundary values (i64::MIN and u64::MAX) in input default, range, and opcode operand PASS.
+        ok_ir = {
+            **base_ir,
+            "inputs": [
+                {
+                    "name": "x",
+                    "type": {"kind": "int"},
+                    "range": [i64_min, u64_max],
+                    "within": None,
+                    "default": {"v": u64_max, "neg": i64_min},
+                }
+            ],
+            "opcodes": [
+                {
+                    "path": "outputs",
+                    "op": "outputs",
+                    "operands": [{"max_u64": u64_max, "min_i64": i64_min}],
+                }
+            ],
+        }
+        res_ok = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(_compile_with_ir(ok_ir))), suite01
+        )
+        self.assertTrue(res_ok["passed"], res_ok)
+
+        # 2. u64::MAX + 1 and i64::MIN - 1 in input default, input range, and opcode operand FAIL
+        #    even with matching recomputed digest.
+        for label, bad_val in (("u64_over", u64_over), ("i64_under", i64_under)):
+            for loc_name, mutated_ir in (
+                (
+                    "input_default",
+                    {
+                        **base_ir,
+                        "inputs": [
+                            {
+                                "name": "x",
+                                "type": {"kind": "int"},
+                                "range": None,
+                                "within": None,
+                                "default": {"v": bad_val},
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "input_range",
+                    {
+                        **base_ir,
+                        "inputs": [
+                            {
+                                "name": "x",
+                                "type": {"kind": "int"},
+                                "range": [0, bad_val],
+                                "within": None,
+                                "default": None,
+                            }
+                        ],
+                    },
+                ),
+                (
+                    "opcode_operand",
+                    {
+                        **base_ir,
+                        "opcodes": [
+                            {"path": "outputs", "op": "outputs", "operands": [{"n": bad_val}]}
+                        ],
+                    },
+                ),
+            ):
+                with self.subTest(bound=label, loc=loc_name):
+                    res_bad = HARNESS.validate_compile_output(
+                        _make_cmd_result(json.dumps(_compile_with_ir(mutated_ir))), suite01
+                    )
+                    self.assertFalse(res_bad["passed"], res_bad)
+                    self.assertIn("outside Rust [i64::MIN, u64::MAX] range", res_bad["error"] or "")
+
+        # 3. Direct validate_and_hash_identity_ir also rejects u64::MAX + 1 and i64::MIN - 1.
+        bad_direct = {
+            **base_ir,
+            "opcodes": [{"path": "outputs", "op": "outputs", "operands": [{"n": u64_over}]}],
+        }
+        with self.assertRaisesRegex(ValueError, r"outside Rust \[i64::MIN, u64::MAX\] range"):
+            HARNESS.validate_and_hash_identity_ir(bad_direct, "compile")
+
+        # 4. scaffold-mocks rejects out-of-range ints inside mocks and non-object mock templates.
+        _, valid_digest = _make_valid_identity_ir(sc01.afl)
+        for label, bad_mocks in (
+            ("u64_over", {"step_a": {"n": u64_over}}),
+            ("i64_under", {"step_a": {"n": i64_under}}),
+            ("non_dict_entry", {"step_a": "not-an-object"}),
+        ):
+            with self.subTest(scaffold_bad=label):
+                scaf = HARNESS.validate_scaffold_mocks_output(
+                    _make_cmd_result(
+                        json.dumps([{"source": sc01.afl, "ir_digest": valid_digest, "mocks": bad_mocks}])
+                    ),
+                    sc01,
+                    valid_digest,
+                )
+                self.assertFalse(scaf["passed"], scaf)
+
+        # 5. load_expected_suite rejects out-of-range ints nested inside case inputs / outputs.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dir = Path(tmp) / "suite"
+            _copy_writable_tree(GOLDEN_DIR, bad_dir)
+            sim_path = bad_dir / sc01.sim
+            base_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+            for label, bad_val in (("u64_over", u64_over), ("i64_under", i64_under)):
+                with self.subTest(fixture_int=label):
+                    mutated = json.loads(json.dumps(base_doc))
+                    mutated["cases"][0]["inputs"]["huge"] = bad_val
+                    sim_path.write_text(json.dumps(mutated), encoding="utf-8")
+                    s, summ = HARNESS.load_expected_suite(bad_dir, sc01, 1)
+                    self.assertIsNone(s)
+                    self.assertFalse(summ["passed"])
+                    self.assertIn("outside Rust [i64::MIN, u64::MAX] range", summ["error"] or "")
+
+    def test_serde_json_float_serialization_and_ir_digest_matching(self):
+        # 1. Verify exact Rust serde_json 1.0.151 (zmij 1.0.23) float spelling across all regimes.
+        float_vectors = [
+            (0.0, "0.0"),
+            (-0.0, "-0.0"),
+            (1.0, "1.0"),
+            (-1.0, "-1.0"),
+            (0.1, "0.1"),
+            (1e-4, "0.0001"),
+            (1e-5, "0.00001"),
+            (1.5e-5, "0.000015"),
+            (1e-6, "1e-6"),
+            (1e-7, "1e-7"),
+            (-1e-7, "-1e-7"),
+            (1e-10, "1e-10"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1e+16"),
+            (1e21, "1e+21"),
+            (-1.25e21, "-1.25e+21"),
+            (5e-324, "5e-324"),
+            (2.2250738585072004e-308, "2.2250738585072004e-308"),
+            (5.444310685350916e14, "544431068535091.6"),
+            (1.7976931348623157e308, "1.7976931348623157e+308"),
+        ]
+        for val, expected in float_vectors:
+            with self.subTest(val=val):
+                self.assertEqual(HARNESS._format_serde_json_float(val), expected)
+                self.assertEqual(HARNESS._dumps_serde_json(val), expected)
+
+        # 2. Prove Python json.dumps disagrees on 1e-7 / 1e-5 while validate_compile_output
+        #    accepts a real Rust serde_json-digested IR containing 1e-7, 1e-5, -1e-7, 1e21, -0.0!
+        self.assertEqual(json.dumps(1e-7), "1e-07")
+        self.assertEqual(json.dumps(1e-5), "1e-05")
+        sc01 = HARNESS.SCENARIOS[0]
+        suite01, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc01, 1)
+        self.assertIsNotNone(suite01)
+
+        # Construct the exact wire bytes that Rust serde_json::to_vec(&ir) produces (ir_digest="")
+        rust_ir_empty_digest_json = (
+            '{"schema":"afl/ir@7","afl_version":1,"workflow_id":"golden_01_parallel_research",'
+            '"ir_digest":"","inputs":[],"outputs":[],"opcodes":[{"path":"outputs","op":"outputs",'
+            '"operands":[{"tiny":1e-7,"neg_tiny":-1e-7,"five":0.00001,"big":1e+21,"neg_zero":-0.0,"zero":0.0}]}],'
+            '"edges":[],"opt_mode":"none"}'
+        )
+        rust_digest = HARNESS.sha256_bytes(rust_ir_empty_digest_json.encode("utf-8"))
+        # Confirm Python json.dumps on the parsed dict would have produced a DIFFERENT digest
+        parsed_ir = json.loads(rust_ir_empty_digest_json)
+        py_digest = HARNESS.sha256_bytes(
+            json.dumps(parsed_ir, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        )
+        self.assertNotEqual(rust_digest, py_digest)
+
+        parsed_ir["ir_digest"] = rust_digest
+        closure, closure_digest = _make_valid_lock_closure(suite01.workflow_sha256)
+        compile_payload = {
+            "schema": HARNESS.EXPECTED_COMPILATION_SCHEMA,
+            "ir": parsed_ir,
+            "source_map": {
+                "schema": HARNESS.EXPECTED_SOURCEMAP_SCHEMA,
+                "source_digest": suite01.workflow_sha256,
+                "ir_digest": rust_digest,
+                "spans": {},
+            },
+            "source": suite01.workflow_source,
+            "closure": closure,
+            "package_files": {},
+            "closure_digest": closure_digest,
+        }
+        res = HARNESS.validate_compile_output(
+            _make_cmd_result(json.dumps(compile_payload)), suite01
+        )
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(res["ir_digest"], rust_digest)
+
+        # 3. Iterative _dumps_serde_json handles depth 128 and rejects depth 129 cleanly without RecursionError.
+        deep_ok: Any = 1
+        for _ in range(HARNESS.MAX_JSON_DEPTH):
+            deep_ok = [deep_ok]
+        self.assertEqual(
+            HARNESS._dumps_serde_json(deep_ok),
+            "[" * HARNESS.MAX_JSON_DEPTH + "1" + "]" * HARNESS.MAX_JSON_DEPTH,
+        )
+        deep_bad = [deep_ok]
+        with self.assertRaisesRegex(ValueError, "nesting depth"):
+            HARNESS._dumps_serde_json(deep_bad)
+
+    def test_load_expected_suite_deep_rust_contract_validation(self):
+        sc01 = HARNESS.SCENARIOS[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "suite"
+            _copy_writable_tree(GOLDEN_DIR, work_dir)
+            sim_path = work_dir / sc01.sim
+            base_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+
+            # 1. Positive: full valid fixture exercising EVERY optional trust, run_meta, mock,
+            #    bytestore_fixtures, cumulative_diff_proofs, and expect field passes!
+            rich_doc = json.loads(json.dumps(base_doc))
+            rich_doc["policy"]["max_dev_rounds"] = 3
+            rich_doc["policy"]["custom_str"] = "ok"
+            rich_doc["trust"]["identity_directory"] = {"alice": "principal:alice@afactory.example"}
+            rich_doc["trust"]["payee_directory"] = {"vendor": "principal:vendor@afactory.example"}
+            rich_doc["trust"]["grant_delegations"] = {
+                "notify_grant": {
+                    "authority_group": "maintainers",
+                    "allowed_ops": ["@std/notify@1.send@1"],
+                    "max_sends": 2,
+                    "scope_keys": ["issue_id"],
+                }
+            }
+            c0 = rich_doc["cases"][0]
+            c0["run_meta"]["requested_by"] = "principal:alice@afactory.example"
+            c0["run_meta"]["requester_attestation"] = {
+                "nonce": "n-1",
+                "verified": True,
+                "status": "ok",
+            }
+            c0["bytestore_fixtures"] = {"blob1": "abc"}
+            diff_digest = "sha256:" + "a" * 64
+            c0["cumulative_diff_proofs"] = {
+                diff_digest: {
+                    "schema": "afl/sim-cumulative-diff@2",
+                    "repo": "PakhomovAlexander/afactory",
+                    "base_sha": "sha1:" + "b" * 40,
+                    "head_sha": "sha1:" + "c" * 40,
+                    "objects": {
+                        "sha1:" + "c" * 40: {"kind": "blob", "data": "aGVsbG8"}
+                    },
+                }
+            }
+            first_mock_key = next(iter(c0["mocks"]))
+            c0["mocks"][first_mock_key]["latency_ms"] = 10
+            c0["mocks"][first_mock_key]["present"] = True
+            c0["mocks"][first_mock_key]["settled_observations"] = {"released": True}
+            c0["mocks"][first_mock_key]["decision_proof"] = {
+                "schema": "afl/sim-decision-proof@2",
+                "signatures": {"principal:alice@afactory.example": "sig"},
+            }
+            c0["expect"]["audited_dropped_signers"] = {"gate": ["principal:bob@afactory.example"]}
+            c0["expect"]["valid_quorum_count"] = 1
+            c0["expect"]["events_observed"] = 2
+            c0["expect"]["derived_for_batch"] = {}
+            c0["expect"]["within_grant_limit"] = True
+            rich_doc["cases"][1]["expect"]["events_observed"] = ["call_started"]
+            rich_doc["cases"][1]["expect"]["within_grant_limit"] = 4
+            sim_path.write_text(json.dumps(rich_doc), encoding="utf-8")
+            s_ok, summ_ok = HARNESS.load_expected_suite(work_dir, sc01, 1)
+            self.assertIsNotNone(s_ok, summ_ok)
+            self.assertTrue(summ_ok["passed"], summ_ok)
+
+            # 2. Negative controls covering EVERY nested struct and optional field.
+            neg_mutations: list[tuple[str, Any]] = [
+                # run_meta
+                ("run_meta_null", lambda d: d["cases"][0].__setitem__("run_meta", None)),
+                ("run_meta_str", lambda d: d["cases"][0].__setitem__("run_meta", "bad")),
+                ("run_meta_extra_key", lambda d: d["cases"][0]["run_meta"].__setitem__("extra", 1)),
+                ("run_meta_missing_start_time", lambda d: d["cases"][0]["run_meta"].pop("start_time")),
+                ("run_meta_bad_start_time", lambda d: d["cases"][0]["run_meta"].__setitem__("start_time", "not-rfc3339")),
+                ("run_meta_bad_started_by", lambda d: d["cases"][0]["run_meta"].__setitem__("started_by", 123)),
+                ("run_meta_bad_requested_by", lambda d: d["cases"][0]["run_meta"].__setitem__("requested_by", None)),
+                ("run_meta_att_null", lambda d: d["cases"][0]["run_meta"].__setitem__("requester_attestation", None)),
+                ("run_meta_att_extra", lambda d: d["cases"][0]["run_meta"].__setitem__("requester_attestation", {"nonce": "x", "verified": True, "extra": 1})),
+                ("run_meta_att_verified_int", lambda d: d["cases"][0]["run_meta"].__setitem__("requester_attestation", {"nonce": "x", "verified": 1})),
+                ("run_meta_att_bad_status", lambda d: d["cases"][0]["run_meta"].__setitem__("requester_attestation", {"nonce": "x", "verified": True, "status": "bogus"})),
+                # case fields: inputs, mocks, bytestore_fixtures, cumulative_diff_proofs
+                ("inputs_string", lambda d: d["cases"][0].__setitem__("inputs", "not-a-dict")),
+                ("inputs_null", lambda d: d["cases"][0].__setitem__("inputs", None)),
+                ("mocks_null", lambda d: d["cases"][0].__setitem__("mocks", None)),
+                ("mock_bad_selector", lambda d: d["cases"][0]["mocks"].__setitem__("bad selector!", {})),
+                ("mock_not_dict", lambda d: d["cases"][0]["mocks"].__setitem__("valid_step", "not-dict")),
+                ("mock_latency_neg", lambda d: d["cases"][0]["mocks"].__setitem__("valid_step", {"latency_ms": -1})),
+                ("mock_present_int", lambda d: d["cases"][0]["mocks"].__setitem__("valid_step", {"present": 1})),
+                ("mock_decision_proof_extra", lambda d: d["cases"][0]["mocks"].__setitem__("valid_step", {"decision_proof": {"schema": "afl/sim-decision-proof@2", "signatures": {}, "extra": 1}})),
+                ("mock_settled_obs_int", lambda d: d["cases"][0]["mocks"].__setitem__("valid_step", {"settled_observations": {"a": 1}})),
+                ("bytestore_null", lambda d: d["cases"][0].__setitem__("bytestore_fixtures", None)),
+                ("bytestore_list", lambda d: d["cases"][0].__setitem__("bytestore_fixtures", [])),
+                ("cum_diff_null", lambda d: d["cases"][0].__setitem__("cumulative_diff_proofs", None)),
+                ("cum_diff_bad_key", lambda d: d["cases"][0].__setitem__("cumulative_diff_proofs", {"not-sha256": {}})),
+                ("cum_diff_bad_schema", lambda d: d["cases"][0].__setitem__("cumulative_diff_proofs", {diff_digest: {"schema": "wrong", "repo": "r", "base_sha": "sha1:" + "a" * 40, "head_sha": "sha1:" + "b" * 40, "objects": {}}})),
+                ("cum_diff_bad_kind", lambda d: d["cases"][0].__setitem__("cumulative_diff_proofs", {diff_digest: {"schema": "afl/sim-cumulative-diff@2", "repo": "r", "base_sha": "sha1:" + "a" * 40, "head_sha": "sha1:" + "b" * 40, "objects": {"sha1:" + "b" * 40: {"kind": "tag", "data": "AA"}}}})),
+                # policy
+                ("policy_max_dev_rounds_str", lambda d: d["policy"].__setitem__("max_dev_rounds", "2")),
+                ("policy_max_dev_rounds_bool", lambda d: d["policy"].__setitem__("max_dev_rounds", True)),
+                ("policy_max_dev_rounds_u64_gt_i64", lambda d: d["policy"].__setitem__("max_dev_rounds", (1 << 63))),
+                ("policy_allowed_repos_str", lambda d: d["policy"].__setitem__("allowed_repos", "not-list")),
+                ("policy_nested_obj", lambda d: d["policy"].__setitem__("weird", {"a": 1})),
+                # trust
+                ("trust_owners_null", lambda d: d["trust"].__setitem__("owners", None)),
+                ("trust_owners_bad_principal", lambda d: d["trust"]["owners"].__setitem__("maintainers", ["not-a-principal"])),
+                ("trust_id_dir_null", lambda d: d["trust"].__setitem__("identity_directory", None)),
+                ("trust_id_dir_bad_princ", lambda d: d["trust"].__setitem__("identity_directory", {"a": "bad"})),
+                ("trust_payee_dir_null", lambda d: d["trust"].__setitem__("payee_directory", None)),
+                ("trust_deleg_null", lambda d: d["trust"].__setitem__("grant_delegations", None)),
+                ("trust_deleg_zero_sends", lambda d: d["trust"].__setitem__("grant_delegations", {"g": {"authority_group": "m", "allowed_ops": ["op"], "max_sends": 0, "scope_keys": []}})),
+                ("trust_deleg_extra_key", lambda d: d["trust"].__setitem__("grant_delegations", {"g": {"authority_group": "m", "allowed_ops": ["op"], "max_sends": 1, "scope_keys": [], "extra": 1}})),
+                ("trust_deleg_empty_ops", lambda d: d["trust"].__setitem__("grant_delegations", {"g": {"authority_group": "m", "allowed_ops": [], "max_sends": 1, "scope_keys": []}})),
+                # expect optional fields
+                ("expect_vqc_str", lambda d: d["cases"][0]["expect"].__setitem__("valid_quorum_count", "invalid")),
+                ("expect_vqc_bool", lambda d: d["cases"][0]["expect"].__setitem__("valid_quorum_count", True)),
+                ("expect_vqc_neg", lambda d: d["cases"][0]["expect"].__setitem__("valid_quorum_count", -1)),
+                ("expect_vqc_null", lambda d: d["cases"][0]["expect"].__setitem__("valid_quorum_count", None)),
+                ("expect_ads_str", lambda d: d["cases"][0]["expect"].__setitem__("audited_dropped_signers", "invalid")),
+                ("expect_ads_bad_val", lambda d: d["cases"][0]["expect"].__setitem__("audited_dropped_signers", {"step": [123]})),
+                ("expect_events_str", lambda d: d["cases"][0]["expect"].__setitem__("events_observed", "invalid")),
+                ("expect_events_bool", lambda d: d["cases"][0]["expect"].__setitem__("events_observed", True)),
+                ("expect_events_neg", lambda d: d["cases"][0]["expect"].__setitem__("events_observed", -1)),
+                ("expect_events_int_list", lambda d: d["cases"][0]["expect"].__setitem__("events_observed", [1])),
+                ("expect_derived_str", lambda d: d["cases"][0]["expect"].__setitem__("derived_for_batch", "invalid")),
+                ("expect_derived_null", lambda d: d["cases"][0]["expect"].__setitem__("derived_for_batch", None)),
+                ("expect_grant_str", lambda d: d["cases"][0]["expect"].__setitem__("within_grant_limit", "invalid")),
+                ("expect_grant_neg", lambda d: d["cases"][0]["expect"].__setitem__("within_grant_limit", -1)),
+                ("expect_grant_null", lambda d: d["cases"][0]["expect"].__setitem__("within_grant_limit", None)),
+                ("expect_reason_null", lambda d: d["cases"][0]["expect"].__setitem__("reason", None)),
+                ("expect_error_code_null", lambda d: d["cases"][0]["expect"].__setitem__("error_code", None)),
+                ("expect_outputs_null", lambda d: d["cases"][0]["expect"].__setitem__("outputs", None)),
+            ]
+            for label, mutate in neg_mutations:
+                with self.subTest(neg=label):
+                    mutated = json.loads(json.dumps(base_doc))
+                    mutate(mutated)
+                    sim_path.write_text(json.dumps(mutated), encoding="utf-8")
+                    s_bad, summ_bad = HARNESS.load_expected_suite(work_dir, sc01, 1)
+                    self.assertIsNone(s_bad, f"{label} unexpectedly passed")
+                    self.assertFalse(summ_bad["passed"], f"{label} unexpectedly passed")
+                    self.assertIsNotNone(summ_bad["error"])
+                    self.assertLessEqual(len(summ_bad["error"]), 500)
+
 
 if __name__ == "__main__":
     unittest.main()

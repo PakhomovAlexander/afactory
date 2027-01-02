@@ -82,6 +82,23 @@ SUITE_FIXTURE_EXPECT_OPT_KEYS = frozenset(
         "within_grant_limit",
     }
 )
+SUITE_FIXTURE_DELEGATION_KEYS = frozenset(
+    {"authority_group", "allowed_ops", "max_sends", "scope_keys"}
+)
+SUITE_FIXTURE_RUN_META_REQ_KEYS = frozenset({"started_by", "start_time"})
+SUITE_FIXTURE_RUN_META_OPT_KEYS = frozenset({"requested_by", "requester_attestation"})
+SUITE_FIXTURE_ATTESTATION_REQ_KEYS = frozenset({"nonce", "verified"})
+SUITE_FIXTURE_ATTESTATION_OPT_KEYS = frozenset({"status"})
+VALID_ATTESTATION_STATUSES = frozenset({"ok", "missing", "stale", "replayed"})
+SUITE_FIXTURE_DECISION_PROOF_KEYS = frozenset({"schema", "signatures"})
+EXPECTED_DECISION_PROOF_SCHEMA = "afl/sim-decision-proof@2"
+SUITE_FIXTURE_CUMULATIVE_DIFF_KEYS = frozenset(
+    {"schema", "repo", "base_sha", "head_sha", "objects"}
+)
+EXPECTED_CUMULATIVE_DIFF_SCHEMA = "afl/sim-cumulative-diff@2"
+SUITE_FIXTURE_GIT_OBJECT_KEYS = frozenset({"kind", "data"})
+VALID_GIT_OBJECT_KINDS = frozenset({"commit", "tree", "blob"})
+MAX_CUMULATIVE_DIFF_OBJECTS = 10_000
 COMPILATION_TOP_KEYS = frozenset(
     {
         "schema",
@@ -363,6 +380,12 @@ PRINCIPAL_RE = re.compile(r"\Aprincipal:[a-z0-9_.@+-]+\Z")
 IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 RFC3339_RE = re.compile(
     r"\A\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})\Z"
+)
+GIT_OBJECT_ID_RE = re.compile(r"\A(?:sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64})\Z")
+URLSAFE_B64_CHARS_RE = re.compile(r"\A[A-Za-z0-9_-]*\Z")
+MOCK_SELECTOR_RE = re.compile(
+    r"\A[A-Za-z_][A-Za-z_0-9]*(?:#poll@(?:0|[1-9][0-9]*|\*)|(?:@(?:0|[1-9][0-9]*|\*))?(?:#[A-Za-z_][A-Za-z_0-9]*)?)"
+    r"(?:/[A-Za-z_][A-Za-z_0-9]*(?:#poll@(?:0|[1-9][0-9]*|\*)|(?:@(?:0|[1-9][0-9]*|\*))?(?:#[A-Za-z_][A-Za-z_0-9]*)?))*\Z"
 )
 
 RECOVERY_SCENARIO_ID = "05-dev-issue-to-pr"
@@ -797,6 +820,132 @@ def _find_rust_int_range_violations(
     return total, samples
 
 
+def _raise_if_rust_int_range_violations(root: Any, label: str) -> None:
+    vio_count, vio_samples = _find_rust_int_range_violations(root, label)
+    if vio_count > 0:
+        raise ValueError(
+            f"{label}: {vio_count} integer(s) outside Rust [i64::MIN, u64::MAX] range "
+            f"(e.g. {'; '.join(vio_samples)})"
+        )
+
+
+def _format_serde_json_float(value: float) -> str:
+    """Format a finite IEEE-754 f64 byte-for-byte identically to Rust serde_json 1.0.151 (zmij 1.0.23)."""
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite float cannot be serialized to JSON: {value!r}")
+    if value == 0.0:
+        return "-0.0" if math.copysign(1.0, value) < 0.0 else "0.0"
+    neg = value < 0.0
+    s = repr(-value if neg else value)
+    if "e" in s or "E" in s:
+        mant_s, exp_s = s.lower().split("e", 1)
+        exp_val = int(exp_s)
+    else:
+        mant_s = s
+        exp_val = 0
+    if "." in mant_s:
+        int_part, frac_part = mant_s.split(".", 1)
+        digits = int_part + frac_part
+        exp_val -= len(frac_part)
+    else:
+        digits = mant_s
+    digits = digits.lstrip("0")
+    stripped = digits.rstrip("0")
+    exp_val += len(digits) - len(stripped)
+    digits = stripped
+    length = len(digits)
+    dec_exp = exp_val + length - 1
+    prefix = "-" if neg else ""
+    # zmij 1.0.23 FloatTraits for f64: FIXED_DEC_EXP = -5..=15
+    if -5 <= dec_exp <= 15:
+        if length - 1 <= dec_exp:
+            return f"{prefix}{digits}{'0' * (dec_exp - length + 1)}.0"
+        if dec_exp >= 0:
+            return f"{prefix}{digits[: dec_exp + 1]}.{digits[dec_exp + 1 :]}"
+        return f"{prefix}0.{'0' * (-1 - dec_exp)}{digits}"
+    exp_sign = "+" if dec_exp >= 0 else "-"
+    exp_str = f"e{exp_sign}{abs(dec_exp)}"
+    if length == 1:
+        return f"{prefix}{digits}{exp_str}"
+    return f"{prefix}{digits[0]}.{digits[1:]}{exp_str}"
+
+
+def _dumps_serde_json(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> str:
+    """Iteratively serialize a JSON value identically to Rust serde_json 1.0.151 (preserve_order).
+
+    Uses explicit iterator frames (strictly O(depth) auxiliary memory, zero Python recursion),
+    enforces [i64::MIN, u64::MAX] integer bounds, rejects unpaired surrogates and non-finite floats,
+    and formats f64 values byte-for-byte identically to zmij 1.0.23.
+    """
+    out: list[str] = []
+
+    def _emit_scalar_or_push(v: Any, frames: list[list[Any]]) -> None:
+        if v is None:
+            out.append("null")
+        elif type(v) is bool:
+            out.append("true" if v else "false")
+        elif isinstance(v, int):
+            if v < I64_MIN or v > U64_MAX:
+                raise ValueError(
+                    f"JSON integer out of Rust [i64::MIN, u64::MAX] range: "
+                    f"{_format_bounded_value(v, max_chars=48)}"
+                )
+            out.append(str(v))
+        elif isinstance(v, float):
+            out.append(_format_serde_json_float(v))
+        elif isinstance(v, str):
+            if SURROGATE_RE.search(v):
+                raise ValueError("JSON string contains unpaired UTF-16 surrogate")
+            out.append(json.dumps(v, ensure_ascii=False))
+        elif isinstance(v, list):
+            if len(frames) + 1 > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum ({max_depth})")
+            out.append("[")
+            frames.append(["list", iter(v), True])
+        elif isinstance(v, dict):
+            if len(frames) + 1 > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum ({max_depth})")
+            out.append("{")
+            frames.append(["dict", iter(v.items()), True])
+        else:
+            raise ValueError(f"unsupported JSON value type: {type(v).__name__}")
+
+    frames: list[list[Any]] = []
+    _emit_scalar_or_push(value, frames)
+    while frames:
+        frame = frames[-1]
+        kind, it, first = frame
+        if kind == "list":
+            try:
+                child = next(it)
+            except StopIteration:
+                out.append("]")
+                frames.pop()
+                continue
+            if not first:
+                out.append(",")
+            else:
+                frame[2] = False
+            _emit_scalar_or_push(child, frames)
+        else:
+            try:
+                k, child = next(it)
+            except StopIteration:
+                out.append("}")
+                frames.pop()
+                continue
+            if not isinstance(k, str) or SURROGATE_RE.search(k):
+                raise ValueError("JSON object key must be valid UTF-8 string without surrogates")
+            if not first:
+                out.append(",")
+            else:
+                frame[2] = False
+            out.append(json.dumps(k, ensure_ascii=False))
+            out.append(":")
+            _emit_scalar_or_push(child, frames)
+    return "".join(out)
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, val in pairs:
@@ -988,6 +1137,316 @@ def _extract_source_tool_contract(workflow_source: str) -> str | None:
     return None
 
 
+def _validate_fixture_policy(policy: Any, label: str) -> None:
+    if not isinstance(policy, dict):
+        raise ValueError(f"{label}: missing or non-object policy")
+    for pk, pv in policy.items():
+        pk_disp = _format_bounded_value(pk, max_chars=MAX_DIAG_KEY_CHARS)
+        if not isinstance(pk, str):
+            raise ValueError(f"{label}: policy key must be string")
+        if pk in ("max_dev_rounds", "max_research_experiments"):
+            if not _is_i64(pv):
+                raise ValueError(
+                    f"{label}: policy.{pk_disp} must be i64 integer, got {_format_bounded_value(pv)}"
+                )
+        elif pk == "allowed_repos":
+            if not isinstance(pv, list) or not all(isinstance(r, str) for r in pv):
+                raise ValueError(
+                    f"{label}: policy.allowed_repos must be list of strings, got {_format_bounded_value(pv)}"
+                )
+        else:
+            is_str_list = isinstance(pv, list) and all(isinstance(item, str) for item in pv)
+            if not (_is_i64(pv) or isinstance(pv, str) or is_str_list):
+                raise ValueError(
+                    f"{label}: invalid simulated policy bound {pk_disp}: {_format_bounded_value(pv)}"
+                )
+
+
+def _validate_fixture_trust(trust_obj: Any, label: str) -> None:
+    if not isinstance(trust_obj, dict):
+        raise ValueError(f"{label}: missing or non-object trust")
+    if not _keys_match_allowed(
+        trust_obj,
+        SUITE_FIXTURE_TRUST_REQ_KEYS,
+        SUITE_FIXTURE_TRUST_REQ_KEYS | SUITE_FIXTURE_TRUST_OPT_KEYS,
+    ):
+        raise ValueError(
+            f"{label}: trust keys mismatch "
+            f"{_format_key_mismatch(trust_obj, SUITE_FIXTURE_TRUST_REQ_KEYS, SUITE_FIXTURE_TRUST_REQ_KEYS | SUITE_FIXTURE_TRUST_OPT_KEYS)}"
+        )
+    owners = trust_obj["owners"]
+    if not isinstance(owners, dict):
+        raise ValueError(
+            f"{label}: trust.owners must be an object, got {_format_bounded_value(owners)}"
+        )
+    for gname, members in owners.items():
+        g_disp = _format_bounded_value(gname, max_chars=MAX_DIAG_KEY_CHARS)
+        if not isinstance(gname, str) or not isinstance(members, list):
+            raise ValueError(f"{label}: trust.owners[{g_disp}] must be a list of principals")
+        for member in members:
+            if not isinstance(member, str) or not PRINCIPAL_RE.fullmatch(member):
+                raise ValueError(
+                    f"{label}: trust.owners[{g_disp}] invalid principal {_format_bounded_value(member)}"
+                )
+
+    for dir_name in ("identity_directory", "payee_directory"):
+        if dir_name in trust_obj:
+            dir_map = trust_obj[dir_name]
+            if not isinstance(dir_map, dict):
+                raise ValueError(
+                    f"{label}: trust.{dir_name} must be an object, got {_format_bounded_value(dir_map)}"
+                )
+            for alias, princ in dir_map.items():
+                a_disp = _format_bounded_value(alias, max_chars=MAX_DIAG_KEY_CHARS)
+                if not isinstance(alias, str) or not isinstance(princ, str) or not PRINCIPAL_RE.fullmatch(princ):
+                    raise ValueError(
+                        f"{label}: trust.{dir_name}[{a_disp}] invalid principal {_format_bounded_value(princ)}"
+                    )
+
+    if "grant_delegations" in trust_obj:
+        delegations = trust_obj["grant_delegations"]
+        if not isinstance(delegations, dict):
+            raise ValueError(
+                f"{label}: trust.grant_delegations must be an object, got {_format_bounded_value(delegations)}"
+            )
+        for dname, deleg in delegations.items():
+            d_disp = _format_bounded_value(dname, max_chars=MAX_DIAG_KEY_CHARS)
+            if not isinstance(dname, str) or not dname:
+                raise ValueError(f"{label}: trust.grant_delegations key must be non-empty string")
+            if not isinstance(deleg, dict):
+                raise ValueError(
+                    f"{label}: trust.grant_delegations[{d_disp}] must be an object"
+                )
+            if not _keys_match_exact(deleg, SUITE_FIXTURE_DELEGATION_KEYS):
+                raise ValueError(
+                    f"{label}: trust.grant_delegations[{d_disp}] keys mismatch "
+                    f"{_format_key_mismatch(deleg, SUITE_FIXTURE_DELEGATION_KEYS)}"
+                )
+            if not isinstance(deleg["authority_group"], str) or not deleg["authority_group"]:
+                raise ValueError(
+                    f"{label}: trust.grant_delegations[{d_disp}].authority_group must be non-empty string"
+                )
+            allowed_ops = deleg["allowed_ops"]
+            if not isinstance(allowed_ops, list) or not allowed_ops or not all(
+                isinstance(op, str) for op in allowed_ops
+            ):
+                raise ValueError(
+                    f"{label}: trust.grant_delegations[{d_disp}].allowed_ops must be non-empty string list"
+                )
+            if not _is_pos_u64(deleg["max_sends"]):
+                raise ValueError(
+                    f"{label}: trust.grant_delegations[{d_disp}].max_sends must be positive u64, "
+                    f"got {_format_bounded_value(deleg['max_sends'])}"
+                )
+            scope_keys = deleg["scope_keys"]
+            if not isinstance(scope_keys, list) or not all(
+                isinstance(sk, str) for sk in scope_keys
+            ):
+                raise ValueError(
+                    f"{label}: trust.grant_delegations[{d_disp}].scope_keys must be list of strings"
+                )
+
+
+def _validate_fixture_run_meta(run_meta: Any, label: str) -> None:
+    if not isinstance(run_meta, dict):
+        raise ValueError(
+            f"{label}: run_meta must be an object, got {_format_bounded_value(run_meta)}"
+        )
+    if not _keys_match_allowed(
+        run_meta,
+        SUITE_FIXTURE_RUN_META_REQ_KEYS,
+        SUITE_FIXTURE_RUN_META_REQ_KEYS | SUITE_FIXTURE_RUN_META_OPT_KEYS,
+    ):
+        raise ValueError(
+            f"{label}: run_meta keys mismatch "
+            f"{_format_key_mismatch(run_meta, SUITE_FIXTURE_RUN_META_REQ_KEYS, SUITE_FIXTURE_RUN_META_REQ_KEYS | SUITE_FIXTURE_RUN_META_OPT_KEYS)}"
+        )
+    if not isinstance(run_meta["started_by"], str):
+        raise ValueError(
+            f"{label}: run_meta.started_by must be a string, got {_format_bounded_value(run_meta['started_by'])}"
+        )
+    start_time = run_meta["start_time"]
+    if not isinstance(start_time, str) or not RFC3339_RE.fullmatch(start_time):
+        raise ValueError(
+            f"{label}: run_meta.start_time must be RFC 3339 timestamp string, got {_format_bounded_value(start_time)}"
+        )
+    try:
+        parsed_st = datetime.fromisoformat(start_time)
+    except ValueError as exc:
+        raise ValueError(
+            f"{label}: run_meta.start_time invalid RFC 3339 timestamp: "
+            f"{_bound_error_text(str(exc), max_chars=200)}"
+        ) from exc
+    if parsed_st.tzinfo is None:
+        raise ValueError(f"{label}: run_meta.start_time must include timezone offset")
+    if "requested_by" in run_meta and not isinstance(run_meta["requested_by"], str):
+        raise ValueError(
+            f"{label}: run_meta.requested_by must be a string, got {_format_bounded_value(run_meta['requested_by'])}"
+        )
+    if "requester_attestation" in run_meta:
+        att = run_meta["requester_attestation"]
+        if not isinstance(att, dict):
+            raise ValueError(
+                f"{label}: run_meta.requester_attestation must be an object, got {_format_bounded_value(att)}"
+            )
+        if not _keys_match_allowed(
+            att,
+            SUITE_FIXTURE_ATTESTATION_REQ_KEYS,
+            SUITE_FIXTURE_ATTESTATION_REQ_KEYS | SUITE_FIXTURE_ATTESTATION_OPT_KEYS,
+        ):
+            raise ValueError(
+                f"{label}: run_meta.requester_attestation keys mismatch "
+                f"{_format_key_mismatch(att, SUITE_FIXTURE_ATTESTATION_REQ_KEYS, SUITE_FIXTURE_ATTESTATION_REQ_KEYS | SUITE_FIXTURE_ATTESTATION_OPT_KEYS)}"
+            )
+        if not isinstance(att["nonce"], str):
+            raise ValueError(
+                f"{label}: run_meta.requester_attestation.nonce must be a string"
+            )
+        if type(att["verified"]) is not bool:
+            raise ValueError(
+                f"{label}: run_meta.requester_attestation.verified must be boolean, "
+                f"got {_format_bounded_value(att['verified'])}"
+            )
+        if "status" in att and (
+            not isinstance(att["status"], str) or att["status"] not in VALID_ATTESTATION_STATUSES
+        ):
+            raise ValueError(
+                f"{label}: run_meta.requester_attestation.status invalid: "
+                f"{_format_bounded_value(att['status'])}"
+            )
+
+
+def _validate_fixture_mocks(mocks: Any, label: str) -> None:
+    if not isinstance(mocks, dict):
+        raise ValueError(f"{label}: mocks must be an object, got {_format_bounded_value(mocks)}")
+    for mk, mv in mocks.items():
+        mk_disp = _format_bounded_value(mk, max_chars=MAX_DIAG_KEY_CHARS)
+        if not isinstance(mk, str) or not MOCK_SELECTOR_RE.fullmatch(mk):
+            raise ValueError(f"{label}: invalid mock selector {mk_disp}")
+        if not isinstance(mv, dict):
+            raise ValueError(f"{label}: mocks[{mk_disp}] must be an object")
+        for obj_field in ("expect_input", "expect_mounts", "expect_filesystem"):
+            if obj_field in mv and not isinstance(mv[obj_field], dict):
+                raise ValueError(
+                    f"{label}: mocks[{mk_disp}].{obj_field} must be an object, "
+                    f"got {_format_bounded_value(mv[obj_field])}"
+                )
+        if "latency_ms" in mv and not _is_u64(mv["latency_ms"]):
+            raise ValueError(
+                f"{label}: mocks[{mk_disp}].latency_ms must be u64, "
+                f"got {_format_bounded_value(mv['latency_ms'])}"
+            )
+        if "present" in mv and type(mv["present"]) is not bool:
+            raise ValueError(
+                f"{label}: mocks[{mk_disp}].present must be boolean, "
+                f"got {_format_bounded_value(mv['present'])}"
+            )
+        for str_field in ("decision", "bound_payload_digest", "error"):
+            if str_field in mv and not isinstance(mv[str_field], str):
+                raise ValueError(
+                    f"{label}: mocks[{mk_disp}].{str_field} must be string, "
+                    f"got {_format_bounded_value(mv[str_field])}"
+                )
+        if "signers" in mv and (
+            not isinstance(mv["signers"], list)
+            or not all(isinstance(s, str) for s in mv["signers"])
+        ):
+            raise ValueError(f"{label}: mocks[{mk_disp}].signers must be list of strings")
+        if "settled_observations" in mv:
+            so = mv["settled_observations"]
+            if not isinstance(so, dict) or not all(
+                isinstance(k, str) and type(v) is bool for k, v in so.items()
+            ):
+                raise ValueError(
+                    f"{label}: mocks[{mk_disp}].settled_observations must map strings to booleans"
+                )
+        if "decision_proof" in mv:
+            dp = mv["decision_proof"]
+            if not isinstance(dp, dict):
+                raise ValueError(f"{label}: mocks[{mk_disp}].decision_proof must be an object")
+            if not _keys_match_exact(dp, SUITE_FIXTURE_DECISION_PROOF_KEYS):
+                raise ValueError(
+                    f"{label}: mocks[{mk_disp}].decision_proof keys mismatch "
+                    f"{_format_key_mismatch(dp, SUITE_FIXTURE_DECISION_PROOF_KEYS)}"
+                )
+            if dp["schema"] != EXPECTED_DECISION_PROOF_SCHEMA:
+                raise ValueError(
+                    f"{label}: mocks[{mk_disp}].decision_proof.schema expected "
+                    f"{EXPECTED_DECISION_PROOF_SCHEMA!r}, got {_format_bounded_value(dp['schema'])}"
+                )
+            sigs = dp["signatures"]
+            if not isinstance(sigs, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in sigs.items()
+            ):
+                raise ValueError(
+                    f"{label}: mocks[{mk_disp}].decision_proof.signatures must map strings to strings"
+                )
+
+
+def _validate_fixture_cumulative_diff_proofs(proofs: Any, label: str) -> None:
+    if not isinstance(proofs, dict):
+        raise ValueError(
+            f"{label}: cumulative_diff_proofs must be an object, got {_format_bounded_value(proofs)}"
+        )
+    for digest_key, diff_obj in proofs.items():
+        dk_disp = _format_bounded_value(digest_key, max_chars=MAX_DIAG_KEY_CHARS)
+        if not _is_sha256_digest(digest_key):
+            raise ValueError(f"{label}: invalid cumulative_diff_proofs key {dk_disp}")
+        if not isinstance(diff_obj, dict):
+            raise ValueError(f"{label}: cumulative_diff_proofs[{dk_disp}] must be an object")
+        if not _keys_match_exact(diff_obj, SUITE_FIXTURE_CUMULATIVE_DIFF_KEYS):
+            raise ValueError(
+                f"{label}: cumulative_diff_proofs[{dk_disp}] keys mismatch "
+                f"{_format_key_mismatch(diff_obj, SUITE_FIXTURE_CUMULATIVE_DIFF_KEYS)}"
+            )
+        if diff_obj["schema"] != EXPECTED_CUMULATIVE_DIFF_SCHEMA:
+            raise ValueError(
+                f"{label}: cumulative_diff_proofs[{dk_disp}].schema expected "
+                f"{EXPECTED_CUMULATIVE_DIFF_SCHEMA!r}, got {_format_bounded_value(diff_obj['schema'])}"
+            )
+        if not isinstance(diff_obj["repo"], str):
+            raise ValueError(f"{label}: cumulative_diff_proofs[{dk_disp}].repo must be string")
+        for sha_field in ("base_sha", "head_sha"):
+            sv = diff_obj[sha_field]
+            if not isinstance(sv, str) or not GIT_OBJECT_ID_RE.fullmatch(sv):
+                raise ValueError(
+                    f"{label}: cumulative_diff_proofs[{dk_disp}].{sha_field} invalid: "
+                    f"{_format_bounded_value(sv)}"
+                )
+        objs = diff_obj["objects"]
+        if not isinstance(objs, dict) or len(objs) > MAX_CUMULATIVE_DIFF_OBJECTS:
+            raise ValueError(
+                f"{label}: cumulative_diff_proofs[{dk_disp}].objects must be object with "
+                f"<= {MAX_CUMULATIVE_DIFF_OBJECTS} entries"
+            )
+        for oid, git_obj in objs.items():
+            oid_disp = _format_bounded_value(oid, max_chars=MAX_DIAG_KEY_CHARS)
+            if not isinstance(oid, str) or not GIT_OBJECT_ID_RE.fullmatch(oid):
+                raise ValueError(
+                    f"{label}: cumulative_diff_proofs[{dk_disp}].objects invalid key {oid_disp}"
+                )
+            if not isinstance(git_obj, dict) or not _keys_match_exact(
+                git_obj, SUITE_FIXTURE_GIT_OBJECT_KEYS
+            ):
+                raise ValueError(
+                    f"{label}: cumulative_diff_proofs[{dk_disp}].objects[{oid_disp}] must have exact kind and data"
+                )
+            if (
+                not isinstance(git_obj["kind"], str)
+                or git_obj["kind"] not in VALID_GIT_OBJECT_KINDS
+            ):
+                raise ValueError(
+                    f"{label}: cumulative_diff_proofs[{dk_disp}].objects[{oid_disp}].kind invalid: "
+                    f"{_format_bounded_value(git_obj['kind'])}"
+                )
+            if not isinstance(git_obj["data"], str) or not URLSAFE_B64_CHARS_RE.fullmatch(
+                git_obj["data"]
+            ):
+                raise ValueError(
+                    f"{label}: cumulative_diff_proofs[{dk_disp}].objects[{oid_disp}].data invalid"
+                )
+
+
 def load_expected_suite(
     suite_dir: Path, sc: GoldenScenario, seeds: int
 ) -> tuple[ExpectedSuite | None, dict[str, Any]]:
@@ -1016,9 +1475,10 @@ def load_expected_suite(
         summary["workflow_sha256"] = workflow_sha256
         summary["fixture_sha256"] = fixture_sha256
 
-        payload = parse_json_strict(sim_bytes.decode("utf-8"), f"fixture {sc.sim}")
+        fixture_label = f"fixture {sc.sim}"
+        payload = parse_json_strict(sim_bytes.decode("utf-8"), fixture_label)
         if not isinstance(payload, dict):
-            raise ValueError(f"fixture {sc.sim}: top-level JSON must be an object")
+            raise ValueError(f"{fixture_label}: top-level JSON must be an object")
 
         schema = payload.get("schema")
         mocks_mode = payload.get("mocks_mode")
@@ -1029,101 +1489,154 @@ def load_expected_suite(
 
         if not _keys_match_exact(payload, SUITE_FIXTURE_TOP_KEYS):
             raise ValueError(
-                f"fixture {sc.sim}: top-level keys mismatch "
+                f"{fixture_label}: top-level keys mismatch "
                 f"{_format_key_mismatch(payload, SUITE_FIXTURE_TOP_KEYS)}"
             )
 
         if schema != EXPECTED_SUITE_SCHEMA:
             raise ValueError(
-                f"fixture {sc.sim}: expected schema {EXPECTED_SUITE_SCHEMA!r}, "
+                f"{fixture_label}: expected schema {EXPECTED_SUITE_SCHEMA!r}, "
                 f"got {_format_bounded_value(schema)}"
             )
         if scenario_file != sc.afl:
             raise ValueError(
-                f"fixture {sc.sim}: expected scenario {sc.afl!r}, "
+                f"{fixture_label}: expected scenario {sc.afl!r}, "
                 f"got {_format_bounded_value(scenario_file)}"
             )
         if mocks_mode != EXPECTED_MOCKS_MODE:
             raise ValueError(
-                f"fixture {sc.sim}: expected mocks_mode {EXPECTED_MOCKS_MODE!r}, "
+                f"{fixture_label}: expected mocks_mode {EXPECTED_MOCKS_MODE!r}, "
                 f"got {_format_bounded_value(mocks_mode)}"
             )
-        if not isinstance(payload.get("policy"), dict):
-            raise ValueError(f"fixture {sc.sim}: missing or non-object policy")
-        trust_obj = payload.get("trust")
-        if not isinstance(trust_obj, dict):
-            raise ValueError(f"fixture {sc.sim}: missing or non-object trust")
-        if not _keys_match_allowed(
-            trust_obj,
-            SUITE_FIXTURE_TRUST_REQ_KEYS,
-            SUITE_FIXTURE_TRUST_REQ_KEYS | SUITE_FIXTURE_TRUST_OPT_KEYS,
-        ):
-            raise ValueError(
-                f"fixture {sc.sim}: trust keys mismatch "
-                f"{_format_key_mismatch(trust_obj, SUITE_FIXTURE_TRUST_REQ_KEYS, SUITE_FIXTURE_TRUST_REQ_KEYS | SUITE_FIXTURE_TRUST_OPT_KEYS)}"
-            )
+
+        _raise_if_rust_int_range_violations(payload, fixture_label)
+        _validate_fixture_policy(payload.get("policy"), fixture_label)
+        _validate_fixture_trust(payload.get("trust"), fixture_label)
 
         raw_cases = payload.get("cases")
         if not isinstance(raw_cases, list) or not raw_cases:
-            raise ValueError(f"fixture {sc.sim}: cases must be a non-empty array")
+            raise ValueError(f"{fixture_label}: cases must be a non-empty array")
 
         expected_cases: list[ExpectedCase] = []
         seen_names: set[str] = set()
         for idx, item in enumerate(raw_cases):
             if not isinstance(item, dict):
-                raise ValueError(f"fixture {sc.sim}: cases[{idx}] must be an object")
+                raise ValueError(f"{fixture_label}: cases[{idx}] must be an object")
             if not _keys_match_allowed(
                 item,
                 SUITE_FIXTURE_CASE_REQ_KEYS,
                 SUITE_FIXTURE_CASE_REQ_KEYS | SUITE_FIXTURE_CASE_OPT_KEYS,
             ):
                 raise ValueError(
-                    f"fixture {sc.sim}: cases[{idx}] keys mismatch "
+                    f"{fixture_label}: cases[{idx}] keys mismatch "
                     f"{_format_key_mismatch(item, SUITE_FIXTURE_CASE_REQ_KEYS, SUITE_FIXTURE_CASE_REQ_KEYS | SUITE_FIXTURE_CASE_OPT_KEYS)}"
                 )
             name = item.get("name")
             if not isinstance(name, str) or not name:
-                raise ValueError(f"fixture {sc.sim}: cases[{idx}].name must be a non-empty string")
+                raise ValueError(f"{fixture_label}: cases[{idx}].name must be a non-empty string")
             name_disp = _format_bounded_value(name, max_chars=MAX_DIAG_KEY_CHARS)
             if name in seen_names:
-                raise ValueError(f"fixture {sc.sim}: duplicate fixture case name {name_disp}")
+                raise ValueError(f"{fixture_label}: duplicate fixture case name {name_disp}")
             seen_names.add(name)
+
+            case_label = f"{fixture_label}: case {name_disp}"
+            _validate_fixture_run_meta(item.get("run_meta"), case_label)
+            if not isinstance(item.get("inputs"), dict):
+                raise ValueError(
+                    f"{case_label}: inputs must be an object, got {_format_bounded_value(item.get('inputs'))}"
+                )
+            _validate_fixture_mocks(item.get("mocks"), case_label)
+            if "bytestore_fixtures" in item and not isinstance(item["bytestore_fixtures"], dict):
+                raise ValueError(
+                    f"{case_label}: bytestore_fixtures must be an object, "
+                    f"got {_format_bounded_value(item['bytestore_fixtures'])}"
+                )
+            if "cumulative_diff_proofs" in item:
+                _validate_fixture_cumulative_diff_proofs(
+                    item["cumulative_diff_proofs"], case_label
+                )
 
             expect = item.get("expect")
             if not isinstance(expect, dict):
-                raise ValueError(f"fixture {sc.sim}: case {name_disp} missing expect object")
+                raise ValueError(f"{case_label}: missing expect object")
             if not _keys_match_allowed(
                 expect,
                 SUITE_FIXTURE_EXPECT_REQ_KEYS,
                 SUITE_FIXTURE_EXPECT_REQ_KEYS | SUITE_FIXTURE_EXPECT_OPT_KEYS,
             ):
                 raise ValueError(
-                    f"fixture {sc.sim}: case {name_disp} expect keys mismatch "
+                    f"{case_label}: expect keys mismatch "
                     f"{_format_key_mismatch(expect, SUITE_FIXTURE_EXPECT_REQ_KEYS, SUITE_FIXTURE_EXPECT_REQ_KEYS | SUITE_FIXTURE_EXPECT_OPT_KEYS)}"
                 )
             status = expect.get("status")
             if not isinstance(status, str) or status not in VALID_STATUSES:
                 raise ValueError(
-                    f"fixture {sc.sim}: case {name_disp} invalid expect.status "
-                    f"{_format_bounded_value(status)}"
+                    f"{case_label}: invalid expect.status {_format_bounded_value(status)}"
                 )
-            reason = expect.get("reason")
-            if reason is not None and (not isinstance(reason, str) or reason not in VALID_REASONS):
+            reason: str | None = None
+            if "reason" in expect:
+                raw_reason = expect["reason"]
+                if not isinstance(raw_reason, str) or raw_reason not in VALID_REASONS:
+                    raise ValueError(
+                        f"{case_label}: invalid expect.reason {_format_bounded_value(raw_reason)}"
+                    )
+                reason = raw_reason
+            error_code: str | None = None
+            if "error_code" in expect:
+                raw_ec = expect["error_code"]
+                if not isinstance(raw_ec, str) or not raw_ec:
+                    raise ValueError(
+                        f"{case_label}: invalid expect.error_code {_format_bounded_value(raw_ec)}"
+                    )
+                error_code = raw_ec
+            outputs: dict[str, Any] = {}
+            if "outputs" in expect:
+                raw_outputs = expect["outputs"]
+                if not isinstance(raw_outputs, dict):
+                    raise ValueError(
+                        f"{case_label}: expect.outputs must be an object, "
+                        f"got {_format_bounded_value(raw_outputs)}"
+                    )
+                outputs = raw_outputs
+            if "audited_dropped_signers" in expect:
+                ads = expect["audited_dropped_signers"]
+                if not isinstance(ads, dict) or not all(
+                    isinstance(k, str)
+                    and isinstance(v, list)
+                    and all(isinstance(s, str) for s in v)
+                    for k, v in ads.items()
+                ):
+                    raise ValueError(
+                        f"{case_label}: invalid expect.audited_dropped_signers "
+                        f"{_format_bounded_value(ads)}"
+                    )
+            if "valid_quorum_count" in expect and not _is_u64(expect["valid_quorum_count"]):
                 raise ValueError(
-                    f"fixture {sc.sim}: case {name_disp} invalid expect.reason "
-                    f"{_format_bounded_value(reason)}"
+                    f"{case_label}: expect.valid_quorum_count must be u64, "
+                    f"got {_format_bounded_value(expect['valid_quorum_count'])}"
                 )
-            error_code = expect.get("error_code")
-            if error_code is not None and (not isinstance(error_code, str) or not error_code):
+            if "events_observed" in expect:
+                eo = expect["events_observed"]
+                valid_eo = _is_u64(eo) or (
+                    isinstance(eo, list) and all(isinstance(item_s, str) for item_s in eo)
+                )
+                if not valid_eo:
+                    raise ValueError(
+                        f"{case_label}: expect.events_observed must be u64 or list of strings, "
+                        f"got {_format_bounded_value(eo)}"
+                    )
+            if "derived_for_batch" in expect and not isinstance(expect["derived_for_batch"], dict):
                 raise ValueError(
-                    f"fixture {sc.sim}: case {name_disp} invalid expect.error_code "
-                    f"{_format_bounded_value(error_code)}"
+                    f"{case_label}: expect.derived_for_batch must be an object, "
+                    f"got {_format_bounded_value(expect['derived_for_batch'])}"
                 )
-            outputs = expect.get("outputs", {})
-            if not isinstance(outputs, dict):
-                raise ValueError(
-                    f"fixture {sc.sim}: case {name_disp} expect.outputs must be an object"
-                )
+            if "within_grant_limit" in expect:
+                wgl = expect["within_grant_limit"]
+                if not (type(wgl) is bool or _is_u64(wgl)):
+                    raise ValueError(
+                        f"{case_label}: expect.within_grant_limit must be bool or u64, "
+                        f"got {_format_bounded_value(wgl)}"
+                    )
             expected_cases.append(
                 ExpectedCase(
                     name=name,
@@ -1139,7 +1652,7 @@ def load_expected_suite(
 
         if len(expected_cases) != sc.expected_cases:
             raise ValueError(
-                f"fixture {sc.sim}: expected {sc.expected_cases} cases, found {len(expected_cases)}"
+                f"{fixture_label}: expected {sc.expected_cases} cases, found {len(expected_cases)}"
             )
 
         summary["expected_cases"] = [_bounded_report_scalar(c.name) for c in expected_cases]
@@ -1296,6 +1809,7 @@ def validate_check_output(
                 f"check: top-level keys mismatch "
                 f"{_format_key_mismatch(payload, DIAGNOSTICS_TOP_KEYS)}"
             )
+        _raise_if_rust_int_range_violations(payload, "check")
 
         if schema != EXPECTED_DIAGNOSTICS_SCHEMA:
             raise ValueError(
@@ -1631,6 +2145,8 @@ def validate_and_hash_identity_ir(
             raise ValueError(f"{label}: invalid ir.edges[{idx}]")
         ordered_edges.append({"from": edge["from"], "to": edge["to"]})
 
+    _raise_if_rust_int_range_violations(ir, label)
+
     # Recompute Ir::compute_digest: serialize in exact Rust struct declaration order with
     # ir_digest == "" and preserved key order inside serde_json::Value fields (preserve_order).
     rebuilt_ir: dict[str, Any] = {
@@ -1651,9 +2167,7 @@ def validate_and_hash_identity_ir(
         }
     )
     try:
-        encoded = json.dumps(
-            rebuilt_ir, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-        ).encode("utf-8")
+        encoded = _dumps_serde_json(rebuilt_ir).encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError(f"{label}: ir contains non-UTF-8-encodable surrogate code point") from exc
     except RecursionError as exc:
@@ -1813,6 +2327,7 @@ def validate_compile_output(
                     f"compile: embedded source digest {embedded_digest} does not match "
                     f"fixture workflow {expected_suite.workflow_sha256}"
                 )
+        _raise_if_rust_int_range_violations(payload, "compile")
         entry["passed"] = True
     except ValueError as exc:
         entry["error"] = _bound_error_text(str(exc))
@@ -1856,6 +2371,7 @@ def validate_scaffold_mocks_output(
                 f"scaffold-mocks: entry[0] keys mismatch "
                 f"{_format_key_mismatch(item, SCAFFOLD_MOCKS_ITEM_KEYS)}"
             )
+        _raise_if_rust_int_range_violations(payload, "scaffold-mocks")
 
         if source != sc.afl:
             raise ValueError(
@@ -1869,8 +2385,10 @@ def validate_scaffold_mocks_output(
             raise ValueError(
                 f"scaffold-mocks: ir_digest {ir_digest} != compiled ir_digest {expected_ir_digest}"
             )
-        if not isinstance(mocks, dict):
-            raise ValueError("scaffold-mocks: mocks must be an object")
+        if not isinstance(mocks, dict) or not all(
+            isinstance(mk, str) and isinstance(mv, dict) for mk, mv in mocks.items()
+        ):
+            raise ValueError("scaffold-mocks: mocks must be an object mapping selectors to objects")
         entry["passed"] = True
     except ValueError as exc:
         entry["error"] = _bound_error_text(str(exc))
@@ -3272,9 +3790,7 @@ def validate_and_hash_lock_closure(
         "packages": ordered_packages,
     }
     try:
-        encoded = json.dumps(
-            canonical_closure, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-        )
+        encoded = _dumps_serde_json(canonical_closure)
         return sha256_bytes(f"{EXPECTED_LOCK_SCHEMA}\n{encoded}".encode("utf-8"))
     except UnicodeEncodeError as exc:
         raise ValueError(
@@ -3592,6 +4108,7 @@ def validate_trust_dev_init_output(
         parsed = parse_json_strict(cmd_res["stdout"], "trust-dev-init")
         if not isinstance(parsed, dict):
             raise ValueError("trust-dev-init: expected JSON object")
+        _raise_if_rust_int_range_violations(parsed, "trust-dev-init")
         if not _keys_match_exact(parsed, TRUST_INIT_OUT_KEYS):
             raise ValueError(
                 f"trust-dev-init: keys mismatch {_format_key_mismatch(parsed, TRUST_INIT_OUT_KEYS)}"
@@ -4015,6 +4532,7 @@ def validate_pkg_lock_output(
         parsed = parse_json_strict(cmd_res["stdout"], "pkg lock")
         if not isinstance(parsed, dict):
             raise ValueError("pkg lock: expected JSON object")
+        _raise_if_rust_int_range_violations(parsed, "pkg lock")
         if not _keys_match_exact(parsed, PKG_LOCK_OUT_KEYS):
             raise ValueError(
                 f"pkg lock: keys mismatch {_format_key_mismatch(parsed, PKG_LOCK_OUT_KEYS)}"
@@ -4038,6 +4556,7 @@ def validate_pkg_lock_output(
         lock_doc = parse_json_strict(lock_bytes.decode("utf-8"), "afl.lock")
         if not isinstance(lock_doc, dict):
             raise ValueError("pkg lock: afl.lock must be a JSON object")
+        _raise_if_rust_int_range_violations(lock_doc, "pkg lock: afl.lock")
         if not _keys_match_exact(lock_doc, LOCK_TOP_KEYS):
             raise ValueError(
                 f"pkg lock: afl.lock keys mismatch {_format_key_mismatch(lock_doc, LOCK_TOP_KEYS)}"
@@ -4093,6 +4612,7 @@ def validate_pin_output(
         parsed = parse_json_strict(cmd_res["stdout"], "pin")
         if not isinstance(parsed, dict):
             raise ValueError("pin: expected JSON object")
+        _raise_if_rust_int_range_violations(parsed, "pin")
         if not _keys_match_exact(parsed, PIN_OUT_KEYS):
             raise ValueError(
                 f"pin: unexpected top-level keys {_format_bounded_keys(parsed)}; expected exact "
@@ -4159,6 +4679,7 @@ def validate_pin_output(
                 f"pin: persisted state digest {actual_persisted_digest} != pin_digest {pin_digest}"
             )
         persisted_doc = parse_json_strict(persisted_bytes.decode("utf-8"), "persisted pin")
+        _raise_if_rust_int_range_violations(persisted_doc, "persisted pin")
         if not _strict_json_equal(persisted_doc, pin_obj):
             raise ValueError("pin: persisted pin object does not match emitted pin")
         return True, None, pin_digest
