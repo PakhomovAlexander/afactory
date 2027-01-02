@@ -1526,8 +1526,17 @@ impl Reducer<'_> {
                 .map_err(wrap_unresolved)?
             {
                 let cp = Checkpoint::decode(&bytes).map_err(wrap_unresolved)?;
-                inline_approved =
-                    matches!(&cp.control, Control::Bind(val) if val["choice"] == "approve");
+                match &cp.control {
+                    Control::Bind(val) => {
+                        inline_approved = val["choice"] == "approve";
+                    }
+                    Control::Cancelled(_) | Control::Escalated(_) => {}
+                    _ => {
+                        return Err(wrap_unresolved(Error::Invalid(
+                            "inline approval transition",
+                        )));
+                    }
+                }
             }
             if !remote_launch_unresolved && !inline_approved {
                 return Ok(false);

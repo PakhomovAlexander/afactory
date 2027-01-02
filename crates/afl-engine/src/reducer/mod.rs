@@ -3159,8 +3159,8 @@ impl PreflightRegistrations {
 }
 
 enum PreflightBlockExit {
-    Emit(Value),
-    Continue(Value),
+    Emit(Option<Value>),
+    Continue(Option<Value>),
     Break,
 }
 
@@ -3168,6 +3168,7 @@ enum PreflightCheckpointHit {
     NotFound,
     Next,
     ExitBlock,
+    Terminated,
 }
 
 enum PreflightHookOutcome {
@@ -4232,7 +4233,19 @@ impl Reducer<'_> {
                     continue;
                 }
                 "cleanup" => {
-                    if !collector.seen_unexecuted_call && step.operands["on"] == "always" {
+                    if !collector.seen_unexecuted_call {
+                        if step.operands["on"] != "always" {
+                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(
+                                *step,
+                                frame,
+                                &nested,
+                                collector,
+                                Error::Invalid("workflow cleanup mode"),
+                            ));
+                        }
                         collector.pending.cleanups.push(Cleanup {
                             path: step.path.into(),
                             captured: nested.clone(),
@@ -4270,9 +4283,34 @@ impl Reducer<'_> {
                 return Ok(true);
             }
             match Self::try_preflight_checkpoint(ops, *step, &mut nested, journal, collector)? {
-                PreflightCheckpointHit::ExitBlock => return Ok(true),
+                PreflightCheckpointHit::Terminated => return Ok(true),
+                PreflightCheckpointHit::ExitBlock => {
+                    if matches!(inline_approval, PreflightInlineApproval::Exit) {
+                        collector.block_exit = None;
+                        collector.terminated = true;
+                        return Ok(true);
+                    }
+                    match self.preflight_step_hooks(
+                        ops,
+                        "on_step_complete",
+                        *step,
+                        &nested,
+                        journal,
+                        depth,
+                        collector,
+                    )? {
+                        PreflightHookOutcome::Continue => return Ok(true),
+                        PreflightHookOutcome::ExitBlock => {
+                            collector.block_exit = None;
+                            collector.terminated = true;
+                            return Ok(true);
+                        }
+                        PreflightHookOutcome::Incomplete => return Ok(false),
+                    }
+                }
                 PreflightCheckpointHit::Next => {
                     if matches!(inline_approval, PreflightInlineApproval::Exit) {
+                        collector.terminated = true;
                         return Ok(true);
                     }
                     match self.preflight_step_hooks(
@@ -4291,6 +4329,7 @@ impl Reducer<'_> {
                 }
                 PreflightCheckpointHit::NotFound => {
                     if matches!(inline_approval, PreflightInlineApproval::Exit) {
+                        collector.terminated = true;
                         return Ok(true);
                     }
                     if matches!(inline_approval, PreflightInlineApproval::Incomplete)
@@ -4440,7 +4479,12 @@ impl Reducer<'_> {
                     {
                         return Ok(false);
                     }
-                    if collector.terminated {
+                    if collector.terminated
+                        || matches!(
+                            collector.block_exit,
+                            Some(PreflightBlockExit::Continue(_) | PreflightBlockExit::Break)
+                        )
+                    {
                         return Ok(true);
                     }
                     if let Some(val) = collector.last_step_value.take() {
@@ -4455,12 +4499,18 @@ impl Reducer<'_> {
                     )? {
                         return Ok(false);
                     }
+                    if collector.terminated || collector.block_exit.is_some() {
+                        return Ok(true);
+                    }
                 }
                 "for_each" => {
                     if !self.preflight_nested_for_each_step(
                         ops, *step, &nested, journal, depth, collector,
                     )? {
                         return Ok(false);
+                    }
+                    if collector.terminated {
+                        return Ok(true);
                     }
                 }
                 "revise" => {
@@ -4469,6 +4519,9 @@ impl Reducer<'_> {
                     {
                         return Ok(false);
                     }
+                    if collector.terminated {
+                        return Ok(true);
+                    }
                 }
                 "for" => {
                     if !self
@@ -4476,12 +4529,18 @@ impl Reducer<'_> {
                     {
                         return Ok(false);
                     }
+                    if collector.terminated {
+                        return Ok(true);
+                    }
                 }
                 "monitor" => {
                     if !self
                         .preflight_monitor_step(ops, *step, &nested, journal, depth, collector)?
                     {
                         return Ok(false);
+                    }
+                    if collector.terminated {
+                        return Ok(true);
                     }
                 }
                 "branch" | "match" => {
@@ -4516,31 +4575,31 @@ impl Reducer<'_> {
                     if collector.has_executed_evidence && !collector.seen_unexecuted_call {
                         collector.promote_pending();
                     }
-                    if !collector.seen_unexecuted_call
-                        && let Ok(val) = self.eval(&step.operands["expression"], &nested)
-                    {
-                        collector.block_exit = Some(PreflightBlockExit::Emit(val));
-                    }
+                    let val = if !collector.seen_unexecuted_call {
+                        self.eval(&step.operands["expression"], &nested).ok()
+                    } else {
+                        None
+                    };
+                    collector.block_exit = Some(PreflightBlockExit::Emit(val));
                     return Ok(true);
                 }
                 "continue" => {
                     if collector.has_executed_evidence && !collector.seen_unexecuted_call {
                         collector.promote_pending();
                     }
-                    if !collector.seen_unexecuted_call
-                        && let Ok(val) = self.eval(&step.operands["expression"], &nested)
-                    {
-                        collector.block_exit = Some(PreflightBlockExit::Continue(val));
-                    }
+                    let val = if !collector.seen_unexecuted_call {
+                        self.eval(&step.operands["expression"], &nested).ok()
+                    } else {
+                        None
+                    };
+                    collector.block_exit = Some(PreflightBlockExit::Continue(val));
                     return Ok(true);
                 }
                 "break" => {
                     if collector.has_executed_evidence && !collector.seen_unexecuted_call {
                         collector.promote_pending();
                     }
-                    if !collector.seen_unexecuted_call {
-                        collector.block_exit = Some(PreflightBlockExit::Break);
-                    }
+                    collector.block_exit = Some(PreflightBlockExit::Break);
                     return Ok(true);
                 }
                 _ => return Ok(false),
@@ -4574,28 +4633,50 @@ impl Reducer<'_> {
         step: Step<'_>,
         state: &State,
         memory_checkpoints: &BTreeMap<String, Vec<(String, Value)>>,
+        journal: &Journal<'_, '_, '_>,
     ) -> Result<()> {
         if step.opcode != "call" {
             return Ok(());
         }
+        let in_barrier = journal.barriers.last().is_some();
         let operation = string(&step.operands["operation"])?;
         match operation {
-            "@std/memory@1.kv.get@1" | "@std/memory@1.event_log.recent@1" => {
+            "@std/memory@1.kv.get@1" => {
                 let memory_path = string(&step.operands["memory"])?;
-                let _ =
+                let (scope, name) =
                     lookup_checkpointed_memory(call_frame, memory_path, state, memory_checkpoints)?;
+                if in_barrier && journal.has_deferred_kv_write(&scope, &name) {
+                    return Err(Error::Invalid(
+                        "cannot read memory inside a concurrent barrier with uncommitted deferred writes",
+                    ));
+                }
+            }
+            "@std/memory@1.event_log.recent@1" => {
+                let memory_path = string(&step.operands["memory"])?;
+                let (scope, name) =
+                    lookup_checkpointed_memory(call_frame, memory_path, state, memory_checkpoints)?;
+                if in_barrier && journal.has_deferred_event_write(&scope, &name) {
+                    return Err(Error::Invalid(
+                        "cannot read memory inside a concurrent barrier with uncommitted deferred writes",
+                    ));
+                }
             }
             op if op.starts_with("@std/memory@1.") => {}
             _ => {
                 if let Some(raw) = step.operands.get("memory").filter(|v| !v.is_null()) {
                     for entry in array(raw)? {
                         let path = string(&entry["path"])?;
-                        let _ = lookup_checkpointed_memory(
+                        let (scope, name) = lookup_checkpointed_memory(
                             call_frame,
                             path,
                             state,
                             memory_checkpoints,
                         )?;
+                        if in_barrier && journal.has_deferred_memory_write(scope.as_str(), &name) {
+                            return Err(Error::Invalid(
+                                "cannot snapshot memory inside a concurrent barrier with uncommitted deferred writes",
+                            ));
+                        }
                     }
                 }
             }
@@ -4617,6 +4698,7 @@ impl Reducer<'_> {
                 step,
                 state,
                 &BTreeMap::new(),
+                journal,
             )
             .map_err(|err| Self::preflight_error(step, key.clone(), state, collector, err));
         }
@@ -4675,6 +4757,7 @@ impl Reducer<'_> {
                     op,
                     state,
                     &memory_checkpoints,
+                    journal,
                 )
                 .map_err(|err| {
                     Self::preflight_error(step, desc_frame.clone(), state, collector, err)
@@ -4832,8 +4915,18 @@ impl Reducer<'_> {
                 &mut hook_collector,
             ) {
                 Ok(unconditional) => {
+                    let invalid_exit = hook_collector.block_exit.is_some();
                     let terminated = hook_collector.terminated;
                     collector.merge_child_ok(hook_collector);
+                    if invalid_exit {
+                        return Err(Self::preflight_error(
+                            step,
+                            frame,
+                            state,
+                            collector,
+                            Error::Invalid("step hook exit"),
+                        ));
+                    }
                     if terminated {
                         collector.terminated = true;
                         return Ok(PreflightHookOutcome::ExitBlock);
@@ -4928,7 +5021,20 @@ impl Reducer<'_> {
                     depth + 1,
                     &mut hook_collector,
                 ) {
-                    Ok(_) => collector.merge_child_ok(hook_collector),
+                    Ok(_) => {
+                        let invalid_exit =
+                            hook_collector.terminated || hook_collector.block_exit.is_some();
+                        collector.merge_child_ok(hook_collector);
+                        if invalid_exit {
+                            return Err(Self::preflight_error(
+                                step,
+                                frame,
+                                state,
+                                collector,
+                                Error::Invalid("decision hook exit"),
+                            ));
+                        }
+                    }
                     Err(mut failure) => {
                         collector.prepend_to_failure(&mut failure);
                         return Err(failure);
@@ -4970,12 +5076,12 @@ impl Reducer<'_> {
         if matches!(start, PreflightHookOutcome::ExitBlock) {
             return Ok(PreflightInlineApproval::Exit);
         }
-        let (_, maybe_cp) =
+        let (approval_frame, maybe_cp) =
             Self::load_preflight_checkpoint(ops, approval, &approval_state, journal, collector)?;
         if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
-            return Ok(match &cp.control {
-                Control::Cancelled(_) | Control::Escalated(_) => PreflightInlineApproval::Exit,
+            return match &cp.control {
+                Control::Cancelled(_) | Control::Escalated(_) => Ok(PreflightInlineApproval::Exit),
                 Control::Bind(val) => {
                     match self.preflight_step_hooks(
                         ops,
@@ -4986,21 +5092,42 @@ impl Reducer<'_> {
                         depth,
                         collector,
                     )? {
-                        PreflightHookOutcome::ExitBlock => PreflightInlineApproval::Exit,
-                        PreflightHookOutcome::Incomplete => PreflightInlineApproval::Incomplete,
+                        PreflightHookOutcome::ExitBlock => Ok(PreflightInlineApproval::Exit),
+                        PreflightHookOutcome::Incomplete => Ok(PreflightInlineApproval::Incomplete),
                         PreflightHookOutcome::Continue => {
                             if val["choice"] != "approve" {
-                                PreflightInlineApproval::Exit
+                                Ok(PreflightInlineApproval::Exit)
                             } else if matches!(start, PreflightHookOutcome::Incomplete) {
-                                PreflightInlineApproval::Incomplete
+                                Ok(PreflightInlineApproval::Incomplete)
                             } else {
-                                PreflightInlineApproval::Approved
+                                Ok(PreflightInlineApproval::Approved)
                             }
                         }
                     }
                 }
-                _ => PreflightInlineApproval::Incomplete,
-            });
+                _ => {
+                    match self.preflight_step_hooks(
+                        ops,
+                        "on_step_complete",
+                        approval,
+                        &approval_state,
+                        journal,
+                        depth,
+                        collector,
+                    )? {
+                        PreflightHookOutcome::ExitBlock => Ok(PreflightInlineApproval::Exit),
+                        PreflightHookOutcome::Continue | PreflightHookOutcome::Incomplete => {
+                            Err(Self::preflight_error(
+                                approval,
+                                approval_frame,
+                                &approval_state,
+                                collector,
+                                Error::Invalid("inline approval transition"),
+                            ))
+                        }
+                    }
+                }
+            };
         }
         self.preflight_decision_hooks(ops, approval, &approval_state, journal, depth, collector)?;
         if matches!(start, PreflightHookOutcome::Incomplete) {
@@ -5016,7 +5143,8 @@ impl Reducer<'_> {
         journal: &Journal<'_, '_, '_>,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<PreflightCheckpointHit, Box<PreflightFailure>> {
-        let (_, Some(cp)) = Self::load_preflight_checkpoint(ops, step, state, journal, collector)?
+        let (frame, Some(cp)) =
+            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?
         else {
             return Ok(PreflightCheckpointHit::NotFound);
         };
@@ -5029,11 +5157,9 @@ impl Reducer<'_> {
                     "call" => {
                         if let Some(op) = step.operands["operation"].as_str() {
                             if op == bench::RUN_SUITE {
-                                if let Ok(frame) = state.frame(step.path) {
-                                    state
-                                        .bench_roots
-                                        .insert(step.path.into(), frame.as_str().into());
-                                }
+                                state
+                                    .bench_roots
+                                    .insert(step.path.into(), frame.as_str().into());
                             } else if (op == bench::RUN_PATCH || op == bench::EVALUATE_DELTA)
                                 && let Some(root) =
                                     bench_root_from_args(&step.operands["args"], &parent_roots)
@@ -5065,7 +5191,7 @@ impl Reducer<'_> {
                 let step_trust: String = match step.opcode {
                     "decide" => "HumanSigned".into(),
                     "call" => effects::call_result_trust(step, state)
-                        .unwrap_or_else(|_| "TaskOutput".into()),
+                        .map_err(|err| Self::preflight_error(step, frame, state, collector, err))?,
                     "let" | "context" => {
                         if let Some(eff) = step.operands["effective_trust"].as_str() {
                             eff.to_owned()
@@ -5092,26 +5218,24 @@ impl Reducer<'_> {
                 PreflightCheckpointHit::Next
             }
             Control::Emit(val) => {
-                if !collector.seen_unexecuted_call {
-                    collector.block_exit = Some(PreflightBlockExit::Emit(val));
-                }
+                collector.block_exit = Some(PreflightBlockExit::Emit(
+                    (!collector.seen_unexecuted_call).then_some(val),
+                ));
                 PreflightCheckpointHit::ExitBlock
             }
             Control::Continue(val) => {
-                if !collector.seen_unexecuted_call {
-                    collector.block_exit = Some(PreflightBlockExit::Continue(val));
-                }
+                collector.block_exit = Some(PreflightBlockExit::Continue(
+                    (!collector.seen_unexecuted_call).then_some(val),
+                ));
                 PreflightCheckpointHit::ExitBlock
             }
             Control::Break(_) => {
-                if !collector.seen_unexecuted_call {
-                    collector.block_exit = Some(PreflightBlockExit::Break);
-                }
+                collector.block_exit = Some(PreflightBlockExit::Break);
                 PreflightCheckpointHit::ExitBlock
             }
             Control::Cancelled(_) | Control::Escalated(_) => {
                 collector.terminated = true;
-                PreflightCheckpointHit::ExitBlock
+                PreflightCheckpointHit::Terminated
             }
         })
     }
@@ -5161,9 +5285,18 @@ impl Reducer<'_> {
                 collector.merge_child_ok(sub_collector);
                 if sub_terminated && !sub_had_unexecuted {
                     collector.terminated = true;
-                } else if !sub_had_unexecuted && let Some(PreflightBlockExit::Emit(val)) = sub_exit
-                {
-                    collector.last_step_value = Some(val);
+                } else {
+                    match sub_exit {
+                        Some(PreflightBlockExit::Emit(Some(val))) if !sub_had_unexecuted => {
+                            collector.last_step_value = Some(val);
+                        }
+                        Some(
+                            exit @ (PreflightBlockExit::Continue(_) | PreflightBlockExit::Break),
+                        ) => {
+                            collector.block_exit = Some(exit);
+                        }
+                        _ => {}
+                    }
                 }
                 Ok(unconditional)
             }
@@ -5195,9 +5328,14 @@ impl Reducer<'_> {
         let Ok(raw_arms) = array(&step.operands["arms"]) else {
             return Ok(false);
         };
+        enum NestedParallelExit {
+            Terminated,
+            Block(PreflightBlockExit),
+        }
         let mut all_unconditional = true;
         let mut any_unexecuted = collector.seen_unexecuted_call;
         let mut any_executed = false;
+        let mut first_arm_exit: Option<NestedParallelExit> = None;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(raw_arms.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
         let mut unresolved_remote_launch: Option<FrameKey> = None;
@@ -5223,6 +5361,13 @@ impl Reducer<'_> {
                 Ok(unconditional) => {
                     any_unexecuted |= arm_collector.seen_unexecuted_call;
                     any_executed |= arm_collector.has_executed_evidence;
+                    if first_arm_exit.is_none() {
+                        if arm_collector.terminated {
+                            first_arm_exit = Some(NestedParallelExit::Terminated);
+                        } else if let Some(exit) = arm_collector.block_exit.take() {
+                            first_arm_exit = Some(NestedParallelExit::Block(exit));
+                        }
+                    }
                     if unresolved_remote_launch.is_none() {
                         unresolved_remote_launch = arm_collector.unresolved_remote_launch;
                     }
@@ -5294,6 +5439,15 @@ impl Reducer<'_> {
             collector.unresolved_remote_launch = unresolved_remote_launch;
         }
         collector.seen_unexecuted_call |= any_unexecuted;
+        match first_arm_exit {
+            Some(NestedParallelExit::Terminated) if !any_unexecuted => {
+                collector.terminated = true;
+            }
+            Some(NestedParallelExit::Block(exit)) => {
+                collector.block_exit = Some(exit);
+            }
+            _ => {}
+        }
         Ok(all_unconditional)
     }
 
@@ -5339,6 +5493,7 @@ impl Reducer<'_> {
         let mut all_unconditional = true;
         let mut any_unexecuted = collector.seen_unexecuted_call;
         let mut any_executed = false;
+        let mut any_terminated = false;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(items.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
         let mut unresolved_remote_launch: Option<FrameKey> = None;
@@ -5358,7 +5513,7 @@ impl Reducer<'_> {
                 seen_unexecuted_call: collector.seen_unexecuted_call,
                 ..Default::default()
             };
-            match self.preflight_unconditional_block(
+            let iter_result = match self.preflight_unconditional_block(
                 ops,
                 step.path,
                 &nested,
@@ -5366,13 +5521,37 @@ impl Reducer<'_> {
                 depth + 1,
                 &mut iter_collector,
             ) {
+                Ok(_)
+                    if matches!(
+                        iter_collector.block_exit,
+                        Some(PreflightBlockExit::Continue(_) | PreflightBlockExit::Break)
+                    ) =>
+                {
+                    let iter_frame = nested.frame(step.path).unwrap_or_else(|_| {
+                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                    });
+                    Err(Self::preflight_error(
+                        step,
+                        iter_frame,
+                        &nested,
+                        &mut iter_collector,
+                        Error::Invalid("for_each exit"),
+                    ))
+                }
+                result => result,
+            };
+            match iter_result {
                 Ok(unconditional) => {
                     any_unexecuted |= iter_collector.seen_unexecuted_call;
                     any_executed |= iter_collector.has_executed_evidence;
+                    any_terminated |= iter_collector.terminated;
                     if unresolved_remote_launch.is_none() {
                         unresolved_remote_launch = iter_collector.unresolved_remote_launch;
                     }
                     lane_regs.push(iter_collector.executed);
+                    if !is_concurrent_inner && iter_collector.terminated {
+                        break;
+                    }
                     if !unconditional {
                         all_unconditional = false;
                         if !is_concurrent_inner {
@@ -5443,6 +5622,9 @@ impl Reducer<'_> {
             collector.unresolved_remote_launch = unresolved_remote_launch;
         }
         collector.seen_unexecuted_call |= any_unexecuted;
+        if any_terminated && !any_unexecuted {
+            collector.terminated = true;
+        }
         Ok(all_unconditional)
     }
 
@@ -5517,24 +5699,57 @@ impl Reducer<'_> {
             ) {
                 Ok(unconditional) => {
                     let block_exit = iter_collector.block_exit.take();
+                    let iter_terminated = iter_collector.terminated;
                     let iter_had_unexecuted = iter_collector.seen_unexecuted_call;
                     collector.merge_child_ok(iter_collector);
+                    if matches!(block_exit, Some(PreflightBlockExit::Emit(_))) {
+                        let iter_frame = nested.frame(step.path).unwrap_or_else(|_| {
+                            FrameKey::new("fk1:$invalid").expect("static frame key")
+                        });
+                        return Err(Self::preflight_error(
+                            step,
+                            iter_frame,
+                            &nested,
+                            collector,
+                            Error::Invalid("revise exit"),
+                        ));
+                    }
+                    if iter_terminated {
+                        if !iter_had_unexecuted {
+                            collector.terminated = true;
+                        }
+                        return Ok(true);
+                    }
                     if !unconditional {
                         return Ok(false);
                     }
                     match block_exit {
-                        Some(PreflightBlockExit::Break) if !iter_had_unexecuted => {
+                        Some(PreflightBlockExit::Break) => {
                             return Ok(true);
                         }
-                        Some(PreflightBlockExit::Continue(next)) if !iter_had_unexecuted => {
+                        Some(PreflightBlockExit::Continue(Some(next))) if !iter_had_unexecuted => {
                             value = next;
                             state_roots.clear();
                         }
-                        _ => {
-                            return Ok(epoch + 1 == count
-                                && args["on_exhaust"] == "emit_state"
-                                && !has_exhaust_hook);
+                        Some(PreflightBlockExit::Continue(_)) => {
+                            return Ok(false);
                         }
+                        None if !iter_had_unexecuted => {
+                            let iter_frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(
+                                step,
+                                iter_frame,
+                                &nested,
+                                collector,
+                                Error::Invalid("revise exit"),
+                            ));
+                        }
+                        None => {
+                            return Ok(false);
+                        }
+                        Some(PreflightBlockExit::Emit(_)) => unreachable!("handled above"),
                     }
                 }
                 Err(mut failure) => {
@@ -5628,23 +5843,46 @@ impl Reducer<'_> {
             ) {
                 Ok(unconditional) => {
                     let block_exit = iter_collector.block_exit.take();
+                    let iter_terminated = iter_collector.terminated;
                     let iter_had_unexecuted = iter_collector.seen_unexecuted_call;
                     collector.merge_child_ok(iter_collector);
+                    if iter_terminated {
+                        if !iter_had_unexecuted {
+                            collector.terminated = true;
+                        }
+                        return Ok(true);
+                    }
                     if !unconditional {
                         return Ok(false);
                     }
                     match block_exit {
-                        Some(PreflightBlockExit::Break) if !iter_had_unexecuted => {
+                        Some(PreflightBlockExit::Break) => {
                             return Ok(true);
                         }
                         Some(
-                            PreflightBlockExit::Emit(next) | PreflightBlockExit::Continue(next),
+                            PreflightBlockExit::Emit(Some(next))
+                            | PreflightBlockExit::Continue(Some(next)),
                         ) if !iter_had_unexecuted => {
                             acc = next;
                             acc_roots.clear();
                         }
-                        _ => {
-                            return Ok(index + 1 == items.len());
+                        Some(PreflightBlockExit::Emit(_) | PreflightBlockExit::Continue(_)) => {
+                            return Ok(false);
+                        }
+                        None if !iter_had_unexecuted => {
+                            let iter_frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(
+                                step,
+                                iter_frame,
+                                &nested,
+                                collector,
+                                Error::Invalid("for exit"),
+                            ));
+                        }
+                        None => {
+                            return Ok(false);
                         }
                     }
                 }
@@ -5705,8 +5943,24 @@ impl Reducer<'_> {
             }
             match epoch.phase {
                 crate::storage::MonitorPhase::Completed => {
+                    let outcome = epoch.outcome.ok_or_else(|| {
+                        Self::preflight_error(
+                            step,
+                            frame.clone(),
+                            state,
+                            collector,
+                            Error::Invalid(RECORDED_SHAPE),
+                        )
+                    })?;
                     if !collector.seen_unexecuted_call {
                         collector.promote_pending();
+                        if matches!(
+                            outcome,
+                            crate::storage::MonitorOutcome::Cancelled
+                                | crate::storage::MonitorOutcome::Escalated
+                        ) {
+                            collector.terminated = true;
+                        }
                     }
                     return Ok(true);
                 }
@@ -5766,7 +6020,19 @@ impl Reducer<'_> {
                             depth + 1,
                             &mut handler_collector,
                         ) {
-                            Ok(_) => collector.merge_child_ok(handler_collector),
+                            Ok(_) => {
+                                let invalid_exit = handler_collector.block_exit.is_some();
+                                collector.merge_child_ok(handler_collector);
+                                if invalid_exit {
+                                    return Err(Self::preflight_error(
+                                        step,
+                                        frame,
+                                        state,
+                                        collector,
+                                        Error::Invalid("monitor on_event exit"),
+                                    ));
+                                }
+                            }
                             Err(mut failure) => {
                                 collector.prepend_to_failure(&mut failure);
                                 return Err(failure);
@@ -5864,9 +6130,11 @@ impl Reducer<'_> {
                         collector.merge_child_ok(arm_collector);
                         if arm_terminated && !arm_had_unexecuted {
                             collector.terminated = true;
-                        } else if !arm_had_unexecuted {
+                        } else {
                             match arm_exit {
-                                Some(PreflightBlockExit::Emit(val)) => {
+                                Some(PreflightBlockExit::Emit(Some(val)))
+                                    if !arm_had_unexecuted =>
+                                {
                                     collector.last_step_value = Some(val);
                                 }
                                 Some(
@@ -5875,7 +6143,7 @@ impl Reducer<'_> {
                                 ) => {
                                     collector.block_exit = Some(exit);
                                 }
-                                None => {}
+                                _ => {}
                             }
                         }
                         Ok(unconditional)
@@ -5916,25 +6184,50 @@ impl Reducer<'_> {
             Self::load_preflight_checkpoint(ops, step, state, journal, collector)?;
         if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
-            if !matches!(inline_approval, PreflightInlineApproval::Exit)
-                && !matches!(cp.control, Control::Cancelled(_) | Control::Escalated(_))
-            {
-                return match self.preflight_step_hooks(
-                    ops,
-                    "on_step_complete",
-                    step,
-                    state,
-                    journal,
-                    depth,
-                    collector,
-                )? {
-                    PreflightHookOutcome::Continue | PreflightHookOutcome::ExitBlock => Ok(true),
-                    PreflightHookOutcome::Incomplete => Ok(false),
-                };
+            if matches!(inline_approval, PreflightInlineApproval::Exit) {
+                collector.terminated = true;
+                return Ok(true);
             }
-            return Ok(true);
+            match &cp.control {
+                Control::Cancelled(_) | Control::Escalated(_) => {
+                    collector.terminated = true;
+                    return Ok(true);
+                }
+                Control::Emit(val) => {
+                    collector.block_exit = Some(PreflightBlockExit::Emit(
+                        (!collector.seen_unexecuted_call).then(|| val.clone()),
+                    ));
+                }
+                Control::Continue(val) => {
+                    collector.block_exit = Some(PreflightBlockExit::Continue(
+                        (!collector.seen_unexecuted_call).then(|| val.clone()),
+                    ));
+                }
+                Control::Break(_) => {
+                    collector.block_exit = Some(PreflightBlockExit::Break);
+                }
+                Control::Next | Control::Bind(_) => {}
+            }
+            return match self.preflight_step_hooks(
+                ops,
+                "on_step_complete",
+                step,
+                state,
+                journal,
+                depth,
+                collector,
+            )? {
+                PreflightHookOutcome::Continue => Ok(true),
+                PreflightHookOutcome::ExitBlock => {
+                    collector.block_exit = None;
+                    collector.terminated = true;
+                    Ok(true)
+                }
+                PreflightHookOutcome::Incomplete => Ok(false),
+            };
         }
         if matches!(inline_approval, PreflightInlineApproval::Exit) {
+            collector.terminated = true;
             return Ok(true);
         }
         if matches!(inline_approval, PreflightInlineApproval::Incomplete)
@@ -6152,7 +6445,7 @@ impl Reducer<'_> {
                 &mut nested.bench_roots,
             );
             let mut iter_collector = PreflightCollector::default();
-            match self.preflight_unconditional_block(
+            let iter_result = match self.preflight_unconditional_block(
                 ops,
                 path,
                 &nested,
@@ -6160,6 +6453,29 @@ impl Reducer<'_> {
                 0,
                 &mut iter_collector,
             ) {
+                Ok(_)
+                    if matches!(
+                        iter_collector.block_exit,
+                        Some(PreflightBlockExit::Continue(_) | PreflightBlockExit::Break)
+                    ) =>
+                {
+                    let iter_frame = FrameKey::new(format!("{}@{idx}", barrier_frame.as_str()))
+                        .unwrap_or_else(|_| barrier_frame.clone());
+                    let target = path.rsplit('/').next().unwrap_or(path).to_owned();
+                    Err(Box::new(PreflightFailure {
+                        frame: iter_frame,
+                        target,
+                        state: nested.clone(),
+                        executed_registrations: std::mem::take(&mut iter_collector.executed),
+                        registrations: std::mem::take(&mut iter_collector.pending),
+                        has_executed_evidence: iter_collector.has_executed_evidence,
+                        unresolved_remote_launch: iter_collector.unresolved_remote_launch.take(),
+                        error: Error::Invalid("for_each exit"),
+                    }))
+                }
+                result => result,
+            };
+            match iter_result {
                 Ok(_) => {
                     if unresolved_remote_launch.is_none() {
                         unresolved_remote_launch = iter_collector.unresolved_remote_launch;
