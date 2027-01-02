@@ -635,18 +635,19 @@ fn dispatch_turns_does_not_retry_non_apply_failures_and_retries_only_patch_rejec
         std::fs::create_dir_all(dir).unwrap();
     }
     let run_git = |args: &[&str]| -> Vec<u8> {
-        let out = std::process::Command::new(&git)
-            .current_dir(&repo_dir)
-            .env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Fixture")
-            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Fixture")
-            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-            .args(args)
-            .output()
-            .unwrap();
+        let out = af_process::reap::output(
+            std::process::Command::new(&git)
+                .current_dir(&repo_dir)
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Fixture")
+                .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Fixture")
+                .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+                .args(args),
+        )
+        .unwrap();
         assert!(
             out.status.success(),
             "git {:?}: {}",
@@ -678,7 +679,7 @@ fn dispatch_turns_does_not_retry_non_apply_failures_and_retries_only_patch_rejec
             .spawn()
             .unwrap();
         writeln!(child.stdin.as_mut().unwrap(), "{base_sha}").unwrap();
-        child.wait_with_output().unwrap().stdout
+        af_process::reap::wait_with_output(child).unwrap().stdout
     };
 
     let req_bytes = b"Update answer to after.";

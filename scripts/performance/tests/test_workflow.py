@@ -56,6 +56,28 @@ def steps(job):
     return out
 
 
+SMOKE_ARTIFACTS = (
+    ('telemetry-build-smoke', 'Retain perf smoke costs', 'validation-telemetry-smoke'),
+    ('telemetry-runtime-smoke', 'Retain real AF smoke costs', 'validation-telemetry-runtime-smoke'),
+)
+SMOKE_ARTIFACT_SUFFIX = '-${{ github.run_id }}-${{ github.run_attempt }}'
+
+
+def assert_smoke_artifact_names(case, workflow_jobs):
+    uploads = {
+        job: [step for step in steps(body)
+              if any('uses: actions/upload-artifact@' in line for line in step)]
+        for job, body in workflow_jobs.items()
+    }
+    for job, title, prefix in SMOKE_ARTIFACTS:
+        with case.subTest(job=job):
+            name = '          name: ' + prefix + SMOKE_ARTIFACT_SUFFIX
+            matching = [step for step in uploads[job] if step[0] == '      - name: ' + title]
+            case.assertEqual(len(matching), 1, title)
+            case.assertIn(name, matching[0])
+            case.assertEqual(sum(name in step for job_steps in uploads.values() for step in job_steps), 1, name)
+
+
 def block(step, name):
     """The literal block scalar (`name: |`) of a step, dedented."""
     for index, line in enumerate(step):
@@ -207,7 +229,34 @@ class RequiredPythonCompatibility(unittest.TestCase):
         for script in ('telemetry_build_smoke.py', 'telemetry_measurement_smoke.py'):
             self.assertIn('python -I -B scripts/performance/tests/' + script, joined)
         self.assertIn("PYTHONDONTWRITEBYTECODE: '1'", joined)
-        self.assertIn('validation-telemetry-smoke-${{ github.run_attempt }}', joined)
+        assert_smoke_artifact_names(self, self.jobs)
+
+    def test_missing_run_id_in_either_smoke_artifact_is_refused(self):
+        # Use a plain TestCase so a failing subtest propagates to assertRaises.
+        assertion_case = unittest.TestCase()
+        for job, _, prefix in SMOKE_ARTIFACTS:
+            expected = prefix + SMOKE_ARTIFACT_SUFFIX
+            with self.subTest(job=job):
+                self.assertIn(expected, self.text)
+                malformed = self.text.replace(expected, prefix + '-${{ github.run_attempt }}')
+                with self.assertRaisesRegex(AssertionError, re.escape(expected)):
+                    assert_smoke_artifact_names(assertion_case, jobs(malformed))
+
+    def test_cheap_perf_policy_runs_independently_of_test_archive_and_selection(self):
+        command = '        run: make -k telemetry-artifact-policy child-reap-policy'
+        for name in ('base', 'base-lint-policy'):
+            with self.subTest(job=name):
+                job = self.jobs[name]
+                self.assertEqual(key(job, 'needs'), 'resolve')
+                step = next(step for step in steps(job) if command in step)
+                self.assertEqual(step, [
+                    '      - name: Check telemetry artifacts and child reaping policy',
+                    *(["        if: runner.os == 'Linux'"] if name == 'base' else []),
+                    command,
+                ])
+                self.assertLess(job.index(command), next(
+                    i for i, line in enumerate(job) if 'make fmt lint base-check' in line
+                ))
 
     def test_measurement_smoke_host_build_has_pinned_rust_and_inherited_wrapper(self):
         # The first smoke builds in Docker; the measurement smoke additionally builds

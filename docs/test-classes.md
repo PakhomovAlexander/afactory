@@ -331,8 +331,10 @@ older PR runs. Removing `nobuild` restores ordinary class selection.
 
 Outside the PR exemption, fmt, ordinary and diagnostic-feature clippy, source/catalog/selection
 validation, release-resolution, change-note, quarantine scan and pin policy checks, and the binary
-version smoke are always-on base work. Their costs are retained separately. A perf-only plan still
-performs this work. Release archive, signature, architecture and actual packaged-binary
+version smoke are always-on base work. Linux policy also checks telemetry smoke artifact names
+and scans production Rust for direct child reaps without waiting for the test archive. Both checks
+run even if either fails. A perf-only plan still performs all base work. Base validation retains
+its costs separately. Release archive, signature, architecture and actual packaged-binary
 onboarding/planning smoke always run for every shipped target.
 
 `validation / lint` and `validation / check (ubuntu-latest)` retain their exact branch-protection and

@@ -615,12 +615,13 @@ fn run_remote(worker: &str, args: &FleetRunArgs) -> Result<i32, String> {
         args.policy.as_deref(),
     )?;
 
-    let tar_bytes = Command::new("tar")
-        .args(["czf", "-", "-C"])
-        .arg(stage.path())
-        .arg(".")
-        .output()
-        .map_err(|e| format!("creating bundle tar: {e}"))?;
+    let tar_bytes = af_process::reap::output(
+        Command::new("tar")
+            .args(["czf", "-", "-C"])
+            .arg(stage.path())
+            .arg("."),
+    )
+    .map_err(|e| format!("creating bundle tar: {e}"))?;
     if !tar_bytes.status.success() {
         return Err(format!(
             "tar failed: {}",
@@ -659,8 +660,7 @@ fn run_remote(worker: &str, args: &FleetRunArgs) -> Result<i32, String> {
             .write_all(&tar_bytes.stdout)
             .map_err(|e| format!("streaming workflow bundle to `{worker}`: {e}"))?;
     }
-    let output = child
-        .wait_with_output()
+    let output = af_process::reap::wait_with_output(child)
         .map_err(|e| format!("waiting on remote worker `{worker}`: {e}"))?;
     let state_root = crate::xdg_state_root().ok();
     let status_display = output.status.to_string();

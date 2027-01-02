@@ -390,7 +390,7 @@ impl Location {
                 .arg((shm.st_dev as u32).to_string())
                 .arg(shm.st_ino.to_string());
         }
-        match cmd.status() {
+        match af_process::reap::status(&mut cmd) {
             Ok(status) => match status.code() {
                 Some(0) => OsLockState::Unlocked,
                 Some(11) => OsLockState::ShmOwned,

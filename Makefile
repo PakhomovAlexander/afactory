@@ -182,6 +182,18 @@ perf-python-tests: test
 	$(CI_STEP) --stage tests performance-lab python3 scripts/test-performance.py
 	$(CI_STEP) --stage tests workspace-fixture-benchmark python3 scripts/test-workspace-fixture-benchmark.py
 
+# Linux validation runs both targets with -k so a failure still leaves both diagnostics.
+# The std-only source guard is also included in the full af-process rusage suite.
+.PHONY: telemetry-artifact-policy child-reap-policy
+telemetry-artifact-policy:
+	python3 -I scripts/test-performance.py --module test_workflow
+
+child-reap-policy:
+	@set -eu; scratch=$$(mktemp -d "$${TMPDIR:-/tmp}/af-reap-policy.XXXXXX"); trap 'rm -rf "$$scratch"' EXIT; \
+	  CARGO_MANIFEST_DIR="$(CURDIR)/crates/af-process" rustc --edition=2024 --test \
+	    crates/af-process/tests/support/rusage_source_policy.rs -o "$$scratch/source-policy"; \
+	  AF_WORKSPACE_ROOT="$(CURDIR)" "$$scratch/source-policy" --exact every_child_reap_outside_af_process_is_locked
+
 # Shared selective entry points. Full `check` above is what main validation, unbound releases
 # and `make check` run; the Task gate runs `scripts/verify.sh --profile task` (configured in
 # `.config/task-gate.json`) and every pull request defaults to the fast selection (ADR-0239). Labels are
