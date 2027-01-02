@@ -3056,6 +3056,18 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
                     found.push(req);
                     continue;
                 }
+                if let Some(wait) =
+                    store
+                        .suspend_wait(&req.key)
+                        .map_err(|err| Error::UncertainDispatch {
+                            frame: req.frame.as_str().into(),
+                            source: Box::new(err.into()),
+                        })?
+                    && wait.phase == crate::storage::SuspendWaitPhase::TimedOut
+                    && wait.reconcile_active_bound_ms == 0
+                {
+                    continue;
+                }
                 let launched =
                     store
                         .launch_recorded(&req.key)
@@ -3147,6 +3159,11 @@ pub(super) fn preflight_unresolved_remote_launches_under_barrier(
     Ok(unresolved)
 }
 
+pub(super) enum Phase1LaunchOutcome {
+    Settled,
+    TimedOutAmbiguous { frame: FrameKey, step_name: String },
+}
+
 /// Reconciles a single persisted unresolved `RemoteMutation` effect strictly
 /// against its recorded launch, without claiming any new launch, executing any
 /// subsequent steps in its lane, or invoking any hooks.
@@ -3160,7 +3177,7 @@ pub(super) fn reconcile_unresolved_remote_launch(
     store: &SharedStore<'_>,
     exec: &Execution<'_>,
     call_cancellation: &AtomicBool,
-) -> Result<()> {
+) -> Result<Phase1LaunchOutcome> {
     let wrap_uncertain = |err: Error| -> Error {
         if matches!(
             err,
@@ -3178,7 +3195,7 @@ pub(super) fn reconcile_unresolved_remote_launch(
         .with(|store| store.effect(&effect.key))
         .map_err(|err| wrap_uncertain(err.into()))?
     {
-        return Ok(());
+        return Ok(Phase1LaunchOutcome::Settled);
     }
 
     let ir_path = super::ir_path_from_frame_key(effect.frame.as_str());
@@ -3264,7 +3281,7 @@ pub(super) fn reconcile_unresolved_remote_launch(
         store
             .with(|store| store.record_reconciliation(effect, &EffectState::Completed(bytes)))
             .map_err(|err| wrap_uncertain(err.into()))?;
-        return Ok(());
+        return Ok(Phase1LaunchOutcome::Settled);
     }
 
     let key = operation_key(exec, &effect.frame, operation, call.pin).map_err(wrap_uncertain)?;
@@ -3287,12 +3304,20 @@ pub(super) fn reconcile_unresolved_remote_launch(
         return match super::grant::reconcile_launched_suspend_wait(
             step, &mut call, effect, adapter, store, exec,
         ) {
-            Ok(super::grant::SuspendWaitRecovery::Completed(_)) => Ok(()),
+            Ok(super::grant::SuspendWaitRecovery::Completed(_)) => Ok(Phase1LaunchOutcome::Settled),
             Ok(super::grant::SuspendWaitRecovery::Suspended(key)) => {
                 Err(Error::Suspended(Box::new(key)))
             }
-            Ok(super::grant::SuspendWaitRecovery::TimedOut(_)) => {
-                Err(Error::UnknownOutcome(effect.frame.as_str().into()))
+            Ok(super::grant::SuspendWaitRecovery::TimedOut(record)) => {
+                if record.reconcile_active_bound_ms > 0 {
+                    let step_name = step.path.rsplit('/').next().unwrap_or(step.path).to_owned();
+                    Ok(Phase1LaunchOutcome::TimedOutAmbiguous {
+                        frame: effect.frame.clone(),
+                        step_name,
+                    })
+                } else {
+                    Ok(Phase1LaunchOutcome::Settled)
+                }
             }
             Err(err) => Err(wrap_uncertain(err)),
         };
@@ -3326,7 +3351,7 @@ pub(super) fn reconcile_unresolved_remote_launch(
                 })
                 .map_err(wrap_uncertain)?;
             if completed.is_some() {
-                return Ok(());
+                return Ok(Phase1LaunchOutcome::Settled);
             }
             return Err(Error::UnknownOutcome(effect.frame.as_str().into()));
         }
@@ -3368,7 +3393,7 @@ pub(super) fn reconcile_unresolved_remote_launch(
             store
                 .with(|store| store.complete_operation(effect, bytes, usage))
                 .map_err(|err| wrap_uncertain(err.into()))?;
-            Ok(())
+            Ok(Phase1LaunchOutcome::Settled)
         }
         Err(err) => {
             store
@@ -3384,7 +3409,7 @@ pub(super) fn reconcile_unresolved_remote_launch(
                 .with(|store| store.effect(&effect.key))
                 .map_err(|store_err| wrap_uncertain(store_err.into()))?;
             if let Some((_, EffectState::Completed(_))) = recorded {
-                return Ok(());
+                return Ok(Phase1LaunchOutcome::Settled);
             }
             Err(Error::UncertainDispatch {
                 frame: effect.frame.as_str().into(),
@@ -3424,6 +3449,12 @@ fn remote_mutation_unresolved_launch(
             return Ok(false);
         };
         if matches!(state, EffectState::Completed(_) | EffectState::Absent) {
+            return Ok(false);
+        }
+        if let Some(wait) = store.suspend_wait(&key)?
+            && wait.phase == crate::storage::SuspendWaitPhase::TimedOut
+            && wait.reconcile_active_bound_ms == 0
+        {
             return Ok(false);
         }
         let launched = store.launch_recorded(&key)?;

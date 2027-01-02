@@ -11228,6 +11228,9 @@ workflow tag_release {
     repo: git.RepoSlug within policy.allowed_repos
   }
   limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_to on_timeout(target: wait_merge) for tag_release {
+    step to_alert = call notify.send@1(recipient: policy.maintainers, message: "on-timeout-ran", timeout: 1m)
+  }
   hook on_err on_error() for tag_release {
     step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
   }
@@ -11286,6 +11289,9 @@ workflow tag_release {
     repo: git.RepoSlug within policy.allowed_repos
   }
   limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_to on_timeout(target: wait_merge) for tag_release {
+    step to_alert = call notify.send@1(recipient: policy.maintainers, message: "on-timeout-ran", timeout: 1m)
+  }
   hook on_err on_error() for tag_release {
     step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
   }
@@ -11698,14 +11704,16 @@ workflow tag_release {
                 );
                 assert_eq!(host2.reconciled(), vec![merge_frame.to_string()]);
                 assert!(host2.suspend_initiates().is_empty());
-                assert!(
-                    host2.dispatched().is_empty(),
-                    "{shape}/timeout-unknown: ZERO dispatches allowed on timeout, got: {:?}",
+                assert_eq!(
+                    host2.dispatched(),
+                    vec!["on-timeout-ran".to_string()],
+                    "{shape}/timeout-unknown: reconcile_active_bound > 0 must run on_timeout hook ONLY (zero sibling/subsequent/teardown dispatches), got: {:?}",
                     host2.dispatched()
                 );
                 drop(store2);
 
-                // Run 3: Resuming an already-TimedOut wait must NOT re-probe or dispatch siblings.
+                // Run 3: Resuming an already-TimedOut wait must NOT re-probe, NOT re-dispatch
+                // the checkpointed on_timeout hook, and NOT dispatch siblings.
                 let mut store3 = Store::open(&db_path).unwrap();
                 let host3 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new());
                 host3.set_clock_offset_ms(past_deadline_offset + 1_000);
@@ -11722,6 +11730,312 @@ workflow tag_release {
                     host3.reconciled()
                 );
                 assert!(host3.dispatched().is_empty());
+            }
+        }
+
+        // --- Case 4: `reconcile_active_bound_ms == 0` (`git.tag@1` non-reconcilable
+        //     `suspend_wait`) elapsed-deadline inside concurrent barrier:
+        //      (4a) Normal elapsed deadline -> Phase 1 records `TimedOut` (0 probes),
+        //           advances to lane replay -> executes `on_timeout` hook and escalates
+        //           `RunOutcome::Escalated("suspend_wait_timeout")` (NOT `UnknownOutcome`!)
+        //           with zero re-launch / re-probe / `lane0-next`.
+        //      (4b) Transient failure during `on_timeout` on Run 2 -> Run 3 skips Phase 1
+        //           for the durable `TimedOut` wait (zero re-launch, zero re-probe!),
+        //           completes `on_timeout`, and escalates `suspend_wait_timeout`. ---
+        const PARALLEL_SUSPEND_ZERO_BOUND: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_to on_timeout(target: wait_tag) for tag_release {
+    step to_alert = call notify.send@1(recipient: policy.maintainers, message: "on-timeout-ran", timeout: 1m)
+  }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: branch true {
+      true => {
+        step wait_tag = call git.tag@1(
+          repo: in.repo
+          sha: policy.target_sha
+          grant: tag_grant
+          execution_mode: "suspend_wait"
+          suspend_timeout: 5s
+          timeout: 10s
+        )
+        step next0 = call notify.send@1(recipient: policy.maintainers, message: "lane0-next", timeout: 1m)
+        emit wait_tag.commit_sha
+      }
+      else => { emit policy.target_sha }
+    }
+    sib_arm: call notify.send@1(recipient: policy.maintainers, message: "unlaunched-sibling", timeout: 1m)
+  }
+  outputs { commit_sha: fan.mut_arm }
+}
+"#;
+        const FOREACH_SUSPEND_ZERO_BOUND: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_to on_timeout(target: wait_tag) for tag_release {
+    step to_alert = call notify.send@1(recipient: policy.maintainers, message: "on-timeout-ran", timeout: 1m)
+  }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step loop_res = for_each job in policy.jobs with (max_items: 2, parallel: 2) {
+    step item_res = branch job == "mut" {
+      true => {
+        step wait_tag = call git.tag@1(
+          repo: in.repo
+          sha: policy.target_sha
+          grant: tag_grant
+          execution_mode: "suspend_wait"
+          suspend_timeout: 5s
+          timeout: 10s
+        )
+        step next0 = call notify.send@1(recipient: policy.maintainers, message: "lane0-next", timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step sib = call notify.send@1(recipient: policy.maintainers, message: "unlaunched-sibling", timeout: 1m)
+        emit "sib-done"
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+        let (zero_bound_source, tag_frame) = if shape == "parallel_suspend_wait" {
+            (
+                PARALLEL_SUSPEND_ZERO_BOUND,
+                "fk1:fan/mut_arm/$arm0/wait_tag",
+            )
+        } else {
+            (
+                FOREACH_SUSPEND_ZERO_BOUND,
+                "fk1:loop_res@0/item_res/$arm0/wait_tag",
+            )
+        };
+        for transient_hook_failure in [false, true] {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(zero_bound_source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (
+                        REMOTE.into(),
+                        OperationPin {
+                            adapter_digest: digest('a'),
+                            authority_instance_id: "concurrency-git".into(),
+                            kind: DispatchKind::RemoteMutation,
+                            ceiling: Allowance {
+                                cost_microusd: 10,
+                                tokens: 2,
+                            },
+                        },
+                    ),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let inputs = json!({"repo": REPO});
+            let policy = json!({
+                "allowed_repos": [REPO],
+                "target_sha": SHA,
+                "jobs": ["mut", "sib"],
+            });
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([(
+                    "unlaunched-sibling".into(),
+                    JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                        other_job: tag_frame.into(),
+                        timeout_ms: 5_000,
+                    },
+                )]),
+            )
+            .with_suspend_initiate_behaviors(BTreeMap::from([(
+                tag_frame.into(),
+                SuspendInitiateBehavior::Suspend,
+            )]));
+            let _run1 = prog.execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1);
+            let tag_key = store
+                .effect_requests(&ctx.run_id, "concurrency-git", true)
+                .unwrap()
+                .into_iter()
+                .find(|req| req.consumer.op_id == REMOTE)
+                .expect("expected persisted tag effect")
+                .key;
+            let wait1 = store.suspend_wait(&tag_key).unwrap().unwrap();
+            assert_eq!(
+                wait1.phase,
+                afl_engine::storage::SuspendWaitPhase::Suspended,
+                "{shape}/zero-bound-{transient_hook_failure}: wait must be Suspended after Run 1"
+            );
+            assert_eq!(wait1.reconcile_active_bound_ms, 0);
+            let deadline_utc = wait1
+                .suspend_deadline_utc_hi_ms
+                .unwrap_or(wait1.deadline_anchor_utc_hi_ms);
+            let past_deadline_offset = (deadline_utc - NOW) + 5_000;
+            drop(store);
+
+            let mut store2 = Store::open(&db_path).unwrap();
+            let mut behaviors2 = BTreeMap::new();
+            if transient_hook_failure {
+                behaviors2.insert("on-timeout-ran".into(), JobBehavior::FailAuthorizeOnce);
+            }
+            let host2 = ConcurrencyHost::new(trust.clone(), &pin, 0, behaviors2);
+            host2.set_clock_offset_ms(past_deadline_offset);
+            let res2 = prog.execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2);
+
+            if !transient_hook_failure {
+                assert_eq!(
+                    res2.unwrap(),
+                    RunOutcome::Escalated("suspend_wait_timeout".into()),
+                    "{shape}/zero-bound: must escalate suspend_wait_timeout (not UnknownOutcome)"
+                );
+                let wait2 = store2.suspend_wait(&tag_key).unwrap().unwrap();
+                assert_eq!(wait2.phase, afl_engine::storage::SuspendWaitPhase::TimedOut);
+                assert_eq!(wait2.timeout_reconciliation.attempts, 0);
+                assert!(host2.reconciled().is_empty());
+                assert!(host2.suspend_initiates().is_empty());
+                assert!(
+                    host2.dispatched().contains(&"on-timeout-ran".to_string()),
+                    "{shape}/zero-bound: on_timeout hook must execute, got: {:?}",
+                    host2.dispatched()
+                );
+                assert!(
+                    !host2.dispatched().contains(&"lane0-next".to_string()),
+                    "{shape}/zero-bound: lane0-next must NOT execute after timeout escalation, got: {:?}",
+                    host2.dispatched()
+                );
+            } else {
+                assert!(
+                    res2.is_err(),
+                    "{shape}/zero-bound-retry: transient on_timeout authorize failure must stop Run 2"
+                );
+                let wait2 = store2.suspend_wait(&tag_key).unwrap().unwrap();
+                assert_eq!(wait2.phase, afl_engine::storage::SuspendWaitPhase::TimedOut);
+                assert!(host2.reconciled().is_empty());
+                assert!(host2.suspend_initiates().is_empty());
+                drop(store2);
+
+                let mut store3 = Store::open(&db_path).unwrap();
+                let host3 = ConcurrencyHost::new(trust, &pin, 0, BTreeMap::new());
+                host3.set_clock_offset_ms(past_deadline_offset + 1_000);
+                let out3 = prog
+                    .execute(&mut store3, &ctx.run_id, &inputs, &policy, &pin, &host3)
+                    .unwrap();
+                assert_eq!(
+                    out3,
+                    RunOutcome::Escalated("suspend_wait_timeout".into()),
+                    "{shape}/zero-bound-retry: Run 3 must resume durable TimedOut without re-probing and escalate suspend_wait_timeout"
+                );
+                assert!(host3.reconciled().is_empty());
+                assert!(host3.suspend_initiates().is_empty());
+                assert!(host3.dispatched().contains(&"on-timeout-ran".to_string()));
+                assert!(!host3.dispatched().contains(&"lane0-next".to_string()));
             }
         }
     }
@@ -15243,6 +15557,372 @@ scope_keys = ["repo", "sha"]
             assert!(
                 host2.dispatched().is_empty(),
                 "{shape}/{fault}: ZERO dispatches allowed on Approved sibling adapter failure, got: {:?}",
+                host2.dispatched()
+            );
+        }
+    }
+}
+
+#[test]
+fn completed_sibling_corrupt_descendant_memory_checkpoint_fails_closed_before_phase1() {
+    // Regression for Astra `evaluate_goal` (`mod.rs::load_preflight_checkpoint` /
+    // `validate_preflight_descendant_memory_checkpoints`):
+    // When a completed sibling subflow (whose own checkpoint is present and valid) has a
+    // corrupt or invalid descendant `"memory"` checkpoint while another arm has a persisted
+    // unresolved `RemoteMutation` launch, barrier preflight MUST decode and validate descendant
+    // `"memory"` checkpoints (matching `restore_checkpointed_barrier_reads`) and fail closed
+    // with `Error::UncertainDispatch { frame: mut0_frame, source }` BEFORE admitting Phase 1.
+    const PARALLEL_COMPLETED_SUBFLOW_MEMORY: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+subflow mem_subflow() -> Text {
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  memory cache : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step read_val = call cache.get(key: "k1", timeout: 1m)
+  emit "sub-done"
+}
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step fan = parallel(max_concurrency: 2, fail_fast: false) {
+    mut_arm: call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+    sub_arm: call mem_subflow()
+  }
+  outputs { commit_sha: fan.mut_arm.commit_sha }
+}
+"#;
+
+    const FOREACH_COMPLETED_SUBFLOW_MEMORY: &str = r#"afl 1
+import "@af/git@1" as git
+import "@std/notify@1" as notify
+
+subflow mem_subflow() -> Text {
+  limits { max_active_wall: 5m, max_wall: 5m, max_cost_usd: 1 }
+  memory cache : KeyValue<Text, Text> {
+    scope: run
+    min_trust: Untrusted
+  }
+  step read_val = call cache.get(key: "k1", timeout: 1m)
+  emit "sub-done"
+}
+
+workflow tag_release {
+  policy {
+    allowed_repos: List<git.RepoSlug>
+    target_sha: git.Sha
+    jobs: List<Text>
+  }
+  inputs {
+    repo: git.RepoSlug within policy.allowed_repos
+  }
+  limits { max_active_wall: 2h, max_wall: 3h, max_cost_usd: 5 }
+  hook on_err on_error() for tag_release {
+    step hook_call = call notify.send@1(recipient: policy.maintainers, message: "on-error-ran", timeout: 1m)
+  }
+  cleanup(on: always) {
+    step cleanup_call = call notify.send@1(recipient: policy.maintainers, message: "cleanup-ran", timeout: 1m)
+  }
+  step tag_grant = grant(policy.owner) {
+    scope: { repo: in.repo, sha: policy.target_sha }
+    targets: [git.tag@1]
+    max_sends: 1
+    expires: 2m
+  }
+  step loop_res = for_each job in policy.jobs with (max_items: 2, parallel: 2) {
+    step item_res = branch job == "mut" {
+      true => {
+        step mut0 = call git.tag@1(repo: in.repo, sha: policy.target_sha, grant: tag_grant, timeout: 1m)
+        emit "mut-done"
+      }
+      else => {
+        step sub = call mem_subflow()
+        step after_sib = call notify.send@1(recipient: policy.maintainers, message: "after-sib", timeout: 1m)
+        emit sub
+      }
+    }
+    yield item_res
+  }
+  outputs { ok: "done" }
+}
+"#;
+
+    let remote_pin = OperationPin {
+        adapter_digest: digest('a'),
+        authority_instance_id: "concurrency-git".into(),
+        kind: DispatchKind::RemoteMutation,
+        ceiling: Allowance {
+            cost_microusd: 10,
+            tokens: 2,
+        },
+    };
+    let inputs = json!({"repo": REPO});
+    let policy = json!({
+        "allowed_repos": [REPO],
+        "target_sha": SHA,
+        "jobs": ["mut", "sub"],
+    });
+
+    for (shape, source, mut0_frame, sub_frame, mem_frame) in [
+        (
+            "parallel",
+            PARALLEL_COMPLETED_SUBFLOW_MEMORY,
+            "fk1:fan/mut_arm",
+            "fk1:fan/sub_arm",
+            "fk1:fan/sub_arm/cache",
+        ),
+        (
+            "for_each",
+            FOREACH_COMPLETED_SUBFLOW_MEMORY,
+            "fk1:loop_res@0/item_res/$arm0/mut0",
+            "fk1:loop_res@1/item_res/$arm1/sub",
+            "fk1:loop_res@1/item_res/$arm1/sub/cache",
+        ),
+    ] {
+        for fault in [
+            "corrupt_json",
+            "bad_schema",
+            "invalid_scope_key",
+            "store_error",
+        ] {
+            let dir = tempdir().unwrap();
+            let fixture = Fixture::new();
+            let body = fixture
+                .trust_body_with_pr_read(false)
+                .replace(
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1"]"#,
+                    r#"allowed_ops = ["@af/git@1.tag@1", "@std/notify@1.send@1", "@std/control@1.issue_grant@1"]"#,
+                )
+                + r#"
+[grants.tag_release.tag_grant]
+authority_group = "owner"
+allowed_ops = ["@af/git@1.tag@1"]
+max_sends = 1
+scope_keys = ["repo", "sha"]
+"#;
+            let trust =
+                VerifiedTrust::verify(&fixture.sign_trust(&body), &fixture.anchor(), NOW).unwrap();
+            let prog = pinned(dir.path(), Some(source));
+            let pin = ExecutionPolicy {
+                origin: ClockEvidence {
+                    boot_id: "concurrency-boot".into(),
+                    boot_ms: 0,
+                    utc_lower_ms: NOW,
+                    utc_upper_ms: NOW,
+                },
+                max_slew_ppm: 100_500,
+                run_ceiling: Allowance {
+                    cost_microusd: 1_000_000,
+                    tokens: 100,
+                },
+                operations: BTreeMap::from([
+                    (
+                        WORKER_OP.into(),
+                        OperationPin {
+                            adapter_digest: digest('2'),
+                            authority_instance_id: "concurrency-notify".into(),
+                            kind: DispatchKind::Local,
+                            ceiling: Allowance {
+                                cost_microusd: 0,
+                                tokens: 0,
+                            },
+                        },
+                    ),
+                    (REMOTE.into(), remote_pin.clone()),
+                ]),
+                providers: BTreeMap::new(),
+            };
+            let ctx = prog
+                .execution_context(
+                    {
+                        let mut base = run(&trust, false);
+                        base.workflow = prog.ir().workflow_id.clone();
+                        base
+                    },
+                    &inputs,
+                    &policy,
+                    &pin,
+                )
+                .unwrap();
+            let db_path = dir.path().join("store.sqlite");
+            let mut store = Store::create(&db_path).unwrap();
+            start(
+                &mut store,
+                &fixture,
+                &ctx,
+                &Admission {
+                    trust: &trust,
+                    revoked: &BTreeSet::new(),
+                    now_ms: NOW,
+                },
+            );
+
+            // Run 1: Sibling subflow completes and checkpoints BOTH `mem_frame` and `sub_frame`
+            // while `mut0_frame` waits on `sub_frame` before returning TimedOut (`UncertainDispatch`).
+            let host1 = ConcurrencyHost::new(
+                trust.clone(),
+                &pin,
+                0,
+                BTreeMap::from([
+                    (
+                        mut0_frame.into(),
+                        JobBehavior::FailDispatchAfterCheckpoint {
+                            db_path: db_path.clone(),
+                            run_id: ctx.run_id.clone(),
+                            checkpoint_frame: sub_frame.into(),
+                            timeout_ms: 5_000,
+                        },
+                    ),
+                    (
+                        "after-sib".into(),
+                        JobBehavior::FailAuthorizeOnceAfterOtherFinishes {
+                            other_job: mut0_frame.into(),
+                            timeout_ms: 5_000,
+                        },
+                    ),
+                ]),
+            );
+            let err1 = prog
+                .execute(&mut store, &ctx.run_id, &inputs, &policy, &pin, &host1)
+                .unwrap_err();
+            assert!(
+                matches!(err1, ReduceError::UncertainDispatch { ref frame, .. } if frame == mut0_frame),
+                "{shape}/{fault}: Run 1 must stop with UncertainDispatch at {mut0_frame}, got: {err1:?}"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(sub_frame).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "{shape}/{fault}: completed sibling subflow checkpoint {sub_frame} must exist from Run 1"
+            );
+            assert!(
+                store
+                    .checkpoint(&ctx.run_id, &FrameKey::new(mem_frame).unwrap())
+                    .unwrap()
+                    .is_some(),
+                "{shape}/{fault}: descendant memory checkpoint {mem_frame} must exist from Run 1"
+            );
+            drop(store);
+
+            // Inject fault specifically on the descendant `"memory"` checkpoint while keeping the
+            // completed sibling subflow checkpoint intact.
+            let mut store2 = Store::open(&db_path).unwrap();
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            match fault {
+                "corrupt_json" => {
+                    let updated = conn
+                        .execute(
+                            "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                            rusqlite::params![b"{not-json".as_slice(), &ctx.run_id, mem_frame],
+                        )
+                        .unwrap();
+                    assert_eq!(updated, 1);
+                }
+                "bad_schema" => {
+                    let updated = conn
+                        .execute(
+                            "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                            rusqlite::params![
+                                br#"{"schema":"wrong","control":{"transition":"bind","value":{"name":"cache","scope_key":"run:x"}}}"#
+                                    .as_slice(),
+                                &ctx.run_id,
+                                mem_frame
+                            ],
+                        )
+                        .unwrap();
+                    assert_eq!(updated, 1);
+                }
+                "invalid_scope_key" => {
+                    let orig: Vec<u8> = conn
+                        .query_row(
+                            "SELECT checkpoint FROM checkpoints WHERE run_id = ?1 AND frame_key = ?2",
+                            rusqlite::params![&ctx.run_id, mem_frame],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let mut cp_json: Value = serde_json::from_slice(&orig).unwrap();
+                    cp_json["control"]["value"]["scope_key"] = json!("not-a-valid-scope");
+                    let bad_scope = serde_json::to_vec(&cp_json).unwrap();
+                    let updated = conn
+                        .execute(
+                            "UPDATE checkpoints SET checkpoint = ?1 WHERE run_id = ?2 AND frame_key = ?3",
+                            rusqlite::params![bad_scope.as_slice(), &ctx.run_id, mem_frame],
+                        )
+                        .unwrap();
+                    assert_eq!(updated, 1);
+                }
+                "store_error" => {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE checkpoints RENAME TO checkpoints_backup;
+                         CREATE VIEW checkpoints AS
+                           SELECT run_id, frame_key,
+                             CASE WHEN frame_key = '{mem_frame}' THEN 42 ELSE checkpoint END AS checkpoint
+                           FROM checkpoints_backup;"
+                    ))
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            drop(conn);
+
+            let host2 = ConcurrencyHost::new(
+                trust,
+                &pin,
+                0,
+                BTreeMap::from([(mut0_frame.into(), JobBehavior::ReconcileCompleted)]),
+            );
+            let err2 = prog
+                .execute(&mut store2, &ctx.run_id, &inputs, &policy, &pin, &host2)
+                .unwrap_err();
+            let expected = match &err2 {
+                ReduceError::UncertainDispatch { frame, source } if frame == mut0_frame => {
+                    match fault {
+                        "corrupt_json" => matches!(source.as_ref(), ReduceError::Json(_)),
+                        "bad_schema" => {
+                            matches!(source.as_ref(), ReduceError::Invalid("checkpoint schema"))
+                        }
+                        "invalid_scope_key" => matches!(source.as_ref(), ReduceError::Store(_)),
+                        "store_error" => matches!(source.as_ref(), ReduceError::Store(_)),
+                        _ => unreachable!(),
+                    }
+                }
+                _ => false,
+            };
+            assert!(
+                expected,
+                "{shape}/{fault}: expected UncertainDispatch({mut0_frame}, {fault}), got: {err2:?}"
+            );
+            assert!(
+                host2.reconciled().is_empty(),
+                "{shape}/{fault}: Phase 1 must NOT run on corrupt descendant memory checkpoint, got: {:?}",
+                host2.reconciled()
+            );
+            assert!(
+                host2.dispatched().is_empty(),
+                "{shape}/{fault}: ZERO dispatches allowed on corrupt descendant memory checkpoint, got: {:?}",
                 host2.dispatched()
             );
         }
