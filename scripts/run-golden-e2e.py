@@ -575,17 +575,7 @@ def _bounded_report_scalar(
     return _format_bounded_value(value, max_chars=max_chars)
 
 
-def _format_bounded_value(
-    value: Any,
-    *,
-    max_chars: int = MAX_DIAG_VALUE_CHARS,
-    max_items: int = MAX_DIAG_ITEMS,
-    max_depth: int = MAX_DIAG_DEPTH,
-) -> str:
-    """Format an untrusted value within strictly bounded time and string size.
-
-    Never calls repr() or str() on an entire container or giant string/int before bounding it.
-    """
+def _format_bounded_scalar(value: Any, max_chars: int) -> str:
     if value is None or isinstance(value, bool):
         return repr(value)
     if isinstance(value, int):
@@ -608,70 +598,129 @@ def _format_bounded_value(
         if len(snippet) > snippet_limit + 2:
             snippet = snippet[:snippet_limit] + "..."
         return f"{snippet} (len={len(value)})"
-    if isinstance(value, list):
-        if max_depth <= 0:
-            return f"<list len={len(value)}>"
-        shown = min(len(value), max_items)
-        item_budget = max(16, max_chars // max(1, shown))
-        parts = [
-            _format_bounded_value(
-                item,
-                max_chars=item_budget,
-                max_items=max(2, max_items // 2),
-                max_depth=max_depth - 1,
-            )
-            for item in value[:shown]
-        ]
-        if len(value) > shown:
-            parts.append(f"... (+{len(value) - shown} more, len={len(value)})")
-        out = "[" + ", ".join(parts) + "]"
-        if len(out) > max_chars + 32:
-            out = out[:max_chars] + f"... (len={len(value)})]"
-        return out
-    if isinstance(value, tuple):
-        if max_depth <= 0:
-            return f"<tuple len={len(value)}>"
-        shown = min(len(value), max_items)
-        item_budget = max(16, max_chars // max(1, shown))
-        parts = [
-            _format_bounded_value(
-                item,
-                max_chars=item_budget,
-                max_items=max(2, max_items // 2),
-                max_depth=max_depth - 1,
-            )
-            for item in value[:shown]
-        ]
-        if len(value) > shown:
-            parts.append(f"... (+{len(value) - shown} more, len={len(value)})")
-        out = "(" + ", ".join(parts) + ")"
-        if len(out) > max_chars + 32:
-            out = out[:max_chars] + f"... (len={len(value)}))"
-        return out
-    if isinstance(value, dict):
-        if max_depth <= 0:
-            return f"<dict len={len(value)}>"
-        shown = min(len(value), max_items)
-        item_budget = max(16, max_chars // max(1, shown))
-        parts = []
-        for idx, (k, v) in enumerate(value.items()):
-            if idx >= shown:
-                break
-            kf = _format_bounded_value(k, max_chars=MAX_DIAG_KEY_CHARS, max_items=2, max_depth=0)
-            vf = _format_bounded_value(
-                v,
-                max_chars=item_budget,
-                max_items=max(2, max_items // 2),
-                max_depth=max_depth - 1,
-            )
-            parts.append(f"{kf}: {vf}")
-        if len(value) > shown:
-            parts.append(f"... (+{len(value) - shown} more, len={len(value)})")
-        out = "{" + ", ".join(parts) + "}"
-        if len(out) > max_chars + 32:
-            out = out[:max_chars] + f"... (len={len(value)})}}"
-        return out
     return f"<{type(value).__name__}>"
+
+
+def _format_bounded_value(
+    value: Any,
+    *,
+    max_chars: int = MAX_DIAG_VALUE_CHARS,
+    max_items: int = MAX_DIAG_ITEMS,
+    max_depth: int = MAX_DIAG_DEPTH,
+) -> str:
+    """Iteratively format an untrusted value within strictly bounded time and string size.
+
+    Never calls repr() or str() on an entire container or giant string/int before bounding it.
+    """
+
+    def _make_frame(
+        container: Any, cur_chars: int, cur_items: int, cur_depth: int
+    ) -> dict[str, Any]:
+        total = len(container)
+        shown = min(total, cur_items)
+        if isinstance(container, dict):
+            kind = "dict"
+            it: Any = iter(container.items())
+        elif isinstance(container, list):
+            kind = "list"
+            it = iter(container)
+        else:
+            kind = "tuple"
+            it = iter(container)
+        return {
+            "kind": kind,
+            "total": total,
+            "shown": shown,
+            "index": 0,
+            "max_chars": cur_chars,
+            "item_budget": max(16, cur_chars // max(1, shown)),
+            "next_items": max(2, cur_items // 2),
+            "next_depth": cur_depth - 1,
+            "it": it,
+            "parts": [],
+            "pending_key": None,
+        }
+
+    def _finish_frame(frame: dict[str, Any]) -> str:
+        parts = frame["parts"]
+        total = frame["total"]
+        shown = frame["shown"]
+        cur_chars = frame["max_chars"]
+        if total > shown:
+            parts.append(f"... (+{total - shown} more, len={total})")
+        kind = frame["kind"]
+        if kind == "list":
+            open_ch, close_ch = "[", "]"
+        elif kind == "tuple":
+            open_ch, close_ch = "(", ")"
+        else:
+            open_ch, close_ch = "{", "}"
+        out = open_ch + ", ".join(parts) + close_ch
+        if len(out) > cur_chars + 32:
+            out = out[:cur_chars] + f"... (len={total}){close_ch}"
+        return out
+
+    if not isinstance(value, (list, tuple, dict)):
+        return _format_bounded_scalar(value, max_chars)
+    if max_depth <= 0:
+        return f"<{type(value).__name__} len={len(value)}>"
+
+    frames: list[dict[str, Any]] = [_make_frame(value, max_chars, max_items, max_depth)]
+    while frames:
+        frame = frames[-1]
+        if frame["index"] >= frame["shown"]:
+            rendered = _finish_frame(frame)
+            frames.pop()
+            if not frames:
+                return rendered
+            parent = frames[-1]
+            if parent["kind"] == "dict":
+                parent["parts"].append(f"{parent['pending_key']}: {rendered}")
+                parent["pending_key"] = None
+            else:
+                parent["parts"].append(rendered)
+            continue
+
+        frame["index"] += 1
+        if frame["kind"] == "dict":
+            k, child = next(frame["it"])
+            if isinstance(k, (list, tuple, dict)):
+                kf = f"<{type(k).__name__} len={len(k)}>"
+            else:
+                kf = _format_bounded_scalar(k, MAX_DIAG_KEY_CHARS)
+            if isinstance(child, (list, tuple, dict)):
+                if frame["next_depth"] <= 0:
+                    frame["parts"].append(f"{kf}: <{type(child).__name__} len={len(child)}>")
+                else:
+                    frame["pending_key"] = kf
+                    frames.append(
+                        _make_frame(
+                            child,
+                            frame["item_budget"],
+                            frame["next_items"],
+                            frame["next_depth"],
+                        )
+                    )
+            else:
+                vf = _format_bounded_scalar(child, frame["item_budget"])
+                frame["parts"].append(f"{kf}: {vf}")
+        else:
+            child = next(frame["it"])
+            if isinstance(child, (list, tuple, dict)):
+                if frame["next_depth"] <= 0:
+                    frame["parts"].append(f"<{type(child).__name__} len={len(child)}>")
+                else:
+                    frames.append(
+                        _make_frame(
+                            child,
+                            frame["item_budget"],
+                            frame["next_items"],
+                            frame["next_depth"],
+                        )
+                    )
+            else:
+                frame["parts"].append(_format_bounded_scalar(child, frame["item_budget"]))
+    return ""
 
 
 def _keys_match_exact(obj: dict[Any, Any], expected: set[str] | frozenset[str]) -> bool:
@@ -1029,24 +1078,73 @@ def _sanitize_surrogate_str(text: str) -> str:
     return SURROGATE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", text)
 
 
-def _sanitize_report_value(value: Any, _depth: int = 0) -> Any:
-    """Sanitize unpaired surrogates, non-finite floats, and deep structures for pure-ASCII JSON."""
-    if _depth > MAX_JSON_DEPTH:
+def _sanitize_report_value(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> Any:
+    """Iteratively sanitize unpaired surrogates, non-finite floats, and deep structures for pure-ASCII JSON."""
+
+    def _sanitize_scalar(v: Any) -> Any:
+        if isinstance(v, str):
+            return _sanitize_surrogate_str(v)
+        if type(v) is float and not math.isfinite(v):
+            return f"<non-finite-float:{v!r}>"
+        return v
+
+    if not isinstance(value, (list, dict)):
+        return _sanitize_scalar(value)
+    if max_depth <= 0:
         return "<max-depth-exceeded>"
-    if isinstance(value, str):
-        return _sanitize_surrogate_str(value)
-    if type(value) is float and not math.isfinite(value):
-        return f"<non-finite-float:{value!r}>"
+
     if isinstance(value, list):
-        return [_sanitize_report_value(item, _depth + 1) for item in value]
-    if isinstance(value, dict):
-        return {
-            (_sanitize_surrogate_str(k) if isinstance(k, str) else k): _sanitize_report_value(
-                v, _depth + 1
-            )
-            for k, v in value.items()
-        }
-    return value
+        root_out: Any = []
+        frames: list[tuple[bool, Any, Any]] = [(False, root_out, iter(value))]
+    else:
+        root_out = {}
+        frames = [(True, root_out, iter(value.items()))]
+
+    while frames:
+        is_dict, target, it = frames[-1]
+        try:
+            entry = next(it)
+        except StopIteration:
+            frames.pop()
+            continue
+        if is_dict:
+            raw_k, child = entry
+            clean_k = _sanitize_surrogate_str(raw_k) if isinstance(raw_k, str) else raw_k
+            if isinstance(child, list):
+                if len(frames) + 1 > max_depth:
+                    target[clean_k] = "<max-depth-exceeded>"
+                else:
+                    child_out: Any = []
+                    target[clean_k] = child_out
+                    frames.append((False, child_out, iter(child)))
+            elif isinstance(child, dict):
+                if len(frames) + 1 > max_depth:
+                    target[clean_k] = "<max-depth-exceeded>"
+                else:
+                    child_out = {}
+                    target[clean_k] = child_out
+                    frames.append((True, child_out, iter(child.items())))
+            else:
+                target[clean_k] = _sanitize_scalar(child)
+        else:
+            child = entry
+            if isinstance(child, list):
+                if len(frames) + 1 > max_depth:
+                    target.append("<max-depth-exceeded>")
+                else:
+                    child_out = []
+                    target.append(child_out)
+                    frames.append((False, child_out, iter(child)))
+            elif isinstance(child, dict):
+                if len(frames) + 1 > max_depth:
+                    target.append("<max-depth-exceeded>")
+                else:
+                    child_out = {}
+                    target.append(child_out)
+                    frames.append((True, child_out, iter(child.items())))
+            else:
+                target.append(_sanitize_scalar(child))
+    return root_out
 
 
 def _write_stderr_line(message: str) -> None:
@@ -1279,15 +1377,19 @@ def _validate_fixture_run_meta(run_meta: Any, label: str) -> None:
         ) from exc
     if parsed_st.tzinfo is None:
         raise ValueError(f"{label}: run_meta.start_time must include timezone offset")
-    if "requested_by" in run_meta and not isinstance(run_meta["requested_by"], str):
+    if (
+        "requested_by" in run_meta
+        and run_meta["requested_by"] is not None
+        and not isinstance(run_meta["requested_by"], str)
+    ):
         raise ValueError(
-            f"{label}: run_meta.requested_by must be a string, got {_format_bounded_value(run_meta['requested_by'])}"
+            f"{label}: run_meta.requested_by must be a string or null, got {_format_bounded_value(run_meta['requested_by'])}"
         )
-    if "requester_attestation" in run_meta:
+    if "requester_attestation" in run_meta and run_meta["requester_attestation"] is not None:
         att = run_meta["requester_attestation"]
         if not isinstance(att, dict):
             raise ValueError(
-                f"{label}: run_meta.requester_attestation must be an object, got {_format_bounded_value(att)}"
+                f"{label}: run_meta.requester_attestation must be an object or null, got {_format_bounded_value(att)}"
             )
         if not _keys_match_allowed(
             att,
@@ -1307,8 +1409,13 @@ def _validate_fixture_run_meta(run_meta: Any, label: str) -> None:
                 f"{label}: run_meta.requester_attestation.verified must be boolean, "
                 f"got {_format_bounded_value(att['verified'])}"
             )
-        if "status" in att and (
-            not isinstance(att["status"], str) or att["status"] not in VALID_ATTESTATION_STATUSES
+        if (
+            "status" in att
+            and att["status"] is not None
+            and (
+                not isinstance(att["status"], str)
+                or att["status"] not in VALID_ATTESTATION_STATUSES
+            )
         ):
             raise ValueError(
                 f"{label}: run_meta.requester_attestation.status invalid: "
@@ -1316,43 +1423,78 @@ def _validate_fixture_run_meta(run_meta: Any, label: str) -> None:
             )
 
 
+def _is_valid_mock_selector(selector: Any) -> bool:
+    """Mirror `crates/afl-sim/src/engine/selectors.rs::valid` including 64-bit usize epoch bounds."""
+    if not isinstance(selector, str) or not MOCK_SELECTOR_RE.fullmatch(selector):
+        return False
+    for segment in selector.split("/"):
+        if "#poll@" in segment:
+            epoch: str | None = segment.split("#poll@", 1)[1]
+        else:
+            head = segment.split("#", 1)[0]
+            epoch = head.split("@", 1)[1] if "@" in head else None
+        if epoch is not None and epoch != "*" and (len(epoch) > 20 or int(epoch) > U64_MAX):
+            return False
+    return True
+
+
 def _validate_fixture_mocks(mocks: Any, label: str) -> None:
     if not isinstance(mocks, dict):
         raise ValueError(f"{label}: mocks must be an object, got {_format_bounded_value(mocks)}")
     for mk, mv in mocks.items():
         mk_disp = _format_bounded_value(mk, max_chars=MAX_DIAG_KEY_CHARS)
-        if not isinstance(mk, str) or not MOCK_SELECTOR_RE.fullmatch(mk):
+        if not _is_valid_mock_selector(mk):
             raise ValueError(f"{label}: invalid mock selector {mk_disp}")
         if not isinstance(mv, dict):
             raise ValueError(f"{label}: mocks[{mk_disp}] must be an object")
         for obj_field in ("expect_input", "expect_mounts", "expect_filesystem"):
-            if obj_field in mv and not isinstance(mv[obj_field], dict):
+            if (
+                obj_field in mv
+                and mv[obj_field] is not None
+                and not isinstance(mv[obj_field], dict)
+            ):
                 raise ValueError(
-                    f"{label}: mocks[{mk_disp}].{obj_field} must be an object, "
+                    f"{label}: mocks[{mk_disp}].{obj_field} must be an object or null, "
                     f"got {_format_bounded_value(mv[obj_field])}"
                 )
-        if "latency_ms" in mv and not _is_u64(mv["latency_ms"]):
+        if (
+            "latency_ms" in mv
+            and mv["latency_ms"] is not None
+            and not _is_u64(mv["latency_ms"])
+        ):
             raise ValueError(
-                f"{label}: mocks[{mk_disp}].latency_ms must be u64, "
+                f"{label}: mocks[{mk_disp}].latency_ms must be u64 or null, "
                 f"got {_format_bounded_value(mv['latency_ms'])}"
             )
-        if "present" in mv and type(mv["present"]) is not bool:
+        if (
+            "present" in mv
+            and mv["present"] is not None
+            and type(mv["present"]) is not bool
+        ):
             raise ValueError(
-                f"{label}: mocks[{mk_disp}].present must be boolean, "
+                f"{label}: mocks[{mk_disp}].present must be boolean or null, "
                 f"got {_format_bounded_value(mv['present'])}"
             )
         for str_field in ("decision", "bound_payload_digest", "error"):
-            if str_field in mv and not isinstance(mv[str_field], str):
+            if (
+                str_field in mv
+                and mv[str_field] is not None
+                and not isinstance(mv[str_field], str)
+            ):
                 raise ValueError(
-                    f"{label}: mocks[{mk_disp}].{str_field} must be string, "
+                    f"{label}: mocks[{mk_disp}].{str_field} must be string or null, "
                     f"got {_format_bounded_value(mv[str_field])}"
                 )
-        if "signers" in mv and (
-            not isinstance(mv["signers"], list)
-            or not all(isinstance(s, str) for s in mv["signers"])
+        if (
+            "signers" in mv
+            and mv["signers"] is not None
+            and (
+                not isinstance(mv["signers"], list)
+                or not all(isinstance(s, str) for s in mv["signers"])
+            )
         ):
-            raise ValueError(f"{label}: mocks[{mk_disp}].signers must be list of strings")
-        if "settled_observations" in mv:
+            raise ValueError(f"{label}: mocks[{mk_disp}].signers must be list of strings or null")
+        if "settled_observations" in mv and mv["settled_observations"] is not None:
             so = mv["settled_observations"]
             if not isinstance(so, dict) or not all(
                 isinstance(k, str) and type(v) is bool for k, v in so.items()
@@ -1360,10 +1502,10 @@ def _validate_fixture_mocks(mocks: Any, label: str) -> None:
                 raise ValueError(
                     f"{label}: mocks[{mk_disp}].settled_observations must map strings to booleans"
                 )
-        if "decision_proof" in mv:
+        if "decision_proof" in mv and mv["decision_proof"] is not None:
             dp = mv["decision_proof"]
             if not isinstance(dp, dict):
-                raise ValueError(f"{label}: mocks[{mk_disp}].decision_proof must be an object")
+                raise ValueError(f"{label}: mocks[{mk_disp}].decision_proof must be an object or null")
             if not _keys_match_exact(dp, SUITE_FIXTURE_DECISION_PROOF_KEYS):
                 raise ValueError(
                     f"{label}: mocks[{mk_disp}].decision_proof keys mismatch "
@@ -1574,7 +1716,7 @@ def load_expected_suite(
                     f"{case_label}: invalid expect.status {_format_bounded_value(status)}"
                 )
             reason: str | None = None
-            if "reason" in expect:
+            if "reason" in expect and expect["reason"] is not None:
                 raw_reason = expect["reason"]
                 if not isinstance(raw_reason, str) or raw_reason not in VALID_REASONS:
                     raise ValueError(
@@ -1582,23 +1724,23 @@ def load_expected_suite(
                     )
                 reason = raw_reason
             error_code: str | None = None
-            if "error_code" in expect:
+            if "error_code" in expect and expect["error_code"] is not None:
                 raw_ec = expect["error_code"]
-                if not isinstance(raw_ec, str) or not raw_ec:
+                if not isinstance(raw_ec, str):
                     raise ValueError(
                         f"{case_label}: invalid expect.error_code {_format_bounded_value(raw_ec)}"
                     )
                 error_code = raw_ec
             outputs: dict[str, Any] = {}
-            if "outputs" in expect:
+            if "outputs" in expect and expect["outputs"] is not None:
                 raw_outputs = expect["outputs"]
                 if not isinstance(raw_outputs, dict):
                     raise ValueError(
-                        f"{case_label}: expect.outputs must be an object, "
+                        f"{case_label}: expect.outputs must be an object or null, "
                         f"got {_format_bounded_value(raw_outputs)}"
                     )
                 outputs = raw_outputs
-            if "audited_dropped_signers" in expect:
+            if "audited_dropped_signers" in expect and expect["audited_dropped_signers"] is not None:
                 ads = expect["audited_dropped_signers"]
                 if not isinstance(ads, dict) or not all(
                     isinstance(k, str)
@@ -1610,31 +1752,39 @@ def load_expected_suite(
                         f"{case_label}: invalid expect.audited_dropped_signers "
                         f"{_format_bounded_value(ads)}"
                     )
-            if "valid_quorum_count" in expect and not _is_u64(expect["valid_quorum_count"]):
+            if (
+                "valid_quorum_count" in expect
+                and expect["valid_quorum_count"] is not None
+                and not _is_u64(expect["valid_quorum_count"])
+            ):
                 raise ValueError(
-                    f"{case_label}: expect.valid_quorum_count must be u64, "
+                    f"{case_label}: expect.valid_quorum_count must be u64 or null, "
                     f"got {_format_bounded_value(expect['valid_quorum_count'])}"
                 )
-            if "events_observed" in expect:
+            if "events_observed" in expect and expect["events_observed"] is not None:
                 eo = expect["events_observed"]
                 valid_eo = _is_u64(eo) or (
                     isinstance(eo, list) and all(isinstance(item_s, str) for item_s in eo)
                 )
                 if not valid_eo:
                     raise ValueError(
-                        f"{case_label}: expect.events_observed must be u64 or list of strings, "
+                        f"{case_label}: expect.events_observed must be u64, list of strings, or null, "
                         f"got {_format_bounded_value(eo)}"
                     )
-            if "derived_for_batch" in expect and not isinstance(expect["derived_for_batch"], dict):
+            if (
+                "derived_for_batch" in expect
+                and expect["derived_for_batch"] is not None
+                and not isinstance(expect["derived_for_batch"], dict)
+            ):
                 raise ValueError(
-                    f"{case_label}: expect.derived_for_batch must be an object, "
+                    f"{case_label}: expect.derived_for_batch must be an object or null, "
                     f"got {_format_bounded_value(expect['derived_for_batch'])}"
                 )
-            if "within_grant_limit" in expect:
+            if "within_grant_limit" in expect and expect["within_grant_limit"] is not None:
                 wgl = expect["within_grant_limit"]
                 if not (type(wgl) is bool or _is_u64(wgl)):
                     raise ValueError(
-                        f"{case_label}: expect.within_grant_limit must be bool or u64, "
+                        f"{case_label}: expect.within_grant_limit must be bool, u64, or null, "
                         f"got {_format_bounded_value(wgl)}"
                     )
             expected_cases.append(
@@ -2385,10 +2535,7 @@ def validate_scaffold_mocks_output(
             raise ValueError(
                 f"scaffold-mocks: ir_digest {ir_digest} != compiled ir_digest {expected_ir_digest}"
             )
-        if not isinstance(mocks, dict) or not all(
-            isinstance(mk, str) and isinstance(mv, dict) for mk, mv in mocks.items()
-        ):
-            raise ValueError("scaffold-mocks: mocks must be an object mapping selectors to objects")
+        _validate_fixture_mocks(mocks, "scaffold-mocks")
         entry["passed"] = True
     except ValueError as exc:
         entry["error"] = _bound_error_text(str(exc))
@@ -3227,26 +3374,72 @@ def _redact_path(path_str: str) -> str:
     return _redact_text(path_str)
 
 
-def redact_value(value: Any, _depth: int = 0) -> Any:
-    """Recursively scrub local home directory paths from all strings and JSON object keys."""
-    if _depth > MAX_JSON_DEPTH:
-        return "<max-depth-exceeded>"
+def redact_value(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> Any:
+    """Iteratively scrub local home directory paths from all strings and JSON object keys."""
     if isinstance(value, str):
         return _redact_text(value)
+    if not isinstance(value, (list, dict)):
+        return value
+    if max_depth <= 0:
+        return "<max-depth-exceeded>"
+
     if isinstance(value, list):
-        return [redact_value(item, _depth + 1) for item in value]
-    if isinstance(value, dict):
-        redacted: dict[Any, Any] = {}
-        for raw_key, raw_val in value.items():
+        root_out: Any = []
+        frames: list[tuple[bool, Any, Any]] = [(False, root_out, iter(value))]
+    else:
+        root_out = {}
+        frames = [(True, root_out, iter(value.items()))]
+
+    while frames:
+        is_dict, target, it = frames[-1]
+        try:
+            entry = next(it)
+        except StopIteration:
+            frames.pop()
+            continue
+        if is_dict:
+            raw_key, child = entry
             key = _redact_text(raw_key) if isinstance(raw_key, str) else raw_key
-            if key in redacted:
+            if key in target:
                 suffix = 2
-                while f"{key} ({suffix})" in redacted:
+                while f"{key} ({suffix})" in target:
                     suffix += 1
                 key = f"{key} ({suffix})"
-            redacted[key] = redact_value(raw_val, _depth + 1)
-        return redacted
-    return value
+            if isinstance(child, list):
+                if len(frames) + 1 > max_depth:
+                    target[key] = "<max-depth-exceeded>"
+                else:
+                    child_out: Any = []
+                    target[key] = child_out
+                    frames.append((False, child_out, iter(child)))
+            elif isinstance(child, dict):
+                if len(frames) + 1 > max_depth:
+                    target[key] = "<max-depth-exceeded>"
+                else:
+                    child_out = {}
+                    target[key] = child_out
+                    frames.append((True, child_out, iter(child.items())))
+            else:
+                target[key] = _redact_text(child) if isinstance(child, str) else child
+        else:
+            child = entry
+            if isinstance(child, list):
+                if len(frames) + 1 > max_depth:
+                    target.append("<max-depth-exceeded>")
+                else:
+                    child_out = []
+                    target.append(child_out)
+                    frames.append((False, child_out, iter(child)))
+            elif isinstance(child, dict):
+                if len(frames) + 1 > max_depth:
+                    target.append("<max-depth-exceeded>")
+                else:
+                    child_out = {}
+                    target.append(child_out)
+                    frames.append((True, child_out, iter(child.items())))
+            else:
+                target.append(_redact_text(child) if isinstance(child, str) else child)
+    return root_out
 
 
 def validate_offline_trust(af_bin: str) -> dict[str, Any]:
@@ -3923,35 +4116,84 @@ def _ed_verify_strict(pubkey_encoded: str, sig_encoded: Any, message: bytes) -> 
     return _ed_equal(_ed_scalarmult(_ED_B, s), _ed_add(r_point, _ed_scalarmult(pub_point, k)))
 
 
-def _canonical_json_bytes(value: Any) -> bytes:
-    """RFC 8785 / af_contracts::canonical_json::canonicalize for trust Body signing preimage."""
-    if value is None:
-        return b"null"
-    if type(value) is bool:
-        return b"true" if value else b"false"
-    if _is_strict_int(value):
-        if abs(value) > JCS_MAX_SAFE_INT:
-            raise ValueError(
-                f"canonical JSON integer exceeds interoperable range: {_format_bounded_value(value)}"
-            )
-        return str(value).encode("ascii")
-    if isinstance(value, str):
-        if SURROGATE_RE.search(value):
-            raise ValueError("canonical JSON string contains unpaired UTF-16 surrogate")
-        return json.dumps(value, ensure_ascii=False).encode("utf-8")
-    if isinstance(value, list):
-        return b"[" + b",".join(_canonical_json_bytes(item) for item in value) + b"]"
-    if isinstance(value, dict):
-        for k in value:
-            if not isinstance(k, str) or SURROGATE_RE.search(k):
-                raise ValueError("canonical JSON key contains invalid or surrogate character")
-        items = sorted(value.items(), key=lambda kv: kv[0].encode("utf-16-be"))
-        parts = [
-            json.dumps(k, ensure_ascii=False).encode("utf-8") + b":" + _canonical_json_bytes(v)
-            for k, v in items
-        ]
-        return b"{" + b",".join(parts) + b"}"
-    raise ValueError(f"unsupported canonical JSON value type: {type(value).__name__}")
+def _canonical_json_bytes(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> bytes:
+    """Iteratively serialize RFC 8785 / af_contracts::canonical_json::canonicalize for trust Body preimage.
+
+    Uses explicit iterator frames (zero Python recursion) and enforces max_depth before entering
+    every array or object, including empty containers `{}` / `[]`.
+    """
+    out: list[bytes] = []
+
+    def _emit_or_push(v: Any, frames: list[list[Any]]) -> None:
+        if v is None:
+            out.append(b"null")
+        elif type(v) is bool:
+            out.append(b"true" if v else b"false")
+        elif _is_strict_int(v):
+            if abs(v) > JCS_MAX_SAFE_INT:
+                raise ValueError(
+                    f"canonical JSON integer exceeds interoperable range: {_format_bounded_value(v)}"
+                )
+            out.append(str(v).encode("ascii"))
+        elif isinstance(v, str):
+            if SURROGATE_RE.search(v):
+                raise ValueError("canonical JSON string contains unpaired UTF-16 surrogate")
+            out.append(json.dumps(v, ensure_ascii=False).encode("utf-8"))
+        elif isinstance(v, list):
+            if len(frames) + 1 > max_depth:
+                raise ValueError(
+                    f"canonical JSON nesting depth exceeds maximum ({max_depth})"
+                )
+            out.append(b"[")
+            frames.append(["list", iter(v), True])
+        elif isinstance(v, dict):
+            if len(frames) + 1 > max_depth:
+                raise ValueError(
+                    f"canonical JSON nesting depth exceeds maximum ({max_depth})"
+                )
+            for k in v:
+                if not isinstance(k, str) or SURROGATE_RE.search(k):
+                    raise ValueError(
+                        "canonical JSON key contains invalid or surrogate character"
+                    )
+            items = sorted(v.items(), key=lambda kv: kv[0].encode("utf-16-be"))
+            out.append(b"{")
+            frames.append(["dict", iter(items), True])
+        else:
+            raise ValueError(f"unsupported canonical JSON value type: {type(v).__name__}")
+
+    frames: list[list[Any]] = []
+    _emit_or_push(value, frames)
+    while frames:
+        frame = frames[-1]
+        kind, it, first = frame
+        if kind == "list":
+            try:
+                child = next(it)
+            except StopIteration:
+                out.append(b"]")
+                frames.pop()
+                continue
+            if not first:
+                out.append(b",")
+            else:
+                frame[2] = False
+            _emit_or_push(child, frames)
+        else:
+            try:
+                k, child = next(it)
+            except StopIteration:
+                out.append(b"}")
+                frames.pop()
+                continue
+            if not first:
+                out.append(b",")
+            else:
+                frame[2] = False
+            out.append(json.dumps(k, ensure_ascii=False).encode("utf-8"))
+            out.append(b":")
+            _emit_or_push(child, frames)
+    return b"".join(out)
 
 
 def _validate_glob_pattern(pattern: Any, label: str) -> str:
