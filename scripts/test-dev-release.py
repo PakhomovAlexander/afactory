@@ -4040,6 +4040,186 @@ class ReleaseCLI(unittest.TestCase):
         self.git('--git-dir', self.remote, 'update-ref', 'refs/tags/v0.15.1-rc.4', self.initial)
         self.assertIn('tag_collision', self.cli('resume', ok=False).stderr)
 
+    def _prepare_manifest_fixture_source(self):
+        shutil.copyfile(ROOT / 'scripts/release-manifest.py', self.source / 'scripts/release-manifest.py')
+        pub_text = (self.source / 'crates/af/keys/release.pub').read_text(encoding='utf-8').strip()
+        install_src = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        patched_install = re.sub(
+            r"^RELEASE_PUB='[^']*'$",
+            lambda _m: f"RELEASE_PUB='{pub_text}'",
+            install_src,
+            count=1,
+            flags=re.M,
+        )
+        (self.source / 'install.sh').write_text(patched_install, encoding='utf-8')
+        examples_dir = self.source / 'examples/golden-e2e'
+        examples_dir.mkdir(parents=True, exist_ok=True)
+        (examples_dir / '01-parallel-research.afl').write_text('// fixture afl\n', encoding='utf-8')
+        self.commit('add release manifest tooling and installer fixture')
+        self.git('-C', self.source, 'push', str(self.remote), 'main')
+        self.initial = self.git('-C', self.source, 'rev-parse', 'HEAD')
+
+    def _publish_real_tar_assets(self, state, *, exe_suffix=b''):
+        import tarfile
+        tag = 'v' + state['plan']['version']
+        self.git('--git-dir', self.remote, 'update-ref', 'refs/tags/' + tag, state['candidate'])
+        assets = self.base / 'real-assets'
+        if assets.exists():
+            shutil.rmtree(assets)
+        assets.mkdir()
+        names = []
+        exe_digests = {}
+        for target in state['plan']['policy']['targets']:
+            name = fixture_archive(state['plan']['version'], target)
+            names.append(name)
+            exe = f'#!/bin/sh\necho af {state["plan"]["version"]} {target}\n'.encode() + exe_suffix
+            exe_digests[target] = 'sha256:' + hashlib.sha256(exe).hexdigest()
+            with tarfile.open(assets / name, 'w:gz', format=tarfile.USTAR_FORMAT) as bundle:
+                info = tarfile.TarInfo(name='af')
+                info.size = len(exe)
+                info.mode = 0o755
+                info.mtime = 1700000000
+                bundle.addfile(info, io.BytesIO(exe))
+        (assets / 'release-provenance.json').write_text(json.dumps({
+            'schema': 'af.release-provenance/1', 'version': state['plan']['version'],
+            'source': state['candidate'], 'repository': 'o/r',
+            'run_id': str(self.data().get('release_run_id', 1))}))
+        names.append('release-provenance.json')
+        (assets / 'SHA256SUMS').write_text(
+            ''.join(hashlib.sha256((assets / n).read_bytes()).hexdigest() + '  ' + n + '\n' for n in names))
+        self.sign_sums(assets / 'SHA256SUMS', state['plan']['version'])
+        releases = self.data().get('releases', [])
+        self.data(assets=str(assets), releases=[*releases, {
+            'id': len(releases) + 1, 'tag_name': tag, 'draft': False,
+            'prerelease': '-rc.' in tag, 'html_url': 'https://example.test/release',
+            'assets': [{'name': n} for n in [*names, 'SHA256SUMS', 'SHA256SUMS.minisig']]}])
+        return exe_digests
+
+    def _write_ga_receipts(self, source_sha, *, omit=(), include_ga19=False):
+        rdir = self.base / 'ga-receipts'
+        if rdir.exists():
+            shutil.rmtree(rdir)
+        rdir.mkdir()
+        for ga_id in ('01', '06', '11', '18', '20', '21'):
+            if ga_id in omit:
+                continue
+            d = rdir / f'GA-{ga_id}'
+            d.mkdir()
+            (d / 'receipt.json').write_text(json.dumps({
+                'revision': 'GA-20261229.2', 'id': ga_id, 'source_sha': source_sha,
+                'manifest_sha256': None, 'state': 'verified' if ga_id == '01' else 'accepted',
+                'verifier': f'verifier-{ga_id}', 'checks': [f'GA {ga_id} passed'], 'blocker': None,
+            }), encoding='utf-8')
+        if include_ga19:
+            d19 = rdir / 'GA-19'
+            d19.mkdir()
+            (d19 / 'receipt.json').write_text(json.dumps({
+                'revision': 'GA-20261229.2', 'id': '19', 'source_sha': source_sha,
+                'state': 'accepted', 'verifier': 'rogue', 'checks': ['disallowed'],
+            }), encoding='utf-8')
+        return rdir
+
+    def _write_ga_grant(self, version, source_sha, *, signing=True):
+        path = self.base / 'ga-grant.json'
+        path.write_text(json.dumps({
+            'schema': 'af.release-grant/1',
+            'grant_id': 'ga-24-controller-grant',
+            'approved_by': 'owner',
+            'repository': 'o/r',
+            'allowed_version': version,
+            'allowed_source_sha': source_sha,
+            'spend_limit_usd': 10.0,
+            'af_task_tokens_limit': 1000000,
+            'signing_authorized': signing,
+            'expires_utc': '2026-12-31T23:59:59Z',
+        }), encoding='utf-8')
+        return path
+
+    def test_controller_manifest_freeze_idempotent_reuse_and_fail_closed_controls(self):
+        self._prepare_manifest_fixture_source()
+        self.data(checks='pending')
+        self.cli('rc')
+        state = self.state_value()
+        version = state['plan']['version']
+
+        # Unsigned candidate refuses signed manifest without --provisional and leaves run.json intact.
+        refused = self.cli('manifest', ok=False)
+        self.assertIn('unsigned_candidate', refused.stderr)
+        self.assertEqual(self.state_value()['status'], 'waiting')
+
+        # Provisional rehearsal succeeds explicitly as mode='provisional'.
+        prov = json.loads(self.cli('manifest', '--provisional').stdout)
+        self.assertEqual(prov['manifest']['mode'], 'provisional')
+        self.assertEqual(prov['manifest']['controller_run_identity'], state['identity'])
+
+        # Complete merge and publish real signed tar.gz archives through controller.
+        self.data(checks='pass')
+        self.cli('resume')
+        exe_digests = self._publish_real_tar_assets(self.state_value())
+        ready = json.loads(self.cli('resume').stdout)
+        self.assertEqual(ready['status'], 'ready')
+        self.assertTrue(ready['published'])
+        run_before = (self.state / 'run.json').read_text(encoding='utf-8')
+
+        receipts = self._write_ga_receipts(self.initial)
+        grant = self._write_ga_grant(version, self.initial)
+
+        # Missing grant, excluded GA 19 receipt, and concurrent lock all fail closed.
+        self.assertIn(
+            'missing_grant',
+            self.cli('manifest', '--receipts-dir', str(receipts), '--require-cut-gate', ok=False).stderr,
+        )
+        ga19_receipts = self._write_ga_receipts(self.initial, include_ga19=True)
+        self.assertIn(
+            'excluded_ga_receipt',
+            self.cli('manifest', '--receipts-dir', str(ga19_receipts), '--grant', str(grant),
+                     '--now-utc', '2026-12-29T12:00:00Z', '--require-cut-gate', ok=False).stderr,
+        )
+        receipts = self._write_ga_receipts(self.initial)
+
+        import fcntl
+        with (self.state / 'lock').open('a') as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                self.assertIn(
+                    'concurrent_release',
+                    self.cli('manifest', '--receipts-dir', str(receipts), '--grant', str(grant),
+                             '--now-utc', '2026-12-29T12:00:00Z', '--require-cut-gate', ok=False).stderr,
+                )
+            finally:
+                fcntl.flock(held, fcntl.LOCK_UN)
+
+        # Freeze signed manifest via controller; verify exact identity, executables, and idempotent reuse.
+        first = json.loads(self.cli(
+            'manifest', '--receipts-dir', str(receipts), '--grant', str(grant),
+            '--now-utc', '2026-12-29T12:00:00Z', '--require-cut-gate',
+        ).stdout)
+        manifest = first['manifest']
+        self.assertEqual(manifest['mode'], 'signed')
+        self.assertEqual(manifest['controller_run_identity'], ready['identity'])
+        self.assertEqual(manifest['upstream_receipts']['required_ids'], ['01', '06', '11', '18', '20', '21'])
+        for target, digest in exe_digests.items():
+            self.assertEqual(manifest['artifacts'][target]['executable_sha256'], digest)
+
+        # Duplicate identical request reuses exact manifest without adding a second charge.
+        second = json.loads(self.cli(
+            'manifest', '--receipts-dir', str(receipts), '--grant', str(grant),
+            '--now-utc', '2026-12-29T12:00:00Z', '--require-cut-gate', '--resume-manifest',
+        ).stdout)
+        self.assertTrue(second['reused'])
+        self.assertEqual(second['manifest']['manifest_sha256'], manifest['manifest_sha256'])
+        self.assertEqual(second['qualification']['charge_count'], first['qualification']['charge_count'])
+
+        # Tampering with retained signed asset fails closed without touching run.json.
+        retained_archive = self.state / 'assets' / fixture_archive(version, self.targets[0])
+        retained_archive.write_bytes(retained_archive.read_bytes() + b'tamper')
+        self.assertIn(
+            'archive_hash_mismatch',
+            self.cli('manifest', '--receipts-dir', str(receipts), '--grant', str(grant),
+                     '--now-utc', '2026-12-29T12:00:00Z', '--require-cut-gate', ok=False).stderr,
+        )
+        self.assertEqual((self.state / 'run.json').read_text(encoding='utf-8'), run_before)
+
 
 class ReleasePRReruns(unittest.TestCase):
     def setUp(self):
@@ -4716,6 +4896,178 @@ class B7JobNameConsumerTests(unittest.TestCase):
                 {'name': 'sign release bundle', 'conclusion': 'success'},
                 {'name': 'publish', 'conclusion': 'skipped'},
             ])
+
+
+class ReleaseDriverTimeoutConversion(unittest.TestCase):
+    """Regression tests for INC-01: driver-deadline TimeoutExpired converts to exit 124."""
+
+    def setUp(self):
+        import importlib.util
+        self.tmp = tempfile.TemporaryDirectory(prefix='af-dev-release-timeout-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        spec = importlib.util.spec_from_file_location('dev_release_timeout', ROOT / 'scripts/dev-release.py')
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
+
+    def _controller(self):
+        args = argparse.Namespace(
+            command='resume', repo='o/r', remote=str(self.root / 'remote.git'),
+            state=self.root / 'state', profile='fast', source=None, version=None,
+            format='json', new=False, timeout=5, poll_interval=1, step=True, watch=False,
+        )
+        ctrl = self.module.Controller(args, self.root / 'state')
+        ctrl.state = {
+            'schema': self.module.SCHEMA,
+            'plan': {
+                'repo': 'o/r', 'remote': str(self.root / 'remote.git'),
+                'source': 'a' * 40, 'version': '0.16.1-rc.1',
+                'branch': 'release/v0.16.1-rc.1',
+                'policy': {'schema': 'af.dev-release-policy/3', 'pr_validation': {'workflow': 'ci.yml'}},
+                'profile': 'fast', 'executor': 'b' * 64, 'date': '2026-12-29',
+                'signing_readiness': 'ok', 'main_policy': 'ok',
+            },
+            'identity': 'c' * 64,
+            'authorization': self.module.AUTHORIZATION,
+            'created': 1700000000,
+            'updated': 1700000000,
+            'candidate': 'd' * 40,
+            'candidate_tree': 'e' * 40,
+            'receipts': {'checks': {'status': 'waiting', 'at': 1700000000, 'url': 'https://example.test/pr/1'}},
+            'stage': 'checks',
+            'status': 'waiting',
+        }
+        return ctrl
+
+    def test_validation_plan_zip_timeout_converts_to_driver_timeout(self):
+        ctrl = self._controller()
+        selected = {'id': 10, 'run_attempt': 1, 'head_sha': 'd' * 40}
+        artifact = {'id': 99, 'name': 'validation-plan-10-1', 'digest': 'sha256:' + '0' * 64}
+        clock = iter([100.0, 105.0, 106.0])
+        with (mock.patch.object(self.module, 'DRIVER_DEADLINE', 105.0),
+              mock.patch.object(self.module.time, 'monotonic', side_effect=lambda: next(clock)),
+              mock.patch.object(ctrl, '_resolve_validation_plan_artifact', return_value=(artifact, 1)),
+              mock.patch.object(self.module.subprocess, 'run',
+                                side_effect=subprocess.TimeoutExpired(['gh', 'api'], 5.0))):
+            with self.assertRaises(self.module.DriverTimeout):
+                ctrl.validation_plan(selected)
+
+    def test_pr_checks_timeout_converts_to_driver_timeout_and_main_exits_124(self):
+        ctrl = self._controller()
+        plan = {
+            'schema': 'af.test-plan/4', 'profile': 'fast', 'context': 'release_pr',
+            'sha': 'f' * 40, 'version': '0.16.1-rc.1', 'labels': [],
+            'selected': ['functional'], 'catalog_sha256': '0' * 64, 'classes': {},
+        }
+        resolver = mock.MagicMock()
+        resolver.resolve.return_value = plan
+        resolver.catalog.return_value = {'hosted_checks': {}}
+        resolver.aggregate.return_value = None
+        selected = {
+            'id': 10, 'run_attempt': 1, 'head_sha': 'd' * 40,
+            'status': 'completed', 'conclusion': 'success',
+        }
+        jobs = [
+            {'id': index, 'name': name, 'status': 'completed', 'conclusion': 'success',
+             'head_sha': 'd' * 40, 'run_id': 10, 'run_attempt': 1}
+            for index, name in enumerate((
+                'validation / resolve', 'validation / lint',
+                'validation / base (ubuntu-latest)', 'validation / check (ubuntu-latest)',
+                'validation / class functional (ubuntu-latest)',
+            ), start=1)
+        ]
+        clock = iter([200.0, 206.0])
+        with (mock.patch.object(self.module, 'DRIVER_DEADLINE', 205.0),
+              mock.patch.object(self.module.time, 'monotonic', side_effect=lambda: next(clock)),
+              mock.patch.object(ctrl, 'validation_policy', return_value={'id': 1}),
+              mock.patch.object(ctrl, 'latest_pr_run', return_value=selected),
+              mock.patch.object(ctrl, 'validation_plan',
+                                return_value=(plan, {'id': 99, 'name': 'validation-plan-1', 'digest': 'sha256:' + '0' * 64}, resolver, 1)),
+              mock.patch.object(ctrl, 'pages', return_value=jobs),
+              mock.patch.object(self.module.subprocess, 'run',
+                                side_effect=subprocess.TimeoutExpired(['gh', 'pr', 'checks'], 5.0))):
+            with self.assertRaises(self.module.DriverTimeout):
+                ctrl.pr_checks({'number': 1})
+
+        # Verify main() exits 124 (not 1) and preserves waiting status when DriverTimeout fires.
+        state_dir = self.root / 'main-state'
+        state_dir.mkdir(mode=0o700)
+        run_state = ctrl.state
+        run_state['identity'] = self.module.digest(run_state['plan'])
+        self.module.save(state_dir / 'run.json', run_state)
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        argv = ['dev-release.py', 'resume', '--repo', 'o/r', '--remote', str(self.root / 'remote.git'),
+                '--state', str(state_dir), '--format', 'json', '--timeout', '5', '--step']
+        def fake_plan(self_ctrl, _auth):
+            self_ctrl.state = self.module.load(state_dir / 'run.json')
+
+        with (mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(self.module, 'check_gh_capabilities', return_value=None),
+              mock.patch.object(self.module.Controller, 'plan', fake_plan),
+              mock.patch.object(self.module.Controller, 'drive', side_effect=self.module.DriverTimeout),
+              mock.patch.object(sys, 'stderr', stderr),
+              mock.patch.object(sys, 'stdout', stdout)):
+            code = self.module.main()
+        self.assertEqual(code, 124, stderr.getvalue())
+        saved = self.module.load(state_dir / 'run.json')
+        self.assertEqual(saved['status'], 'waiting')
+        self.assertNotIn('failure', saved)
+        self.assertIn('driver_timeout', saved['receipts']['checks']['next'])
+
+    def test_check_gh_capabilities_distinguishes_driver_timeout_from_probe_timeout(self):
+        # Probe timeout BEFORE driver deadline stays Refusal('gh_capability: ...').
+        clock_before = iter([10.0, 20.0])
+        with (mock.patch.object(self.module, 'DRIVER_DEADLINE', 100.0),
+              mock.patch.object(self.module.time, 'monotonic', side_effect=lambda: next(clock_before)),
+              mock.patch.object(self.module.subprocess, 'run',
+                                side_effect=subprocess.TimeoutExpired(['gh'], 10))):
+            with self.assertRaisesRegex(self.module.Refusal, 'gh_capability'):
+                self.module.check_gh_capabilities()
+        # Timeout AT/AFTER driver deadline converts to DriverTimeout.
+        clock_after = iter([98.0, 100.5])
+        with (mock.patch.object(self.module, 'DRIVER_DEADLINE', 100.0),
+              mock.patch.object(self.module.time, 'monotonic', side_effect=lambda: next(clock_after)),
+              mock.patch.object(self.module.subprocess, 'run',
+                                side_effect=subprocess.TimeoutExpired(['gh'], 2.0))):
+            with self.assertRaises(self.module.DriverTimeout):
+                self.module.check_gh_capabilities()
+
+    def test_manifest_command_driver_timeout_exits_124_without_mutating_run_json(self):
+        ctrl = self._controller()
+        state_dir = self.root / 'manifest-timeout-state'
+        state_dir.mkdir(mode=0o700)
+        run_state = ctrl.state
+        run_state['identity'] = self.module.digest(run_state['plan'])
+        self.module.save(state_dir / 'run.json', run_state)
+        before = (state_dir / 'run.json').read_bytes()
+
+        argv = ['dev-release.py', 'manifest', '--repo', 'o/r', '--remote', str(self.root / 'remote.git'),
+                '--state', str(state_dir), '--format', 'json', '--timeout', '5']
+        stderr = io.StringIO()
+        stdout = io.StringIO()
+        with (mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(self.module.Controller, 'blob', side_effect=self.module.DriverTimeout),
+              mock.patch.object(sys, 'stderr', stderr),
+              mock.patch.object(sys, 'stdout', stdout)):
+            code = self.module.main()
+        self.assertEqual(code, 124, stderr.getvalue())
+        self.assertIn('driver_timeout', stderr.getvalue())
+        self.assertIn('manifest interrupted', stderr.getvalue())
+        self.assertEqual((state_dir / 'run.json').read_bytes(), before)
+
+        # Also verify raw subprocess.TimeoutExpired inside Controller.blob() converts via run_bounded -> 124.
+        stderr2 = io.StringIO()
+        clock = iter([500.0, 504.0, 505.5])
+        with (mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(self.module.time, 'monotonic', side_effect=lambda: next(clock)),
+              mock.patch.object(self.module.subprocess, 'run',
+                                side_effect=subprocess.TimeoutExpired(['git', 'show'], 1.0)),
+              mock.patch.object(sys, 'stderr', stderr2),
+              mock.patch.object(sys, 'stdout', io.StringIO())):
+            code2 = self.module.main()
+        self.assertEqual(code2, 124, stderr2.getvalue())
+        self.assertEqual((state_dir / 'run.json').read_bytes(), before)
 
 
 if __name__ == '__main__':

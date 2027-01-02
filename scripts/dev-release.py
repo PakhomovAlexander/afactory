@@ -381,19 +381,28 @@ def remaining():
     return min(14400, seconds)
 
 
-def run(argv, cwd=None, accepted=(0,), git_env=None, stdout=None, binary_input=None):
+def run_bounded(argv, *, max_timeout=None, **kwargs):
+    limit = remaining()
+    timeout = min(max_timeout, limit) if max_timeout is not None else limit
     try:
-        result = subprocess.run([str(x) for x in argv], cwd=cwd,
-                                stdout=subprocess.PIPE if stdout is None else stdout,
-                                stderr=subprocess.PIPE, input=binary_input, text=binary_input is None,
-                                env={**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
-                                     **(git_env or {}), 'GIT_TERMINAL_PROMPT': '0',
-                                     'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'},
-                                timeout=remaining())
+        return subprocess.run(argv, timeout=timeout, **kwargs)
     except subprocess.TimeoutExpired:
-        if DRIVER_DEADLINE is not None and time.monotonic() >= DRIVER_DEADLINE:
+        if DRIVER_DEADLINE is not None and (
+                time.monotonic() >= DRIVER_DEADLINE
+                or (max_timeout is None and timeout < 14400)
+                or (max_timeout is not None and limit <= max_timeout)):
             raise DriverTimeout() from None
         raise
+
+
+def run(argv, cwd=None, accepted=(0,), git_env=None, stdout=None, binary_input=None):
+    result = run_bounded(
+        [str(x) for x in argv], cwd=cwd,
+        stdout=subprocess.PIPE if stdout is None else stdout,
+        stderr=subprocess.PIPE, input=binary_input, text=binary_input is None,
+        env={**{k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+             **(git_env or {}), 'GIT_TERMINAL_PROMPT': '0',
+             'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1'})
     if result.returncode not in accepted:
         # Never retain transport diagnostics: credential-bearing URLs can appear there.
         operation = next((str(x) for x in argv[1:] if str(x) in
@@ -411,10 +420,10 @@ def check_gh_capabilities():
     # Help is local: no PR lookup, credentials, or network request. Check the
     # advertised fields as well as flags; accepting --json alone is insufficient.
     try:
-        result = subprocess.run(['gh', 'pr', 'checks', '--required', '--json',
-                                 'name,bucket,link', '--help'],
-                                capture_output=True, text=True, timeout=min(10, remaining()),
-                                env={**os.environ, 'GH_PROMPT_DISABLED': '1', 'GH_PAGER': 'cat'})
+        result = run_bounded(['gh', 'pr', 'checks', '--required', '--json',
+                              'name,bucket,link', '--help'],
+                             max_timeout=10, capture_output=True, text=True,
+                             env={**os.environ, 'GH_PROMPT_DISABLED': '1', 'GH_PAGER': 'cat'})
     except (OSError, subprocess.TimeoutExpired):
         raise Refusal(diagnostic) from None
     fields = re.search(r'(?ms)^JSON FIELDS\n(.*?)(?=^\S|\Z)', result.stdout)
@@ -1175,14 +1184,9 @@ class Controller:
         artifact, resolve_attempt = self._resolve_validation_plan_artifact(selected)
         if artifact is None:
             return None
-        try:
-            archive = subprocess.run(['gh', 'api', 'repos/' + self.args.repo +
-                                      '/actions/artifacts/%s/zip' % artifact['id']],
-                                     capture_output=True, timeout=remaining())
-        except subprocess.TimeoutExpired:
-            if DRIVER_DEADLINE is not None and time.monotonic() >= DRIVER_DEADLINE:
-                raise DriverTimeout() from None
-            raise
+        archive = run_bounded(['gh', 'api', 'repos/' + self.args.repo +
+                               '/actions/artifacts/%s/zip' % artifact['id']],
+                              capture_output=True)
         if (archive.returncode or len(archive.stdout) > 1024 * 1024
                 or artifact.get('digest') != 'sha256:' + hashlib.sha256(archive.stdout).hexdigest()):
             raise Refusal('checks_rejected: validation plan download/digest differs')
@@ -1366,14 +1370,9 @@ class Controller:
         resolver.aggregate(plan, needs)
         # gh exits 1 with no JSON when no checks are formally required. The
         # diagnostic is distinct from an API/permission error; never swallow either.
-        try:
-            result = subprocess.run(['gh', 'pr', 'checks', str(pr['number']), '--required',
-                                     '--json', 'name,bucket,link', '--repo', self.args.repo],
-                                    capture_output=True, text=True, timeout=remaining())
-        except subprocess.TimeoutExpired:
-            if DRIVER_DEADLINE is not None and time.monotonic() >= DRIVER_DEADLINE:
-                raise DriverTimeout() from None
-            raise
+        result = run_bounded(['gh', 'pr', 'checks', str(pr['number']), '--required',
+                              '--json', 'name,bucket,link', '--repo', self.args.repo],
+                             capture_output=True, text=True)
         if not result.stdout.strip():
             if result.returncode == 1 and result.stderr.strip().startswith('no required checks reported on the'):
                 checks = []
@@ -1953,12 +1952,21 @@ def display(state, style):
         print('\nFailure: ' + state['failure'])
 
 
+def load_release_manifest():
+    spec = importlib.util.spec_from_file_location(
+        'release_manifest', Path(__file__).resolve().with_name('release-manifest.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('rc', 'plan', 'status', 'resume'))
+    parser.add_argument('command', choices=('rc', 'plan', 'status', 'resume', 'manifest'))
     parser.add_argument('--repo', required=True, help='explicit GitHub OWNER/REPO')
     parser.add_argument('--remote', help='credential-free Git URL; defaults to GitHub HTTPS')
-    parser.add_argument('--state', type=Path, help='owned private directory outside source')
+    parser.add_argument('--state', '--state-dir', dest='state', type=Path,
+                        help='owned private directory outside source')
     parser.add_argument('--profile', choices=('fast', 'full'), help='hosted CI validation profile (default fast)')
     parser.add_argument('--merge-method', choices=('squash', 'merge-queue', 'ff-only'), default='squash',
                         help='release PR promotion method (default squash; merge-queue/ff-only preserve exact SHA)')
@@ -1972,6 +1980,28 @@ def main():
                         help='seconds between reconciliations, 1..300 (default 30)')
     parser.add_argument('--step', action='store_true', help='explicit single reconciliation without driving')
     parser.add_argument('--watch', action='store_true', help='read-only status refresh')
+    parser.add_argument('--provisional', action='store_true',
+                        help='manifest only: allow unsigned source rehearsal before publication')
+    parser.add_argument('--receipts-dir', type=Path,
+                        help='manifest only: directory containing GA 01/06/11/18/20/21 receipts')
+    parser.add_argument('--baseline-source-sha',
+                        help='manifest only: optional baseline SHA for GA 01 receipt')
+    parser.add_argument('--grant', type=Path,
+                        help='manifest only: explicit spend and signing authority grant JSON')
+    parser.add_argument('--native-reference-report', type=Path,
+                        help='manifest only: verified afl/ext-test-report@1 proving refreshed lock')
+    parser.add_argument('--pin-mode', choices=('prospective', 'exact'), default='prospective',
+                        help='manifest only: lock verification mode (default prospective)')
+    parser.add_argument('--emit-inputs-dir', type=Path,
+                        help='manifest only: output directory for GA 11/12/25/28/32 inputs')
+    parser.add_argument('--output', type=Path,
+                        help='manifest only: optional extra path to write manifest JSON')
+    parser.add_argument('--require-cut-gate', action='store_true',
+                        help='manifest only: require signed bundle, all 6 upstream receipts, and grant')
+    parser.add_argument('--resume-manifest', action='store_true',
+                        help='manifest only: refuse manifest drift during resume')
+    parser.add_argument('--now-utc',
+                        help='manifest only: explicit UTC clock YYYY-MM-DDTHH:MM:SSZ for grant expiry')
     args = parser.parse_args()
     if not 1 <= args.timeout <= 86400 or not 1 <= args.poll_interval <= 300:
         parser.error('--timeout must be 1..86400; --poll-interval must be 1..300')
@@ -1979,6 +2009,15 @@ def main():
         parser.error('--step requires rc/resume; --watch requires status')
     if args.new and args.command not in ('plan', 'rc'):
         parser.error('--new is only valid with plan or rc')
+    manifest_only = (
+        args.provisional or args.receipts_dir is not None or args.baseline_source_sha is not None
+        or args.grant is not None or args.native_reference_report is not None
+        or args.pin_mode != 'prospective' or args.emit_inputs_dir is not None
+        or args.output is not None or args.require_cut_gate or args.resume_manifest
+        or args.now_utc is not None
+    )
+    if manifest_only and args.command != 'manifest':
+        parser.error('manifest options are only valid with the manifest command')
     if not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+', args.repo):
         parser.error('--repo must be OWNER/REPO')
     args.remote = args.remote or 'https://github.com/' + args.repo + '.git'
@@ -1996,7 +2035,7 @@ def main():
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, interrupt)
     global DRIVER_DEADLINE
-    if args.command in ('plan', 'rc', 'resume'):
+    if args.command in ('plan', 'rc', 'resume', 'manifest'):
         DRIVER_DEADLINE = time.monotonic() + args.timeout
     try:
         if args.command == 'status':
@@ -2007,6 +2046,43 @@ def main():
                 time.sleep(2)
         with lease(directory):
             try:
+                if args.command == 'manifest':
+                    if not controller.path.exists():
+                        raise Refusal('missing_run: plan or cut first')
+                    run_state = load(controller.path)
+                    plan = run_state['plan']
+                    if plan['repo'] != args.repo or plan['remote'] != args.remote:
+                        raise Refusal('identity_conflict: repository or remote differs')
+                    if args.version is not None and plan['version'] != args.version:
+                        raise Refusal('version_conflict: manifest reservation holds version ' + plan['version'])
+                    if args.source and plan['source'] != args.source:
+                        raise Refusal('source_conflict: manifest reservation holds source ' + plan['source'])
+                    if controller.blob(plan['source'], 'scripts/release-manifest.py') != (
+                            ROOT / 'scripts/release-manifest.py').read_text().strip():
+                        raise Refusal('authority_source_mismatch: fetched source must contain reviewed scripts/release-manifest.py')
+                    release_manifest = load_release_manifest()
+                    try:
+                        payload = release_manifest.build_from_controller_state(
+                            directory,
+                            run_state,
+                            provisional=args.provisional,
+                            pin_mode=args.pin_mode,
+                            receipts_dir=args.receipts_dir,
+                            baseline_source_sha=args.baseline_source_sha,
+                            grant_path=args.grant,
+                            require_cut_gate=args.require_cut_gate,
+                            now_utc=args.now_utc,
+                            native_reference_report=args.native_reference_report,
+                            emit_inputs_dir=args.emit_inputs_dir,
+                            resume_only=args.resume_manifest,
+                            output_path=args.output,
+                            hold_lease=False,
+                        )
+                    except release_manifest.ManifestError as error:
+                        raise Refusal(str(error)) from error
+                    print(json.dumps(payload, sort_keys=True) if args.format == 'json'
+                          else release_manifest.render_markdown(payload))
+                    return 0
                 check_gh_capabilities()
                 if args.new:
                     controller.new_run()
@@ -2018,6 +2094,10 @@ def main():
                 display(controller.state, args.format)
             except (DriverTimeout, KeyboardInterrupt) as error:
                 reason = 'driver_timeout' if isinstance(error, DriverTimeout) else 'operator_interrupted'
+                if args.command == 'manifest':
+                    print('release: ' + reason + '; manifest interrupted (controller reservation retained)',
+                          file=sys.stderr)
+                    return 124 if isinstance(error, DriverTimeout) else 130
                 controller.stopped(reason)
                 if controller.state:
                     display(controller.state, args.format)
