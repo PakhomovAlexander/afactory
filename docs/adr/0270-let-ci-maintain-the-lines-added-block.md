@@ -5,6 +5,9 @@
 rejections of a bot that writes the figures and of tolerating a stale block it replaces, and the
 `contents: read` alone of the `PR report` job in
 [ADR-0142](0142-carry-the-af-task-report-in-every-pull-request.md); it keeps the rest of both.
+Proposed for staged amendment at enforcement commit `E` by
+[ADR-0271](0271-readonly-pr-report-and-broker-guarded-merge.md) (narrowing `pr-report.yml` back to
+strictly read-only permissions once admitted publication writers render the lines block).
 
 ## Context
 

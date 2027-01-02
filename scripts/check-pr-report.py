@@ -90,6 +90,9 @@ import tempfile
 
 BEGIN = '<!-- af-task-report:v1 -->'
 END = '<!-- /af-task-report -->'
+WAIVER_BEGIN = '<!-- af-gap-waiver:v1 -->'
+AFL_REPORT_V1_BEGIN = '<!-- afl-run-report@1 '
+AFL_REPORT_V2_BEGIN = '<!-- afl-run-report@2 '
 # The v1 round table header, exactly and in this order (ADR-0142).
 COLUMNS = ['Round', 'Task', 'Outcome', 'Findings', 'Tokens', 'Active']
 # The cells every round row fills: the row numbers its round, names its Task and says how it
@@ -614,10 +617,26 @@ def section_problems(body):
             if not present]
 
 
-def problems(body, *, afl_verified=False):
+def problems(body, *, afl_verified=False, enforce_post_e=False):
     """What is missing from `body`, as messages; an empty list passes."""
-    lines = (body or '').splitlines()
+    text = body or ''
+    lines = text.splitlines()
     marker = {n: line.strip() for n, line in enumerate(lines) if line.strip() in (BEGIN, END)}
+    if enforce_post_e:
+        has_v2 = AFL_REPORT_V2_BEGIN in text
+        has_v1 = AFL_REPORT_V1_BEGIN in text
+        if has_v1 and not has_v2:
+            return [
+                'E_LEGACY_REPORT_VERSION_INSUFFICIENT_POST_E: legacy afl-run-report@1 cannot '
+                'establish the post-E 8-link chain; emit afl-run-report@2'
+            ]
+        if afl_verified and has_v2 and not marker:
+            return []
+        if marker and WAIVER_BEGIN not in text:
+            return [
+                'E_UNWAIVED_NATIVE_REPORT_FORBIDDEN: post-E af-task-report:v1 requires a '
+                f'consumed `{WAIVER_BEGIN}` waiver block'
+            ]
     if afl_verified and not marker:
         return []
     code, raw, spanned, shown = unrendered(lines)
@@ -1052,6 +1071,9 @@ def main(argv=None):
                              'description with the block of the commits to FILE and pass')
     parser.add_argument('--preflight', action='store_true',
                         help='prepare and strictly validate a separate local body copy')
+    parser.add_argument('--enforce-post-e', action='store_true',
+                        help='enforce ADR-0271 post-E cutover rules (require afl-run-report@2 '
+                             'or waived af-task-report:v1 with af-gap-waiver:v1)')
     args = parser.parse_args(argv)
     if args.preflight:
         if args.body is None or not args.body.is_file():
@@ -1085,7 +1107,7 @@ def main(argv=None):
         body = pull.get('body') or ''
         base = (pull.get('base') or {}).get('sha')
         head = (pull.get('head') or {}).get('sha')
-    found = problems(body, afl_verified=args.afl_verified)
+    found = problems(body, afl_verified=args.afl_verified, enforce_post_e=args.enforce_post_e)
     if not found:
         if args.afl_verified:
             print('af task report: satisfied by the verified signed AFL run report')
@@ -1124,7 +1146,8 @@ def main(argv=None):
             and not quarantine_found and not sections_found:
         refreshed = refresh(body, expected)
         # The replacement must keep the prose and report visible and render the new block.
-        if refreshed is not None and not problems(refreshed, afl_verified=args.afl_verified) \
+        if refreshed is not None and not problems(refreshed, afl_verified=args.afl_verified,
+                                                  enforce_post_e=args.enforce_post_e) \
                 and not section_problems(refreshed) \
                 and not lines_problems(refreshed, expected):
             absent = markers(body.splitlines(), LINES_BEGIN, LINES_END) == ([], [])

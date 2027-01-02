@@ -8,6 +8,10 @@ report` job's `contents: read` alone superseded in part by
 **Amended 2026-10-20** (security audit, finding L13): the `release/` exemption counts only a
 branch of the base repository itself (`head.repo.full_name` equal to `base.repo.full_name`); a
 fork's branch named `release/…`, or one from a deleted fork, needs the block like any other.
+**Proposed staged amendment (2027-01-02):** [ADR-0271](0271-readonly-pr-report-and-broker-guarded-merge.md)
+gates unwaived `<!-- af-task-report:v1 -->` blocks behind a per-job `<!-- af-gap-waiver:v1 -->`
+once enforcement commit `E` is activated; prior to `E`, this ADR's native report route remains
+unchanged.
 
 ## Context
 

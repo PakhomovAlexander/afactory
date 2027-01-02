@@ -766,11 +766,50 @@ def main():
     quarantine_cases = quarantine()
     section_cases = sections()
     afl_cases = verified_afl()
+    post_e_cases = post_e_enforcement(table)
     print(f'check-pr-report: {len(passing) + 1} passing and {len(failing)} failing cases, '
           f'{len(TYPE6_AUDIT)} type 6 names; lines added: {len(lines_passing)} passing and '
           f'{len(lines_failing)} failing cases; {refreshes} refresh cases; test quarantine: '
           f'{quarantine_cases} cases; What and Why: {section_cases} cases; '
-          f'verified AFL: {afl_cases} checker cases and {workflow_cases} workflow cases')
+          f'verified AFL: {afl_cases} checker cases and {workflow_cases} workflow cases; '
+          f'post-E: {post_e_cases} cases')
+
+
+def post_e_enforcement(table):
+    """ADR-0271 opt-in --enforce-post-e rules: reject bare v1 and unwaived native reports."""
+    with tempfile.TemporaryDirectory() as tmp:
+        def run_case(body, *, afl_verified=False, enforce_post_e=True):
+            path = Path(tmp) / 'body.md'
+            path.write_text(body, encoding='utf-8')
+            cmd = [sys.executable, '-I', str(SCRIPT), '--body', str(path), '--no-diff']
+            if afl_verified:
+                cmd.append('--afl-verified')
+            if enforce_post_e:
+                cmd.append('--enforce-post-e')
+            return subprocess.run(cmd, capture_output=True, text=True, env={})
+
+        # 1. Bare legacy v1 fails closed under --enforce-post-e.
+        v1 = description('<!-- afl-run-report@1 legacy -->\n', table)
+        r = run_case(v1, afl_verified=True)
+        assert r.returncode == 1 and 'E_LEGACY_REPORT_VERSION_INSUFFICIENT_POST_E' in r.stderr, r.stderr
+
+        # 2. Verified v2 passes cleanly under --enforce-post-e.
+        v2 = description('<!-- afl-run-report@2 signedv2 -->\n', table)
+        r = run_case(v2, afl_verified=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+
+        # 3. Unwaived native af-task-report:v1 fails closed under --enforce-post-e, passes pre-E.
+        native = description(BLOCK, table)
+        r = run_case(native, enforce_post_e=True)
+        assert r.returncode == 1 and 'E_UNWAIVED_NATIVE_REPORT_FORBIDDEN' in r.stderr, r.stderr
+        r_pre = run_case(native, enforce_post_e=False)
+        assert r_pre.returncode == 0, r_pre.stdout + r_pre.stderr
+
+        # 4. Waived native af-task-report:v1 with af-gap-waiver:v1 passes under --enforce-post-e.
+        waived = description(BLOCK + '\n<!-- af-gap-waiver:v1 -->\n', table)
+        r = run_case(waived, enforce_post_e=True)
+        assert r.returncode == 0, r.stdout + r.stderr
+    return 5
 
 
 GIT_ENV = {

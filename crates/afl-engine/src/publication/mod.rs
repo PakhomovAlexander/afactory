@@ -2,18 +2,28 @@
 
 mod git;
 mod github;
+pub mod guarded_merge;
 mod replay;
 mod report;
+pub mod report_v2;
 
 pub(crate) use git::oid;
 pub use git::{GitEvidence, LOCAL_TREE_MEDIA_TYPE, Subject, inspect_diff, publication_oid};
 pub use github::{GitHub, GitHubIo};
+pub use guarded_merge::{
+    GuardedMergeCapability, GuardedMergeError, GuardedMergePermit, MergeValidationSnapshot,
+    ProtectedCheckPolicy, evaluate_guarded_merge_cas,
+};
 pub use replay::PublicationLookup;
 pub(crate) use replay::{
     completed_replay, dispatch_frame, lookup_dispatch, merge_claim_frame, valid_merge_claim,
     validate_dispatch_checkpoint,
 };
 pub use report::{Pin, Publisher, RunReport, UnsignedReport, Verification, VerifiedReport};
+pub use report_v2::{
+    EvidenceChain8Link, ReportAuthorization, ReportEnvelopeRoute, ReportOrigin, ReportV2Error,
+    RunReportV2, UnsignedReportV2, inspect_pr_body_route,
+};
 
 use crate::{
     approval::{
