@@ -1,5 +1,28 @@
 //! Pure Provider metadata and native frame extraction. No execution or Telemetry authority.
 
+pub mod custody;
+pub mod refusal;
+pub mod status;
+
+pub use custody::{
+    BillingPolicyKind, ConcurrencyPolicy, CredentialCodecKind, CredentialRef, CredentialRefError,
+    CredentialScheme, CustodyLifecycleState, CustodyProviderState, CustodyStateError,
+    ExecutionProfile, MAX_CREDENTIAL_SEGMENT_LEN, PayerPool,
+};
+pub use refusal::{
+    RefusalCode, RefusalDetail, RefusalPrecedence, RefusalValidationError,
+    SHARED_PROVIDER_REFUSAL_SCHEMA_V1, SharedProviderRefusalV1, compare_refusal_precedence,
+    select_winning_refusal,
+};
+pub use status::{
+    BillingObservation, DisabledUntil, EXIT_CODE_CLI_UNUSABLE, EXIT_CODE_OK,
+    EXIT_CODE_PROBE_DENIED, EXIT_CODE_PROVIDER_REFUSED, EXIT_CODE_USAGE_UNAVAILABLE,
+    MAX_STATUS_PROVIDERS, MAX_STATUS_UNREGISTERED, MAX_USAGE_WINDOWS, PROVIDER_STATUS_SCHEMA_V9,
+    ProviderAuthStatus, ProviderCredentialKind, ProviderRegistryStatus, ProviderStatusError,
+    ProviderStatusRowV9, ProviderStatusV9, ProviderUsability, ProviderUsageState,
+    ProviderUsageSummary, ProviderUsageWindow,
+};
+
 use serde_json::Value;
 
 /// The Claude effort levels `claude --help` documents for `--effort`.

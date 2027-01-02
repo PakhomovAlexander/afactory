@@ -39,6 +39,7 @@ pub mod path;
 pub mod perf_calibration;
 pub mod perf_trace;
 pub mod project;
+pub mod provider_custody;
 pub mod resolution;
 pub mod reviewer_result;
 pub mod schema_versions;

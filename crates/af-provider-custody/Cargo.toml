@@ -1,0 +1,20 @@
+[package]
+name = "af-provider-custody"
+description = "Synchronous shared provider credential custody interfaces and backend traits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+af-contracts = { path = "../af-contracts" }
+af-provider-api = { path = "../af-provider-api" }
+thiserror = "2.0.20"
+
+[lints]
+workspace = true
