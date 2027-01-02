@@ -213,6 +213,67 @@ impl Host {
             .map(|p| p.to_codex_subscription(env_provider, system_ws(&p.readonly_workspace), false))
     }
 
+    pub(super) fn resolve_claude_subscription(
+        &self,
+        alias: &str,
+        env_provider: &crate::lang::config::Provider,
+        wants_readonly_workspace: bool,
+        unsafe_local: bool,
+    ) -> Option<super::provider::claude_subscription::Configuration> {
+        let user_grant_local = unsafe_local && self.bound_grant.is_some();
+        let user_ws = |profile_ws: &Option<std::path::PathBuf>| {
+            if wants_readonly_workspace {
+                self.readonly_workspace_override
+                    .clone()
+                    .or_else(|| profile_ws.clone())
+            } else {
+                None
+            }
+        };
+        let system_ws = |profile_ws: &Option<std::path::PathBuf>| {
+            if !wants_readonly_workspace {
+                return None;
+            }
+            if user_grant_local {
+                profile_ws
+                    .clone()
+                    .or_else(|| self.readonly_workspace_override.clone())
+            } else {
+                profile_ws.clone()
+            }
+        };
+        if user_grant_local
+            && let Some(cfg) = self
+                .user_profiles
+                .iter()
+                .find(|p| p.matches(alias, env_provider))
+                .map(|p| {
+                    p.to_claude_subscription(env_provider, user_ws(&p.readonly_workspace), true)
+                })
+        {
+            return Some(cfg);
+        }
+        if let Some(explicit) = self
+            .execution
+            .as_ref()
+            .and_then(|e| e.claude_subscription_explicit(alias))
+        {
+            let mut cfg = explicit.clone();
+            if wants_readonly_workspace && cfg.readonly_workspace.is_none() && user_grant_local {
+                cfg.readonly_workspace = self.readonly_workspace_override.clone();
+            }
+            return Some(cfg);
+        }
+        // Strict signed runs and host-admitted runs may only use root-admitted system profiles
+        // and their host-admitted workspace, never user-owned profiles or CLI overrides.
+        self.system_profiles
+            .iter()
+            .find(|p| p.matches(alias, env_provider))
+            .map(|p| {
+                p.to_claude_subscription(env_provider, system_ws(&p.readonly_workspace), false)
+            })
+    }
+
     pub(super) fn publication_revocations(&self) -> Result<BTreeSet<String>> {
         let mut current = Self::read()?
             .ok_or_else(|| refused("publication host admission is unavailable"))?
@@ -585,6 +646,7 @@ mod tests {
             result_schema: None,
             readonly_workspace: None,
             max_readonly_turns: None,
+            code_mode_host_digest: None,
             user_local: true,
             source_path: None,
         }
@@ -597,6 +659,9 @@ mod tests {
             .push(sample_user_profile(afl_engine::pool::ANTIGRAVITY_BACKEND));
         host.user_profiles.push(sample_user_profile(
             afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND,
+        ));
+        host.user_profiles.push(sample_user_profile(
+            afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND,
         ));
         host.bound_grant = Some(crate::auth::BoundUserGrant {
             grant_id: "grant-test".into(),
@@ -612,6 +677,7 @@ mod tests {
 
         let agy_env = sample_env_provider(afl_engine::pool::ANTIGRAVITY_BACKEND);
         let codex_env = sample_env_provider(afl_engine::pool::CODEX_SUBSCRIPTION_BACKEND);
+        let claude_env = sample_env_provider(afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND);
 
         assert!(
             host.resolve_antigravity("test", &agy_env, false, false)
@@ -619,6 +685,10 @@ mod tests {
         );
         assert!(
             host.resolve_codex_subscription("test", &codex_env, false, false)
+                .is_none()
+        );
+        assert!(
+            host.resolve_claude_subscription("test", &claude_env, false, false)
                 .is_none()
         );
 
@@ -630,5 +700,9 @@ mod tests {
             .resolve_codex_subscription("test", &codex_env, false, true)
             .unwrap();
         assert!(codex_cfg.allow_user_home);
+        let claude_cfg = host
+            .resolve_claude_subscription("test", &claude_env, false, true)
+            .unwrap();
+        assert!(claude_cfg.allow_user_home);
     }
 }

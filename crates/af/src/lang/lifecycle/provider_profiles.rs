@@ -13,7 +13,9 @@ use std::{
     process::Command,
 };
 
-use afl_engine::pool::{ANTIGRAVITY_BACKEND, CODEX_SUBSCRIPTION_BACKEND};
+use afl_engine::pool::{
+    ANTIGRAVITY_BACKEND, CLAUDE_SUBSCRIPTION_BACKEND, CODEX_SUBSCRIPTION_BACKEND,
+};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,7 +27,7 @@ use crate::lang::{
     config::Provider,
     lifecycle::{
         Result, digest,
-        provider::{antigravity, codex_subscription},
+        provider::{antigravity, claude_subscription, codex_subscription},
         refused,
     },
 };
@@ -70,6 +72,8 @@ pub(crate) struct ProviderProfile {
     pub(crate) readonly_workspace: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) max_readonly_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) code_mode_host_digest: Option<String>,
     #[serde(skip)]
     pub(crate) user_local: bool,
     #[serde(skip)]
@@ -185,7 +189,40 @@ impl ProviderProfile {
             max_readonly_turns: self.max_readonly_turns,
             max_request_bytes: self.max_request_bytes,
             codex_implementer: None,
-            code_mode_host_digest: None,
+            code_mode_host_digest: self.code_mode_host_digest.clone(),
+            allow_user_home: self.user_local && allow_user_grant_local,
+        }
+    }
+
+    pub(in crate::lang::lifecycle) fn to_claude_subscription(
+        &self,
+        env_provider: &Provider,
+        readonly_workspace: Option<PathBuf>,
+        allow_user_grant_local: bool,
+    ) -> claude_subscription::Configuration {
+        claude_subscription::Configuration {
+            pin_digest: None,
+            repository: None,
+            allowed_repositories: self.allowed_repositories.clone(),
+            authority_instance_id: self.authority_instance_id.clone(),
+            executable: self.executable.clone(),
+            executable_digest: self.executable_digest.clone(),
+            claude_config_dir: self.home.clone(),
+            credential_ref: self.credential_ref.clone(),
+            model: env_provider.model.clone(),
+            effort: env_provider.reasoning_effort.clone(),
+            max_attempts: self.max_attempts,
+            max_attempt_ms: self.max_attempt_ms,
+            max_input_tokens: self.max_input_tokens,
+            max_output_tokens: self.max_output_tokens,
+            max_stream_bytes: self.max_stream_bytes,
+            max_result_bytes: self.max_result_bytes,
+            result_schema: self.result_schema.clone(),
+            artifact_directory: None,
+            readonly_workspace,
+            max_readonly_turns: self.max_readonly_turns,
+            max_request_bytes: self.max_request_bytes,
+            implementer: None,
             allow_user_home: self.user_local && allow_user_grant_local,
         }
     }
@@ -308,10 +345,10 @@ fn load_profiles_from_dir(dir: &Path, user_local: bool) -> Result<Vec<ProviderPr
         }
         if !matches!(
             profile.backend.as_str(),
-            ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND
+            ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND | CLAUDE_SUBSCRIPTION_BACKEND
         ) {
             return Err(refused(format!(
-                "provider profile `{}` has unsupported backend (expected `{ANTIGRAVITY_BACKEND}` or `{CODEX_SUBSCRIPTION_BACKEND}`)",
+                "provider profile `{}` has unsupported backend (expected `{ANTIGRAVITY_BACKEND}`, `{CODEX_SUBSCRIPTION_BACKEND}`, or `{CLAUDE_SUBSCRIPTION_BACKEND}`)",
                 path.display(),
             )));
         }
@@ -347,7 +384,7 @@ pub(crate) struct WorkerNamespace {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum WorkerSubcommand {
-    /// Enroll an Antigravity (`agy`) or Codex subscription (`codex`) provider profile
+    /// Enroll an Antigravity (`agy`), Codex subscription (`codex`), or Claude subscription (`claude`) provider profile
     EnrollProvider(EnrollProviderArgs),
     /// Show enrolled provider profiles and worker readiness
     Status(WorkerStatusArgs),
@@ -355,7 +392,7 @@ pub(crate) enum WorkerSubcommand {
 
 #[derive(Debug, Args)]
 pub(crate) struct EnrollProviderArgs {
-    /// Provider backend to enroll (`antigravity` or `codex-subscription`)
+    /// Provider backend to enroll (`antigravity`, `codex-subscription`, or `claude-subscription`)
     pub(crate) backend: String,
     /// Optional profile name [default: backend name]
     #[arg(long)]
@@ -442,16 +479,18 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
     let backend = match args.backend.as_str() {
         "antigravity" | "agy" => ANTIGRAVITY_BACKEND,
         "codex-subscription" | "codex" => CODEX_SUBSCRIPTION_BACKEND,
+        "claude-subscription" | "claude" => CLAUDE_SUBSCRIPTION_BACKEND,
         other => {
             return Err(format!(
-                "unsupported provider backend `{other}`; expected `antigravity` or `codex-subscription`"
+                "unsupported provider backend `{other}`; expected `antigravity`, `codex-subscription`, or `claude-subscription`"
             ));
         }
     };
-    let bin_name = if backend == ANTIGRAVITY_BACKEND {
-        "agy"
-    } else {
-        "codex"
+    let bin_name = match backend {
+        ANTIGRAVITY_BACKEND => "agy",
+        CODEX_SUBSCRIPTION_BACKEND => "codex",
+        CLAUDE_SUBSCRIPTION_BACKEND => "claude",
+        _ => unreachable!(),
     };
     let raw_exe = match &args.executable {
         Some(path) => path.clone(),
@@ -492,16 +531,26 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
                 let user = std::env::var("SUDO_USER")
                     .or_else(|_| std::env::var("USER"))
                     .unwrap_or_else(|_| "root".into());
-                let base = if backend == ANTIGRAVITY_BACKEND {
-                    "/var/lib/af-antigravity"
-                } else {
-                    "/var/lib/af-codex"
+                let base = match backend {
+                    ANTIGRAVITY_BACKEND => "/var/lib/af-antigravity",
+                    CODEX_SUBSCRIPTION_BACKEND => "/var/lib/af-codex",
+                    CLAUDE_SUBSCRIPTION_BACKEND => "/var/lib/af-claude",
+                    _ => unreachable!(),
                 };
                 PathBuf::from(base).join(user)
-            } else if backend == ANTIGRAVITY_BACKEND {
-                user_home.join(".gemini/antigravity-cli")
             } else {
-                user_home.join(".codex")
+                match backend {
+                    ANTIGRAVITY_BACKEND => user_home.join(".gemini/antigravity-cli"),
+                    CODEX_SUBSCRIPTION_BACKEND => std::env::var_os("CODEX_HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| user_home.join(".codex")),
+                    CLAUDE_SUBSCRIPTION_BACKEND => std::env::var_os("CLAUDE_CONFIG_DIR")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| user_home.join(".claude")),
+                    _ => unreachable!(),
+                }
             }
         }
     };
@@ -523,6 +572,26 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
         })?;
     }
 
+    let (code_mode_host_digest, code_mode_host_status) = if backend == CODEX_SUBSCRIPTION_BACKEND {
+        match codex_subscription::inspect_codex_code_mode_host(&executable, use_system) {
+            Ok((helper_path, helper_digest)) => (
+                Some(helper_digest.clone()),
+                Some(format!(
+                    "verified {} ({helper_digest})",
+                    helper_path.display()
+                )),
+            ),
+            Err(err) => (
+                None,
+                Some(format!(
+                    "not pinned ({err}; filesystem-tool Codex workflows require `codex-code-mode-host`)"
+                )),
+            ),
+        }
+    } else {
+        (None, None)
+    };
+
     let mut probe_summary = "skipped".to_string();
     if !args.skip_probe {
         if backend == ANTIGRAVITY_BACKEND {
@@ -536,7 +605,7 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
                 ));
             }
             probe_summary = "agy --help verified".into();
-        } else {
+        } else if backend == CODEX_SUBSCRIPTION_BACKEND {
             let out = af_process::reap::output(
                 Command::new(&executable).env("CODEX_HOME", &home).args([
                     "-c",
@@ -559,6 +628,26 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
                 probe_summary =
                     "codex binary verified (ChatGPT login not detected yet; run `codex login`)"
                         .into();
+            }
+        } else {
+            let out = af_process::reap::output(
+                Command::new(&executable)
+                    .env("CLAUDE_CONFIG_DIR", &home)
+                    .args(["auth", "status", "--json"]),
+            )
+            .map_err(|err| format!("probing `{}` auth status: {err}", executable.display()))?;
+            let logged_in = out.status.success()
+                && serde_json::from_slice::<Value>(&out.stdout)
+                    .ok()
+                    .and_then(|v| v.get("loggedIn").and_then(Value::as_bool))
+                    == Some(true);
+            if logged_in {
+                probe_summary = "claude.ai login verified".into();
+            } else {
+                probe_summary = format!(
+                    "claude binary verified (Claude login not detected yet; run `CLAUDE_CONFIG_DIR='{}' claude auth login`)",
+                    home.display()
+                );
             }
         }
     }
@@ -603,6 +692,7 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
             .transpose()
             .map_err(|err| format!("resolving `--readonly-workspace`: {err}"))?,
         max_readonly_turns: None,
+        code_mode_host_digest: code_mode_host_digest.clone(),
         user_local: !use_system,
         source_path: None,
     };
@@ -647,6 +737,8 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
                 "path": target_path,
                 "executable": executable,
                 "executable_digest": executable_digest,
+                "code_mode_host_digest": code_mode_host_digest,
+                "code_mode_host_status": code_mode_host_status,
                 "home": home,
                 "probe": probe_summary,
             }))
@@ -665,6 +757,9 @@ fn enroll_provider(args: &EnrollProviderArgs) -> std::result::Result<(), String>
             executable.display(),
             executable_digest
         );
+        if let Some(status) = &code_mode_host_status {
+            println!("  code-mode:  {status}");
+        }
         println!("  home:       {}", home.display());
         println!("  probe:      {probe_summary}");
     }
@@ -682,6 +777,18 @@ fn worker_status(args: &WorkerStatusArgs) -> std::result::Result<(), String> {
         let home_ok = fs::symlink_metadata(&p.home)
             .ok()
             .is_some_and(|m| m.is_dir() && m.mode() & 0o077 == 0);
+        let code_mode_host_verified = if p.backend == CODEX_SUBSCRIPTION_BACKEND {
+            Some(
+                codex_subscription::verify_codex_code_mode_host_for(
+                    &p.executable,
+                    p.code_mode_host_digest.as_deref(),
+                    !p.user_local,
+                )
+                .is_ok(),
+            )
+        } else {
+            None
+        };
         rows.push(json!({
             "name": p.name,
             "backend": p.backend,
@@ -690,6 +797,8 @@ fn worker_status(args: &WorkerStatusArgs) -> std::result::Result<(), String> {
             "executable": p.executable,
             "executable_digest": p.executable_digest,
             "executable_verified": digest_ok,
+            "code_mode_host_digest": p.code_mode_host_digest,
+            "code_mode_host_verified": code_mode_host_verified,
             "home": p.home,
             "home_private": home_ok,
             "credential_ref": p.credential_ref,
@@ -745,7 +854,7 @@ fn worker_status(args: &WorkerStatusArgs) -> std::result::Result<(), String> {
 /// Arguments for `af lang provider-info [BACKEND]`.
 #[derive(Debug, Args)]
 pub(crate) struct ProviderInfoArgs {
-    /// Optional backend filter (`antigravity` or `codex-subscription`); omit to show all
+    /// Optional backend filter (`antigravity`, `codex-subscription`, or `claude-subscription`); omit to show all
     pub(crate) backend: Option<String>,
     /// Emit machine-readable JSON
     #[arg(long)]
@@ -775,9 +884,10 @@ fn provider_info_inner(args: &ProviderInfoArgs) -> std::result::Result<(), Strin
         None => None,
         Some("antigravity" | "agy") => Some(ANTIGRAVITY_BACKEND),
         Some("codex-subscription" | "codex") => Some(CODEX_SUBSCRIPTION_BACKEND),
+        Some("claude-subscription" | "claude") => Some(CLAUDE_SUBSCRIPTION_BACKEND),
         Some(other) => {
             return Err(format!(
-                "unknown backend `{other}`; expected `antigravity` or `codex-subscription`"
+                "unknown backend `{other}`; expected `antigravity`, `codex-subscription`, or `claude-subscription`"
             ));
         }
     };
@@ -889,7 +999,7 @@ fn provider_info_inner(args: &ProviderInfoArgs) -> std::result::Result<(), Strin
                 },
                 "readwrite": {
                     "afl_syntax": "Select afl.tools/1, declare read_only: false and accepts: [exec.run@1, git.apply_patch@1], and choose both at agent.run.",
-                    "requires": "host-admitted codex_implementer configuration",
+                    "requires": "host-admitted codex_implementer (or implementer) configuration",
                 },
             },
             "supported_efforts": ["low", "medium", "high", "xhigh"],
@@ -899,6 +1009,7 @@ fn provider_info_inner(args: &ProviderInfoArgs) -> std::result::Result<(), Strin
                 "authority_instance_id",
                 "executable",
                 "executable_digest",
+                "code_mode_host_digest (required for filesystem-tool calls; auto-pinned by enroll-provider)",
                 "codex_home",
                 "credential_ref",
                 "model",
@@ -914,6 +1025,69 @@ fn provider_info_inner(args: &ProviderInfoArgs) -> std::result::Result<(), Strin
                 "readonly_workspace (required when a call selects mediated workspace tools)",
                 "max_readonly_turns (optional; 1..=32, default 8)",
                 "artifact_directory (optional)",
+                "implementer / codex_implementer (optional)",
+            ],
+            "enrolled_profiles": profiles,
+        }));
+    }
+
+    if filter.is_none() || filter == Some(CLAUDE_SUBSCRIPTION_BACKEND) {
+        let profiles: Vec<Value> = enrolled
+            .iter()
+            .filter(|p| p.backend == CLAUDE_SUBSCRIPTION_BACKEND)
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "scope": if p.user_local { "local" } else { "system" },
+                    "executable": p.executable,
+                    "home": p.home,
+                    "readonly_workspace": p.readonly_workspace,
+                    "credential_ref": p.credential_ref,
+                    "allowed_models": p.allowed_models,
+                })
+            })
+            .collect();
+        backends.push(json!({
+            "backend": CLAUDE_SUBSCRIPTION_BACKEND,
+            "endpoint": "claude-cli",
+            "host_admission_table": "execution.claude_subscriptions.<alias>",
+            "profile_schema": PROFILE_SCHEMA,
+            "workspace_modes": {
+                "none": {
+                    "afl_syntax": "read_only: true with tools omitted or []",
+                },
+                "readonly": {
+                    "afl_syntax": "Select afl.tools/1, declare workspace_access: readonly and accepts, and choose versioned workspace operations at agent.run.",
+                    "note": "AF mediates only the workspace operations selected at the call. Filesystem mounts grant no native tool authority.",
+                },
+                "readwrite": {
+                    "afl_syntax": "Select afl.tools/1, declare read_only: false and accepts: [exec.run@1, git.apply_patch@1], and choose both at agent.run.",
+                    "requires": "host-admitted implementer configuration",
+                },
+            },
+            "supported_efforts": ["low", "medium", "high", "max"],
+            "host_admission_keys": [
+                "pin_digest (optional in providers.d)",
+                "repository (optional in providers.d)",
+                "authority_instance_id",
+                "executable",
+                "executable_digest",
+                "claude_config_dir",
+                "credential_ref",
+                "model",
+                "effort",
+                "max_attempts",
+                "max_attempt_ms",
+                "max_input_tokens",
+                "max_output_tokens",
+                "max_stream_bytes",
+                "max_result_bytes",
+                "max_request_bytes",
+                "result_schema (optional; derived from AFL IR when omitted)",
+                "readonly_workspace (required when a call selects mediated workspace tools)",
+                "max_readonly_turns (optional; 1..=32, default 8)",
+                "artifact_directory (optional)",
+                "implementer (optional)",
             ],
             "enrolled_profiles": profiles,
         }));
@@ -1019,5 +1193,127 @@ home = "/tmp/codex-home"
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn claude_profile_codex_helper_pinning_and_implementer_alias() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Claude subscription profile loads under af/provider-profile@2 and maps allow_user_home.
+        let claude_bin = dir.path().join("claude");
+        fs::write(&claude_bin, b"#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let claude_bin = claude_bin.canonicalize().unwrap();
+        let claude_digest = digest(&fs::read(&claude_bin).unwrap());
+        let claude_home = dir.path().join("claude-home");
+        fs::create_dir(&claude_home).unwrap();
+        fs::set_permissions(&claude_home, fs::Permissions::from_mode(0o700)).unwrap();
+        let claude_home = claude_home.canonicalize().unwrap();
+
+        let profiles_dir = dir.path().join("providers.d");
+        fs::create_dir(&profiles_dir).unwrap();
+        fs::set_permissions(&profiles_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let claude_prof = profiles_dir.join("claude.toml");
+        fs::write(
+            &claude_prof,
+            format!(
+                r#"schema = "{PROFILE_SCHEMA}"
+name = "claude-local"
+backend = "claude-subscription"
+authority_instance_id = "local-claude"
+executable = "{}"
+executable_digest = "{claude_digest}"
+home = "{}"
+"#,
+                claude_bin.display(),
+                claude_home.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&claude_prof, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let loaded = load_profiles_from_dir(&profiles_dir, true).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].backend, CLAUDE_SUBSCRIPTION_BACKEND);
+        let env_provider: crate::lang::config::Provider = toml::from_str(
+            r#"backend = "claude-subscription"
+endpoint = "claude-cli"
+credential_ref = "claude-local"
+model = "claude-opus-5-6"
+reasoning_effort = "low"
+max_attempt_cost_usd = 0.0
+budget_enforcement = "soft_per_attempt"
+"#,
+        )
+        .unwrap();
+        let cfg = loaded[0].to_claude_subscription(&env_provider, None, true);
+        assert!(cfg.allow_user_home);
+        assert_eq!(cfg.claude_config_dir, claude_home);
+
+        // 2. Codex companion helper inspection pins exact SHA-256 digest and rejects missing/symlinked helper.
+        let codex_dir = dir.path().join("codex-bin");
+        fs::create_dir(&codex_dir).unwrap();
+        fs::set_permissions(&codex_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let codex_bin = codex_dir.join("codex");
+        fs::write(&codex_bin, b"#!/bin/sh\necho codex\n").unwrap();
+        fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let codex_bin = codex_bin.canonicalize().unwrap();
+
+        let missing_err =
+            codex_subscription::inspect_codex_code_mode_host(&codex_bin, false).unwrap_err();
+        assert!(
+            missing_err.contains("E_HELPER_BINARY_MISSING"),
+            "{missing_err}"
+        );
+
+        let helper_bin = codex_dir.join("codex-code-mode-host");
+        fs::write(&helper_bin, b"#!/bin/sh\necho helper\n").unwrap();
+        fs::set_permissions(&helper_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (helper_path, helper_digest) =
+            codex_subscription::inspect_codex_code_mode_host(&codex_bin, false).unwrap();
+        assert_eq!(helper_path, helper_bin.canonicalize().unwrap());
+        codex_subscription::verify_codex_code_mode_host_for(
+            &codex_bin,
+            Some(&helper_digest),
+            false,
+        )
+        .unwrap();
+        let bad_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+        let mismatch = codex_subscription::verify_codex_code_mode_host_for(
+            &codex_bin,
+            Some(bad_digest),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            mismatch.contains("SHA-256 digest mismatch") && mismatch.contains(&helper_digest),
+            "{mismatch}"
+        );
+
+        // 3. Codex subscription config accepts unified `implementer` alias alongside `codex_implementer`.
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir(&artifacts).unwrap();
+        let parsed: codex_subscription::Configuration = toml::from_str(&format!(
+            r#"authority_instance_id = "host-codex"
+executable = "{}"
+executable_digest = "{claude_digest}"
+codex_home = "{}"
+credential_ref = "codex-personal"
+model = "gpt-6.3-astra"
+effort = "medium"
+max_attempts = 4
+max_attempt_ms = 600000
+max_input_tokens = 100000
+max_output_tokens = 16000
+max_stream_bytes = 1048576
+max_result_bytes = 65536
+implementer = {{ artifact_directory = "{}" }}
+"#,
+            codex_bin.display(),
+            claude_home.display(),
+            artifacts.display()
+        ))
+        .unwrap();
+        assert!(parsed.codex_implementer.is_some());
     }
 }

@@ -234,7 +234,7 @@ impl VerifiedTrust {
 
     pub fn check_workflow(&self, workflow: &str) -> Result<()> {
         if !self.body.workflows.contains_key(workflow) {
-            return Err(Error::Trust("workflow outside signed scope"));
+            return Err(self.workflow_outside_scope(workflow));
         }
         Ok(())
     }
@@ -244,13 +244,16 @@ impl VerifiedTrust {
             .body
             .workflows
             .get(workflow)
-            .ok_or(Error::Trust("workflow outside signed scope"))?;
+            .ok_or_else(|| self.workflow_outside_scope(workflow))?;
         if let Some(requested) = requested {
             self.workflow(workflow, requested)?;
             return Ok(requested.into());
         }
         if policy.repositories.len() != 1 {
-            return Err(Error::Trust("run requires an exact repository input"));
+            let allowed = format_allowed_names(policy.repositories.iter().map(String::as_str));
+            return Err(Error::TrustDetail(format!(
+                "workflow `{workflow}` requires an exact repository input (allowed repositories: {allowed})"
+            )));
         }
         Ok(policy.repositories.first().expect("one repository").clone())
     }
@@ -263,11 +266,25 @@ impl VerifiedTrust {
     }
 
     pub(crate) fn workflow(&self, workflow: &str, repository: &str) -> Result<&WorkflowPolicy> {
-        self.body
+        let policy = self
+            .body
             .workflows
             .get(workflow)
-            .filter(|policy| policy.repositories.contains(repository))
-            .ok_or(Error::Trust("workflow or repository outside signed scope"))
+            .ok_or_else(|| self.workflow_outside_scope(workflow))?;
+        if !policy.repositories.contains(repository) {
+            let allowed = format_allowed_names(policy.repositories.iter().map(String::as_str));
+            return Err(Error::TrustDetail(format!(
+                "repository `{repository}` outside signed scope for workflow `{workflow}` (allowed repositories in workflows.{workflow}.repositories: {allowed})"
+            )));
+        }
+        Ok(policy)
+    }
+
+    fn workflow_outside_scope(&self, workflow: &str) -> Error {
+        let allowed = format_allowed_names(self.body.workflows.keys().map(String::as_str));
+        Error::TrustDetail(format!(
+            "workflow `{workflow}` outside signed scope (declared workflows in [workflows.*]: {allowed})"
+        ))
     }
 
     /// Check the workflow allowlist for an operation the host is about to run.
@@ -533,4 +550,18 @@ pub(crate) fn verify_signature(key: &str, signature: &str, bytes: &[u8]) -> Resu
     let signature = Signature::from_slice(&signature).map_err(|_| Error::Signature)?;
     key.verify_strict(bytes, &signature)
         .map_err(|_| Error::Signature)
+}
+
+fn format_allowed_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    const LIMIT: usize = 8;
+    let mut items: Vec<&str> = names.into_iter().collect();
+    items.sort_unstable();
+    if items.is_empty() {
+        return "(none)".into();
+    }
+    if items.len() <= LIMIT {
+        return items.join(", ");
+    }
+    let shown = items[..LIMIT].join(", ");
+    format!("{shown}, +{} more", items.len() - LIMIT)
 }

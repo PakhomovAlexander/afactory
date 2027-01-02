@@ -10564,3 +10564,376 @@ workflow preflight_boundary {{
         "expected span pointing at step `cross`: {boundary_doc}"
     );
 }
+
+#[test]
+fn ws3_ws4_ws5_diagnostics_doctor_preflight_and_static_implementer_checks() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let find_check = |doc: &Value, name: &str| -> Value {
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("missing doctor check `{name}` in {doc}"))
+            .clone()
+    };
+
+    // 1. admit_afl_state_dir creates missing nested state_root components as 0700 and preserves
+    //    detailed mode/remediation when an existing AFL state dir is 0775.
+    let tmp = tempfile::tempdir().unwrap();
+    let nested_root = tmp.path().join("stores/run_x/cell_x/state");
+    let created = admit_afl_state_dir(&nested_root, true).unwrap();
+    assert_eq!(created, nested_root.join("afl"));
+    for ancestor in [
+        tmp.path().join("stores"),
+        tmp.path().join("stores/run_x"),
+        tmp.path().join("stores/run_x/cell_x"),
+        nested_root.clone(),
+        created.clone(),
+    ] {
+        let mode = fs::symlink_metadata(&ancestor).unwrap().mode() & 0o7777;
+        assert_eq!(
+            mode,
+            0o700,
+            "expected newly created '{}' to have mode 0700, got {:04o}",
+            ancestor.display(),
+            mode
+        );
+    }
+    fs::set_permissions(&created, fs::Permissions::from_mode(0o775)).unwrap();
+    let mode_err = admit_afl_state_dir(&nested_root, false).unwrap_err();
+    assert!(
+        mode_err.contains("AFL state must be a private user-owned directory")
+            && mode_err.contains("0775")
+            && mode_err.contains(&created.display().to_string())
+            && mode_err.contains("chmod 0700"),
+        "expected detailed state-dir remediation: {mode_err}"
+    );
+
+    // 2. bounded_subscription_attempts reports exact step, alias, timeout_ms vs max_attempt_ms,
+    //    and retries != 0 instead of generic "requires bounded read-only calls".
+    let timeout_opcodes = vec![afl_ir::Opcode {
+        op: "call".into(),
+        path: "/dev_loop/bugs".into(),
+        operands: json!({
+            "harness": "afl-harness@1",
+            "operation": "@std/agent@1.run@1",
+            "read_only": true,
+            "tools": [],
+            "timing": {"retries": 0, "timeout_ms": 1_200_000},
+            "args": {"provider": {"expression": {"ref": "env.codex_fast"}}}
+        }),
+    }];
+    let timeout_err = provider::codex_subscription::bounded_subscription_attempts(
+        &timeout_opcodes,
+        "codex_fast",
+        "AFL Codex subscription",
+        600_000,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        timeout_err.message.contains("codex_fast")
+            && timeout_err.message.contains("/dev_loop/bugs")
+            && timeout_err.message.contains("1200000")
+            && timeout_err.message.contains("600000"),
+        "expected actionable timeout mismatch diagnostic: {}",
+        timeout_err.message
+    );
+
+    let retry_opcodes = vec![afl_ir::Opcode {
+        op: "call".into(),
+        path: "/dev_loop/retry_step".into(),
+        operands: json!({
+            "harness": "afl-harness@1",
+            "operation": "@std/agent@1.run@1",
+            "read_only": true,
+            "tools": [],
+            "timing": {"retries": 2, "timeout_ms": 5_000},
+            "args": {"provider": {"expression": {"ref": "env.codex_fast"}}}
+        }),
+    }];
+    let retry_err = provider::codex_subscription::bounded_subscription_attempts(
+        &retry_opcodes,
+        "codex_fast",
+        "AFL Codex subscription",
+        600_000,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        retry_err.message.contains("/dev_loop/retry_step")
+            && retry_err.message.contains("retries=2"),
+        "expected actionable retries diagnostic: {}",
+        retry_err.message
+    );
+
+    // 3. Static E0807 check in `af lang check`, `af lang explain E0807`, `af lang tools plan`,
+    //    and `af lang doctor --workflow` catches unknown/missing built-in implementer `input` keys.
+    let f = Fixture::new();
+    let bad_impl_workflow = r#"afl 1
+tool_contract "afl.tools/1"
+import "@af/git@1" as git
+import "@std/exec@1" as exec
+
+workflow bad_impl {
+  inputs { sha: git.Sha, req: ArtifactRef, tree: git.RepoTree, diff: ArtifactRef }
+  limits { max_wall: 2m, max_active_wall: 30s, max_cost_usd: 1 }
+  agent coder {
+    provider: env.codex_fast
+    model: "gpt-6.3-astra"
+    role: "implementer"
+    timeout: 20s
+    retries: 0
+    read_only: false
+    accepts: [git.apply_patch@1, exec.run@1]
+    result_schema: "@af/git@1/PatchCandidate"
+  }
+  context patch_ctx {
+    include: ["Implement the requested fix."]
+    mounts: { source_tree: in.tree, requirements: in.req, prior_diff: in.diff }
+    max_tokens: 1024
+    on_overflow: fail
+  }
+  step patch = agent.run(
+    agent: coder,
+    context: patch_ctx,
+    tools: [git.apply_patch@1, exec.run@1],
+    input: { round: 1, base_sha: in.sha, base_tree_ref: in.tree, prior_feedback: "extra" }
+  )
+  outputs { result: patch }
+}
+"#;
+    f.write("bad-impl.afl", bad_impl_workflow);
+    f.write(
+        "afl.env.toml",
+        r#"schema = "afl-env/1"
+
+[runtime]
+max_slew_ppm = 100
+
+[providers.codex_fast]
+backend = "codex-subscription"
+endpoint = "codex-cli"
+credential_ref = "codex-local"
+model = "gpt-6.3-astra"
+reasoning_effort = "medium"
+max_attempt_cost_usd = 0.0
+budget_enforcement = "soft_per_attempt"
+"#,
+    );
+    f.json(&["pkg", "lock", "bad-impl.afl"], 0, None);
+    let checked = f.json(&["check", "bad-impl.afl"], 0, None);
+    assert_eq!(checked["error_count"], 0, "{checked}");
+    let e0807 = checked["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["code"] == "E0807")
+        .unwrap_or_else(|| panic!("expected E0807 diagnostic: {checked}"));
+    let e0807_msg = e0807["message"].as_str().unwrap();
+    assert!(
+        e0807_msg.contains("prior_feedback") && e0807_msg.contains("prior_sha"),
+        "expected unknown and missing keys in E0807 message: {e0807_msg}"
+    );
+    assert!(
+        e0807["primary_span"]["line"].as_u64().unwrap_or(0) > 1,
+        "expected real call-site span: {e0807}"
+    );
+
+    let explained = f.json(&["explain", "E0807"], 0, None);
+    assert_eq!(explained["code"], "E0807");
+
+    let planned = f.json(
+        &["tools", "plan", "bad-impl.afl", "--env", "afl.env.toml"],
+        0,
+        None,
+    );
+    let plan_reason = planned["calls"][0]["tools"][0]["route"]["reason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        plan_reason.contains("prior_feedback") && plan_reason.contains("prior_sha"),
+        "expected exact implementer key diff in tools plan reason: {plan_reason}"
+    );
+
+    // 4. `af lang doctor` checks local profiles (Codex + Claude), env-var skew, opt-in
+    //    `--check-auth` (never spawning tampered binaries!), and `--workflow` dry-run bounds.
+    let state_dir = f.dir.path().join("clean-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let bin_dir = f.dir.path().join("fake-bins");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_codex = bin_dir.join("codex");
+    fs::write(
+        &fake_codex,
+        "#!/bin/sh\necho 'Logged in using ChatGPT'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_codex = fake_codex.canonicalize().unwrap();
+    let codex_digest = digest(&fs::read(&fake_codex).unwrap());
+
+    let fake_helper = bin_dir.join("codex-code-mode-host");
+    fs::write(&fake_helper, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let helper_digest = digest(&fs::read(&fake_helper).unwrap());
+
+    let fake_claude = bin_dir.join("claude");
+    fs::write(
+        &fake_claude,
+        "#!/bin/sh\necho '{\"loggedIn\":false}'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_claude = fake_claude.canonicalize().unwrap();
+    let claude_digest = digest(&fs::read(&fake_claude).unwrap());
+
+    let tampered_marker = f.dir.path().join("tampered-ran.marker");
+    let tampered_bin = bin_dir.join("tampered-claude");
+    fs::write(
+        &tampered_bin,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", tampered_marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&tampered_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let tampered_bin = tampered_bin.canonicalize().unwrap();
+
+    let codex_home = f.dir.path().join("codex-home");
+    fs::create_dir(&codex_home).unwrap();
+    fs::set_permissions(&codex_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let codex_home = codex_home.canonicalize().unwrap();
+
+    let claude_home = f.dir.path().join("claude-home");
+    fs::create_dir(&claude_home).unwrap();
+    fs::set_permissions(&claude_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let claude_home = claude_home.canonicalize().unwrap();
+
+    let user_profs = f.dir.path().join("config/af/providers.d");
+    fs::create_dir_all(&user_profs).unwrap();
+    fs::set_permissions(&user_profs, fs::Permissions::from_mode(0o700)).unwrap();
+    let write_prof = |name: &str, body: String| {
+        let p = user_profs.join(format!("{name}.toml"));
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write_prof(
+        "codex-local",
+        format!(
+            r#"schema = "af/provider-profile@2"
+name = "codex_fast"
+backend = "codex-subscription"
+authority_instance_id = "local-codex"
+executable = "{}"
+executable_digest = "{codex_digest}"
+code_mode_host_digest = "{helper_digest}"
+home = "{}"
+max_attempt_ms = 10000
+"#,
+            fake_codex.display(),
+            codex_home.display()
+        ),
+    );
+    write_prof(
+        "claude-expired",
+        format!(
+            r#"schema = "af/provider-profile@2"
+name = "claude-expired"
+backend = "claude-subscription"
+authority_instance_id = "local-claude"
+executable = "{}"
+executable_digest = "{claude_digest}"
+home = "{}"
+"#,
+            fake_claude.display(),
+            claude_home.display()
+        ),
+    );
+    write_prof(
+        "claude-tampered",
+        format!(
+            r#"schema = "af/provider-profile@2"
+name = "claude-tampered"
+backend = "claude-subscription"
+authority_instance_id = "local-claude-tampered"
+executable = "{}"
+executable_digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+home = "{}"
+"#,
+            tampered_bin.display(),
+            claude_home.display()
+        ),
+    );
+
+    let skewed_codex_home = f.dir.path().join("other-codex-home");
+    fs::create_dir(&skewed_codex_home).unwrap();
+
+    let out = f
+        .command(&[
+            "doctor",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--workflow",
+            "bad-impl.afl",
+            "--env",
+            "afl.env.toml",
+            "--check-auth",
+        ])
+        .env("CODEX_HOME", &skewed_codex_home)
+        .output()
+        .unwrap();
+    let doc = Fixture::json_output(&["doctor"], 1, out);
+
+    // Security invariant: tampered binary MUST NOT be spawned even with --check-auth.
+    assert!(
+        !tampered_marker.exists(),
+        "doctor --check-auth must never spawn an executable whose digest failed verification"
+    );
+    assert_eq!(
+        find_check(&doc, "provider.profile.local.claude-tampered.executable")["status"],
+        "error"
+    );
+    // Verified Codex profile: exe ok, helper ok, auth ok, skew warn.
+    assert_eq!(
+        find_check(&doc, "provider.profile.local.codex_fast.executable")["status"],
+        "ok"
+    );
+    assert_eq!(
+        find_check(&doc, "provider.profile.local.codex_fast.code_mode_host")["status"],
+        "ok"
+    );
+    assert_eq!(
+        find_check(&doc, "provider.profile.local.codex_fast.auth")["status"],
+        "ok"
+    );
+    assert_eq!(
+        find_check(&doc, "provider.profile.local.codex_fast.auth_skew")["status"],
+        "warn"
+    );
+    // Expired Claude auth fails with exact login hint.
+    let claude_auth = find_check(&doc, "provider.profile.local.claude-expired.auth");
+    assert_eq!(claude_auth["status"], "error");
+    assert!(
+        claude_auth["hint"]
+            .as_str()
+            .unwrap()
+            .contains("claude auth login"),
+        "expected login remediation hint: {claude_auth}"
+    );
+    // Workflow dry-run catches BOTH static implementer input error AND timeout/scope bounds error!
+    let impl_check = find_check(&doc, "workflow.implementer.patch");
+    assert_eq!(impl_check["status"], "error");
+    assert!(
+        impl_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("prior_feedback"),
+        "{impl_check}"
+    );
+    let bounds_check = find_check(&doc, "workflow.provider.codex_fast.bounds");
+    assert_eq!(bounds_check["status"], "error");
+}

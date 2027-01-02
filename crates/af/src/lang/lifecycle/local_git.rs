@@ -105,6 +105,10 @@ impl Configuration {
         self.patch_directory.as_deref()
     }
 
+    pub(super) fn changed_paths(&self) -> &BTreeSet<String> {
+        &self.changed_paths
+    }
+
     pub(super) fn declaration(&self, repo: &str, operation: &str) -> Result<OperationPin> {
         let bytes = serde_json::to_vec(&json!(["afl/local-git-adapter@2", repo, operation, self]))
             .map_err(refused)?;

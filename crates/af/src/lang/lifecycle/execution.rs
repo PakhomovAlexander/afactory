@@ -157,6 +157,31 @@ impl Configuration {
         self.codex_subscriptions.get(alias)
     }
 
+    pub(super) fn claude_subscription_explicit(
+        &self,
+        alias: &str,
+    ) -> Option<&provider::claude_subscription::Configuration> {
+        self.claude_subscriptions.get(alias)
+    }
+
+    pub(super) fn codex_subscriptions(
+        &self,
+    ) -> &BTreeMap<String, provider::codex_subscription::Configuration> {
+        &self.codex_subscriptions
+    }
+
+    pub(super) fn antigravity_routes(
+        &self,
+    ) -> &BTreeMap<String, provider::antigravity::Configuration> {
+        &self.antigravity
+    }
+
+    pub(super) fn claude_subscriptions(
+        &self,
+    ) -> &BTreeMap<String, provider::claude_subscription::Configuration> {
+        &self.claude_subscriptions
+    }
+
     pub(super) fn merge_local_repositories(
         &mut self,
         drop_ins: BTreeMap<String, local_git::Configuration>,
@@ -2435,22 +2460,53 @@ impl BoundExecution {
                             config.local_repositories.get(&run.repository),
                         )?,
                     );
-                } else if pin.environment.provider(id).is_some_and(|provider| {
+                } else if let Some(env_provider) = pin.environment.provider(id).filter(|provider| {
                     provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
                 }) {
+                    let wants_readonly_ws = pin.program.ir().opcodes.iter().any(|candidate| {
+                        candidate.op == "call"
+                            && candidate.operands["harness"] == "afl-harness@1"
+                            && provider::alias(&candidate.operands["args"]["provider"]) == Some(id)
+                            && candidate.operands["tools"]
+                                .as_array()
+                                .is_some_and(|tools| !tools.is_empty())
+                            && candidate
+                                .operands
+                                .get("workspace_access")
+                                .and_then(Value::as_str)
+                                == Some("readonly")
+                    });
                     if let Some(bound) =
                         host.bound_grant.as_ref().filter(|g| g.strict_token_ceiling)
                     {
                         return Err(refused(format!(
                             "AFL provider `{id}` (`{}`) cannot enforce a hard pre-inference token ceiling for finite-budget grant `{}`; authorize an unlimited grant (`af auth grant --tokens unlimited` or `af auth yolo --enable`) or use an HTTPS inference provider with hard budget enforcement",
-                            afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND,
-                            bound.grant_id
+                            env_provider.backend, bound.grant_id
                         )));
                     }
-                    let route = config
-                        .claude_subscriptions
-                        .get(id)
-                        .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.into())))?;
+                    if host.bound_grant.is_some()
+                        && !matches!(
+                            env_provider.budget_enforcement,
+                            crate::lang::config::BudgetEnforcement::SoftPerAttempt
+                        )
+                    {
+                        return Err(refused(format!(
+                            "AFL provider `{id}` (`{}`) requires `budget_enforcement = \"soft_per_attempt\"` under a user grant",
+                            env_provider.backend
+                        )));
+                    }
+                    let route = host
+                        .resolve_claude_subscription(
+                            id,
+                            env_provider,
+                            wants_readonly_ws,
+                            pin.unsafe_local,
+                        )
+                        .ok_or_else(|| {
+                            refused(format!(
+                                "AFL Claude subscription provider `{id}` is not enrolled (enroll once with `af worker enroll-provider claude-subscription`)"
+                            ))
+                        })?;
                     providers.insert(
                         id.into(),
                         route.declaration(
@@ -2940,10 +2996,31 @@ impl BoundExecution {
             } else if let Some(env_provider) = pin.environment.provider(id).filter(|provider| {
                 provider.backend == afl_engine::pool::CLAUDE_SUBSCRIPTION_BACKEND
             }) {
-                let route = config
-                    .claude_subscriptions
-                    .get(id)
-                    .ok_or_else(|| refused(reducer::Error::AdapterUnavailable(id.clone())))?;
+                let wants_readonly_ws = pin.program.ir().opcodes.iter().any(|candidate| {
+                    candidate.op == "call"
+                        && candidate.operands["harness"] == "afl-harness@1"
+                        && provider::alias(&candidate.operands["args"]["provider"]) == Some(id)
+                        && candidate.operands["tools"]
+                            .as_array()
+                            .is_some_and(|tools| !tools.is_empty())
+                        && candidate
+                            .operands
+                            .get("workspace_access")
+                            .and_then(Value::as_str)
+                            == Some("readonly")
+                });
+                let route = host
+                    .resolve_claude_subscription(
+                        id,
+                        env_provider,
+                        wants_readonly_ws,
+                        pin.unsafe_local,
+                    )
+                    .ok_or_else(|| {
+                        refused(format!(
+                            "AFL Claude subscription provider `{id}` is not enrolled (enroll once with `af worker enroll-provider claude-subscription`)"
+                        ))
+                    })?;
                 let live = route.declaration(
                     id,
                     run,

@@ -1054,16 +1054,36 @@ fn static_prompt_preflight_warnings(
         if op.op != "call" || op.operands["operation"] != "@std/agent@1.run@1" {
             continue;
         }
-        let target = classify_provider_screening(op, env_config);
-        if matches!(target, ProviderScreening::NonNative) {
-            continue;
-        }
         let args = &op.operands["args"];
-
         let ctx_expr = args.get("context").and_then(|v| v.get("expression"));
         let ctx_op = ctx_expr
             .and_then(|expr| resolve_context_path(expr, &lets, &contexts))
             .and_then(|path| contexts.get(path).copied());
+
+        if op.operands["read_only"] == false
+            && op.operands["tools"]
+                .as_array()
+                .is_some_and(|tools| lifecycle::implementer::selects_tools(tools))
+            && lifecycle::implementer::patch_result(&op.operands["result_type"])
+            && let Some(detail) =
+                lifecycle::implementer::diagnose_static_input(args, ctx_op.map(|ctx| &ctx.operands))
+        {
+            warnings.push(serde_json::json!({
+                "code": "E0807",
+                "severity": "warning",
+                "message": format!(
+                    "[E_IMPLEMENTER_INPUT_SCHEMA] `{}`: {detail}",
+                    op.path
+                ),
+                "primary_span": span_json(source_map, &op.path, source_label),
+                "fixes": []
+            }));
+        }
+
+        let target = classify_provider_screening(op, env_config);
+        if matches!(target, ProviderScreening::NonNative) {
+            continue;
+        }
         let context_unresolved = ctx_expr.is_some() && ctx_op.is_none();
 
         let mut fs_entry = None;

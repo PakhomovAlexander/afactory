@@ -36,6 +36,8 @@ pub enum Error {
     Invalid(&'static str),
     #[error("AFL trust refused: {0}")]
     Trust(&'static str),
+    #[error("AFL trust refused: {0}")]
+    TrustDetail(String),
     #[error("AFL decision escalated: decide_unsatisfiable_escalated")]
     Unsatisfiable,
     #[error("AFL decision quorum not met")]

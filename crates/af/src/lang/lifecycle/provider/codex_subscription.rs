@@ -66,7 +66,11 @@ pub(in crate::lang::lifecycle) struct Configuration {
     pub(in crate::lang::lifecycle) max_readonly_turns: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::lang::lifecycle) max_request_bytes: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "implementer",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(in crate::lang::lifecycle) codex_implementer: Option<implementer::Configuration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::lang::lifecycle) code_mode_host_digest: Option<String>,
@@ -525,10 +529,12 @@ impl Subscription<'_> {
             .and_then(|ctx| ctx.get("filesystem"))
             .is_some();
         if allow_filesystem {
-            verify_codex_code_mode_host(
+            verify_codex_code_mode_host_for(
                 &config.executable,
                 config.code_mode_host_digest.as_deref(),
+                !config.allow_user_home,
             )
+            .map(|_| ())
             .map_err(Error::AgentDiagnostic)?;
         }
         let workspace = super::filesystem::materialize(
@@ -1183,19 +1189,10 @@ fn placeholder_id_token_jwt() -> String {
     format!("{hdr}.{payload}.placeholder")
 }
 
-fn verify_codex_code_mode_host(
+pub(in crate::lang::lifecycle) fn inspect_codex_code_mode_host(
     codex_executable: &std::path::Path,
-    admitted_digest: Option<&str>,
-) -> std::result::Result<(), String> {
-    let expected_digest = admitted_digest
-        .filter(|d| {
-            d.strip_prefix("sha256:")
-                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        })
-        .ok_or_else(|| {
-            "E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid"
-                .to_owned()
-        })?;
+    require_root: bool,
+) -> std::result::Result<(PathBuf, String), String> {
     let canonical_codex = std::fs::canonicalize(codex_executable).map_err(|_| {
         format!(
             "E_HELPER_BINARY_INVALID: cannot canonicalize codex executable `{}`",
@@ -1208,29 +1205,40 @@ fn verify_codex_code_mode_host(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = nix::unistd::geteuid().as_raw();
         let dir_meta = std::fs::metadata(dir).map_err(|_| {
             format!(
                 "E_HELPER_BINARY_INVALID: cannot stat canonical parent `{}`",
                 dir.display()
             )
         })?;
-        if dir_meta.uid() != 0 {
+        if require_root {
+            if dir_meta.uid() != 0 {
+                return Err(format!(
+                    "E_HELPER_BINARY_INVALID: canonical parent `{}` must be root-owned (actual uid {})",
+                    dir.display(),
+                    dir_meta.uid()
+                ));
+            }
+        } else if dir_meta.uid() != 0 && dir_meta.uid() != euid {
             return Err(format!(
-                "E_HELPER_BINARY_INVALID: canonical parent `{}` must be root-owned",
-                dir.display()
+                "E_HELPER_BINARY_INVALID: canonical parent `{}` must be owned by uid 0 or {euid} (actual uid {})",
+                dir.display(),
+                dir_meta.uid()
             ));
         }
         if dir_meta.permissions().mode() & 0o022 != 0 {
             return Err(format!(
-                "E_HELPER_BINARY_INVALID: canonical parent `{}` must not be group/world writable",
-                dir.display()
+                "E_HELPER_BINARY_INVALID: canonical parent `{}` must not be group/world writable (actual mode {:04o})",
+                dir.display(),
+                dir_meta.permissions().mode() & 0o7777
             ));
         }
     }
     let helper = dir.join("codex-code-mode-host");
     let meta = std::fs::symlink_metadata(&helper).map_err(|_| {
         format!(
-            "E_HELPER_BINARY_MISSING: required helper `{}` is absent",
+            "E_HELPER_BINARY_MISSING: required helper `{}` is absent (install matching `codex-code-mode-host` next to `codex`)",
             helper.display()
         )
     })?;
@@ -1243,22 +1251,36 @@ fn verify_codex_code_mode_host(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if meta.uid() != 0 {
+        let euid = nix::unistd::geteuid().as_raw();
+        if require_root {
+            if meta.uid() != 0 {
+                return Err(format!(
+                    "E_HELPER_BINARY_INVALID: `{}` must be root-owned (actual uid {})",
+                    helper.display(),
+                    meta.uid()
+                ));
+            }
+        } else if meta.uid() != 0 && meta.uid() != euid {
             return Err(format!(
-                "E_HELPER_BINARY_INVALID: `{}` must be root-owned",
-                helper.display()
+                "E_HELPER_BINARY_INVALID: `{}` must be owned by uid 0 or {euid} (actual uid {})",
+                helper.display(),
+                meta.uid()
             ));
         }
         let mode = meta.permissions().mode();
         if mode & 0o111 == 0 {
             return Err(format!(
-                "E_HELPER_BINARY_INVALID: `{}` is not executable",
+                "E_HELPER_BINARY_INVALID: `{}` is not executable (actual mode {:04o}; run `chmod 755 '{}'`)",
+                helper.display(),
+                mode & 0o7777,
                 helper.display()
             ));
         }
         if mode & 0o022 != 0 {
             return Err(format!(
-                "E_HELPER_BINARY_INVALID: `{}` must not be writable by group or other",
+                "E_HELPER_BINARY_INVALID: `{}` must not be writable by group or other (actual mode {:04o}; run `chmod 755 '{}'`)",
+                helper.display(),
+                mode & 0o7777,
                 helper.display()
             ));
         }
@@ -1269,13 +1291,31 @@ fn verify_codex_code_mode_host(
             helper.display()
         )
     })?;
-    if super::digest(&bytes) != expected_digest {
+    Ok((helper, super::digest(&bytes)))
+}
+
+pub(in crate::lang::lifecycle) fn verify_codex_code_mode_host_for(
+    codex_executable: &std::path::Path,
+    admitted_digest: Option<&str>,
+    require_root: bool,
+) -> std::result::Result<PathBuf, String> {
+    let expected_digest = admitted_digest
+        .filter(|d| {
+            d.strip_prefix("sha256:")
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .ok_or_else(|| {
+            "E_HELPER_BINARY_INVALID: codex-code-mode-host admitted SHA-256 digest is missing or invalid (re-run `af worker enroll-provider codex-subscription` or set `code_mode_host_digest` in host admission)"
+                .to_owned()
+        })?;
+    let (helper, actual_digest) = inspect_codex_code_mode_host(codex_executable, require_root)?;
+    if actual_digest != expected_digest {
         return Err(format!(
-            "E_HELPER_BINARY_INVALID: `{}` SHA-256 digest does not match admitted digest",
+            "E_HELPER_BINARY_INVALID: `{}` SHA-256 digest mismatch (expected `{expected_digest}`, actual `{actual_digest}`; re-run `af worker enroll-provider codex-subscription` if you intentionally upgraded Codex)",
             helper.display()
         ));
     }
-    Ok(())
+    Ok(helper)
 }
 
 fn settle_confirmed_usage(
@@ -1505,7 +1545,7 @@ impl Transcript {
     }
 }
 
-pub(super) fn bounded_subscription_attempts(
+pub(in crate::lang::lifecycle) fn bounded_subscription_attempts(
     opcodes: &[afl_ir::Opcode],
     id: &str,
     provider_label: &str,
@@ -1519,43 +1559,81 @@ pub(super) fn bounded_subscription_attempts(
             continue;
         }
         matching_calls += 1;
-        let scope_ok = if is_implementer {
-            args["read_only"] == false
-                && args["tools"].as_array().is_some_and(|tools| {
-                    tools.len() == 2
-                        && [APPLY, CHECK]
-                            .iter()
-                            .all(|name| tools.iter().any(|tool| tool == *name))
-                })
+        if args.get("placement").is_some() {
+            return Err(refused(format!(
+                "{provider_label} (`{id}`) step `{}` does not support remote pool placement",
+                op.path
+            )));
+        }
+        if is_implementer {
+            let has_implementer_tools = args["tools"].as_array().is_some_and(|tools| {
+                tools.len() == 2
+                    && [APPLY, CHECK]
+                        .iter()
+                        .all(|name| tools.iter().any(|tool| tool == *name))
+            });
+            if args["read_only"] != false || !has_implementer_tools {
+                return Err(refused(format!(
+                    "{provider_label} (`{id}`) step `{}`: implementer route requires `read_only = false` and exact tools `[{APPLY}, {CHECK}]` (actual read_only={}, tools={})",
+                    op.path, args["read_only"], args["tools"]
+                )));
+            }
+            if args.get("memory").is_some() {
+                return Err(refused(format!(
+                    "{provider_label} (`{id}`) step `{}`: implementer calls do not support `memory` (remove `memory` from this step)",
+                    op.path
+                )));
+            }
         } else {
             let is_readonly_ws =
                 args.get("workspace_access").and_then(Value::as_str) == Some("readonly");
-            args["read_only"] == true
-                && args["tools"].as_array().is_some_and(|tools| {
-                    if is_readonly_ws {
-                        tools
-                            .iter()
-                            .all(super::readonly_workspace::is_supported_tool)
-                    } else {
-                        tools.is_empty()
-                    }
-                })
-        };
-        if args.get("placement").is_some() {
+            if args["read_only"] != true {
+                return Err(refused(format!(
+                    "{provider_label} (`{id}`) step `{}`: read-only subscription route requires `read_only = true` (actual read_only={}); set `read_only: true` or configure `implementer` in host admission",
+                    op.path, args["read_only"]
+                )));
+            }
+            let tools_ok = args["tools"].as_array().is_some_and(|tools| {
+                if is_readonly_ws {
+                    tools
+                        .iter()
+                        .all(super::readonly_workspace::is_supported_tool)
+                } else {
+                    tools.is_empty()
+                }
+            });
+            if !tools_ok {
+                let detail = if is_readonly_ws {
+                    "contains tool(s) unsupported by `workspace_access: readonly`"
+                } else {
+                    "requires an empty `tools` list unless `workspace_access: readonly` is declared"
+                };
+                return Err(refused(format!(
+                    "{provider_label} (`{id}`) step `{}`: {detail} (actual tools={})",
+                    op.path, args["tools"]
+                )));
+            }
+        }
+        if args["timing"]["retries"] != 0 {
             return Err(refused(format!(
-                "{provider_label} (`{id}`) does not support remote pool placement"
+                "{provider_label} (`{id}`) step `{}`: `retries={}` must be `0` for subscription routes (set `retries: 0` on this step)",
+                op.path, args["timing"]["retries"]
             )));
         }
-        if !scope_ok
-            || (is_implementer && args.get("memory").is_some())
-            || args["timing"]["retries"] != 0
-            || args["timing"]["timeout_ms"]
-                .as_u64()
-                .is_none_or(|ms| ms > max_attempt_ms)
-        {
-            return Err(refused(format!(
-                "{provider_label} requires bounded read-only calls"
-            )));
+        match args["timing"]["timeout_ms"].as_u64() {
+            Some(ms) if ms <= max_attempt_ms => {}
+            Some(ms) => {
+                return Err(refused(format!(
+                    "{provider_label} (`{id}`) step `{}`: `timeout_ms={ms}` exceeds admitted `max_attempt_ms={max_attempt_ms}` (raise `max_attempt_ms` in host admission / provider profile or reduce step timeout)",
+                    op.path
+                )));
+            }
+            None => {
+                return Err(refused(format!(
+                    "{provider_label} (`{id}`) step `{}`: `timeout_ms` is missing or invalid (actual `{}`; expected integer <= `max_attempt_ms={max_attempt_ms}`)",
+                    op.path, args["timing"]["timeout_ms"]
+                )));
+            }
         }
         for parent in opcodes {
             if !op
@@ -1572,14 +1650,16 @@ pub(super) fn bounded_subscription_attempts(
                         .is_none_or(|bound| bound == 0)
                     {
                         return Err(refused(format!(
-                            "{provider_label} requires bounded read-only calls"
+                            "{provider_label} (`{id}`) step `{}`: enclosing `{}` at `{}` requires `upper_bound > 0` (actual `{}`)",
+                            op.path, parent.op, parent.path, parent.operands["upper_bound"]
                         )));
                     }
                 }
                 "branch" | "parallel" => {}
-                _ => {
+                other => {
                     return Err(refused(format!(
-                        "{provider_label} requires bounded read-only calls"
+                        "{provider_label} (`{id}`) step `{}`: unsupported enclosing op `{other}` at `{}`",
+                        op.path, parent.path
                     )));
                 }
             }
@@ -1625,12 +1705,14 @@ pub(super) fn bounded_subscription_attempts(
                             .filter(|&n| n > 0)
                             .ok_or_else(|| {
                                 refused(format!(
-                                    "{provider_label} requires bounded read-only calls"
+                                    "{provider_label} (`{id}`) scope `{}` (`{}`): requires `upper_bound > 0` (actual `{}`)",
+                                    op.path, op.op, op.operands["upper_bound"]
                                 ))
                             })?;
                         body.checked_mul(bound).ok_or_else(|| {
                             refused(format!(
-                                "{provider_label} exceeds the admitted attempt count"
+                                "{provider_label} (`{id}`) scope `{}`: bounded attempt count overflows admitted ceiling",
+                                op.path
                             ))
                         })?
                     }
@@ -1638,12 +1720,18 @@ pub(super) fn bounded_subscription_attempts(
                 "parallel" => scope_bound(opcodes, &op.path, id, provider_label, visited)?,
                 "branch" => {
                     let arms = op.operands["arms"].as_array().ok_or_else(|| {
-                        refused(format!("{provider_label} requires bounded read-only calls"))
+                        refused(format!(
+                            "{provider_label} (`{id}`) branch `{}`: missing `arms` array in IR",
+                            op.path
+                        ))
                     })?;
                     let mut max_arm = 0usize;
                     for arm in arms {
                         let arm_body = arm["body"].as_str().ok_or_else(|| {
-                            refused(format!("{provider_label} requires bounded read-only calls"))
+                            refused(format!(
+                                "{provider_label} (`{id}`) branch `{}`: arm missing `body` path in IR",
+                                op.path
+                            ))
                         })?;
                         let arm_calls =
                             scope_bound(opcodes, arm_body, id, provider_label, visited)?;
@@ -1655,7 +1743,7 @@ pub(super) fn bounded_subscription_attempts(
             };
             total = total.checked_add(contribution).ok_or_else(|| {
                 refused(format!(
-                    "{provider_label} exceeds the admitted attempt count"
+                    "{provider_label} (`{id}`): total bounded attempts overflow admitted ceiling"
                 ))
             })?;
         }
@@ -1666,7 +1754,7 @@ pub(super) fn bounded_subscription_attempts(
     let total = scope_bound(opcodes, "", id, provider_label, &mut visited)?;
     if visited != matching_calls {
         return Err(refused(format!(
-            "{provider_label} requires bounded read-only calls"
+            "{provider_label} (`{id}`): call bound accounting mismatch (visited {visited} of {matching_calls} calls)"
         )));
     }
     Ok(total)

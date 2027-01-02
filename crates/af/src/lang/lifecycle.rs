@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 mod cluster_slot;
 pub(crate) use cluster_slot::journal_worker_main;
 mod decisions;
+mod doctor;
 mod execution;
 mod host;
 mod local_git;
@@ -195,6 +196,15 @@ pub(crate) struct DoctorArgs {
     /// Inspect an explicit AFL state directory instead of XDG_STATE_HOME/af/afl
     #[arg(long)]
     state_dir: Option<PathBuf>,
+    /// Optional AFL workflow (`.afl`) to dry-run admission bounds against (zero tokens)
+    #[arg(long)]
+    workflow: Option<PathBuf>,
+    /// Optional `afl.env.toml` paired with `--workflow` (auto-discovers sibling `afl.env.toml` if omitted)
+    #[arg(long)]
+    env: Option<PathBuf>,
+    /// Probe live zero-token CLI authentication status for verified enrolled/admitted providers
+    #[arg(long)]
+    check_auth: bool,
     /// Emit machine-readable JSON
     #[arg(long)]
     json: bool,
@@ -388,7 +398,11 @@ pub(crate) fn admit_afl_state_dir(
 ) -> std::result::Result<PathBuf, String> {
     let path = state_root.join("afl");
     if create {
-        fs::create_dir_all(state_root).map_err(|error| error.to_string())?;
+        let mut root_builder = fs::DirBuilder::new();
+        root_builder.recursive(true).mode(0o700);
+        root_builder
+            .create(state_root)
+            .map_err(|error| error.to_string())?;
         let mut builder = fs::DirBuilder::new();
         builder.mode(0o700);
         match builder.create(&path) {
@@ -398,8 +412,11 @@ pub(crate) fn admit_afl_state_dir(
         }
     }
     let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-    check_afl_state_dir_metadata(&path, &metadata, nix::unistd::geteuid().as_raw())
-        .map_err(|_| "AFL state must be a private user-owned directory".to_string())?;
+    check_afl_state_dir_metadata(&path, &metadata, nix::unistd::geteuid().as_raw()).map_err(
+        |(detail, hint)| {
+            format!("AFL state must be a private user-owned directory: {detail} ({hint})")
+        },
+    )?;
     Ok(path)
 }
 
@@ -2187,12 +2204,12 @@ fn artifact_export(args: &ArtifactExportArgs) -> Result<()> {
 }
 
 #[derive(Serialize)]
-struct DoctorCheck {
-    name: String,
-    status: &'static str,
-    detail: String,
+pub(super) struct DoctorCheck {
+    pub(super) name: String,
+    pub(super) status: &'static str,
+    pub(super) detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    hint: Option<String>,
+    pub(super) hint: Option<String>,
 }
 
 fn check_store_ancestor_dir(
@@ -2427,7 +2444,7 @@ pub(super) fn doctor(args: &DoctorArgs) -> i32 {
         }
 
         // 2. Host admission & system profiles.
-        match host::Host::load() {
+        let loaded_host = match host::Host::load() {
             Ok(host) => {
                 let profile_count = host.system_profiles.len();
                 if host.admission_loaded() {
@@ -2544,6 +2561,7 @@ pub(super) fn doctor(args: &DoctorArgs) -> i32 {
                         }
                     }
                 }
+                Some(host)
             }
             Err(err) => {
                 has_error = true;
@@ -2556,8 +2574,19 @@ pub(super) fn doctor(args: &DoctorArgs) -> i32 {
                             .into(),
                     ),
                 });
+                None
             }
-        }
+        };
+
+        // 4. Provider binaries, companion helpers, auth-path skew, opt-in auth probes & workflow dry-run.
+        doctor::run_extended_checks(
+            args,
+            loaded_host.as_ref(),
+            euid,
+            &mut checks,
+            &mut has_error,
+            &mut has_warn,
+        );
 
         let doc = json!({
             "schema": "afl/doctor@1",

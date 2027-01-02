@@ -466,6 +466,15 @@ workflow w {
             "context.include contains a literal token or login-URL marker substring.",
             &["Reword static prompt text so it does not include literal auth marker substrings."],
         ),
+        "E0807" => (
+            "Built-in implementer input or mount schema mismatch",
+            "An agent call targeting the built-in PatchCandidate implementer declares unknown or missing keys in `input` or `context.mounts`; the runtime implementer rejects unknown or missing fields fail-closed.",
+            "input: { round: 1, base_sha: in.sha, base_tree_ref: tree, prior_sha: in.sha, extra_field: \"x\" }",
+            &[
+                "Pass exact keys [base_sha, base_tree_ref, prior_sha, round] in `input` and [prior_diff, requirements, source_tree] in `context.mounts`.",
+                "Move extra instructions or feedback strings into `context.include` instead of `input`.",
+            ],
+        ),
         "E0901" => (
             "Feature deferred",
             "The recognized construct or option is unavailable in offline RC1.",

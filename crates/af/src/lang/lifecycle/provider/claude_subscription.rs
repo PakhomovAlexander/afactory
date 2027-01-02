@@ -46,36 +46,42 @@ const SYSTEM_PROMPT: &str = "Answer the one request you are given, using only wh
     Environment, date and account details outside the request are not part of it: never use or \
     repeat them.";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::lang::lifecycle) struct Configuration {
-    pin_digest: String,
-    repository: String,
-    authority_instance_id: String,
-    executable: PathBuf,
-    executable_digest: String,
-    claude_config_dir: PathBuf,
-    credential_ref: String,
-    model: String,
-    effort: String,
-    max_attempts: usize,
-    max_attempt_ms: u64,
-    max_input_tokens: u64,
-    max_output_tokens: u64,
-    max_stream_bytes: usize,
-    max_result_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    result_schema: Option<Value>,
+    pub(in crate::lang::lifecycle) pin_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    artifact_directory: Option<PathBuf>,
+    pub(in crate::lang::lifecycle) repository: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub(in crate::lang::lifecycle) allowed_repositories: std::collections::BTreeSet<String>,
+    pub(in crate::lang::lifecycle) authority_instance_id: String,
+    pub(in crate::lang::lifecycle) executable: PathBuf,
+    pub(in crate::lang::lifecycle) executable_digest: String,
+    pub(in crate::lang::lifecycle) claude_config_dir: PathBuf,
+    pub(in crate::lang::lifecycle) credential_ref: String,
+    pub(in crate::lang::lifecycle) model: String,
+    pub(in crate::lang::lifecycle) effort: String,
+    pub(in crate::lang::lifecycle) max_attempts: usize,
+    pub(in crate::lang::lifecycle) max_attempt_ms: u64,
+    pub(in crate::lang::lifecycle) max_input_tokens: u64,
+    pub(in crate::lang::lifecycle) max_output_tokens: u64,
+    pub(in crate::lang::lifecycle) max_stream_bytes: usize,
+    pub(in crate::lang::lifecycle) max_result_bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    readonly_workspace: Option<PathBuf>,
+    pub(in crate::lang::lifecycle) result_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_readonly_turns: Option<usize>,
+    pub(in crate::lang::lifecycle) artifact_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    max_request_bytes: Option<usize>,
+    pub(in crate::lang::lifecycle) readonly_workspace: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    implementer: Option<implementer::Configuration>,
+    pub(in crate::lang::lifecycle) max_readonly_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::lang::lifecycle) max_request_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::lang::lifecycle) implementer: Option<implementer::Configuration>,
+    #[serde(skip)]
+    pub(in crate::lang::lifecycle) allow_user_home: bool,
 }
 
 impl Configuration {
@@ -93,23 +99,51 @@ impl Configuration {
             Some(&settings.reasoning_effort),
         )
         .map_err(|_| refused("invalid AFL Claude subscription model or reasoning effort"))?;
-        if pin.unsafe_local
-            || self.pin_digest != run.pin_digest
-            || self.repository != run.repository
-            || self.model != settings.model
-            || self.effort != settings.reasoning_effort
-            || self.credential_ref != settings.credential_ref
-            || self.authority_instance_id.is_empty()
-        {
-            return Err(refused(
-                "AFL Claude subscription route differs from the admitted Pin or scope",
-            ));
+        let pin_matches = self
+            .pin_digest
+            .as_deref()
+            .is_none_or(|pinned| pinned == run.pin_digest);
+        let repo_matches = self
+            .repository
+            .as_deref()
+            .is_none_or(|repo| repo == run.repository)
+            && (self.allowed_repositories.is_empty()
+                || self.allowed_repositories.contains(&run.repository));
+        let cred_matches =
+            self.credential_ref == "*" || self.credential_ref == settings.credential_ref;
+        let mut mismatches = Vec::new();
+        if pin.unsafe_local && !self.allow_user_home {
+            mismatches.push("unsafe_local_without_user_profile");
+        }
+        if !pin_matches {
+            mismatches.push("pin_digest");
+        }
+        if !repo_matches {
+            mismatches.push("repository");
+        }
+        if self.model != settings.model {
+            mismatches.push("model");
+        }
+        if self.effort != settings.reasoning_effort {
+            mismatches.push("effort");
+        }
+        if !cred_matches {
+            mismatches.push("credential_ref");
+        }
+        if self.authority_instance_id.is_empty() {
+            mismatches.push("authority_instance_id");
+        }
+        if !mismatches.is_empty() {
+            return Err(refused(format!(
+                "AFL Claude subscription route differs from the admitted Pin or scope (provider `{id}`, mismatched: {})",
+                mismatches.join(", ")
+            )));
         }
         if let Some(directory) = &self.artifact_directory {
             context::check_artifact_directory(directory)?;
         }
         if let Some(workspace) = &self.readonly_workspace {
-            super::antigravity::verify_readonly_workspace(workspace, false)?;
+            super::antigravity::verify_readonly_workspace(workspace, self.allow_user_home)?;
         }
         if let Some(turns) = self.max_readonly_turns {
             super::readonly_workspace::effective_turns(Some(turns))?;
@@ -207,7 +241,7 @@ impl Configuration {
     }
 
     pub(in crate::lang::lifecycle) fn adapter<'a>(
-        &'a self,
+        self,
         id: &'a str,
         pin: &LoadedPin,
         local_git: Option<LocalGit<'a>>,
@@ -231,13 +265,45 @@ impl Configuration {
     }
 
     fn verify_installation(&self) -> Result<()> {
-        verify_executable_file(&self.executable, &self.executable_digest)?;
-        crate::lang::lifecycle::host::require_private_user_dir(
-            &self.claude_config_dir,
-            "AFL Claude config directory",
-        )?;
+        if self.allow_user_home {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            super::antigravity::verify_user_executable_file(
+                &self.executable,
+                &self.executable_digest,
+            )?;
+            let metadata = std::fs::symlink_metadata(&self.claude_config_dir).map_err(|error| {
+                refused(format!(
+                    "checking Claude config directory `{}`: {error}",
+                    self.claude_config_dir.display()
+                ))
+            })?;
+            let expected_uid = nix::unistd::geteuid().as_raw();
+            let mode = metadata.permissions().mode() & 0o7777;
+            if !self.claude_config_dir.is_absolute()
+                || self.claude_config_dir.canonicalize().map_err(refused)? != self.claude_config_dir
+                || metadata.file_type().is_symlink()
+                || !metadata.is_dir()
+                || mode & 0o077 != 0
+                || metadata.uid() != expected_uid
+            {
+                return Err(refused(format!(
+                    "AFL Claude subscription requires an account-owned private Claude config directory: `{}` has uid {} and mode {:04o} (expected canonical directory owned by uid {} with mode 0700)",
+                    self.claude_config_dir.display(),
+                    metadata.uid(),
+                    mode,
+                    expected_uid
+                )));
+            }
+        } else {
+            verify_executable_file(&self.executable, &self.executable_digest)?;
+            crate::lang::lifecycle::host::require_private_user_dir(
+                &self.claude_config_dir,
+                "AFL Claude config directory",
+            )?;
+        }
         if let Some(workspace) = &self.readonly_workspace {
-            super::antigravity::verify_readonly_workspace(workspace, false)?;
+            super::antigravity::verify_readonly_workspace(workspace, self.allow_user_home)?;
         }
         if let Some(turns) = self.max_readonly_turns {
             super::readonly_workspace::effective_turns(Some(turns))?;
@@ -257,7 +323,7 @@ fn settings<'a>(id: &str, pin: &'a LoadedPin) -> Result<&'a Provider> {
 
 pub(in crate::lang::lifecycle) struct ClaudeSubscription<'a> {
     id: &'a str,
-    config: &'a Configuration,
+    config: Configuration,
     local_git: Option<LocalGit<'a>>,
     schema: Option<jsonschema::Validator>,
     live_grant: Option<super::LiveGrantBinding>,
@@ -294,8 +360,20 @@ impl ClaudeSubscription<'_> {
         run: &RunContext,
         call: &Call<'_>,
     ) -> reducer::Result<()> {
-        if run.pin_digest != self.config.pin_digest
-            || run.repository != self.config.repository
+        let pin_ok = self
+            .config
+            .pin_digest
+            .as_deref()
+            .is_none_or(|p| p == run.pin_digest);
+        let repo_ok = self
+            .config
+            .repository
+            .as_deref()
+            .is_none_or(|r| r == run.repository)
+            && (self.config.allowed_repositories.is_empty()
+                || self.config.allowed_repositories.contains(&run.repository));
+        if !pin_ok
+            || !repo_ok
             || call.provider != Some(self.id)
             || call.operation != AGENT
             || call.pin.kind != DispatchKind::Provider
@@ -350,7 +428,7 @@ impl ClaudeSubscription<'_> {
         request_limit: usize,
         schema_override: Option<&Value>,
     ) -> reducer::Result<(Value, Option<Allowance>)> {
-        let config = self.config;
+        let config = &self.config;
         self.verify_live_grant(call)?;
         let prompt = messages(arguments, false)?
             .into_iter()
@@ -1385,8 +1463,9 @@ mod tests {
 
         let make_cfg = |readonly_workspace: Option<PathBuf>, max_readonly_turns: Option<usize>| {
             Configuration {
-                pin_digest: "sha256:pin".into(),
-                repository: "local/example".into(),
+                pin_digest: Some("sha256:pin".into()),
+                repository: Some("local/example".into()),
+                allowed_repositories: std::collections::BTreeSet::new(),
                 authority_instance_id: "claude-test".into(),
                 executable: canon_exe.clone(),
                 executable_digest: exe_digest.clone(),
@@ -1406,6 +1485,7 @@ mod tests {
                 max_readonly_turns,
                 max_request_bytes: Some(8192),
                 implementer: None,
+                allow_user_home: false,
             }
         };
 
@@ -1597,8 +1677,9 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
         let exe_digest = digest(&std::fs::read(&canon_exe).unwrap());
 
         let config = Configuration {
-            pin_digest: "sha256:pin".into(),
-            repository: "local/example".into(),
+            pin_digest: Some("sha256:pin".into()),
+            repository: Some("local/example".into()),
+            allowed_repositories: std::collections::BTreeSet::new(),
             authority_instance_id: "claude-test".into(),
             executable: canon_exe,
             executable_digest: exe_digest,
@@ -1618,6 +1699,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
             max_readonly_turns: Some(4),
             max_request_bytes: Some(65_536),
             implementer: None,
+            allow_user_home: false,
         };
 
         let frame = FrameKey::new("fk1:claude-ws").unwrap();
@@ -1658,7 +1740,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
         // 1. Finite token-budgeted grant is refused BEFORE launching the Claude CLI.
         let finite_adapter = ClaudeSubscription {
             id: "claude",
-            config: &config,
+            config: config.clone(),
             local_git: None,
             schema: None,
             live_grant: Some(super::super::LiveGrantBinding {
@@ -1692,7 +1774,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
         );
         let live_adapter = ClaudeSubscription {
             id: "claude",
-            config: &config,
+            config: config.clone(),
             local_git: None,
             schema: None,
             live_grant: Some(super::super::LiveGrantBinding {
@@ -1781,7 +1863,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"usage":{{"input_
         );
         let probe_adapter = ClaudeSubscription {
             id: "claude",
-            config: &probe_config,
+            config: probe_config,
             local_git: None,
             schema: None,
             live_grant: Some(super::super::LiveGrantBinding {

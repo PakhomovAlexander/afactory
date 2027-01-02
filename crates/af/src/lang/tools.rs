@@ -292,78 +292,93 @@ fn route(
     context: Option<&Value>,
 ) -> Value {
     let args = &operands["args"];
-    let (kind, readiness, reason) = match provider.map(|p| (p.backend.as_str(), p.model.as_str())) {
-        None => ("unknown", "unknown", "no offline provider binding"),
-        Some((
-            ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND | CLAUDE_SUBSCRIPTION_BACKEND,
-            _,
-        )) if operands.get("placement").is_some() => (
-            "none",
-            "unavailable",
-            "this backend does not support remote pool placement",
-        ),
-        Some((
-            ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND | CLAUDE_SUBSCRIPTION_BACKEND,
-            model,
-        )) if implementer::selects_tools(tools)
-            && operands["read_only"] == false
-            && operands.get("memory").is_none()
-            && operands["filesystem_access"].is_null()
-            && implementer::patch_result(&operands["result_type"]) =>
-        {
-            match implementer::offline_bindings(args, context, model) {
-                BindingReadiness::Compatible => (
-                    "host_implementer",
-                    "unapproved",
-                    "requires an admitted implementer, exact source and check scope",
-                ),
-                BindingReadiness::Incompatible => (
-                    "none",
-                    "unavailable",
-                    "this call does not satisfy the implementer context and input requirements",
-                ),
-                BindingReadiness::Unresolved => (
-                    "unknown",
-                    "unknown",
-                    "implementer context or input requires runtime values",
-                ),
+    let (kind, readiness, reason): (&str, &str, std::borrow::Cow<'static, str>) =
+        match provider.map(|p| (p.backend.as_str(), p.model.as_str())) {
+            None => ("unknown", "unknown", "no offline provider binding".into()),
+            Some((
+                ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND | CLAUDE_SUBSCRIPTION_BACKEND,
+                _,
+            )) if operands.get("placement").is_some() => (
+                "none",
+                "unavailable",
+                "this backend does not support remote pool placement".into(),
+            ),
+            Some((
+                ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND | CLAUDE_SUBSCRIPTION_BACKEND,
+                model,
+            )) if implementer::selects_tools(tools)
+                && operands["read_only"] == false
+                && operands.get("memory").is_none()
+                && operands["filesystem_access"].is_null()
+                && implementer::patch_result(&operands["result_type"]) =>
+            {
+                match implementer::offline_bindings(args, context, model) {
+                    BindingReadiness::Compatible => (
+                        "host_implementer",
+                        "unapproved",
+                        "requires an admitted implementer, exact source and check scope".into(),
+                    ),
+                    BindingReadiness::Incompatible => (
+                        "none",
+                        "unavailable",
+                        implementer::diagnose_static_input(args, context)
+                            .map(std::borrow::Cow::Owned)
+                            .unwrap_or_else(|| {
+                                std::borrow::Cow::Borrowed(
+                                    "this call does not satisfy the implementer context and input requirements",
+                                )
+                            }),
+                    ),
+                    BindingReadiness::Unresolved => (
+                        "unknown",
+                        "unknown",
+                        "implementer context or input requires runtime values".into(),
+                    ),
+                }
             }
-        }
-        Some((ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND, expected_model))
-            if tools
-                .iter()
-                .all(|binding| afl_ir::workspace_tool(binding).is_some())
-                && operands["workspace_access"] == "readonly"
-                && operands["read_only"] == true
-                && args.get("context").is_some() =>
-        {
-            let model = args
-                .get("model")
-                .map(|value| value["expression"]["literal"].as_str());
-            match model {
-                Some(Some(model)) if model != expected_model => (
-                    "none",
-                    "unavailable",
-                    "call model differs from the offline provider model",
-                ),
-                Some(None) => ("unknown", "unknown", "call model requires runtime values"),
-                None | Some(Some(_)) => (
-                    "native_mediated",
-                    "unapproved",
-                    "requires admitted provider, workspace and run authority",
-                ),
+            Some((ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND, expected_model))
+                if tools
+                    .iter()
+                    .all(|binding| afl_ir::workspace_tool(binding).is_some())
+                    && operands["workspace_access"] == "readonly"
+                    && operands["read_only"] == true
+                    && args.get("context").is_some() =>
+            {
+                let model = args
+                    .get("model")
+                    .map(|value| value["expression"]["literal"].as_str());
+                match model {
+                    Some(Some(model)) if model != expected_model => (
+                        "none",
+                        "unavailable",
+                        "call model differs from the offline provider model".into(),
+                    ),
+                    Some(None) => (
+                        "unknown",
+                        "unknown",
+                        "call model requires runtime values".into(),
+                    ),
+                    None | Some(Some(_)) => (
+                        "native_mediated",
+                        "unapproved",
+                        "requires admitted provider, workspace and run authority".into(),
+                    ),
+                }
             }
-        }
-        Some((
-            ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND | CLAUDE_SUBSCRIPTION_BACKEND,
-            _,
-        )) => (
-            "none",
-            "unavailable",
-            "this backend has no route for the selected call scope and tool set",
-        ),
-        Some(_) => ("unknown", "unknown", "no matching offline route evidence"),
-    };
+            Some((
+                ANTIGRAVITY_BACKEND | CODEX_SUBSCRIPTION_BACKEND | CLAUDE_SUBSCRIPTION_BACKEND,
+                _,
+            )) => (
+                "none",
+                "unavailable",
+                "this backend has no route for the selected call scope and tool set".into(),
+            ),
+            Some(_) => (
+                "unknown",
+                "unknown",
+                "no matching offline route evidence".into(),
+            ),
+        };
     json!({
         "kind": kind,
         "readiness": readiness,

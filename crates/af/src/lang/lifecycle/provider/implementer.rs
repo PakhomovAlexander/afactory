@@ -74,6 +74,80 @@ pub(in crate::lang) enum BindingReadiness {
     Unresolved,
 }
 
+const EXPECTED_INPUT_KEYS: &[&str] = &["base_sha", "base_tree_ref", "prior_sha", "round"];
+const EXPECTED_MOUNT_KEYS: &[&str] = &["prior_diff", "requirements", "source_tree"];
+
+fn record_key_diff(record: &serde_json::Map<String, Value>, expected: &[&str]) -> Option<String> {
+    let mut unknown: Vec<&str> = record
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !expected.contains(key))
+        .collect();
+    unknown.sort_unstable();
+    let mut missing: Vec<&str> = expected
+        .iter()
+        .copied()
+        .filter(|key| !record.contains_key(*key))
+        .collect();
+    missing.sort_unstable();
+    if unknown.is_empty() && missing.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !unknown.is_empty() {
+        parts.push(format!("unknown key(s): [{}]", unknown.join(", ")));
+    }
+    if !missing.is_empty() {
+        parts.push(format!("missing key(s): [{}]", missing.join(", ")));
+    }
+    Some(format!(
+        "{}; expected exact keys [{}]",
+        parts.join("; "),
+        expected.join(", ")
+    ))
+}
+
+/// Statically diagnose unknown or missing keys on built-in implementer `input` and `context.mounts`.
+pub(in crate::lang) fn diagnose_static_input(
+    args: &Value,
+    context: Option<&Value>,
+) -> Option<String> {
+    let Some(input) = args.get("input") else {
+        return Some(format!(
+            "missing required implementer `input` record; expected exact keys [{}]",
+            EXPECTED_INPUT_KEYS.join(", ")
+        ));
+    };
+    let typed_fields = match input["ty"]["kind"].as_str() {
+        Some("record") => input["ty"]["value"].as_object(),
+        Some("schema") => input["ty"]["value"][1].as_object(),
+        Some("union" | "empty") | None => None,
+        Some(other) => {
+            return Some(format!(
+                "implementer `input` has type `{other}`, expected a record with exact keys [{}]",
+                EXPECTED_INPUT_KEYS.join(", ")
+            ));
+        }
+    };
+    if let Some(fields) = typed_fields
+        && let Some(diff) = record_key_diff(fields, EXPECTED_INPUT_KEYS)
+    {
+        return Some(format!("invalid implementer `input`: {diff}"));
+    }
+    if let Some(expr_fields) = input["expression"]["record"].as_object()
+        && let Some(diff) = record_key_diff(expr_fields, EXPECTED_INPUT_KEYS)
+    {
+        return Some(format!("invalid implementer `input`: {diff}"));
+    }
+    if let Some(context) = context
+        && let Some(mounts) = context["mounts"]["expression"]["record"].as_object()
+        && let Some(diff) = record_key_diff(mounts, EXPECTED_MOUNT_KEYS)
+    {
+        return Some(format!("invalid implementer `context.mounts`: {diff}"));
+    }
+    None
+}
+
 /// Inspect the verified lowering without evaluating workflow expressions or reading artifacts.
 pub(in crate::lang) fn offline_bindings(
     args: &Value,

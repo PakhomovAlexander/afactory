@@ -1385,3 +1385,50 @@ fn claude_tool_contract_keeps_subscription_modes_separate() {
     );
     assert!(dispatches(&f).is_empty());
 }
+
+#[test]
+fn claude_subscription_declaration_reports_exact_mismatched_fields() {
+    let f = Fixture::new();
+    let pin_digest = configure(&f, "observed");
+    let dir = f.dir.path();
+    let state = State(dir.join("state/afl"));
+    let host_bytes = fs::read_to_string(dir.join("host.toml")).unwrap();
+    let host: host::Host = toml::from_str(&host_bytes).unwrap();
+    let pinned = LoadedPin::reopen(&state, &pin_digest, &host, false).unwrap();
+    let host_doc: toml::Value = toml::from_str(&host_bytes).unwrap();
+    let mut route = host_doc["execution"]["claude_subscriptions"]["claude_reviewer"].clone();
+    route.as_table_mut().unwrap().insert(
+        "pin_digest".into(),
+        toml::Value::String(
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ),
+    );
+    route.as_table_mut().unwrap().insert(
+        "model".into(),
+        toml::Value::String("claude-sonnet-4-6".into()),
+    );
+    let config: provider::claude_subscription::Configuration = route.try_into().unwrap();
+    let run = RunContext {
+        pin_digest,
+        trust_digest: digest(b"trust"),
+        trust_serial: 1,
+        workflow: "claude_review".into(),
+        run_id: "fixture-run".into(),
+        repository: "other/repo".into(),
+        inputs_digest: digest(b"inputs"),
+        on_behalf_of: STARTER.into(),
+        started_by: STARTER.into(),
+    };
+    let err = config
+        .declaration("claude_reviewer", &run, &pinned, None)
+        .unwrap_err();
+    assert!(
+        err.message.contains("provider `claude_reviewer`")
+            && err.message.contains("mismatched:")
+            && err.message.contains("pin_digest")
+            && err.message.contains("repository")
+            && err.message.contains("model"),
+        "expected exact mismatched field names: {}",
+        err.message
+    );
+}

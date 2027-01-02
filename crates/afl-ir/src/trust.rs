@@ -441,11 +441,13 @@ impl VerifiedTrust {
 
     /// Check signed ceilings on freshly verified instructions.
     pub fn check_program(&self, ir: &Ir, allowed_repos: Option<&[String]>) -> Result<()> {
-        let workflow = self
-            .body
-            .workflows
-            .get(&ir.workflow_id)
-            .ok_or("workflow outside signed scope")?;
+        let workflow = self.body.workflows.get(&ir.workflow_id).ok_or_else(|| {
+            let allowed = format_allowed_names(self.body.workflows.keys().map(String::as_str));
+            format!(
+                "workflow `{}` outside signed scope (declared workflows in [workflows.*]: {allowed})",
+                ir.workflow_id
+            )
+        })?;
         if let Some(allowed_repos) = allowed_repos {
             for repo in allowed_repos {
                 if !workflow.repositories.contains(repo) {
@@ -694,6 +696,20 @@ impl VerifiedTrust {
         }
         Ok(())
     }
+}
+
+fn format_allowed_names<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    const LIMIT: usize = 8;
+    let mut items: Vec<&str> = names.into_iter().collect();
+    items.sort_unstable();
+    if items.is_empty() {
+        return "(none)".into();
+    }
+    if items.len() <= LIMIT {
+        return items.join(", ");
+    }
+    let shown = items[..LIMIT].join(", ");
+    format!("{shown}, +{} more", items.len() - LIMIT)
 }
 
 fn decisions(ir: &Ir) -> BTreeMap<&str, &Opcode> {

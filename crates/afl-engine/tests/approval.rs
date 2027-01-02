@@ -710,3 +710,37 @@ fn prepared_fixture_and_public_signing_bytes_are_canonical() {
         "{\"\u{10000}\":true,\"\u{e000}\":null}",
     );
 }
+
+#[test]
+fn signed_scope_refusals_report_requested_and_allowed_workflows_and_repositories() {
+    let fixture = Fixture::new();
+    let trust = VerifiedTrust::verify(&fixture.trust_document(), &fixture.anchor(), NOW).unwrap();
+
+    let wf_err = trust.check_workflow("wrong_workflow").unwrap_err();
+    let wf_msg = wf_err.to_string();
+    assert!(
+        wf_msg.contains("wrong_workflow")
+            && wf_msg.contains("outside signed scope")
+            && wf_msg.contains("reference")
+            && wf_msg.contains("+1 more"),
+        "expected requested and bounded declared workflow names in error: {wf_msg}"
+    );
+
+    let repo_err = trust
+        .repository("reference", Some("other/repo"))
+        .unwrap_err();
+    let repo_msg = repo_err.to_string();
+    assert!(
+        repo_msg.contains("other/repo")
+            && repo_msg.contains("reference")
+            && repo_msg.contains(REPO),
+        "expected requested repo, workflow, and allowed repo in error: {repo_msg}"
+    );
+
+    let unknown_wf_repo_err = trust.repository("wrong_workflow", Some(REPO)).unwrap_err();
+    let unknown_wf_repo_msg = unknown_wf_repo_err.to_string();
+    assert!(
+        unknown_wf_repo_msg.contains("wrong_workflow") && unknown_wf_repo_msg.contains("reference"),
+        "expected requested and declared workflow names in repository() error: {unknown_wf_repo_msg}"
+    );
+}
