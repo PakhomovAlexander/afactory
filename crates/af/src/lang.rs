@@ -126,15 +126,29 @@ pub(crate) enum Command {
     },
     /// Run a remote AFL pool worker server holding authoritative launch.lock
     Worker(worker::WorkerArgs),
+    /// Validate an offline af/schedules@1 configuration file (including IANA timezone rules)
+    CheckSchedules {
+        /// Path to `.af/schedules.toml`
+        file: PathBuf,
+        /// Print validation result as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
 pub(crate) struct InitArgs {
-    /// Destination AFL source file
+    /// Destination AFL source file (or project root directory when `--autonomous` is set)
     file: PathBuf,
-    /// Built-in quickstart recipe
-    #[arg(long)]
-    from: String,
+    /// Built-in quickstart recipe (required unless `--autonomous` is set)
+    #[arg(long, required_unless_present = "autonomous")]
+    from: Option<String>,
+    /// Scaffold a generic autonomous SDLC project (`.af/project.toml`, `.af/schedules.toml`, `.af/trust.example.toml`, `.af/workflows/*.afl`)
+    #[arg(long, conflicts_with = "from")]
+    autonomous: bool,
+    /// Repository slug (`<owner>/<repo>`) for `--autonomous` scaffolding
+    #[arg(long, requires = "autonomous")]
+    repository: Option<String>,
     /// Print the created paths as JSON
     #[arg(long)]
     json: bool,
@@ -279,11 +293,17 @@ pub(crate) fn run(command: &Command) -> i32 {
         Command::Merge(args) => run_report::merge(args),
         Command::RunReport { command } => run_report::run(command),
         Command::Worker(args) => worker::run(args),
+        Command::CheckSchedules { file, json } => check_schedules(file, *json),
     }
 }
 
 fn init(args: &InitArgs) -> i32 {
-    match scaffold::init(&args.file, &args.from) {
+    let result = if args.autonomous {
+        scaffold::init_autonomous(&args.file, args.repository.as_deref())
+    } else {
+        scaffold::init(&args.file, args.from.as_deref().unwrap_or_default())
+    };
+    match result {
         Ok(files) => {
             if args.json {
                 println!("{}", serde_json::json!({"files": files}));
@@ -295,6 +315,44 @@ fn init(args: &InitArgs) -> i32 {
             0
         }
         Err(error) => fail("init", &args.file, args.json, &error, 1),
+    }
+}
+
+fn check_schedules(file: &std::path::Path, json: bool) -> i32 {
+    let raw = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) => {
+            return fail(
+                "check-schedules",
+                file,
+                json,
+                &format!("cannot read {}: {error}", file.display()),
+                1,
+            );
+        }
+    };
+    match afl_engine::scheduler::SchedulesConfig::parse_toml(&raw) {
+        Ok(cfg) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "schema": cfg.schema,
+                        "triggers": cfg.triggers.len(),
+                    })
+                );
+            } else {
+                println!(
+                    "Valid {} with {} trigger(s): {}",
+                    cfg.schema,
+                    cfg.triggers.len(),
+                    crate::terminal_text(&file.to_string_lossy())
+                );
+            }
+            0
+        }
+        Err(error) => fail("check-schedules", file, json, &error.to_string(), 3),
     }
 }
 

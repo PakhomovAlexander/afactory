@@ -8,6 +8,7 @@ pub mod migration;
 pub mod pool;
 mod pool_worker;
 pub mod publication;
+pub mod scheduler;
 
 pub mod reducer;
 pub mod subrun;
