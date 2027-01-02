@@ -6934,3 +6934,267 @@ fn round_10_dot_and_parent_dir_symlink_store_paths_and_missing_dangling_default_
         err(&explicit_ok)
     );
 }
+
+#[test]
+fn round_11_mixed_writers_dispatched_from_auth_challenge_and_orphan_scenario_wal() {
+    let newer = next_release_version();
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    sandbox.publish("0.8.1", false);
+    sandbox.sign("0.8.1", &signer, None);
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+
+    // Install 0.8.1 as first default, adopt VERSION and activate VERSION (so rollback target is
+    // 0.8.1).
+    let install_old = sandbox
+        .command(common::af_binary())
+        .args(["self", "install", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(install_old.status.success(), "{}", err(&install_old));
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+    write(
+        &sandbox.path("config/af/config.toml"),
+        "[self]\nkeep_versions = 1\n",
+    );
+
+    // Item 1: Checkpointed mixed-writer (`[VERSION, 0.8.1]`) Task Store AND Project Store with
+    // zero unfinished Tasks MUST fail closed BEFORE replay across status, update, rollback,
+    // remove, prune, uninstall, and uninstall --purge!
+    let make_mixed = |dir: &Path| {
+        std::fs::create_dir_all(dir.join("cas/objects")).unwrap();
+        drop(af_store::EventStore::open(dir.join("events.sqlite")).unwrap());
+        {
+            let conn = rusqlite::Connection::open(dir.join("events.sqlite")).unwrap();
+            conn.execute_batch("DELETE FROM store_writers;").unwrap();
+            conn.execute(
+                "INSERT INTO store_writers (af_version, record) VALUES (?1, '{}')",
+                [VERSION],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO store_writers (af_version, record) VALUES ('0.8.1', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(dir.join("events.sqlite-wal"));
+        let _ = std::fs::remove_file(dir.join("events.sqlite-shm"));
+    };
+
+    for (label, dir, expected_id) in [
+        (
+            "mixed Task Store",
+            sandbox.path("state/af/task/local/mixed-task-round11"),
+            "foreign-store",
+        ),
+        (
+            "mixed Project Store",
+            sandbox.path("state/af/project/1122334455667788"),
+            "foreign-project-store",
+        ),
+    ] {
+        make_mixed(&dir);
+        let st = sandbox
+            .command(&real)
+            .args(["self", "status", "--json"])
+            .current_dir(sandbox.path("home"))
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{label}: {}", err(&st));
+        let st_doc: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        assert!(
+            st_doc["active_work"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == "unreadable_store"
+                    && item["id"] == expected_id
+                    && item["writer_release"].is_null()
+                    && item["state"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("multiple releases") && s.contains("0.8.1"))),
+            "{label}: {st_doc}"
+        );
+        for (args, needle) in [
+            (
+                &["self", "update", "--version", newer.as_str()][..],
+                "refusing update",
+            ),
+            (&["self", "rollback"][..], "refusing rollback"),
+            (&["self", "remove", "0.8.1"][..], "refusing to remove"),
+            (&["self", "prune"][..], "refusing to prune"),
+            (&["self", "uninstall"][..], "uninstall refused:"),
+            (&["self", "uninstall", "--purge"][..], "purge refused:"),
+        ] {
+            let res = sandbox
+                .command(&real)
+                .args(args)
+                .current_dir(sandbox.path("home"))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{label} {args:?}: {}",
+                out(&res)
+            );
+            assert!(
+                err(&res).contains(needle),
+                "{label} {args:?}: {}",
+                err(&res)
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Item 4: Unregistered default Scenario directory (`$XDG_STATE_HOME/af/scenarios`) with NO
+    // `runs/` and NO `events.sqlite` containing a non-empty orphan `events.sqlite-wal` MUST block
+    // status, update, remove, prune, uninstall, and uninstall --purge without deleting the WAL!
+    let scenarios_dir = sandbox.path("state/af/scenarios");
+    std::fs::create_dir_all(&scenarios_dir).unwrap();
+    let orphan_wal = scenarios_dir.join("events.sqlite-wal");
+    std::fs::write(&orphan_wal, vec![0x5Au8; 4096]).unwrap();
+    let wal_before = sha256_path(&orphan_wal);
+
+    let st_wal = sandbox
+        .command(&real)
+        .args(["self", "status", "--json"])
+        .current_dir(sandbox.path("home"))
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(st_wal.status.success(), "{}", err(&st_wal));
+    let st_wal_doc: serde_json::Value = serde_json::from_slice(&st_wal.stdout).unwrap();
+    assert!(
+        st_wal_doc["active_work"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["kind"] == "unreadable_store"
+                && item["id"] == "uncheckpointed-wal"
+                && item["writer_release"].is_null()),
+        "orphan events.sqlite-wal in default Scenario dir must appear in status: {st_wal_doc}"
+    );
+    for (args, needle) in [
+        (
+            &["self", "update", "--version", newer.as_str()][..],
+            "refusing update",
+        ),
+        (&["self", "remove", "0.8.1"][..], "refusing to remove"),
+        (&["self", "prune"][..], "refusing to prune"),
+        (&["self", "uninstall"][..], "uninstall refused:"),
+        (&["self", "uninstall", "--purge"][..], "purge refused:"),
+    ] {
+        let res = sandbox
+            .command(&real)
+            .args(args)
+            .current_dir(sandbox.path("home"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(1), "{args:?}: {}", out(&res));
+        assert!(err(&res).contains(needle), "{args:?}: {}", err(&res));
+    }
+    assert!(
+        orphan_wal.is_file() && sha256_path(&orphan_wal) == wal_before,
+        "refused purge must leave orphan events.sqlite-wal untouched"
+    );
+    std::fs::remove_dir_all(&scenarios_dir).unwrap();
+
+    // Switch default to `<newer>` so `real` (VERSION) is now superseded.
+    let updated = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", &newer])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(updated.status.success(), "{}", err(&updated));
+    assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
+
+    // Item 2: A browser child hand-off carrying `AF_DISPATCHED_FROM=<VERSION>` (without
+    // `AF_VERSION` or a matching `.af/af.lock`) MUST NOT bypass default-version admission once
+    // the default moved to `<newer>`!
+    let repo = sandbox.path("repo-browser-handoff");
+    init_empty_git_repo(&repo);
+    let _ = std::fs::remove_dir_all(sandbox.path("state/af/project"));
+    let refused_handoff = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["project", "show"])
+        .env("AF_DISPATCHED_FROM", VERSION)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_handoff.status.code(),
+        Some(1),
+        "AF_DISPATCHED_FROM alone must not bypass superseded-default check: {}",
+        out(&refused_handoff)
+    );
+    assert!(
+        err(&refused_handoff).contains(&format!("changed to af {newer}")),
+        "{}",
+        err(&refused_handoff)
+    );
+    assert!(
+        !sandbox.path("state/af/project").exists(),
+        "refused superseded browser hand-off must create ZERO Project Store files"
+    );
+
+    // Item 3: `af lang auth-challenge` on the superseded managed binary MUST acquire shared
+    // transition admission and refuse BEFORE opening/creating `runs.sqlite`!
+    let afl_state = sandbox.path("state/afl");
+    std::fs::create_dir_all(&afl_state).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&afl_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let inputs_file = sandbox.path("inputs.json");
+    write(&inputs_file, "{}");
+    let refused_challenge = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args([
+            "lang",
+            "auth-challenge",
+            &format!("sha256:{}", "a".repeat(64)),
+            "--inputs",
+            inputs_file.to_str().unwrap(),
+            "--on-behalf-of",
+            "operator@example.com",
+        ])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_challenge.status.code(),
+        Some(3),
+        "superseded af lang auth-challenge must refuse admission: {}",
+        out(&refused_challenge)
+    );
+    assert!(
+        err(&refused_challenge).contains(&format!("changed to af {newer}")),
+        "{}",
+        err(&refused_challenge)
+    );
+    assert!(
+        !afl_state.join("runs.sqlite").exists(),
+        "refused auth-challenge must not create or mutate runs.sqlite"
+    );
+}

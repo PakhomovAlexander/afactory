@@ -164,9 +164,9 @@ fn resolve_store_path(explicit: Option<&Path>) -> Result<PathBuf, String> {
     Ok(state.join("runs.sqlite"))
 }
 
-/// Opens the store and reads a complete `RunSnapshot` without mutating any rows.
+/// Opens the store strictly read-only and reads a complete `RunSnapshot` without mutating any rows.
 fn load_snapshot(store_path: &Path, run_id: &str) -> Result<(RunSnapshot, &'static str), String> {
-    let store = Store::open(store_path).map_err(|error| error.to_string())?;
+    let store = Store::open_readonly(store_path).map_err(|error| error.to_string())?;
     store
         .inspect_run_with(run_id, |snapshot| {
             let outcome = observed_outcome(&store, &snapshot).map_err(|error| error.message)?;

@@ -28,8 +28,8 @@ use nix::fcntl::{Flock, FlockArg, OFlag};
 use nix::sys::stat::Mode;
 
 use super::{
-    DISPATCHED_ENV, Paths, Receipt, TARGET, VERSION_ENV, default_version, onboard_af_from_argv,
-    read_pinned, read_receipt, repo_from_argv, running_version, version_binary,
+    Paths, Receipt, TARGET, VERSION_ENV, default_version, onboard_af_from_argv, read_pinned,
+    read_receipt, repo_from_argv, running_version, strip_sha256, version_binary,
 };
 
 /// Held machine-level transition coordination lock (`$XDG_STATE_HOME/af/transition.lock`).
@@ -223,12 +223,19 @@ pub(crate) fn try_lock_shared(paths: &Paths) -> Result<Option<TransitionGuard>, 
 }
 
 /// Whether `argv` / environment explicitly authorizes `running` regardless of the machine's
-/// current default symlink (`AF_DISPATCHED_FROM`, explicit `AF_VERSION`, `af onboard --af`, or
-/// the repository's `.af/af.lock` pinning `running`).
-fn explicitly_authorized_for_version(argv: &[String], running: &str) -> bool {
-    if std::env::var_os(DISPATCHED_ENV).is_some() {
-        return true;
-    }
+/// current default symlink: explicit `AF_VERSION=<running>`, `af onboard --af <running>`, or a
+/// verified `.af/af.lock` in `repo_from_argv(argv)` pinning `running` (matching `receipt.sha256`
+/// whenever the lock records a digest for `TARGET`).
+///
+/// Crucially, the mere presence of `AF_DISPATCHED_FROM` is NEVER treated as authorization: the
+/// interactive browser (`tui/mod.rs`) sets `AF_DISPATCHED_FROM` on every child hand-off solely to
+/// suppress re-dispatch, even when the user never selected an explicit version, so a superseded
+/// browser's child MUST still validate `default_version(paths) == Some(running)` under the lock.
+fn explicitly_authorized_for_version(
+    argv: &[String],
+    running: &str,
+    receipt: Option<&Receipt>,
+) -> bool {
     if std::env::var(VERSION_ENV)
         .ok()
         .map(|value| value.trim().trim_start_matches('v').to_string())
@@ -242,7 +249,16 @@ fn explicitly_authorized_for_version(argv: &[String], running: &str) -> bool {
     read_pinned(&repo_from_argv(argv))
         .ok()
         .flatten()
-        .is_some_and(|pinned| pinned.pin.version == running)
+        .is_some_and(|pinned| {
+            if pinned.pin.version != running {
+                return false;
+            }
+            match (pinned.pin.digest_for(TARGET), receipt) {
+                (Some(expected), Some(receipt)) => receipt.sha256 == strip_sha256(expected),
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        })
 }
 
 /// Acquire the shared machine-level transition lock before admitting or mutating Store work.
@@ -386,7 +402,7 @@ fn verify_managed_authorization(
             ));
         }
     }
-    if !explicitly_authorized_for_version(argv, running) {
+    if !explicitly_authorized_for_version(argv, running, receipt.as_ref()) {
         match default_version(paths) {
             Some(current_default) if current_default == running => {
                 let resolved_default = std::fs::canonicalize(&paths.bin).ok();
@@ -592,6 +608,10 @@ pub(crate) fn command_mutates_store(command: &crate::cli::Command) -> bool {
         // `af project`, `af backlog`, and `af report` adopt/open Project Stores (`project.lock`).
         C::Project { .. } | C::Backlog { .. } | C::Report { .. } => true,
         C::Scenario { command } => match command {
+            ScenarioCommand::Validate { .. } => false,
+            ScenarioCommand::Roadmap { command } => {
+                !matches!(command, RoadmapCommand::Validate { .. })
+            }
             ScenarioCommand::Start { .. }
             | ScenarioCommand::Resume { .. }
             | ScenarioCommand::Drive { .. }
@@ -603,42 +623,37 @@ pub(crate) fn command_mutates_store(command: &crate::cli::Command) -> bool {
             | ScenarioCommand::ImplementationProof { .. }
             | ScenarioCommand::PerformanceProof { .. }
             | ScenarioCommand::CandidateSource { .. }
-            | ScenarioCommand::ExperimentSource { .. } => true,
-            ScenarioCommand::Roadmap { command } => matches!(
-                command,
-                RoadmapCommand::Create { .. } | RoadmapCommand::Revise { .. }
-            ),
-            ScenarioCommand::Validate { .. }
+            | ScenarioCommand::ExperimentSource { .. }
             | ScenarioCommand::Output { .. }
             | ScenarioCommand::Show { .. }
             | ScenarioCommand::List { .. }
             | ScenarioCommand::DriverStatus { .. }
-            | ScenarioCommand::DecisionPayload { .. } => false,
+            | ScenarioCommand::DecisionPayload { .. } => true,
         },
         C::Ant { command } => match command {
+            AntCommand::Validate { .. } => false,
+            AntCommand::Backlog { command, .. } => {
+                !matches!(command, crate::scenario::backlog::Command::Validate { .. })
+            }
             AntCommand::Add { .. }
             | AntCommand::Enable { .. }
             | AntCommand::Pause { .. }
             | AntCommand::Disable { .. }
             | AntCommand::CancelActive { .. }
-            | AntCommand::Tick { .. } => true,
-            AntCommand::Scheduler { command } => matches!(
-                command,
-                SchedulerCommand::Run { .. } | SchedulerCommand::Stop { .. }
-            ),
-            AntCommand::Backlog { command, .. } => matches!(
-                command,
-                crate::scenario::backlog::Command::Enroll { .. }
-                    | crate::scenario::backlog::Command::Pause { .. }
-                    | crate::scenario::backlog::Command::Resume { .. }
-            ),
-            AntCommand::Validate { .. }
+            | AntCommand::Tick { .. }
+            | AntCommand::Scheduler {
+                command:
+                    SchedulerCommand::Run { .. }
+                    | SchedulerCommand::Stop { .. }
+                    | SchedulerCommand::Status { .. },
+            }
             | AntCommand::Output { .. }
             | AntCommand::Show { .. }
-            | AntCommand::List { .. } => false,
+            | AntCommand::List { .. } => true,
         },
         C::Onboard(args) => args.apply,
         C::Fleet(_) => true,
+        C::Provider { command } => matches!(command, crate::cli::ProviderCommand::Doctor(_)),
         // `af lang` acquires the shared transition lock inside `lang::lifecycle` and
         // `lang::run_report` strictly AFTER CLI/authority validation and BEFORE opening or
         // creating any AFL Store so rejected inputs never create `$XDG_STATE_HOME/af`.
@@ -647,7 +662,6 @@ pub(crate) fn command_mutates_store(command: &crate::cli::Command) -> bool {
         // `af storage` coordinates per-entry inside `storage.rs` (exclusive for `Kind::Version`,
         // shared for Store sweeps) to avoid self-contention during version eviction.
         C::Storage { .. }
-        | C::Provider { .. }
         | C::Auth(_)
         | C::Worker(_)
         | C::Infra(_)
@@ -959,6 +973,47 @@ mod tests {
             try_acquire_exclusive_for_storage_exe(&paths, &argv, &managed_exe)
                 .unwrap()
                 .is_some()
+        );
+
+        // 9. Pinned `.af/af.lock` authorizes `VERSION` across a switched default ONLY when its
+        //    recorded digest (if any) matches `receipt.sha256`!
+        set_default(&paths, "9.9.9").unwrap();
+        let pinned_repo = root.path().join("pinned-repo");
+        std::fs::create_dir_all(pinned_repo.join(".git")).unwrap();
+        std::fs::write(pinned_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(pinned_repo.join(".af")).unwrap();
+        let pinned_argv = vec![
+            "af".to_string(),
+            "task".to_string(),
+            "start".to_string(),
+            "--repo".to_string(),
+            pinned_repo.display().to_string(),
+        ];
+        // Mismatched digest in `.af/af.lock` MUST NOT bypass default check.
+        std::fs::write(
+            pinned_repo.join(".af/af.lock"),
+            format!(
+                "version = 1\n\n[af]\nversion = \"{VERSION}\"\n\n[af.digests]\n\"{TARGET}\" = \"sha256:{}\"\n",
+                "f".repeat(64)
+            ),
+        )
+        .unwrap();
+        assert!(
+            acquire_shared_admission_for_exe(&paths, &pinned_argv, &managed_exe).is_err(),
+            "mismatched pin digest must not authorize superseded binary"
+        );
+        // Matching digest (`"0".repeat(64)` from `install_dummy`) authorizes pinned dispatch.
+        std::fs::write(
+            pinned_repo.join(".af/af.lock"),
+            format!(
+                "version = 1\n\n[af]\nversion = \"{VERSION}\"\n\n[af.digests]\n\"{TARGET}\" = \"sha256:{}\"\n",
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        assert!(
+            acquire_shared_admission_for_exe(&paths, &pinned_argv, &managed_exe).is_ok(),
+            "matching pin digest should authorize pinned binary even when default is 9.9.9"
         );
     }
 }

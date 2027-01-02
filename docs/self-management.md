@@ -118,10 +118,11 @@ to detect unfinished or blocked state:
   collection, gate cleanup retries, and registry maintenance) — acquire the shared transition lock
   before opening or locking Stores and verify under the lock that a managed binary's install
   receipt and default symlink remain valid and point to the running release (unless explicitly
-  authorized by `AF_VERSION`, dispatch, or `.af/af.lock`), failing closed if the default symlink
-  is missing, dangling, invalid, or switched away. Installing a newer release alongside an existing
-  default (`af self install <new>`) does not retarget the default and remains available while
-  active work runs.
+  authorized by `AF_VERSION`, `af onboard --af`, or a verified `.af/af.lock` — never by
+  `AF_DISPATCHED_FROM` alone), failing closed if the default symlink is missing, dangling,
+  invalid, or switched away. Installing a newer release alongside an existing default
+  (`af self install <new>`) does not retarget the default and remains available while active work
+  runs.
 
 When unfinished work or any blocking Store condition exists (including any discovered foreign-writer
 Task or Project Store whose finished state cannot be proven without running its owning release), an

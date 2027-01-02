@@ -621,8 +621,11 @@ fn collect_run_tree_ids(
 }
 
 pub(super) fn query_run_usage(store_path: &Path, run_id: &str) -> Result<QueriedRunUsage> {
-    let conn = rusqlite::Connection::open(store_path)
-        .map_err(|err| refused(format!("opening AFL store for usage accounting: {err}")))?;
+    let conn = rusqlite::Connection::open_with_flags(
+        store_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|err| refused(format!("opening AFL store for usage accounting: {err}")))?;
     let run_ids = collect_run_tree_ids(&conn, store_path, run_id)?;
     let mut stmt = conn
         .prepare(
@@ -1162,7 +1165,11 @@ fn find_latest_run_id(state: &State) -> Result<String> {
     }
     // Fallback to querying runs.sqlite directly.
     if state.store_path().exists() {
-        let conn = rusqlite::Connection::open(state.store_path()).map_err(refused)?;
+        let conn = rusqlite::Connection::open_with_flags(
+            state.store_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(refused)?;
         if let Ok(id) = conn.query_row(
             "SELECT run_id FROM runs ORDER BY rowid DESC LIMIT 1",
             [],
@@ -1187,7 +1194,7 @@ fn trace_inner(args: &TraceArgs) -> Result<()> {
         serde_json::from_str(&raw).map_err(refused)?
     } else {
         // Synthesize trace directly from runs.sqlite for runs started via raw `af lang start`.
-        let store = state.store(false)?;
+        let store = state.store_readonly()?;
         let snapshot = store
             .inspect_run(&run_id)
             .map_err(refused)?
