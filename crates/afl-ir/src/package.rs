@@ -122,6 +122,21 @@ impl std::ops::Deref for PackageError {
     }
 }
 
+impl From<String> for PackageError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            io_error: None,
+        }
+    }
+}
+
+impl From<&str> for PackageError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
 impl LoadError {
     /// The underlying file error, when loading failed while accessing a file.
     pub fn io_error(&self) -> Option<&io::Error> {

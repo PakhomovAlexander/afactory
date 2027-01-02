@@ -131,7 +131,7 @@ fn verified_plan(path: &Path) -> Result<(Compilation, String), LoadError> {
     if label.ends_with(".ir.json") {
         let bytes = read_file(path, compiled::MAX_BYTES).map_err(LoadError::Source)?;
         let (artifact, loaded) = compiled::load_transport(&bytes).map_err(|error| match error {
-            compiled::TransportError::Invalid(message) => LoadError::Package(message),
+            compiled::TransportError::Invalid(message) => LoadError::Package(message.into()),
             compiled::TransportError::Package(error) => error,
         })?;
         loaded.require_adjacent_lock(path)?;
