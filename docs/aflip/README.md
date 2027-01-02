@@ -3,8 +3,8 @@
 An **AFL Improvement Proposal (AFLIP)** is a versioned design record for a change that people or agents can observe when they write, check, or run AFL. Anyone using AFL can author one. Start with the smallest program whose meaning or outcome would change.
 
 This is Afactory's proposal registry. The [governance ADR](../adr/2026-12-09-aflip-governance.md)
-describes the proposed use of the registry. The [governance charter](proposals/2026-12-09-aflip-process/proposal.md)
-is in review, and the [evidence-typing draft](proposals/2026-12-09-type-check-evidence/proposal.md)
+describes the use of the registry. The [governance charter](proposals/2026-12-09-aflip-process/proposal.md)
+is accepted on verified merge, and the [evidence-typing draft](proposals/2026-12-09-type-check-evidence/proposal.md)
 shows how to turn an observed problem into a testable language proposal. Follow the
 [charter record](proposals/2026-12-09-aflip-process/record.json) and the
 [evidence-typing record](proposals/2026-12-09-type-check-evidence/record.json) for current status,
@@ -47,8 +47,9 @@ in temporary registries. The full and native Task gates run both commands throug
 
 ## Review, adoption and supersession
 
-The charter describes the proposed process. Adoption is pending verification of the workspace
-assent and its issuer's project-owner or delegated authority, followed by a verified adoption merge.
+The charter defines Afactory's AFLIP governance process, ratified with verified Task Store
+provenance (`aflip-adoption-design-20261209-r04`) and project-owner approval (`Issue #1558`),
+effective on verified merge.
 
 The offline checker validates record structure, subject digests and distinct reference strings.
 Before recording an acceptance, resolve the references in the authoritative Task Store. Trace

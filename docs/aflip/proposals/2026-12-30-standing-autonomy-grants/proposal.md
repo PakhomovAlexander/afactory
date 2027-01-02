@@ -30,7 +30,7 @@ Introduce `afl-trust/2` **Standing Autonomy Grants** backed by cross-release `af
 
 - Affected shapes: `afl-trust/2`, `af/authority-ledger@1`, `af/revocation-floor@1`, `af/project-selection@1`.
 - Existing `afl-trust/1` workflows remain valid on their captured release stores (`ADR-0145`).
-- Target delivery: Self-Improving SDLC Phase 1 (after the Empirical Gaps workstream closes `GAP-RC13-01`–`12`). Availability will be recorded in `record.json` once conformance tests and signed release proofs pass.
+- Target delivery: Self-Improving SDLC Phase 1 / Wave 1 (following closure of the Wave-0 empirical gap prerequisites `GAP-RC13-01`, `02`, `09`, `12` and shipping alongside Wave-1 runtime gaps `GAP-RC13-05`, `06`, `07`, `08`, `10`, `11`; distributed pool scheduling `GAP-RC13-03` and durable multi-tranche continuations `GAP-RC13-04` close in Phase 2 / Wave 2 when continuous fleet cron cuts over onto `@af/pool@1` + Etcd `v2`). Availability will be recorded in `record.json` once conformance tests and signed release proofs pass.
 
 ## Alternatives, objections and open decisions
 

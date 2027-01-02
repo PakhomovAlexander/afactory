@@ -3,9 +3,9 @@
   "id": "AFLIP-2026-12-09-aflip-process",
   "title": "How AFL evolves",
   "kind": "process",
-  "status": "review",
+  "status": "accepted",
   "steward": "Codex (draft author)",
-  "next_action": "Verify the recorded workspace decision and its issuer’s project-owner or delegated authority against existing project records.",
+  "next_action": "Accepted as Afactory AFLIP governance policy effective on verified merge of this ratification PR. Record the merged adoption commit revision in availability[] post-merge; evolve governance rules via a successor process AFLIP.",
   "requires": [],
   "supersedes": [],
   "review": {
@@ -14,6 +14,12 @@
     "subject_sha256": "sha256:9d363339055b070672d50b429a08e50de98589a16e85dcfb8a6244f220286fc8",
     "terra": "evidence.json#/reviews/terra"
   },
-  "decision": null,
+  "decision": {
+    "by": "owner (Alexander Pakhomov, @PakhomovAlexander)",
+    "disposition": "accepted",
+    "evidence": "evidence.json#/workspace_assent (2026-12-09T19:17:24.763Z) + owner-authored Issue #1558 (https://github.com/PakhomovAlexander/afactory/issues/1558) + verified authoritative Task Store provenance for aflip-adoption-design-20261209-r04 (plan sha256:d6e17bdb69311c86a93165e97ead6b19a8ea1615b928cc9c742b9b6bf2eeff2b; Terra attempt ed7dda151a08731374301896bd, Kimi attempt 2c6b1c9f911b0c79933cb57697, final evaluation attempt 021c5bdec64e96970e043494ae)",
+    "reason": "Exact proposal revision (sha256:9d363339055b070672d50b429a08e50de98589a16e85dcfb8a6244f220286fc8) passed independent Terra (codex gpt-6.1-terra/high) and Kimi (pi k3.1-pro/high) challenges plus final evaluation (codex gpt-6.2-sol/medium) in design/astra-kimi@1.0.0 task aflip-adoption-design-20261209-r04, verified against the authoritative Task Store, with recorded owner workspace assent and explicit project-owner ratification directive in Issue #1558.",
+    "subject_sha256": "sha256:9d363339055b070672d50b429a08e50de98589a16e85dcfb8a6244f220286fc8"
+  },
   "availability": []
 }
