@@ -27,6 +27,17 @@ pub(super) fn optional_record(path: &Path, owner: u32, limit: usize) -> Result<O
     }
 }
 
+// The runner commits the exact serde_json tuple, including native field
+// order. Do not accept equivalent JSON that a recovering runner would reject.
+pub(super) fn parse_ready(bytes: &[u8]) -> Result<(String, String, Vec<receipt::Effect>)> {
+    let ready: (String, String, Vec<receipt::Effect>) =
+        serde_json::from_slice(bytes).map_err(|_| BAD_RECORD)?;
+    if serde_json::to_vec(&ready).map_err(|_| BAD_RECORD)? != bytes {
+        return Err(BAD_RECORD);
+    }
+    Ok(ready)
+}
+
 // Do not expose reducer diagnostics or output. The claim commits to the job,
 // native run and authority generation. Each has only one terminal outcome.
 fn failure_marker(claim_digest: &str, reason: Rejection) -> String {
@@ -67,8 +78,15 @@ impl Access {
     /// its immutable claim, the exclusive launch owner has exited for good.
     /// Shared probes never mistake another verifier for the original runner.
     pub(in crate::lang) fn launch_active(&self, run_id: &str) -> Result<bool> {
-        self.check_run(run_id)?;
-        let file = open(&self.directory()?.join("claim"))?;
+        self.require_runner()?;
+        let dir = self.directory()?;
+        check_directory(&dir, self.runner_uid)?;
+        let path = dir.join("claim");
+        let claim = record(&path, self.runner_uid, 8 * 1024 * 1024)?;
+        self.claimed_run(&claim, Some(run_id))?;
+        self.exchange()?;
+        self.recheck()?;
+        let file = open(&path)?;
         match fs2::FileExt::try_lock_shared(&file) {
             Ok(()) => Ok(false),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
@@ -109,38 +127,9 @@ impl Access {
         self.read_with_sync(expected_run, sync_directory)
     }
 
-    /// Read in reverse publication order. A concurrent issuer can turn a
-    /// pending observation into a later success, never a false corruption.
-    pub(super) fn read_with_sync(
-        &self,
-        expected_run: Option<&str>,
-        sync: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<LiveArtifacts> {
-        let dir = self.directory()?;
-        let issued = self.issued()?;
-        let proof = optional_record(
-            &issued.join(&self.job.job_id),
-            self.issuer_uid,
-            MAX_BUNDLE_BYTES,
-        )?;
-        if !present(&dir)? {
-            self.recheck()?;
-            return Err(if proof.is_some() { BAD_RECORD } else { PENDING });
-        }
-        check_directory(&dir, self.runner_uid).map_err(|_| BAD_RECORD)?;
-        let read = |name: &str, limit| optional_record(&dir.join(name), self.runner_uid, limit);
-        let failed = read("failed", 128)?;
-        let ready = read("ready", MAX_BUNDLE_BYTES)?;
-        let result = read("result", MAX_RESULT_BYTES)?;
-        let Some(claim) = read("claim", 8 * 1024 * 1024)? else {
-            if proof.is_some() || failed.is_some() || ready.is_some() || result.is_some() {
-                return Err(BAD_RECORD);
-            }
-            self.recheck()?;
-            return Err(PENDING);
-        };
-        let (_, run_id, _): (Job, String, (u64, u64, i64, i64)) =
-            serde_json::from_slice(&claim).map_err(|_| BAD_RECORD)?;
+    fn claimed_run(&self, claim: &[u8], expected_run: Option<&str>) -> Result<String> {
+        let (_, run_id, _): (Job, String, Generation) =
+            serde_json::from_slice(claim).map_err(|_| BAD_RECORD)?;
         if !run_id.strip_prefix("run-").is_some_and(identifier) {
             return Err(BAD_RECORD);
         }
@@ -150,6 +139,62 @@ impl Access {
         if expected_run.is_some_and(|id| id != run_id) {
             return Err(MISMATCH);
         }
+        Ok(run_id)
+    }
+
+    /// Read in reverse publication order. A concurrent issuer can turn a
+    /// pending observation into a later success, never a false corruption.
+    pub(super) fn read_with_sync(
+        &self,
+        expected_run: Option<&str>,
+        sync: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<LiveArtifacts> {
+        let dir = self.directory()?;
+        // A run-specific reader must establish its subject before opening
+        // somebody else's proof or results. If the claim has yet to appear,
+        // check again after the other records in reverse publication order.
+        let read = |name: &str, limit| optional_record(&dir.join(name), self.runner_uid, limit);
+        let read_claim = || -> Result<_> {
+            let Some(claim) = read("claim", 8 * 1024 * 1024)? else {
+                return Ok(None);
+            };
+            let run_id = self.claimed_run(&claim, expected_run)?;
+            Ok(Some((claim, run_id)))
+        };
+        let mut claimed = None;
+        if expected_run.is_some() && present(&dir)? {
+            check_directory(&dir, self.runner_uid).map_err(|_| BAD_RECORD)?;
+            claimed = read_claim()?;
+        }
+        let issued = self.issued()?;
+        let proof = optional_record(
+            &issued.join(&self.job.job_id),
+            self.issuer_uid,
+            MAX_BUNDLE_BYTES,
+        );
+        if !present(&dir)? {
+            self.recheck()?;
+            return Err(if proof?.is_some() {
+                BAD_RECORD
+            } else {
+                PENDING
+            });
+        }
+        check_directory(&dir, self.runner_uid).map_err(|_| BAD_RECORD)?;
+        let failed = read("failed", 128);
+        let ready = read("ready", MAX_BUNDLE_BYTES);
+        let result = read("result", MAX_RESULT_BYTES);
+        if claimed.is_none() {
+            claimed = read_claim()?;
+        }
+        let (proof, failed, ready, result) = (proof?, failed?, ready?, result?);
+        let Some((claim, run_id)) = claimed else {
+            if proof.is_some() || failed.is_some() || ready.is_some() || result.is_some() {
+                return Err(BAD_RECORD);
+            }
+            self.recheck()?;
+            return Err(PENDING);
+        };
         if let Some(marker) = failed {
             if proof.is_some() || ready.is_some() || result.is_some() {
                 return Err(BAD_RECORD);
@@ -163,8 +208,7 @@ impl Access {
             Self::validate_result(staged)?;
         }
         if let Some(ready) = ready.as_deref() {
-            let (id, expected, effects): (String, String, Vec<receipt::Effect>) =
-                serde_json::from_slice(ready).map_err(|_| BAD_RECORD)?;
+            let (id, expected, effects) = parse_ready(ready)?;
             if id != run_id || expected != digest(result.as_deref().ok_or(BAD_RECORD)?) {
                 return Err(BAD_RECORD);
             }

@@ -4,6 +4,7 @@ use std::{cell::Cell, os::unix::fs::symlink, thread};
 #[test]
 fn only_absent_records_are_pending() {
     let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
     let path = dir.path().join("result");
     let uid = nix::unistd::geteuid().as_raw();
     let read = || artifacts::optional_record(&path, uid, 4);
@@ -19,8 +20,10 @@ fn only_absent_records_are_pending() {
     fs::write(&path, b"").unwrap();
     assert_eq!(read(), Err(BAD_RECORD));
     fs::write(&path, b"1234").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(read(), Err(BAD_RECORD));
+    for mode in [0o600, 0o644, 0o660] {
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(read(), Err(BAD_RECORD));
+    }
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
     fs::hard_link(&path, dir.path().join("second")).unwrap();
     assert_eq!(read(), Err(BAD_RECORD));

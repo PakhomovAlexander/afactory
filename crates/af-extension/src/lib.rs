@@ -293,6 +293,17 @@ struct PooledInvocation<'a> {
     fence: Option<&'a WorkerFence>,
 }
 
+/// The provider transport holds the same release check as the harness
+/// writer. Close it before signalling the supervisor, including on
+/// protocol or socket errors unrelated to authority withdrawal.
+#[cfg(unix)]
+fn abort_exchange(check: Option<&inference::ReleaseCheck>, abort: &AtomicBool) {
+    if let Some(check) = check {
+        check.close();
+    }
+    abort.store(true, Ordering::Release);
+}
+
 #[cfg(unix)]
 impl Connector {
     pub fn new(
@@ -694,7 +705,7 @@ impl Connector {
             let call = frames.recv().map_err(|_| Error::Frame)?;
             if let Err(error) = check_active() {
                 failure.lock().expect("failure lock").get_or_insert(error);
-                abort.store(true, Ordering::Release);
+                abort_exchange(release_check.as_deref(), &abort);
                 return Err(Error::Frame);
             }
             write_bytes(writer, &call)
@@ -844,15 +855,19 @@ impl Connector {
                 Err(error) => {
                     if error != Error::Frame || negotiated.load(Ordering::Acquire) {
                         failure.lock().expect("failure lock").get_or_insert(error);
-                        abort.store(true, Ordering::Release);
+                        abort_exchange(release_check.as_deref(), &abort);
                     }
                     None
                 }
             }
         };
         let signals = [invocation.cancellation, &abort];
-        if let Some(acquire) = &release_check {
-            drop(acquire(ReleasePoint::Check).ok_or(Error::PermitDenied)?);
+        if let Some(check) = &release_check {
+            drop(
+                check
+                    .acquire(ReleasePoint::Check)
+                    .ok_or(Error::PermitDenied)?,
+            );
         }
         check_active()?;
         let output = match transport {
@@ -878,7 +893,7 @@ impl Connector {
                     &signals,
                     stdout,
                     |socket| {
-                        if let Some(acquire) = release_check.as_deref() {
+                        if let Some(check) = release_check.as_deref() {
                             let mut first = Some(hello_frame);
                             let mut arguments = true;
                             loop {
@@ -898,19 +913,23 @@ impl Connector {
                                             ReleasePoint::Check
                                         };
                                         rpc_fd::write_managed_frame(
-                                            socket, &frame, acquire, point, deadline, &signals,
+                                            socket,
+                                            &frame,
+                                            &|point| check.acquire(point),
+                                            point,
+                                            deadline,
+                                            &signals,
                                         )
                                     }
                                     Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-                                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                                        acquire(ReleasePoint::Check)
-                                            .ok_or(Error::PermitDenied)
-                                            .and_then(|_| check_active())
-                                    }
+                                    Err(mpsc::RecvTimeoutError::Timeout) => check
+                                        .acquire(ReleasePoint::Check)
+                                        .ok_or(Error::PermitDenied)
+                                        .and_then(|_| check_active()),
                                 };
                                 if let Err(error) = result {
                                     failure.lock().expect("failure lock").get_or_insert(error);
-                                    abort.store(true, Ordering::Release);
+                                    abort_exchange(release_check.as_deref(), &abort);
                                     return Err(Error::Frame);
                                 }
                             }

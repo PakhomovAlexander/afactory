@@ -44,6 +44,7 @@ fn fixture(root: &Path, runner: u32) -> Vec<u8> {
             .mode(0o750)
             .create(root.join(name))
             .unwrap();
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o750)).unwrap();
     }
     // The same public test vector used in the protected lifecycle tests.
     let sample = [1u8; 32];
@@ -162,10 +163,47 @@ fn seal(access: &Access, issue_time: impl FnOnce() -> Result<i64>) -> Result<()>
 fn stage(access: &Access, run: &str, result: &[u8], effects: &[receipt::Effect]) {
     let dir = access.directory().unwrap();
     fs::DirBuilder::new().mode(0o750).create(&dir).unwrap();
+    exchange::prepare_job_directory(&dir, access.runner_uid).unwrap();
     publish(&dir, "claim", &access.claim_bytes(run).unwrap()).unwrap();
     publish(&dir, "result", result).unwrap();
     let ready = serde_json::to_vec(&(run, digest(result), effects)).unwrap();
     publish(&dir, "ready", &ready).unwrap();
+}
+
+#[test]
+fn equivalent_json_is_not_the_committed_manifest() {
+    if fixture_child("equivalent_json_is_not_the_committed_manifest").is_some() {
+        return;
+    }
+    let access = active().unwrap();
+    let run = "run-example";
+    stage(&access, run, b"42", &[]);
+    let ready = access.directory().unwrap().join("ready");
+    let proof = access.issued().unwrap().join(&access.job.job_id);
+    let native = fs::read_to_string(&ready).unwrap();
+    let variants = [
+        format!("{native}\n"),
+        native.replace("run-example", r"run-\u0065xample"),
+    ];
+    for invalid in &variants {
+        fs::write(&ready, invalid).unwrap();
+        assert_eq!(access.read_artifacts().unwrap_err(), BAD_RECORD);
+        assert_eq!(
+            seal(&access, || panic!("non-native manifest reached signing")),
+            Err(BAD_RECORD)
+        );
+        assert!(!proof.exists());
+    }
+    fs::write(&ready, &native).unwrap();
+    seal(&access, clock).unwrap();
+    let original = fs::read(&proof).unwrap();
+    for invalid in &variants {
+        fs::write(&ready, invalid).unwrap();
+        assert_eq!(access.read_artifacts().unwrap_err(), BAD_RECORD);
+        assert_eq!(access.verified_result(Some(run)).unwrap_err(), BAD_RECORD);
+        assert_eq!(seal(&access, clock), Err(BAD_RECORD));
+        assert_eq!(fs::read(&proof).unwrap(), original);
+    }
 }
 
 #[test]
@@ -232,9 +270,7 @@ fn live_reader_finishes_interrupted_publication_before_acceptance() {
     let bundle = receipt::issue(&access.job, run, vec![], result, clock().unwrap(), &key).unwrap();
     // Stop at the same point as a publisher interrupted immediately after
     // persist_noclobber. The file was synced, its parent directory was not.
-    let mut staged = tempfile::NamedTempFile::new_in(&issued).unwrap();
-    staged.write_all(&bundle).unwrap();
-    staged.as_file().sync_all().unwrap();
+    let staged = stage_record(&issued, &bundle).unwrap();
     staged.persist_noclobber(&path).unwrap();
     let failed = access.read_with_sync(None, |dir| {
         assert_eq!(dir, issued);

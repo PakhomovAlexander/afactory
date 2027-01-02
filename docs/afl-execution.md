@@ -204,9 +204,18 @@ a shared account or untrusted processes under either UID is ineligible.
   compare the signed effects with the completion manifest. A filesystem
   that cannot sync the directory blocks acceptance. No socket operation
   accepts a statement, output, path or key to sign.
-- A private service group permits only the required reads between identities.
-  Service directories use 0750 and exchanged records 0640. The socket is
-  restricted to the services. The controller owns its parent. Authorized
+- Give the runner and issuer a dedicated shared group with a nonzero GID.
+  Both services need that group as an effective or supplementary group.
+  The runner owns `records/` and the issuer owns `issued/`. Assign both
+  directories to this group and use standard POSIX permissions without
+  inherited ACLs or access overrides. On Linux use mode 02750 to inherit the group
+  when the writer's effective GID differs. Mode 0750 works with a matching
+  effective GID or on macOS, where new files inherit the parent's group.
+  Job directories preserve their parent's mode and group. Each service
+  checks creation and inheritance with empty temporary files before the
+  runner spends admission. Exchanged files use 0640. The signing key, Store
+  and replay database stay private to their owners. The socket is restricted
+  to the services. The controller owns its parent. Authorized
   verification runs inside this boundary or uses a separately provisioned
   historical checkpoint. Treat exported hashes as sensitive.
 - A DSSE envelope signs a canonical in-toto Statement v1 using Ed25519,
@@ -231,13 +240,21 @@ and worst case price. Literals, declared inputs and defaults, policy and environ
 bindings can supply fixed values. Expressions that require a previous step,
 a running frame or dispatch are ineligible. Provider calls in conditional
 branches, loops, hooks and cleanup blocks depend on runtime control flow and
-are ineligible. The adapter repeats the checks at dispatch.
+are ineligible. The runner also rejects every `obligation` block before
+claiming the job. Settlement can skip required work or mask an uncertain
+dispatch even with a fixed request. The adapter repeats the request checks
+at dispatch.
 
 The protected provider connection uses the pinned IP, authenticates the
 hostname with rustls and bundled WebPKI roots, and disables TLS early data.
 It sends one HTTP/1.1 POST after the handshake. The route must return an
 uncompressed bounded success response with a content length or plain chunked
 encoding and no trailers. Redirects and retries are unavailable.
+The connector and provider share a release guard. A refusal or connector
+abort stops further writes even if authority later returns. If credential
+screening rejects a complete reply, only its validated terminal status and
+usage can survive for accounting. The reply stays out of the harness,
+diagnostics, Store and published result.
 
 Full dynamic panel synthesis, broker-side fencing and independently witnessed
 event histories remain outside this scope. Output assurance depends on a

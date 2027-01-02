@@ -109,6 +109,9 @@ pub(super) fn enroll(f: &Fixture, source: &str, entrypoint: &str, input: &str) -
         .mode(0o750)
         .create(root.join("issued"))
         .unwrap();
+    for name in ["records", "issued"] {
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o750)).unwrap();
+    }
     // Fixed public test vector in a private temporary fixture.
     let sample = [1u8; 32];
     fs::write(root.join("execution.key"), sample).unwrap();
@@ -987,7 +990,74 @@ fn verification_and_export_accept_a_receipt_issued_after_authority_resolution() 
 }
 
 #[test]
+fn obligations_are_ineligible_before_admission_even_without_provider_work() {
+    for when in ["error", "always"] {
+        let source = SIMPLE.replace(
+            "  let next",
+            &format!("  limits {{ max_wall: 2m, max_active_wall: 30s }}\n  obligation cleanup_issue(on: {when}) {{ let done = true }}\n  let next"),
+        );
+        let (f, doc) = fixture_for(&source, "simple", INPUT);
+        f.activate(&doc);
+        assert_eq!(f.checked(RUN, 3)["code"], "E_PROTECTED_ROUTE_UNAVAILABLE");
+        f.assert_unclaimed();
+        assert_eq!(execution_files(&f), 0);
+    }
+}
+
+#[test]
+fn invalid_time_and_non_live_proofs_are_rejected_on_every_read_path() {
+    use af_contracts::canonical_json::canonicalize;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use ed25519_dalek::Signer;
+
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let completed = f.checked(RUN, 0);
+    let run = completed["run_id"].as_str().unwrap();
+    let path = f.dir.path().join("control/issued/job-1");
+    let mut bundle: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let payload = STANDARD
+        .decode(bundle["payload"].as_str().unwrap())
+        .unwrap();
+    let original: Value = serde_json::from_slice(&payload).unwrap();
+    for (field, value, code) in [
+        ("mode", json!("simulation"), "E_NOT_LIVE"),
+        (
+            "issued_at_ms",
+            json!(4_000_000_000_000_i64),
+            "E_INVALID_TIME",
+        ),
+    ] {
+        // The fixture identity signs both negative examples so that verification
+        // reaches the mode and clock checks after authenticating the statement.
+        let mut statement = original.clone();
+        statement["predicate"][field] = value;
+        let payload = canonicalize(&statement).unwrap();
+        let ty = bundle["payloadType"].as_str().unwrap();
+        let mut pae = format!("DSSEv1 {} {ty} {} ", ty.len(), payload.len()).into_bytes();
+        pae.extend_from_slice(&payload);
+        let sig = SigningKey::from_bytes(&[1; 32]).sign(&pae);
+        bundle["payload"] = json!(STANDARD.encode(payload));
+        bundle["signatures"][0]["sig"] = json!(STANDARD.encode(sig.to_bytes()));
+        fs::write(&path, canonicalize(&bundle).unwrap()).unwrap();
+        let verified = f.checked(VERIFY, 1);
+        assert_eq!(verified["verdict"], "rejected");
+        assert_eq!(verified["publish"], false);
+        assert_eq!(verified["code"], code);
+        for command in ["status", "wait", "watch", "trace", "resume"] {
+            let rejected = f.checked(&[command, run], 1);
+            assert_eq!(
+                rejected,
+                json!({"state":"rejected","code":code,"publish":false})
+            );
+        }
+    }
+}
+
+#[test]
 fn wrong_run_never_inherits_the_active_jobs_success_or_rejection() {
+    use afl_engine::execution_receipt::{MAX_BUNDLE_BYTES, MAX_RESULT_BYTES};
+
     for count in [2, 3] {
         let source = SIMPLE.replace(
             "  let next",
@@ -1002,10 +1072,37 @@ fn wrong_run_never_inherits_the_active_jobs_success_or_rejection() {
             assert_eq!(completed["execution_verified"], true);
         }
         let other = format!("run-exec-{}", "e".repeat(64));
-        for command in ["status", "wait", "watch", "trace"] {
-            let rejected = f.checked(&[command, &other], 1);
-            assert_eq!(rejected["code"], "E_SUBJECT_MISMATCH");
-            assert!(rejected.get("outputs").is_none());
+        let wrong_run = || {
+            for command in ["status", "wait", "watch", "trace", "resume"] {
+                let rejected = f.checked(&[command, &other], 1);
+                assert_eq!(rejected["code"], "E_SUBJECT_MISMATCH");
+                assert!(rejected.get("outputs").is_none());
+            }
+        };
+        wrong_run();
+        let root = f.dir.path().join("control");
+        for (name, limit) in [
+            ("records/job-1/failed", 128),
+            ("records/job-1/result", MAX_RESULT_BYTES),
+            ("records/job-1/ready", MAX_BUNDLE_BYTES),
+            ("issued/job-1", MAX_BUNDLE_BYTES),
+        ] {
+            let path = root.join(name);
+            if !path.exists() {
+                continue;
+            }
+            let saved = fs::read(&path).unwrap();
+            fs::write(&path, []).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            assert_eq!(f.checked(VERIFY, 1)["code"], "E_INVALID_EXECUTION_PROOF");
+            wrong_run();
+            fs::File::create(&path)
+                .unwrap()
+                .set_len(limit as u64 + 1)
+                .unwrap();
+            assert_eq!(f.checked(VERIFY, 1)["code"], "E_SIZE_LIMIT");
+            wrong_run();
+            fs::write(&path, saved).unwrap();
         }
     }
 }

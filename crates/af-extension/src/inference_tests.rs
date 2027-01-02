@@ -475,12 +475,18 @@ fn a_refused_release_cannot_be_reopened_in_the_same_invocation() {
     let permit = issue(binding(b"fixture"))
         .with_release_guard(move || grant.load(Ordering::Acquire).then_some(Box::new(())))
         .unwrap();
-    let acquire = permit.release_check().unwrap();
-    assert!(acquire(ReleasePoint::Check).is_some());
+    let check = permit.release_check().unwrap();
+    assert!(check.acquire(ReleasePoint::Check).is_some());
     active.store(false, Ordering::Release);
-    assert!(acquire(ReleasePoint::Harness).is_none());
+    assert!(check.acquire(ReleasePoint::Harness).is_none());
     active.store(true, Ordering::Release);
-    assert!(permit.release_check().unwrap()(ReleasePoint::Provider).is_none());
+    assert!(
+        permit
+            .release_check()
+            .unwrap()
+            .acquire(ReleasePoint::Provider)
+            .is_none()
+    );
 }
 
 #[test]

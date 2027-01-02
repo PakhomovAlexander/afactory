@@ -20,9 +20,11 @@ use afl_engine::{
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 mod artifacts;
+mod exchange;
 mod issuer;
 #[cfg(test)]
 mod tests;
+use exchange::{Directory, check_directory};
 pub(crate) use issuer::issuer_main;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -330,14 +332,13 @@ impl Access {
 
     fn directory(&self) -> Result<PathBuf> {
         let records = self.root.join("records");
-        check_directory(&records, self.runner_uid)?;
+        Directory::read(&records, self.runner_uid)?;
         Ok(records.join(&self.job.job_id))
     }
 
     fn issued(&self) -> Result<PathBuf> {
-        let path = self.root.join("issued");
-        check_directory(&path, self.issuer_uid)?;
-        Ok(path)
+        self.exchange()?;
+        Ok(self.root.join("issued"))
     }
 
     /// A single durable, service-owned occurrence. Do not release on failure.
@@ -346,6 +347,7 @@ impl Access {
     pub(super) fn claim(&self, run_id: &str, principal: impl Fn() -> Result<()>) -> Result<File> {
         self.require_runner()?;
         self.recheck()?;
+        let exchange = self.preflight_exchange(exchange::Writer::Runner)?;
         self.contact_issuer(issuer::PREFLIGHT)?;
         self.recheck()?;
         let dir = self.directory()?;
@@ -353,6 +355,9 @@ impl Access {
         consume_admission(parent, &self.job.job_id, &self.job.challenge, || {
             let lock = self.release_guard()?;
             principal()?;
+            if self.exchange()? != exchange {
+                return Err(UNAVAILABLE);
+            }
             self.recheck()?;
             Ok(lock)
         })?;
@@ -365,7 +370,7 @@ impl Access {
             .map_err(|_| UNAVAILABLE)?;
         #[cfg(test)]
         interrupt_claim("created");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).map_err(|_| UNAVAILABLE)?;
+        exchange::prepare_job_directory(&dir, self.runner_uid)?;
         sync_directory(parent)?;
         #[cfg(test)]
         interrupt_claim("synced");
@@ -391,6 +396,7 @@ impl Access {
     }
 
     pub(super) fn check_claim(&self, run_id: &str) -> Result<()> {
+        self.exchange()?;
         let dir = self.directory()?;
         check_directory(&dir, self.runner_uid)?;
         let bytes = record(&dir.join("claim"), self.runner_uid, 8 * 1024 * 1024)?;
@@ -492,7 +498,7 @@ fn consume_admission<G>(
     if !meta.is_file()
         || meta.nlink() != 1
         || meta.uid() != nix::unistd::geteuid().as_raw()
-        || meta.mode() & 0o077 != 0
+        || meta.mode() & 0o7777 != 0o600
     {
         return Err(UNAVAILABLE);
     }
@@ -544,20 +550,10 @@ fn interrupt_claim(point: &str) {
     }
 }
 
-fn check_directory(path: &Path, owner: u32) -> Result<()> {
-    let meta = fs::symlink_metadata(path).map_err(|_| UNAVAILABLE)?;
-    if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o027 != 0 {
-        return Err(UNAVAILABLE);
-    }
-    Ok(())
-}
-
 fn record(path: &Path, owner: u32, limit: usize) -> Result<Vec<u8>> {
     let file = open(path)?;
     let meta = file.metadata().map_err(|_| UNAVAILABLE)?;
-    if meta.uid() != owner || meta.nlink() != 1 || meta.mode() & 0o037 != 0 {
-        return Err(UNAVAILABLE);
-    }
+    Directory::read(path.parent().ok_or(UNAVAILABLE)?, owner)?.check_record(&meta, 0o640)?;
     bounded(file, limit)
 }
 
@@ -568,11 +564,14 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 fn stage_record(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let parent = Directory::read(dir, nix::unistd::geteuid().as_raw())?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| UNAVAILABLE)?;
+    parent.check_record(&file.as_file().metadata().map_err(|_| UNAVAILABLE)?, 0o600)?;
     file.write_all(bytes).map_err(|_| UNAVAILABLE)?;
     file.as_file()
         .set_permissions(fs::Permissions::from_mode(0o640))
         .map_err(|_| UNAVAILABLE)?;
+    parent.check_record(&file.as_file().metadata().map_err(|_| UNAVAILABLE)?, 0o640)?;
     file.as_file().sync_all().map_err(|_| UNAVAILABLE)?;
     Ok(file)
 }

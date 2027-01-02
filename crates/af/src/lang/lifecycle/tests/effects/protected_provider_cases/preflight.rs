@@ -62,6 +62,23 @@ fn rejected(source: &str, input: &str, change: impl FnOnce(&mut Value)) {
 }
 
 #[test]
+fn provider_obligations_are_refused_before_the_first_turn() {
+    for when in ["error", "always"] {
+        let source = PROVIDER_WORKFLOW.replace(
+            "  outputs { value: response.blockers }",
+            &format!("  obligation cleanup_issue(on: {when}) {{ step second = agent.run(agent: worker, context: ctx) }}\n  outputs {{ value: response.blockers }}"),
+        );
+        let (f, listener) = prepared_for("codex-personal", &source, "{}");
+        let doc: Value =
+            serde_json::from_slice(&fs::read(f.dir.path().join("control/active.json")).unwrap())
+                .unwrap();
+        assert_eq!(doc["job"]["required_effects"].as_array().unwrap().len(), 2);
+        assert_eq!(f.checked(RUN, 3)["code"], "E_PROTECTED_ROUTE_UNAVAILABLE");
+        untouched(&f, &listener);
+    }
+}
+
+#[test]
 fn fixed_request_envelope_and_result_schema_must_fit_before_claim() {
     let tiny = PROVIDER_WORKFLOW
         .replace("max_tokens: 100", "max_tokens: 1")

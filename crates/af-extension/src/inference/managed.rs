@@ -133,7 +133,13 @@ impl<'a> Socket<'a> {
 
     fn wait(&self, flags: PollFlags) -> io::Result<()> {
         loop {
-            if self.failed || self.context.cancellation.load(Ordering::Acquire) {
+            if self.failed
+                || self.context.cancellation.load(Ordering::Acquire)
+                || self
+                    .context
+                    .release_check
+                    .is_some_and(|check| check.is_closed())
+            {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             let left = self

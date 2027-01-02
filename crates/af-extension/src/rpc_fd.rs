@@ -2,7 +2,6 @@
 
 use crate::{
     Error, MAX_MOUNTS, ReleasePoint, hex,
-    inference::ReleaseCheck,
     protocol::{MountHandle, MountTransport, VerifiedReadOnly, valid_digest},
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -239,10 +238,10 @@ impl io::Read for ManagedReader<'_> {
     }
 }
 
-pub(crate) fn write_managed_frame(
+pub(crate) fn write_managed_frame<G>(
     socket: &UnixStream,
     mut bytes: &[u8],
-    acquire: &ReleaseCheck,
+    acquire: &impl Fn(ReleasePoint) -> Option<G>,
     point: ReleasePoint,
     deadline: Instant,
     signals: &[&AtomicBool],

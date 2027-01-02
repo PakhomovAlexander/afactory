@@ -93,16 +93,8 @@ pub(in crate::lang) fn dispatch(command: &Command) -> Option<i32> {
                 | "E_UNAUTHORIZED_EFFECT" => error.message.as_str(),
                 _ => "E_EXECUTION_AUTHORITY_UNAVAILABLE",
             };
-            if matches!(
-                code,
-                "E_REQUIRED_WORK_MISSING"
-                    | "E_INVALID_EXECUTION_PROOF"
-                    | "E_SIZE_LIMIT"
-                    | "E_SUBJECT_MISMATCH"
-                    | "E_INCOMPLETE_EXECUTION"
-                    | "E_UNCERTAIN_DISPATCH"
-                    | "E_EXECUTION_FAILED"
-            ) {
+            if code == "E_REQUIRED_WORK_MISSING" || crate::lang::execution::rejected_evidence(code)
+            {
                 if machine {
                     println!(
                         "{}",
@@ -306,8 +298,10 @@ fn launch(
         );
     }
     for op in &pin.program.ir().opcodes {
-        if matches!(op.op.as_str(), "monitor" | "decide" | "grant" | "memory")
-            || (op.op == "call" && !supports_call(op))
+        if matches!(
+            op.op.as_str(),
+            "monitor" | "decide" | "grant" | "memory" | "obligation"
+        ) || (op.op == "call" && !supports_call(op))
         {
             return Err(refused(UNAVAILABLE));
         }

@@ -70,6 +70,67 @@ fn metered_reply_rejected_by_afl_type_survives_restart_without_redispatch() {
     }
 }
 
+#[test]
+fn screened_provider_stream_retains_only_status_and_meter_after_restart() {
+    if !can_confine() {
+        assert!(std::env::var_os("AF_REQUIRE_OVERLAY_CONFINEMENT").is_none());
+        return;
+    }
+    // The delta does not contribute to the final output. A clean terminal
+    // object after it must still be withheld by the whole-stream screen.
+    let delta = json!({"type":"response.output_text.delta","delta":"private reply fixture-bearer"});
+    let echoed = codex_completion_with(
+        "fixture-model",
+        json!({"blockers":7,"summary":"private reply fixture-bearer"}),
+    );
+    for (reply, crash) in [
+        (format!("data: {delta}\n\n{}", codex_completion()), true),
+        (
+            echoed.replace("fixture-bearer", r"fixture\u002dbearer"),
+            false,
+        ),
+        (echoed, true),
+    ] {
+        let (f, listener) = prepared("codex-personal");
+        let socket = listener.try_clone().unwrap();
+        let service = std::thread::spawn(move || fixture_reply(socket, |_| Some(reply)));
+        let mut runner = f.protected(RUN);
+        if crash {
+            runner.env("AF_TEST_INTERRUPT_AFTER_PROVIDER_TERMINAL", "1");
+        }
+        let output = runner.output().unwrap();
+        assert!(service.join().unwrap().is_some());
+        let check_private = |bytes: &[u8]| {
+            for marker in ["private reply", "fixture-bearer"] {
+                assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+            }
+        };
+        check_private(&output.stdout);
+        check_private(&output.stderr);
+        if crash {
+            assert_eq!(output.status.code(), Some(86));
+        } else {
+            assert_eq!(
+                Fixture::json_output(RUN, 1, output)["code"],
+                "E_INCOMPLETE_EXECUTION"
+            );
+        }
+        assert_incomplete(&f, &listener, EffectStateKind::Ambiguous, crash);
+        let root = f.dir.path().join("control");
+        for name in [
+            "records/job-1/claim",
+            "records/job-1/failed",
+            "afl/runs.sqlite",
+        ] {
+            check_private(&fs::read(root.join(name)).unwrap());
+        }
+        let wal = root.join("afl/runs.sqlite-wal");
+        if wal.exists() {
+            check_private(&fs::read(wal).unwrap());
+        }
+    }
+}
+
 fn assert_incomplete(
     f: &Fixture,
     listener: &UnixListener,

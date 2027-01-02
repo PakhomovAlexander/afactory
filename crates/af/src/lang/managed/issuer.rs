@@ -129,8 +129,7 @@ impl Access {
         check_directory(&dir, self.runner_uid)?;
         let ready = dir.join("ready");
         let bytes = record(&ready, self.runner_uid, MAX_BUNDLE_BYTES)?;
-        let (run_id, expected, effects): (String, String, Vec<receipt::Effect>) =
-            serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+        let (run_id, expected, effects) = artifacts::parse_ready(&bytes)?;
         self.check_claim(&run_id)?;
         let result = record(&dir.join("result"), self.runner_uid, MAX_RESULT_BYTES)?;
         Self::validate_result(&result)?;
@@ -179,8 +178,11 @@ fn serve(socket: UnixStream, issue_time: impl FnOnce() -> Result<i64>) -> Result
     if !matches!(op, PREFLIGHT | SEAL) || request.as_slice() != access.wake(op)? {
         return Err(INVALID);
     }
-    access.issued()?;
-    access.directory()?;
+    if op == PREFLIGHT {
+        access.preflight_exchange(exchange::Writer::Issuer)?;
+    } else {
+        access.exchange()?;
+    }
     let key = access.issuer_key()?;
     if op == SEAL {
         access.issue_committed(&key, issue_time)?;

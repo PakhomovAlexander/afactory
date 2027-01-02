@@ -1962,10 +1962,17 @@ impl super::Program {
                 .is_some_and(|s| s.starts_with('/'))
                 && matches!(
                     op.op.as_str(),
-                    "branch" | "match" | "for" | "for_each" | "revise" | "hook" | "cleanup"
+                    "branch"
+                        | "match"
+                        | "for"
+                        | "for_each"
+                        | "revise"
+                        | "hook"
+                        | "cleanup"
+                        | "obligation"
                 )
             {
-                // A selected branch, iteration or hook needs a running frame.
+                // A selected branch, iteration, hook or obligation needs a running frame.
                 return Err(Error::Invalid("dynamic provider frame"));
             }
         }

@@ -125,17 +125,25 @@ struct Resolved {
     live: Option<execution_receipt::VerifiedExecution>,
 }
 
-fn evidence_error(code: &'static str) -> Failure {
-    match code {
+pub(super) fn rejected_evidence(code: &str) -> bool {
+    matches!(
+        code,
         "E_EXECUTION_FAILED"
-        | "E_INVALID_EXECUTION_PROOF"
-        | "E_SIZE_LIMIT"
-        | "E_UNCERTAIN_DISPATCH"
-        | "E_INCOMPLETE_EXECUTION"
-        | "E_SUBJECT_MISMATCH"
-        | "E_NOT_LIVE"
-        | "E_INVALID_TIME" => Rejected(code),
-        _ => Blocked(code),
+            | "E_INVALID_EXECUTION_PROOF"
+            | "E_SIZE_LIMIT"
+            | "E_UNCERTAIN_DISPATCH"
+            | "E_INCOMPLETE_EXECUTION"
+            | "E_SUBJECT_MISMATCH"
+            | "E_NOT_LIVE"
+            | "E_INVALID_TIME"
+    )
+}
+
+fn evidence_error(code: &'static str) -> Failure {
+    if rejected_evidence(code) {
+        Rejected(code)
+    } else {
+        Blocked(code)
     }
 }
 

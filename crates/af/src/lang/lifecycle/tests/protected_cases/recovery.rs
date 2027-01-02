@@ -7,6 +7,76 @@ fn claim_run(dir: &Path) -> String {
 }
 
 #[test]
+fn invalid_exchange_permissions_leave_admission_and_input_untouched() {
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let root = f.dir.path().join("control");
+    for (name, bad_mode, restored) in [
+        ("records", 0o700, 0o750),
+        ("records", 0o740, 0o750),
+        ("issued", 0o710, 0o750),
+        ("issued", 0o770, 0o750),
+        ("records/.claims.sqlite", 0o640, 0o600),
+    ] {
+        let path = root.join(name);
+        fs::set_permissions(&path, fs::Permissions::from_mode(bad_mode)).unwrap();
+        assert_eq!(
+            f.checked(RUN, 3)["code"],
+            "E_EXECUTION_AUTHORITY_UNAVAILABLE"
+        );
+        f.assert_unclaimed();
+        assert!(!root.join("afl/runs.sqlite").exists());
+        assert!(
+            !root
+                .join("afl")
+                .join(format!(
+                    "inputs-{}",
+                    digest_name(&digest(INPUT.as_bytes())).unwrap()
+                ))
+                .exists()
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(restored)).unwrap();
+    }
+    assert_eq!(f.checked(RUN, 0)["execution_verified"], true);
+}
+
+#[test]
+fn exchanged_files_retain_the_service_group_but_private_state_stays_private() {
+    use std::os::unix::fs::MetadataExt;
+    let (f, doc) = prepared();
+    f.activate(&doc);
+    let root = f.dir.path().join("control");
+    let mode = if cfg!(target_os = "linux") {
+        0o2750
+    } else {
+        0o750
+    };
+    for name in ["records", "issued"] {
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    assert_eq!(f.checked(RUN, 0)["execution_verified"], true);
+    let group = fs::metadata(root.join("records")).unwrap().gid();
+    for (name, expected) in [
+        ("records/job-1", mode),
+        ("records/job-1/claim", 0o640),
+        ("records/job-1/ready", 0o640),
+        ("records/job-1/result", 0o640),
+        ("issued/job-1", 0o640),
+    ] {
+        let meta = fs::metadata(root.join(name)).unwrap();
+        assert_eq!(meta.gid(), group, "{name}");
+        assert_eq!(meta.mode() & 0o7777, expected, "{name}");
+    }
+    for (name, expected) in [("records/.claims.sqlite", 0o600), ("execution.key", 0o400)] {
+        assert_eq!(
+            fs::metadata(root.join(name)).unwrap().mode() & 0o7777,
+            expected
+        );
+    }
+    assert_eq!(fs::metadata(root.join("afl")).unwrap().mode() & 0o077, 0);
+}
+
+#[test]
 fn corrupt_host_during_reduction_blocks_without_a_terminal_failure() {
     let (f, doc) = prepared();
     f.activate(&doc);
@@ -252,14 +322,18 @@ fn stopped_runner_checks_staged_bytes_against_committed_outputs() {
         let id = completed["run_id"].as_str().unwrap();
         let root = f.dir.path().join("control");
         let dir = root.join("records/job-1");
-        fs::rename(root.join("issued/job-1"), root.join("withheld")).unwrap();
         if result_only {
+            fs::rename(root.join("issued/job-1"), root.join("withheld")).unwrap();
             fs::rename(dir.join("ready"), root.join("withheld-ready")).unwrap();
             fs::write(dir.join("result"), br#"{"value":999}"#).unwrap();
         } else {
             let mut ready = fs::read(dir.join("ready")).unwrap();
             ready.push(b'\n');
             fs::write(dir.join("ready"), ready).unwrap();
+            for args in [VERIFY, &["status", id], &["resume", id]] {
+                assert_eq!(f.checked(args, 1)["code"], "E_INVALID_EXECUTION_PROOF");
+            }
+            fs::rename(root.join("issued/job-1"), root.join("withheld")).unwrap();
         }
         for args in [VERIFY, &["resume", id], VERIFY] {
             assert_eq!(f.checked(args, 1)["code"], "E_INVALID_EXECUTION_PROOF");

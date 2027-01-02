@@ -1753,6 +1753,53 @@ struct ModelTransport<'a> {
     fixture_sent: bool,
 }
 
+fn discarded_turn(
+    bytes: &[u8],
+    model: &str,
+    pricing: &Pricing,
+) -> Option<(ProviderStatus, Option<Allowance>)> {
+    let observed = codex::observe(bytes, model, pricing).ok()?;
+    Some((observed.status, observed.meter.map(|(_, charge)| charge)))
+}
+
+impl ModelTransport<'_> {
+    fn post(
+        &mut self,
+        context: InferenceContext<'_>,
+        body: &str,
+        model: &str,
+    ) -> std::result::Result<Vec<u8>, InferenceTransportError> {
+        // A screened reply can still settle the turn. Use the ordinary
+        // authenticated-stream parser and retain only typed observations.
+        let observe_discard = |bytes: &[u8]| {
+            if self.adapter.managed.is_some()
+                && let Some((status, usage)) = discarded_turn(bytes, model, self.pricing)
+            {
+                self.managed_terminal = Some(status);
+                self.usage = usage;
+            }
+        };
+        #[cfg(test)]
+        if let Some(socket) = &self.adapter.config.fixture_socket {
+            if self.adapter.managed.is_some() {
+                let bytes = FixtureTransport::post(socket, context, body, &mut self.fixture_sent)?;
+                return self.https.screen_managed_response(bytes, observe_discard);
+            }
+            return FixtureTransport {
+                path: socket,
+                https: &self.https,
+            }
+            .exchange(context, body);
+        }
+        self.https.post_json_stream_observed(
+            context,
+            body,
+            af_connector::MAX_STREAM_RESPONSE_BYTES,
+            observe_discard,
+        )
+    }
+}
+
 impl InferenceTransport for ModelTransport<'_> {
     fn infer(
         &mut self,
@@ -1784,25 +1831,7 @@ impl InferenceTransport for ModelTransport<'_> {
             self.hard_cost_cap_microusd,
         )
         .map_err(|_| InferenceTransportError)?;
-        // The request and parser are the same for production HTTPS and the disposable fixture.
-        #[cfg(test)]
-        let bytes = if let Some(socket) = &self.adapter.config.fixture_socket {
-            if self.adapter.managed.is_some() {
-                FixtureTransport::post(socket, context, &body, &mut self.fixture_sent)?
-            } else {
-                FixtureTransport {
-                    path: socket,
-                    https: &self.https,
-                }
-                .exchange(context, &body)?
-            }
-        } else {
-            self.https.post_json(context, &body)?
-        };
-        #[cfg(not(test))]
-        let bytes =
-            self.https
-                .post_json_stream(context, &body, af_connector::MAX_STREAM_RESPONSE_BYTES)?;
+        let bytes = self.post(context, &body, &request.model)?;
         if pi {
             // Screen the public value, including escapes decoded by the native parser.
             let (value, usage) =
@@ -1990,6 +2019,79 @@ fn bounded_model_body(
         return Err(afl_engine::storage::Error::Budget.into());
     }
     Ok(body)
+}
+
+#[test]
+fn screening_withholds_the_stream_and_keeps_only_valid_terminal_observations() {
+    use serde_json::json;
+    let transport = HttpsInference::new(
+        "fixture".into(),
+        InferenceEndpoint {
+            hostname: "fixture.invalid".into(),
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 443,
+            path: "/inference".into(),
+        },
+        digest(b"fixture"),
+        "fixture-bearer".into(),
+    )
+    .unwrap();
+    let pricing = Pricing {
+        input: 2_000_000,
+        cached_input: 1_000_000,
+        output: 5_000_000,
+    };
+    let screen = |event: &str| {
+        let bytes = format!(
+            "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"fixture-bearer\"}}\n\n{event}"
+        );
+        let mut observation = None;
+        let result = transport.screen_managed_response(bytes.into_bytes(), |discarded| {
+            observation = discarded_turn(discarded, "fixture-model", &pricing);
+        });
+        assert!(result.is_err());
+        observation
+    };
+    let terminal = |status: &str, model: &str, total: u64| {
+        let event = json!({
+            "type": format!("response.{status}"),
+            "response": {
+                "status": status, "model": model, "service_tier":"default",
+                "usage": {"input_tokens":36,"input_tokens_details":{"cached_tokens":4},
+                    "output_tokens":16,"total_tokens":total}
+            }
+        });
+        format!("data: {event}\n\n")
+    };
+    let charge = Some(Allowance {
+        cost_microusd: 148,
+        tokens: 52,
+    });
+    for (status, expected) in [
+        ("completed", ProviderStatus::Completed),
+        ("failed", ProviderStatus::Failed),
+        ("incomplete", ProviderStatus::Incomplete),
+    ] {
+        let event = terminal(status, "fixture-model", 52);
+        assert_eq!(screen(&event), Some((expected, charge)));
+        assert_eq!(
+            screen(&terminal(status, "other-model", 52)),
+            Some((expected, None))
+        );
+        assert_eq!(
+            screen(&terminal(status, "fixture-model", 51)),
+            Some((expected, None))
+        );
+        assert_eq!(screen(&event.repeat(2)), None);
+    }
+    assert_eq!(screen(""), None);
+    assert_eq!(screen("data: {\n\n"), None);
+    assert_eq!(
+        transport
+            .screen_managed_response(b"clean".to_vec(), |_| panic!())
+            .unwrap(),
+        b"clean"
+    );
 }
 
 #[cfg(test)]

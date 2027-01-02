@@ -1,5 +1,5 @@
 use super::*;
-use crate::inference::ReleaseGuard;
+use crate::inference::{ReleaseCheck, ReleaseGuard};
 use crate::inference_tests::binding;
 use std::{
     os::unix::net::UnixStream,
@@ -12,11 +12,11 @@ fn withdrawal_while_connecting_suppresses_the_entire_post() {
     for outcome in ["withdrawn", "cancelled", "expired", "active"] {
         let active = Arc::new(AtomicBool::new(true));
         let grant = Arc::clone(&active);
-        let check = move |_| {
+        let check = ReleaseCheck::new(move |_| {
             grant
                 .load(Ordering::Acquire)
                 .then_some(Box::new(()) as ReleaseGuard)
-        };
+        });
         let cancelled = AtomicBool::new(false);
         let context = InferenceContext {
             binding: &binding,
@@ -81,12 +81,12 @@ fn pinned_socket_rechecks_each_send_and_never_flushes_after_denial() {
     let grant = Arc::clone(&active);
     let held = Arc::new(AtomicBool::new(false));
     let probe = Arc::clone(&held);
-    let check = move |_| {
+    let check = ReleaseCheck::new(move |_| {
         grant.load(Ordering::Acquire).then(|| {
             assert!(!probe.swap(true, Ordering::AcqRel));
             Box::new(Probe(Arc::clone(&probe))) as ReleaseGuard
         })
-    };
+    });
     let cancelled = AtomicBool::new(false);
     let mut socket = Socket::connect(InferenceContext {
         binding: &binding,
@@ -100,6 +100,10 @@ fn pinned_socket_rechecks_each_send_and_never_flushes_after_denial() {
     let sent = socket
         .transfer(PollFlags::OUT, |stream| {
             assert!(held.load(Ordering::Acquire));
+            assert!(matches!(
+                check.closed.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
             stream.write(b"setup")
         })
         .unwrap();
@@ -120,6 +124,69 @@ fn pinned_socket_rechecks_each_send_and_never_flushes_after_denial() {
 }
 
 #[test]
+fn concurrent_harness_refusal_or_connector_abort_suppresses_in_flight_provider_write() {
+    use std::sync::{Mutex, mpsc};
+
+    for refused in [true, false] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut binding = binding(b"fixture");
+        binding.endpoint.port = listener.local_addr().unwrap().port();
+        let (entered, pending) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let resumed = Mutex::new(resumed);
+        let available = Arc::new(AtomicBool::new(true));
+        let grant = Arc::clone(&available);
+        let limit = Duration::from_secs(5);
+        let check = ReleaseCheck::new(move |point| {
+            if point == ReleasePoint::Provider {
+                entered.send(()).unwrap();
+                resumed.lock().unwrap().recv_timeout(limit).unwrap();
+                // The host guard succeeds after the transient refusal.
+                assert!(grant.load(Ordering::Acquire));
+            }
+            grant.load(Ordering::Acquire).then_some(Box::new(()))
+        });
+        let cancelled = AtomicBool::new(false);
+        let mut sent = false;
+        let mut socket = Socket::connect(InferenceContext {
+            binding: &binding,
+            deadline: Instant::now() + limit,
+            cancellation: &cancelled,
+            release_check: Some(&check),
+        })
+        .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        socket.request_sent = Some(&mut sent);
+        std::thread::scope(|scope| {
+            let sending = scope.spawn(|| socket.write_all(b"POST"));
+            pending.recv_timeout(limit).unwrap();
+            if refused {
+                // The idle harness writer observes a busy controller lock
+                // before the provider can finish its own authority read.
+                available.store(false, Ordering::Release);
+                assert!(check.acquire(ReleasePoint::Check).is_none());
+                available.store(true, Ordering::Release);
+            } else {
+                // An independent connector error closes the same boundary,
+                // even when the caller did not cancel the attempt.
+                let abort = AtomicBool::new(false);
+                crate::abort_exchange(Some(&check), &abort);
+                assert!(abort.load(Ordering::Acquire));
+                assert!(!cancelled.load(Ordering::Acquire));
+            }
+            resume.send(()).unwrap();
+            assert_eq!(
+                sending.join().unwrap().unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        });
+        drop(socket);
+        assert!(!sent);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+}
+
+#[test]
 fn only_a_positive_post_write_makes_a_failed_exchange_uncertain() {
     for allow_prefix in [false, true] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -127,10 +194,10 @@ fn only_a_positive_post_write_makes_a_failed_exchange_uncertain() {
         binding.endpoint.port = listener.local_addr().unwrap().port();
         let cancelled = AtomicBool::new(false);
         let allowed = AtomicBool::new(allow_prefix);
-        let release = move |point| {
+        let release = ReleaseCheck::new(move |point| {
             (point != ReleasePoint::Provider || allowed.swap(false, Ordering::AcqRel))
                 .then_some(Box::new(()) as ReleaseGuard)
-        };
+        });
         let mut sent = false;
         let mut socket = Socket::connect(InferenceContext {
             binding: &binding,
