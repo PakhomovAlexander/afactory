@@ -1457,14 +1457,20 @@ impl Reducer<'_> {
     /// sibling concurrent lanes. Returns `Ok(true)` if subsequent steps in the same
     /// block remain unconditional, or `Ok(false)` when an inline approval gate may
     /// halt the lane before later steps execute.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn preflight_call_adapter(
         &self,
         ops: &[Step<'_>],
         step: Step<'_>,
         state: &State,
         journal: &Journal<'_, '_, '_>,
+        concrete_env: bool,
+        has_unbound_step: bool,
         unresolved_remote_launch: &mut Option<FrameKey>,
     ) -> Result<bool> {
+        let propagate_eval_err = |err: &Error| {
+            concrete_env && (!has_unbound_step || !matches!(err, Error::Reference(_)))
+        };
         let Some(exec) = journal.execution else {
             return Ok(true);
         };
@@ -1477,8 +1483,15 @@ impl Reducer<'_> {
             return Ok(true);
         }
         let operation = string(&step.operands["operation"])?;
-        if operation.starts_with("@std/memory@1.")
-            || operation == crate::subrun::SUBRUN_OP_ID
+        if operation.starts_with("@std/memory@1.") {
+            if let Err(err) = self.values(&step.operands["args"], state)
+                && propagate_eval_err(&err)
+            {
+                return Err(err);
+            }
+            return Ok(true);
+        }
+        if operation == crate::subrun::SUBRUN_OP_ID
             || builtin_review(operation).is_some()
             || builtin_bench(operation).is_some()
         {
@@ -1549,6 +1562,7 @@ impl Reducer<'_> {
                     Err(Error::Reference(path)) if path.starts_with("env.") => {
                         return Err(Error::Reference(path));
                     }
+                    Err(err) if propagate_eval_err(&err) => return Err(wrap_unresolved(err)),
                     Err(_) => return Ok(true),
                 };
             let provider = string(&provider_val)?.to_owned();
@@ -1571,17 +1585,18 @@ impl Reducer<'_> {
             return Ok(true);
         }
         let mut arguments = match self.values(&step.operands["args"], state) {
-            Ok(mut args) => {
-                if bind_invocation_filesystem_trust(step, state, &mut args).is_err() {
+            Ok(mut args) => match bind_invocation_filesystem_trust(step, state, &mut args) {
+                Ok(()) => args,
+                Err(err) if propagate_eval_err(&err) => return Err(wrap_unresolved(err)),
+                Err(_) => {
                     if let Some(provider) = &resolved_provider {
                         json!({"provider": provider})
                     } else {
                         json!({})
                     }
-                } else {
-                    args
                 }
-            }
+            },
+            Err(err) if propagate_eval_err(&err) => return Err(wrap_unresolved(err)),
             Err(_) => {
                 if let Some(provider) = &resolved_provider {
                     json!({"provider": provider})
@@ -1603,6 +1618,7 @@ impl Reducer<'_> {
             Err(err @ (Error::AdapterUnavailable(_) | Error::HostUnavailable(_))) => {
                 return Err(wrap_unresolved(err));
             }
+            Err(err) if propagate_eval_err(&err) => return Err(wrap_unresolved(err)),
             Err(Error::Reference(_)) => {
                 // Step arguments or subflow-local memory bindings depend on an
                 // earlier step; construct a minimal Call carrying the resolved
@@ -1664,7 +1680,12 @@ impl Reducer<'_> {
         step: Step<'_>,
         state: &State,
         journal: &Journal<'_, '_, '_>,
+        concrete_env: bool,
+        has_unbound_step: bool,
     ) -> Result<()> {
+        let propagate_eval_err = |err: &Error| {
+            concrete_env && (!has_unbound_step || !matches!(err, Error::Reference(_)))
+        };
         let Some(exec) = journal.execution else {
             return Ok(());
         };
@@ -1690,9 +1711,11 @@ impl Reducer<'_> {
         {
             return Err(Error::Invalid("pinned watch operation declaration"));
         }
-        let arguments = self
-            .values(&watch["arguments"], state)
-            .unwrap_or_else(|_| json!({}));
+        let arguments = match self.values(&watch["arguments"], state) {
+            Ok(args) => args,
+            Err(err) if propagate_eval_err(&err) => return Err(err),
+            Err(_) => json!({}),
+        };
         let call_cancellation = journal
             .call_cancellation()
             .unwrap_or_else(|| exec.host.cancellation());

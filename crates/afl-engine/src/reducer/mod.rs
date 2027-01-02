@@ -3099,7 +3099,15 @@ pub(super) fn is_adapter_cancel_error(err: &Error) -> bool {
 }
 
 pub(super) fn is_consequential_cancel_error(err: &Error) -> bool {
-    matches!(err, Error::Deadline) || is_adapter_cancel_error(err)
+    match err {
+        Error::Deadline => true,
+        Error::NotDispatched(inner)
+        | Error::UncertainDispatch { source: inner, .. }
+        | Error::ObservedProviderUsage { source: inner, .. } => {
+            is_consequential_cancel_error(inner)
+        }
+        _ => is_adapter_cancel_error(err),
+    }
 }
 
 fn is_consequential_cancel_stop(stop: &LaneStop) -> bool {
@@ -3191,6 +3199,7 @@ struct PreflightCollector {
     pending: PreflightRegistrations,
     has_executed_evidence: bool,
     seen_unexecuted_call: bool,
+    has_unbound_step: bool,
     terminated: bool,
     unresolved_remote_launch: Option<FrameKey>,
     block_exit: Option<PreflightBlockExit>,
@@ -3198,6 +3207,11 @@ struct PreflightCollector {
 }
 
 impl PreflightCollector {
+    fn should_propagate_eval_error(&self, err: &Error) -> bool {
+        !self.seen_unexecuted_call
+            && (!self.has_unbound_step || !matches!(err, Error::Reference(_)))
+    }
+
     fn promote_pending(&mut self) {
         self.has_executed_evidence = true;
         let pending = std::mem::take(&mut self.pending);
@@ -3220,6 +3234,7 @@ impl PreflightCollector {
         }
         self.pending.extend(child.pending);
         self.seen_unexecuted_call |= child.seen_unexecuted_call;
+        self.has_unbound_step |= child.has_unbound_step;
         if self.unresolved_remote_launch.is_none() {
             self.unresolved_remote_launch = child.unresolved_remote_launch;
         }
@@ -4347,62 +4362,69 @@ impl Reducer<'_> {
             match step.opcode {
                 "policy" | "limits" => {}
                 "memory" => {
-                    if let Ok(name) = string(&step.operands["name"])
-                        && let Ok(scope_key) = match string(&step.operands["scope"]["kind"]) {
-                            Ok("run") => crate::storage::MemoryScopeKey::for_run(journal.run_id)
-                                .map_err(Error::from),
-                            Ok("entity") => {
-                                let key_val = self.eval(&step.operands["scope"]["key"], &nested);
-                                let tenant_val =
-                                    self.eval(&step.operands["scope"]["tenant"], &nested);
-                                match (key_val, tenant_val) {
-                                    (Ok(kv), Ok(tv)) => {
-                                        let jcs = crate::approval::encoding::canonical(&kv)
-                                            .map_err(|_| Error::Invalid("entity scope key"));
-                                        let tenant = tv.as_str().filter(|s| !s.is_empty());
-                                        match (jcs, tenant) {
-                                            (Ok(jcs), Some(tenant)) => {
-                                                crate::storage::MemoryScopeKey::for_entity(
-                                                    tenant, &jcs,
-                                                )
-                                                .map_err(Error::from)
-                                            }
-                                            _ => Err(Error::Invalid("entity scope key")),
-                                        }
-                                    }
-                                    _ => Err(Error::Invalid("entity scope key")),
-                                }
+                    let mem_res: Result<(String, crate::storage::MemoryScopeKey)> = (|| {
+                        let name = string(&step.operands["name"])?;
+                        let scope_key = match string(&step.operands["scope"]["kind"])? {
+                            "run" => crate::storage::MemoryScopeKey::for_run(journal.run_id)?,
+                            "entity" => {
+                                let kv = self.eval(&step.operands["scope"]["key"], &nested)?;
+                                let jcs = crate::approval::encoding::canonical(&kv)
+                                    .map_err(|_| Error::Invalid("entity scope key"))?;
+                                let tv = self.eval(&step.operands["scope"]["tenant"], &nested)?;
+                                let tenant = tv
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or(Error::Invalid(
+                                        "entity-scoped memory requires non-empty policy.org_ns tenant identity",
+                                    ))?;
+                                crate::storage::MemoryScopeKey::for_entity(tenant, &jcs)?
                             }
-                            _ => Err(Error::Invalid("memory scope kind")),
+                            _ => return Err(Error::Invalid("memory scope kind")),
+                        };
+                        Ok((name.to_owned(), scope_key))
+                    })(
+                    );
+                    match mem_res {
+                        Ok((name, scope_key)) => {
+                            let contract = json!({
+                                "kind": step.operands["kind"],
+                                "key_type": step.operands["key_type"],
+                                "value_type": step.operands["value_type"],
+                                "min_trust": step.operands["min_trust"],
+                            });
+                            if !collector.seen_unexecuted_call
+                                && let Ok(contract_jcs) =
+                                    crate::approval::encoding::canonical(&contract)
+                            {
+                                collector.pending.memory_contracts.push((
+                                    scope_key.clone(),
+                                    name.clone(),
+                                    contract_jcs,
+                                ));
+                            }
+                            nested.values.insert(
+                                step.path.into(),
+                                json!({
+                                    "name": name,
+                                    "scope_key": scope_key.as_str(),
+                                }),
+                            );
                         }
-                    {
-                        let contract = json!({
-                            "kind": step.operands["kind"],
-                            "key_type": step.operands["key_type"],
-                            "value_type": step.operands["value_type"],
-                            "min_trust": step.operands["min_trust"],
-                        });
-                        if !collector.seen_unexecuted_call
-                            && let Ok(contract_jcs) =
-                                crate::approval::encoding::canonical(&contract)
-                        {
-                            collector.pending.memory_contracts.push((
-                                scope_key.clone(),
-                                name.to_owned(),
-                                contract_jcs,
-                            ));
+                        Err(err) => {
+                            if collector.should_propagate_eval_error(&err) {
+                                let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                    FrameKey::new("fk1:$invalid").expect("static frame key")
+                                });
+                                return Err(Self::preflight_error(
+                                    *step, frame, &nested, collector, err,
+                                ));
+                            }
+                            collector.has_unbound_step = true;
                         }
-                        nested.values.insert(
-                            step.path.into(),
-                            json!({
-                                "name": name,
-                                "scope_key": scope_key.as_str(),
-                            }),
-                        );
                     }
                 }
-                "let" => {
-                    if let Ok(value) = self.eval(&step.operands["expression"], &nested) {
+                "let" => match self.eval(&step.operands["expression"], &nested) {
+                    Ok(value) => {
                         let parent_roots = nested.bench_roots.clone();
                         record_expr_bench_roots(
                             step.path,
@@ -4431,9 +4453,20 @@ impl Reducer<'_> {
                         let short = step.path.rsplit('/').next().unwrap_or(step.path);
                         nested.settled.insert(short.to_owned());
                     }
-                }
-                "context" => {
-                    if let Ok(value) = self.context(step.operands, &nested) {
+                    Err(err) => {
+                        if collector.should_propagate_eval_error(&err) {
+                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(
+                                *step, frame, &nested, collector, err,
+                            ));
+                        }
+                        collector.has_unbound_step = true;
+                    }
+                },
+                "context" => match self.context(step.operands, &nested) {
+                    Ok(value) => {
                         let step_trust = step.operands["effective_trust"]
                             .as_str()
                             .map(str::to_owned)
@@ -4450,17 +4483,31 @@ impl Reducer<'_> {
                         let short = step.path.rsplit('/').next().unwrap_or(step.path);
                         nested.settled.insert(short.to_owned());
                     }
-                }
+                    Err(err) => {
+                        if collector.should_propagate_eval_error(&err) {
+                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(
+                                *step, frame, &nested, collector, err,
+                            ));
+                        }
+                        collector.has_unbound_step = true;
+                    }
+                },
                 "call" => {
                     match self.preflight_call_adapter(
                         ops,
                         *step,
                         &nested,
                         journal,
+                        !collector.seen_unexecuted_call,
+                        collector.has_unbound_step,
                         &mut collector.unresolved_remote_launch,
                     ) {
                         Ok(true) => {
                             collector.seen_unexecuted_call = true;
+                            collector.has_unbound_step = true;
                         }
                         Ok(false) => return Ok(false),
                         Err(error) => {
@@ -4491,6 +4538,8 @@ impl Reducer<'_> {
                         nested.values.insert(step.path.into(), val);
                         let short = step.path.rsplit('/').next().unwrap_or(step.path);
                         nested.settled.insert(short.to_owned());
+                    } else if step.is_step() {
+                        collector.has_unbound_step = true;
                     }
                 }
                 "parallel" => {
@@ -4502,6 +4551,7 @@ impl Reducer<'_> {
                     if collector.terminated || collector.block_exit.is_some() {
                         return Ok(true);
                     }
+                    collector.has_unbound_step = true;
                 }
                 "for_each" => {
                     if !self.preflight_nested_for_each_step(
@@ -4512,6 +4562,7 @@ impl Reducer<'_> {
                     if collector.terminated {
                         return Ok(true);
                     }
+                    collector.has_unbound_step = true;
                 }
                 "revise" => {
                     if !self
@@ -4522,6 +4573,7 @@ impl Reducer<'_> {
                     if collector.terminated {
                         return Ok(true);
                     }
+                    collector.has_unbound_step = true;
                 }
                 "for" => {
                     if !self
@@ -4532,6 +4584,7 @@ impl Reducer<'_> {
                     if collector.terminated {
                         return Ok(true);
                     }
+                    collector.has_unbound_step = true;
                 }
                 "monitor" => {
                     if !self
@@ -4542,6 +4595,7 @@ impl Reducer<'_> {
                     if collector.terminated {
                         return Ok(true);
                     }
+                    collector.has_unbound_step = true;
                 }
                 "branch" | "match" => {
                     if !self.preflight_branch_or_match_step(
@@ -4561,22 +4615,76 @@ impl Reducer<'_> {
                         nested.values.insert(step.path.into(), val);
                         let short = step.path.rsplit('/').next().unwrap_or(step.path);
                         nested.settled.insert(short.to_owned());
+                    } else if step.is_step() {
+                        collector.has_unbound_step = true;
                     }
                 }
-                "require" => {
-                    if let Ok(val) = self.eval(&step.operands["condition"], &nested)
-                        && boolean(&val).ok() == Some(true)
-                    {
-                        continue;
+                "require" => match self.eval(&step.operands["condition"], &nested) {
+                    Ok(val) => match boolean(&val) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            if !collector.seen_unexecuted_call {
+                                let failure = &step.operands["failure"];
+                                let fail_res: Result<()> = (|| {
+                                    let action = string(&failure["action"])?;
+                                    let reason_val = self.eval(&failure["reason"], &nested)?;
+                                    let _ = failure_exit(action, string(&reason_val)?)?;
+                                    Ok(())
+                                })();
+                                if let Err(err) = fail_res
+                                    && collector.should_propagate_eval_error(&err)
+                                {
+                                    let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                        FrameKey::new("fk1:$invalid").expect("static frame key")
+                                    });
+                                    return Err(Self::preflight_error(
+                                        *step, frame, &nested, collector, err,
+                                    ));
+                                }
+                            }
+                            return Ok(false);
+                        }
+                        Err(err) => {
+                            if collector.should_propagate_eval_error(&err) {
+                                let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                    FrameKey::new("fk1:$invalid").expect("static frame key")
+                                });
+                                return Err(Self::preflight_error(
+                                    *step, frame, &nested, collector, err,
+                                ));
+                            }
+                            return Ok(false);
+                        }
+                    },
+                    Err(err) => {
+                        if collector.should_propagate_eval_error(&err) {
+                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(
+                                *step, frame, &nested, collector, err,
+                            ));
+                        }
+                        return Ok(false);
                     }
-                    return Ok(false);
-                }
+                },
                 "emit" | "yield" => {
                     if collector.has_executed_evidence && !collector.seen_unexecuted_call {
                         collector.promote_pending();
                     }
                     let val = if !collector.seen_unexecuted_call {
-                        self.eval(&step.operands["expression"], &nested).ok()
+                        match self.eval(&step.operands["expression"], &nested) {
+                            Ok(val) => Some(val),
+                            Err(err) if collector.should_propagate_eval_error(&err) => {
+                                let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                    FrameKey::new("fk1:$invalid").expect("static frame key")
+                                });
+                                return Err(Self::preflight_error(
+                                    *step, frame, &nested, collector, err,
+                                ));
+                            }
+                            Err(_) => None,
+                        }
                     } else {
                         None
                     };
@@ -4588,7 +4696,18 @@ impl Reducer<'_> {
                         collector.promote_pending();
                     }
                     let val = if !collector.seen_unexecuted_call {
-                        self.eval(&step.operands["expression"], &nested).ok()
+                        match self.eval(&step.operands["expression"], &nested) {
+                            Ok(val) => Some(val),
+                            Err(err) if collector.should_propagate_eval_error(&err) => {
+                                let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                    FrameKey::new("fk1:$invalid").expect("static frame key")
+                                });
+                                return Err(Self::preflight_error(
+                                    *step, frame, &nested, collector, err,
+                                ));
+                            }
+                            Err(_) => None,
+                        }
                     } else {
                         None
                     };
@@ -4599,8 +4718,35 @@ impl Reducer<'_> {
                     if collector.has_executed_evidence && !collector.seen_unexecuted_call {
                         collector.promote_pending();
                     }
+                    if !collector.seen_unexecuted_call
+                        && let Err(err) = self.eval(&step.operands["expression"], &nested)
+                        && collector.should_propagate_eval_error(&err)
+                    {
+                        let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                            FrameKey::new("fk1:$invalid").expect("static frame key")
+                        });
+                        return Err(Self::preflight_error(*step, frame, &nested, collector, err));
+                    }
                     collector.block_exit = Some(PreflightBlockExit::Break);
                     return Ok(true);
+                }
+                "abort" | "escalate" => {
+                    if !collector.seen_unexecuted_call {
+                        let expr_res = self
+                            .eval(&step.operands["expression"], &nested)
+                            .and_then(|val| string(&val).map(|_| ()));
+                        if let Err(err) = expr_res
+                            && collector.should_propagate_eval_error(&err)
+                        {
+                            let frame = nested.frame(step.path).unwrap_or_else(|_| {
+                                FrameKey::new("fk1:$invalid").expect("static frame key")
+                            });
+                            return Err(Self::preflight_error(
+                                *step, frame, &nested, collector, err,
+                            ));
+                        }
+                    }
+                    return Ok(false);
                 }
                 _ => return Ok(false),
             }
@@ -4814,13 +4960,29 @@ impl Reducer<'_> {
         if !step.is_step() || state.hook_trigger.is_some() || state.decision_hook.is_some() {
             return Ok(PreflightHookOutcome::Continue);
         }
-        let hooks: Vec<(String, State)> = journal
+        let hooks: Vec<(String, State, bool)> = journal
             .event_hooks
             .iter()
-            .chain(collector.executed.event_hooks.iter())
-            .chain(collector.pending.event_hooks.iter())
             .filter(|(_, kind, _)| kind == event)
-            .map(|(path, _, captured)| (path.clone(), captured.clone()))
+            .map(|(path, _, captured)| (path.clone(), captured.clone(), false))
+            .chain(
+                collector
+                    .executed
+                    .event_hooks
+                    .iter()
+                    .filter(|(_, kind, _)| kind == event)
+                    .map(|(path, _, captured)| (path.clone(), captured.clone(), false)),
+            )
+            .chain(
+                collector
+                    .pending
+                    .event_hooks
+                    .iter()
+                    .filter(|(_, kind, _)| kind == event)
+                    .map(|(path, _, captured)| {
+                        (path.clone(), captured.clone(), collector.has_unbound_step)
+                    }),
+            )
             .collect();
         if hooks.is_empty() {
             return Ok(PreflightHookOutcome::Continue);
@@ -4841,7 +5003,7 @@ impl Reducer<'_> {
         let trigger = FrameKey::new(format!("{}/${event}", frame.as_str())).map_err(|error| {
             Self::preflight_error(step, frame.clone(), state, collector, error.into())
         })?;
-        for (path, mut captured) in hooks {
+        for (path, mut captured, captured_unbound) in hooks {
             let registration = captured.frame(&path).map_err(|error| {
                 Self::preflight_error(step, frame.clone(), state, collector, error)
             })?;
@@ -4893,7 +5055,12 @@ impl Reducer<'_> {
                     }
                     match self.hook_matches(ops, &path, &captured, target) {
                         Ok(matched) => matched,
-                        Err(_) => return Ok(PreflightHookOutcome::Incomplete),
+                        Err(err) => {
+                            if captured_unbound && matches!(err, Error::Reference(_)) {
+                                return Ok(PreflightHookOutcome::Incomplete);
+                            }
+                            return Err(Self::preflight_error(step, filter, state, collector, err));
+                        }
                     }
                 };
                 if !matched {
@@ -4904,6 +5071,7 @@ impl Reducer<'_> {
             captured.inherit_settlement(state);
             let mut hook_collector = PreflightCollector {
                 seen_unexecuted_call: collector.seen_unexecuted_call,
+                has_unbound_step: collector.has_unbound_step || captured_unbound,
                 ..Default::default()
             };
             match self.preflight_unconditional_block(
@@ -4960,12 +5128,26 @@ impl Reducer<'_> {
         {
             return Ok(());
         }
-        let hooks: Vec<(String, State)> = journal
+        let hooks: Vec<(String, State, bool)> = journal
             .decision_hooks
             .iter()
-            .chain(collector.executed.decision_hooks.iter())
-            .chain(collector.pending.decision_hooks.iter())
-            .cloned()
+            .map(|(path, captured)| (path.clone(), captured.clone(), false))
+            .chain(
+                collector
+                    .executed
+                    .decision_hooks
+                    .iter()
+                    .map(|(path, captured)| (path.clone(), captured.clone(), false)),
+            )
+            .chain(
+                collector
+                    .pending
+                    .decision_hooks
+                    .iter()
+                    .map(|(path, captured)| {
+                        (path.clone(), captured.clone(), collector.has_unbound_step)
+                    }),
+            )
             .collect();
         if hooks.is_empty() {
             return Ok(());
@@ -4980,7 +5162,7 @@ impl Reducer<'_> {
             )
         })?;
         let step_id = step.path.rsplit('/').next().unwrap_or(step.path);
-        for (path, mut captured) in hooks {
+        for (path, mut captured, captured_unbound) in hooks {
             let hook_frame = captured.frame(&path).map_err(|error| {
                 Self::preflight_error(step, frame.clone(), state, collector, error)
             })?;
@@ -5003,14 +5185,25 @@ impl Reducer<'_> {
                 })?;
                 collector.record_checkpoint(&cp);
             }
-            if depth < MAX_PREFLIGHT_SUBFLOW_DEPTH
-                && self
-                    .hook_matches(ops, &path, &captured, step_id)
-                    .unwrap_or(false)
-            {
+            let matched = if collector.seen_unexecuted_call {
+                false
+            } else {
+                match self.hook_matches(ops, &path, &captured, step_id) {
+                    Ok(matched) => matched,
+                    Err(err) => {
+                        if captured_unbound && matches!(err, Error::Reference(_)) {
+                            false
+                        } else {
+                            return Err(Self::preflight_error(step, frame, state, collector, err));
+                        }
+                    }
+                }
+            };
+            if depth < MAX_PREFLIGHT_SUBFLOW_DEPTH && matched {
                 captured.decision_hook = Some((path.clone(), frame.clone()));
                 let mut hook_collector = PreflightCollector {
                     seen_unexecuted_call: collector.seen_unexecuted_call,
+                    has_unbound_step: collector.has_unbound_step || captured_unbound,
                     ..Default::default()
                 };
                 match self.preflight_unconditional_block(
@@ -5249,9 +5442,9 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if let (_, Some(cp)) =
-            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?
-        {
+        let (frame, maybe_cp) =
+            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
             return Ok(true);
         }
@@ -5261,13 +5454,23 @@ impl Reducer<'_> {
         let mut sub_state = state.clone();
         sub_state.path = step.path.into();
         sub_state.exit_bench_roots.clear();
-        if let Ok(values) = self.values(&step.operands["args"], state) {
-            sub_state
-                .values
-                .insert(format!("{}/$args", step.path), values);
+        let mut sub_unbound = collector.has_unbound_step;
+        match self.values(&step.operands["args"], state) {
+            Ok(values) => {
+                sub_state
+                    .values
+                    .insert(format!("{}/$args", step.path), values);
+            }
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                sub_unbound = true;
+            }
         }
         let mut sub_collector = PreflightCollector {
             seen_unexecuted_call: collector.seen_unexecuted_call,
+            has_unbound_step: sub_unbound,
             ..Default::default()
         };
         match self.preflight_unconditional_block(
@@ -5316,17 +5519,23 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if let (_, Some(cp)) =
-            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?
-        {
+        let (frame, maybe_cp) =
+            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
             return Ok(true);
         }
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        let Ok(raw_arms) = array(&step.operands["arms"]) else {
-            return Ok(false);
+        let raw_arms = match array(&step.operands["arms"]) {
+            Ok(arms) => arms,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
         enum NestedParallelExit {
             Terminated,
@@ -5334,20 +5543,37 @@ impl Reducer<'_> {
         }
         let mut all_unconditional = true;
         let mut any_unexecuted = collector.seen_unexecuted_call;
+        let mut any_unbound = collector.has_unbound_step;
         let mut any_executed = false;
         let mut first_arm_exit: Option<NestedParallelExit> = None;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(raw_arms.len());
         let mut first_failure: Option<(usize, Box<PreflightFailure>)> = None;
         let mut unresolved_remote_launch: Option<FrameKey> = None;
         for (idx, arm) in raw_arms.iter().enumerate() {
-            let Ok(arm_path) = string(&arm["path"]) else {
-                return Ok(false);
+            let arm_path = match string(&arm["path"]) {
+                Ok(path) => path,
+                Err(err) => {
+                    if collector.should_propagate_eval_error(&err) {
+                        return Err(Self::preflight_error(step, frame, state, collector, err));
+                    }
+                    return Ok(false);
+                }
             };
             let Some(arm_step) = ops.iter().copied().find(|op| op.path == arm_path) else {
+                if !collector.seen_unexecuted_call {
+                    return Err(Self::preflight_error(
+                        step,
+                        frame,
+                        state,
+                        collector,
+                        Error::Invalid("parallel arm"),
+                    ));
+                }
                 return Ok(false);
             };
             let mut arm_collector = PreflightCollector {
                 seen_unexecuted_call: collector.seen_unexecuted_call,
+                has_unbound_step: collector.has_unbound_step,
                 ..Default::default()
             };
             match self.preflight_arm_step(
@@ -5360,6 +5586,7 @@ impl Reducer<'_> {
             ) {
                 Ok(unconditional) => {
                     any_unexecuted |= arm_collector.seen_unexecuted_call;
+                    any_unbound |= arm_collector.has_unbound_step;
                     any_executed |= arm_collector.has_executed_evidence;
                     if first_arm_exit.is_none() {
                         if arm_collector.terminated {
@@ -5439,6 +5666,7 @@ impl Reducer<'_> {
             collector.unresolved_remote_launch = unresolved_remote_launch;
         }
         collector.seen_unexecuted_call |= any_unexecuted;
+        collector.has_unbound_step |= any_unbound;
         match first_arm_exit {
             Some(NestedParallelExit::Terminated) if !any_unexecuted => {
                 collector.terminated = true;
@@ -5460,9 +5688,9 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if let (_, Some(cp)) =
-            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?
-        {
+        let (frame, maybe_cp) =
+            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
             return Ok(true);
         }
@@ -5470,28 +5698,68 @@ impl Reducer<'_> {
             return Ok(false);
         }
         let args = step.operands;
-        let Ok(items_val) = self.eval(&args["source"]["expression"], state) else {
-            return Ok(false);
+        let items_val = match self.eval(&args["source"]["expression"], state) {
+            Ok(val) => val,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
         let Some(items) = items_val.as_array() else {
+            if !collector.seen_unexecuted_call {
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Invalid("for_each source"),
+                ));
+            }
             return Ok(false);
         };
-        let Ok(max_items_val) = self.eval(&args["max_items"]["expression"], state) else {
-            return Ok(false);
+        let max_items_val = match self.eval(&args["max_items"]["expression"], state) {
+            Ok(val) => val,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
         let Some(max_items) = max_items_val.as_u64().filter(|count| {
             args["upper_bound"]
                 .as_u64()
                 .is_some_and(|max| *count <= max)
         }) else {
+            if !collector.seen_unexecuted_call {
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Invalid("for_each max_items bound"),
+                ));
+            }
             return Ok(false);
         };
         if (items.len() as u64) > max_items {
+            if !collector.seen_unexecuted_call {
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Invalid("for_each source exceeds max_items"),
+                ));
+            }
             return Ok(false);
         }
         let is_concurrent_inner = args["parallel"].as_u64().unwrap_or(1) > 1;
         let mut all_unconditional = true;
         let mut any_unexecuted = collector.seen_unexecuted_call;
+        let mut any_unbound = collector.has_unbound_step;
         let mut any_executed = false;
         let mut any_terminated = false;
         let mut lane_regs: Vec<PreflightRegistrations> = Vec::with_capacity(items.len());
@@ -5511,6 +5779,7 @@ impl Reducer<'_> {
             );
             let mut iter_collector = PreflightCollector {
                 seen_unexecuted_call: collector.seen_unexecuted_call,
+                has_unbound_step: collector.has_unbound_step,
                 ..Default::default()
             };
             let iter_result = match self.preflight_unconditional_block(
@@ -5543,6 +5812,7 @@ impl Reducer<'_> {
             match iter_result {
                 Ok(unconditional) => {
                     any_unexecuted |= iter_collector.seen_unexecuted_call;
+                    any_unbound |= iter_collector.has_unbound_step;
                     any_executed |= iter_collector.has_executed_evidence;
                     any_terminated |= iter_collector.terminated;
                     if unresolved_remote_launch.is_none() {
@@ -5622,6 +5892,7 @@ impl Reducer<'_> {
             collector.unresolved_remote_launch = unresolved_remote_launch;
         }
         collector.seen_unexecuted_call |= any_unexecuted;
+        collector.has_unbound_step |= any_unbound;
         if any_terminated && !any_unexecuted {
             collector.terminated = true;
         }
@@ -5637,9 +5908,9 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if let (_, Some(cp)) =
-            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?
-        {
+        let (frame, maybe_cp) =
+            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
             return Ok(true);
         }
@@ -5647,17 +5918,38 @@ impl Reducer<'_> {
             return Ok(false);
         }
         let args = step.operands;
-        let Ok(mut value) = self.eval(&args["initial"]["expression"], state) else {
-            return Ok(false);
+        let mut value = match self.eval(&args["initial"]["expression"], state) {
+            Ok(val) => val,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
-        let Ok(count_val) = self.eval(&args["max_iterations"]["expression"], state) else {
-            return Ok(false);
+        let count_val = match self.eval(&args["max_iterations"]["expression"], state) {
+            Ok(val) => val,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
         let Some(count) = count_val.as_u64().filter(|count| {
             args["upper_bound"]
                 .as_u64()
                 .is_some_and(|max| *count <= max)
         }) else {
+            if !collector.seen_unexecuted_call {
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Invalid("revise bound"),
+                ));
+            }
             return Ok(false);
         };
         let has_exhaust_hook = ops
@@ -5687,6 +5979,7 @@ impl Reducer<'_> {
             );
             let mut iter_collector = PreflightCollector {
                 seen_unexecuted_call: collector.seen_unexecuted_call,
+                has_unbound_step: collector.has_unbound_step,
                 ..Default::default()
             };
             match self.preflight_unconditional_block(
@@ -5770,9 +6063,9 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if let (_, Some(cp)) =
-            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?
-        {
+        let (frame, maybe_cp) =
+            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
             return Ok(true);
         }
@@ -5780,28 +6073,73 @@ impl Reducer<'_> {
             return Ok(false);
         }
         let args = step.operands;
-        let Ok(items_val) = self.eval(&args["source"]["expression"], state) else {
-            return Ok(false);
+        let items_val = match self.eval(&args["source"]["expression"], state) {
+            Ok(val) => val,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
         let Some(items) = items_val.as_array() else {
+            if !collector.seen_unexecuted_call {
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Invalid("for source"),
+                ));
+            }
             return Ok(false);
         };
-        let Ok(max_items_val) = self.eval(&args["max_items"]["expression"], state) else {
-            return Ok(false);
+        let max_items_val = match self.eval(&args["max_items"]["expression"], state) {
+            Ok(val) => val,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
         let Some(max_items) = max_items_val.as_u64().filter(|count| {
             args["upper_bound"]
                 .as_u64()
                 .is_some_and(|max| *count <= max)
         }) else {
+            if !collector.seen_unexecuted_call {
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Invalid("for max_items bound"),
+                ));
+            }
             return Ok(false);
         };
         if (items.len() as u64) > max_items {
+            if !collector.seen_unexecuted_call {
+                return Err(Self::preflight_error(
+                    step,
+                    frame,
+                    state,
+                    collector,
+                    Error::Invalid("for source exceeds max_items"),
+                ));
+            }
             return Ok(false);
         }
         let acc_init = &args["accumulator"][2]["expression"];
-        let Ok(mut acc) = self.eval(acc_init, state) else {
-            return Ok(false);
+        let mut acc = match self.eval(acc_init, state) {
+            Ok(val) => val,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
         if items.is_empty() {
             return Ok(true);
@@ -5831,6 +6169,7 @@ impl Reducer<'_> {
             );
             let mut iter_collector = PreflightCollector {
                 seen_unexecuted_call: collector.seen_unexecuted_call,
+                has_unbound_step: collector.has_unbound_step,
                 ..Default::default()
             };
             match self.preflight_unconditional_block(
@@ -5909,6 +6248,36 @@ impl Reducer<'_> {
         if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
             return Ok(true);
+        }
+        if !collector.seen_unexecuted_call {
+            let bounds_res: Result<()> = (|| {
+                let max_events_upper = step.operands["max_events_upper"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .ok_or(Error::Invalid("monitor max_events_upper"))?;
+                let _ = self
+                    .eval(&step.operands["max_events"]["expression"], state)?
+                    .as_u64()
+                    .filter(|n| *n > 0 && *n <= max_events_upper)
+                    .ok_or(Error::Invalid("monitor max_events"))?;
+                if !step.operands["max_polls"].is_null() {
+                    let upper = step.operands["max_polls_upper"]
+                        .as_u64()
+                        .filter(|n| *n > 0)
+                        .ok_or(Error::Invalid("monitor max_polls_upper"))?;
+                    let _ = self
+                        .eval(&step.operands["max_polls"]["expression"], state)?
+                        .as_u64()
+                        .filter(|n| *n > 0 && *n <= upper)
+                        .ok_or(Error::Invalid("monitor max_polls"))?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = bounds_res
+                && collector.should_propagate_eval_error(&err)
+            {
+                return Err(Self::preflight_error(step, frame, state, collector, err));
+            }
         }
         if let Some(epoch) = journal
             .store
@@ -6010,6 +6379,7 @@ impl Reducer<'_> {
                             .insert(event_binding.to_owned(), ev_value);
                         let mut handler_collector = PreflightCollector {
                             seen_unexecuted_call: collector.seen_unexecuted_call,
+                            has_unbound_step: collector.has_unbound_step,
                             ..Default::default()
                         };
                         match self.preflight_unconditional_block(
@@ -6047,10 +6417,17 @@ impl Reducer<'_> {
         if depth >= MAX_PREFLIGHT_SUBFLOW_DEPTH {
             return Ok(false);
         }
-        if let Err(error) = self.preflight_watch_adapter(step, state, journal) {
+        if let Err(error) = self.preflight_watch_adapter(
+            step,
+            state,
+            journal,
+            !collector.seen_unexecuted_call,
+            collector.has_unbound_step,
+        ) {
             return Err(Self::preflight_error(step, frame, state, collector, error));
         }
         collector.seen_unexecuted_call = true;
+        collector.has_unbound_step = true;
         Ok(false)
     }
 
@@ -6063,9 +6440,9 @@ impl Reducer<'_> {
         depth: usize,
         collector: &mut PreflightCollector,
     ) -> std::result::Result<bool, Box<PreflightFailure>> {
-        if let (_, Some(cp)) =
-            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?
-        {
+        let (frame, maybe_cp) =
+            Self::load_preflight_checkpoint(ops, step, state, journal, collector)?;
+        if let Some(cp) = maybe_cp {
             collector.record_checkpoint(&cp);
             return Ok(true);
         }
@@ -6075,44 +6452,79 @@ impl Reducer<'_> {
         let args = step.operands;
         let subject_expr = &args["subject"]["expression"];
         let subject_type = &args["subject"]["ty"];
-        let Ok(subject) = self.eval(subject_expr, state) else {
-            return Ok(false);
+        let subject = match self.eval(subject_expr, state) {
+            Ok(val) => val,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
-        let Ok(arms) = array(&args["arms"]) else {
-            return Ok(false);
+        let arms = match array(&args["arms"]) {
+            Ok(arms) => arms,
+            Err(err) => {
+                if collector.should_propagate_eval_error(&err) {
+                    return Err(Self::preflight_error(step, frame, state, collector, err));
+                }
+                return Ok(false);
+            }
         };
         for arm in arms {
-            let Ok(path) = string(&arm["body"]) else {
-                return Ok(false);
+            let path = match string(&arm["body"]) {
+                Ok(path) => path,
+                Err(err) => {
+                    if collector.should_propagate_eval_error(&err) {
+                        return Err(Self::preflight_error(step, frame, state, collector, err));
+                    }
+                    return Ok(false);
+                }
             };
             let guard = &arm["guard"];
             let mut arm_state = state.clone();
             arm_state.path = step.path.into();
             arm_state.exit_bench_roots.clear();
             let matched = if let Some(when) = guard.get("when") {
-                let Ok(val) = self.eval(&when["expression"], state) else {
-                    return Ok(false);
+                let val = match self.eval(&when["expression"], state) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        if collector.should_propagate_eval_error(&err) {
+                            return Err(Self::preflight_error(step, frame, state, collector, err));
+                        }
+                        return Ok(false);
+                    }
                 };
-                let Ok(cond) = boolean(&val) else {
-                    return Ok(false);
-                };
-                cond
+                match boolean(&val) {
+                    Ok(cond) => cond,
+                    Err(err) => {
+                        if collector.should_propagate_eval_error(&err) {
+                            return Err(Self::preflight_error(step, frame, state, collector, err));
+                        }
+                        return Ok(false);
+                    }
+                }
             } else {
-                let Ok(cond) = match_pattern(
+                match match_pattern(
                     guard,
                     &subject,
                     subject_type,
                     subject_expr,
                     path,
                     &mut arm_state,
-                ) else {
-                    return Ok(false);
-                };
-                cond
+                ) {
+                    Ok(cond) => cond,
+                    Err(err) => {
+                        if collector.should_propagate_eval_error(&err) {
+                            return Err(Self::preflight_error(step, frame, state, collector, err));
+                        }
+                        return Ok(false);
+                    }
+                }
             };
             if matched {
                 let mut arm_collector = PreflightCollector {
                     seen_unexecuted_call: collector.seen_unexecuted_call,
+                    has_unbound_step: collector.has_unbound_step,
                     ..Default::default()
                 };
                 return match self.preflight_unconditional_block(
@@ -6245,10 +6657,13 @@ impl Reducer<'_> {
                     step,
                     state,
                     journal,
+                    !collector.seen_unexecuted_call,
+                    collector.has_unbound_step,
                     &mut collector.unresolved_remote_launch,
                 ) {
                     Ok(true) => {
                         collector.seen_unexecuted_call = true;
+                        collector.has_unbound_step = true;
                         Ok(true)
                     }
                     Ok(false) => Ok(false),
@@ -6666,11 +7081,14 @@ impl Reducer<'_> {
         let run_deadline_expired =
             || matches!(store.with(|store| exec.time(store)), Err(Error::Deadline));
         if worker_count == 1 {
-            let mut best: Option<Error> = None;
+            let mut other_best: Option<Error> = None;
+            let mut timed_out_best: Option<Error> = None;
             let mut timed_out_ambiguous: Vec<(FrameKey, String)> = Vec::new();
+            let mut any_other_unresolved = false;
             let mut first_unstarted_frame: Option<&FrameKey> = None;
-            for req in requests {
+            for (idx, req) in requests.iter().enumerate() {
                 if parent_cancelled() {
+                    any_other_unresolved = true;
                     if first_unstarted_frame.is_none() {
                         first_unstarted_frame = Some(&req.frame);
                     }
@@ -6687,48 +7105,61 @@ impl Reducer<'_> {
                     Ok(effects::Phase1LaunchOutcome::TimedOutAmbiguous { frame, step_name }) => {
                         let err = Error::UnknownOutcome(frame.as_str().into());
                         timed_out_ambiguous.push((frame, step_name));
-                        if best
+                        if timed_out_best
                             .as_ref()
                             .is_none_or(|cur| error_stop_priority(&err) > error_stop_priority(cur))
                         {
-                            best = Some(err);
-                        }
-                        if fail_fast {
-                            break;
+                            timed_out_best = Some(err);
                         }
                     }
                     Err(err) => {
+                        any_other_unresolved = true;
                         let is_parked = matches!(err, Error::Suspended(_));
-                        if best
+                        if other_best
                             .as_ref()
                             .is_none_or(|cur| error_stop_priority(&err) > error_stop_priority(cur))
                         {
-                            best = Some(err);
+                            other_best = Some(err);
                         }
                         if fail_fast && !is_parked {
+                            if idx + 1 < requests.len() && first_unstarted_frame.is_none() {
+                                first_unstarted_frame = Some(&requests[idx + 1].frame);
+                            }
                             break;
                         }
                     }
                 }
             }
             if let Some(unstarted_frame) = first_unstarted_frame
-                && (parent_cancelled() || best.is_none())
+                && (parent_cancelled() || (other_best.is_none() && timed_out_best.is_none()))
             {
                 let cancel_err = Error::UncertainDispatch {
                     frame: unstarted_frame.as_str().into(),
                     source: Box::new(Error::Deadline),
                 };
-                if best
+                if other_best
                     .as_ref()
                     .is_none_or(|cur| error_stop_priority(&cancel_err) > error_stop_priority(cur))
                 {
-                    best = Some(cancel_err);
+                    other_best = Some(cancel_err);
                 }
             }
-            if let Some(err) = best {
+            if any_other_unresolved {
+                // Defer `on_timeout` hooks until every other recorded launch has
+                // settled; durable `SuspendWaitPhase::TimedOut` records remain in
+                // `Store` so a later resume runs those hooks before normal lanes.
+                let err = other_best
+                    .or(timed_out_best)
+                    .expect("unresolved phase-1 launch must produce an error");
                 if !matches!(err, Error::Suspended(_))
                     && let Some(parent_journal) = journal.as_mut()
                 {
+                    parent_journal.uncertain_remote_mutation = true;
+                }
+                return Err(err);
+            }
+            if let Some(err) = timed_out_best {
+                if let Some(parent_journal) = journal.as_mut() {
                     parent_journal.uncertain_remote_mutation = true;
                 }
                 if !timed_out_ambiguous.is_empty() && !parent_cancelled() && !run_deadline_expired()
@@ -6810,11 +7241,6 @@ impl Reducer<'_> {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)[idx] =
                                     Some(Ok(outcome));
-                                if fail_fast {
-                                    abort.store(true, Ordering::Release);
-                                    batch_cancel.store(true, Ordering::Release);
-                                    break;
-                                }
                             }
                             Err(err) => {
                                 let is_parked = matches!(err, Error::Suspended(_));
@@ -6844,13 +7270,16 @@ impl Reducer<'_> {
         let slots = slots
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut best_primary: Option<Error> = None;
-        let mut best_consequential: Option<Error> = None;
+        let mut other_primary: Option<Error> = None;
+        let mut other_consequential: Option<Error> = None;
+        let mut timed_out_best: Option<Error> = None;
         let mut timed_out_ambiguous: Vec<(FrameKey, String)> = Vec::new();
+        let mut any_other_unresolved = false;
         let mut first_unstarted_frame: Option<&FrameKey> = None;
         for (req, slot) in requests.iter().zip(slots) {
             match slot {
                 None => {
+                    any_other_unresolved = true;
                     if first_unstarted_frame.is_none() {
                         first_unstarted_frame = Some(&req.frame);
                     }
@@ -6859,18 +7288,19 @@ impl Reducer<'_> {
                 Some(Ok(effects::Phase1LaunchOutcome::TimedOutAmbiguous { frame, step_name })) => {
                     let err = Error::UnknownOutcome(frame.as_str().into());
                     timed_out_ambiguous.push((frame, step_name));
-                    if best_primary
+                    if timed_out_best
                         .as_ref()
                         .is_none_or(|cur| error_stop_priority(&err) > error_stop_priority(cur))
                     {
-                        best_primary = Some(err);
+                        timed_out_best = Some(err);
                     }
                 }
                 Some(Err((err, consequential))) => {
+                    any_other_unresolved = true;
                     let target = if consequential {
-                        &mut best_consequential
+                        &mut other_consequential
                     } else {
-                        &mut best_primary
+                        &mut other_primary
                     };
                     if target
                         .as_ref()
@@ -6881,25 +7311,40 @@ impl Reducer<'_> {
                 }
             }
         }
-        let mut best = best_primary.or(best_consequential);
         if let Some(unstarted_frame) = first_unstarted_frame
-            && (parent_cancelled() || best.is_none())
+            && (parent_cancelled()
+                || (other_primary.is_none()
+                    && other_consequential.is_none()
+                    && timed_out_best.is_none()))
         {
             let cancel_err = Error::UncertainDispatch {
                 frame: unstarted_frame.as_str().into(),
                 source: Box::new(Error::Deadline),
             };
-            if best
+            if other_primary
                 .as_ref()
                 .is_none_or(|cur| error_stop_priority(&cancel_err) > error_stop_priority(cur))
             {
-                best = Some(cancel_err);
+                other_primary = Some(cancel_err);
             }
         }
-        if let Some(err) = best {
+        if any_other_unresolved {
+            // Defer `on_timeout` hooks until every other recorded launch has
+            // settled; durable `SuspendWaitPhase::TimedOut` records remain in
+            // `Store` so a later resume runs those hooks before normal lanes.
+            let err = other_primary
+                .or(timed_out_best)
+                .or(other_consequential)
+                .expect("unresolved phase-1 launch must produce an error");
             if !matches!(err, Error::Suspended(_))
                 && let Some(parent_journal) = journal.as_mut()
             {
+                parent_journal.uncertain_remote_mutation = true;
+            }
+            return Err(err);
+        }
+        if let Some(err) = timed_out_best {
+            if let Some(parent_journal) = journal.as_mut() {
                 parent_journal.uncertain_remote_mutation = true;
             }
             if !timed_out_ambiguous.is_empty() && !parent_cancelled() && !run_deadline_expired() {
