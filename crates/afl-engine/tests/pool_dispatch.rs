@@ -232,7 +232,7 @@ fn active_dispatch_cancellation_holds_worker_lock_until_handler_exits_and_reconc
             atomic::{AtomicBool, Ordering},
             mpsc,
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use afl_engine::{
@@ -264,10 +264,10 @@ fn active_dispatch_cancellation_holds_worker_lock_until_handler_exits_and_reconc
         ) -> Result<WorkerOutcome, WorkerCallError> {
             fs::write(&self.underlying_result, &request.idempotency_key).unwrap();
             self.started.send(()).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(5);
             while !cancellation.load(Ordering::Acquire) {
                 assert!(
-                    std::time::Instant::now() < deadline,
+                    Instant::now() < deadline,
                     "cancellation never reached handler"
                 );
                 std::thread::sleep(Duration::from_millis(5));
@@ -386,6 +386,7 @@ worker_verifying_key = "{}"
     });
     server.register_connector("bench", &digest, handler.clone());
     contender.register_connector("bench", &digest, handler);
+    let first_shutdown = AtomicBool::new(false);
     let shutdown = AtomicBool::new(false);
     let cancel = AtomicBool::new(false);
     let reconcile_cancel = AtomicBool::new(false);
@@ -424,7 +425,8 @@ worker_verifying_key = "{}"
             }
         }
         let _shutdown = Shutdown(&shutdown);
-        scope.spawn(|| server.serve_unix(listener, &shutdown).unwrap());
+        let stop_first = Shutdown(&first_shutdown);
+        let serving_first = scope.spawn(|| server.serve_unix(listener, &first_shutdown).unwrap());
         scope.spawn(|| contender.serve_unix(other_listener, &shutdown).unwrap());
         assert!(matches!(
             admit_remote_pool_placement(&env, &placement, None),
@@ -498,6 +500,25 @@ worker_verifying_key = "{}"
             Err(PoolError::Cancelled { .. })
         ));
         drop(lease);
+
+        // A release acknowledgement can precede the worker's lease cleanup.
+        let release_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let active_lanes = server.status_payload().unwrap().active_lanes;
+            if active_lanes == 0 {
+                break;
+            }
+            let remaining = release_deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "first worker still has {active_lanes} active lanes after cancellation"
+            );
+            std::thread::sleep(Duration::from_millis(5).min(remaining));
+        }
+        // The dispatch thread can still hold its own launch lock reference after
+        // removing the lease. Joining the server drains its connection threads.
+        drop(stop_first);
+        serving_first.join().unwrap();
 
         let second_lease = admit_remote_pool_placement(&other_env, &placement, None).unwrap();
         let other_target = second_lease.target();
