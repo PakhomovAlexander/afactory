@@ -440,7 +440,7 @@ class ReferenceBundleTests(unittest.TestCase):
             archive.comment = b"different package bytes with identical members"
         reference.verify_bundle(GNU, package, reference.digest(package.read_bytes()))
         report = self.root / "report.json"
-        with self.assertRaisesRegex(ValueError, f"{GNU}: bundle digest mismatch"):
+        with self.assertRaisesRegex(ValueError, f"{GNU}: .*bundle digest mismatch"):
             self.aggregate(report)
         self.assertFalse(report.exists())
 
@@ -477,9 +477,35 @@ class ReferenceBundleTests(unittest.TestCase):
                 self.approve()
                 self.aggregate(report)
                 self.approve(**invalid)
-                with self.assertRaises(ValueError):
+                approved = self.lock.read_bytes()
+                with self.assertRaisesRegex(ValueError, "reference approval"):
                     self.aggregate(report)
                 self.assertFalse(report.exists())
+                self.assertEqual(self.lock.read_bytes(), approved)
+
+    def test_diagnostics_name_each_target_and_hide_receipt_and_lock_values(self):
+        self.receipts()
+        report = self.root / "report.json"
+        self.aggregate(report)
+        for target in reference.TARGETS:
+            receipt = self.root / f"stage5e-{target}" / "receipt.json"
+            value = reference.unique_json(receipt.read_bytes())
+            value["revision"] = "fixture-private-value"
+            receipt.write_bytes(reference.encoded(value))
+        with self.assertRaises(ValueError) as refused:
+            self.aggregate(report)
+        for target in reference.TARGETS:
+            self.assertIn(f"{target}: target evidence: native receipt: mismatched fields: revision",
+                          str(refused.exception))
+        self.assertNotIn("fixture-private-value", str(refused.exception))
+        self.assertFalse(report.exists())
+        bad_lock = b'{"schema":"afl-lock/1","closure":"fixture-private-value"}'
+        self.lock.write_bytes(bad_lock)
+        with self.assertRaises(ValueError) as refused:
+            self.aggregate(report)
+        self.assertIn("reference approval", str(refused.exception))
+        self.assertNotIn("fixture-private-value", str(refused.exception))
+        self.assertEqual(self.lock.read_bytes(), bad_lock)
 
     def test_aggregate_rejects_missing_and_unexpected_target_directories(self):
         self.receipts()
@@ -488,7 +514,7 @@ class ReferenceBundleTests(unittest.TestCase):
         target = self.root / f"stage5e-{WIN}"
         moved = target.with_name("stage5e-unexpected")
         target.rename(moved)
-        with self.assertRaisesRegex(ValueError, "missing or unexpected target"):
+        with self.assertRaisesRegex(ValueError, f"missing: {WIN}; unexpected: 1"):
             self.aggregate(report)
         self.assertFalse(report.exists())
         moved.rename(target)

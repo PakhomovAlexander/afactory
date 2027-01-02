@@ -92,6 +92,10 @@ PERF_VARIANTS = (
 # Makefile's perf-feature-tests runs the same selectors through cargo test.
 FEATURE_SELECTORS = {'trace': ('af-contracts', 'perf_'),
                      'calibration': ('af-runtime::perf_probe', 'calibration_build')}
+FEATURE_ARCHIVE_TARGETS = {
+    'trace': ('-p', 'af-contracts', '--lib'),
+    'calibration': ('-p', 'af-runtime', '--test', 'perf_probe'),
+}
 FILTER_OPTIONS = ('-E', '--filterset', '--filter-expr')
 NESTED_FIXTURES_DIR = 'nested-fixtures'
 DIAGNOSTICS_DIR = 'diagnostics'
@@ -1008,7 +1012,7 @@ def classify(binary, name, cat=None, held=None):
     return matches[0] if matches else cat['binaries'][binary]
 
 
-def partition(inventory, cat=None, held=None, *, plan=None):
+def partition(inventory, cat=None, held=None, *, plan=None, require_all_held=True):
     cat = cat or catalog()
     held = quarantine(cat) if held is None else held
     if plan is not None:
@@ -1036,11 +1040,25 @@ def partition(inventory, cat=None, held=None, *, plan=None):
     identities = {(e['binary'], e['test']) for e in entries}
     if len(identities) != len(entries):
         raise ValueError('duplicate test identities')
-    absent = sorted(set(held) - {b + ' ' + n for b, n in identities})
-    if absent:
-        raise ValueError(f'.config/test-quarantine.json: {absent[0]}: not in the test inventory; '
-                         'fix: correct the identity or remove the entry')
+    if require_all_held:
+        absent = sorted(set(held) - {b + ' ' + n for b, n in identities})
+        if absent:
+            raise ValueError(f'.config/test-quarantine.json: {absent[0]}: not in the test inventory; '
+                             'fix: correct the identity or remove the entry')
     return entries
+
+
+def feature_archive_tests(inventory, label, cat, held):
+    # The default inventory has already accounted for every held identity.
+    entries = partition(inventory, cat=cat, held=held, require_all_held=False)
+    binary, pattern = FEATURE_SELECTORS[label]
+    selected = [e for e in entries
+                if e['binary'] == binary and pattern in e['test'] and not e['ignored']]
+    if not selected:
+        raise ValueError(f'feature-{label}: no runnable tests')
+    if any(e['class'] != 'perf' for e in selected):
+        raise ValueError(f'feature-{label}: selector crosses the primary class catalog')
+    return {(e['binary'], e['test']) for e in selected}
 
 
 def filterset(entries, selected):
@@ -2648,7 +2666,8 @@ def build_test_archive(plan, out, platform, *, durations_path=None, shard_overri
     """Compile workspace test archive + af binary once, generate archive-consistent inventory,
     and emit archive-manifest.json and post-archive shard-plan.json."""
     validate_plan(plan)
-    audit_source()
+    cat = catalog()
+    audit_source(cat)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     archive_file = out / 'af-tests.tar.zst'
@@ -2667,25 +2686,27 @@ def build_test_archive(plan, out, platform, *, durations_path=None, shard_overri
         subprocess.run(['cargo', 'nextest', 'list', '--archive-file', str(archive_file),
                         '--workspace-remap', '.', '--message-format', 'json'],
                        stdout=stream, check=True, cwd=ROOT)
+    held = quarantine(cat)
+    entries = partition(read(list_file), cat=cat, held=held)
     feature_archives = {}
     if 'perf' in plan['selected']:
         for label, features, _ in PERF_VARIANTS:
             feat_archive = out / f'af-tests-feature-{label}.tar.zst'
             feat_list = out / f'feature-{label}-list.json'
-            subprocess.run(['cargo', 'nextest', 'archive', '--workspace', '--locked',
+            subprocess.run(['cargo', 'nextest', 'archive', '--locked', *FEATURE_ARCHIVE_TARGETS[label],
                             '--features', features, '--archive-file', str(feat_archive)],
                            check=True, cwd=ROOT)
             with feat_list.open('w') as stream:
                 subprocess.run(['cargo', 'nextest', 'list', '--archive-file', str(feat_archive),
                                 '--workspace-remap', '.', '--message-format', 'json'],
                                stdout=stream, check=True, cwd=ROOT)
+            feature_archive_tests(read(feat_list), label, cat, held)
             feature_archives[label] = {
                 'features': features,
                 'archive': {'path': feat_archive.name, 'sha256': sha256_file(feat_archive)},
                 'inventory': {'path': feat_list.name, 'sha256': sha256_file(feat_list)},
             }
     rustc_v = subprocess.check_output(['rustc', '-vV'], text=True, cwd=ROOT).strip()
-    entries = partition(read(list_file))
     write(out / 'inventory.json', entries)
     manifest = {
         'schema': ARCHIVE_MANIFEST_SCHEMA,
@@ -2705,7 +2726,7 @@ def build_test_archive(plan, out, platform, *, durations_path=None, shard_overri
         plan, entries, platform, manifest, manifest_sha, manifest['inventory']['sha256'],
         durations_doc=durations_doc, durations_sha256=durations_sha,
         shard_overrides=shard_overrides, runner_os=runner_os,
-        exact_shard_counts=exact_shard_counts,
+        exact_shard_counts=exact_shard_counts, cat=cat,
     )
     write(out / 'shard-plan.json', shard_plan)
     return manifest, shard_plan
@@ -2732,7 +2753,8 @@ def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=
               executable_override=None, executable_sha256=None, expected_platform=None):
     """Execute exactly one LPT shard from a verified nextest archive with verified AF_TEST_BIN."""
     validate_plan(plan)
-    audit_source()
+    cat = catalog()
+    audit_source(cat)
     if kind not in plan['selected']:
         raise ValueError(f'{kind} is NOT RUN in this plan')
     archive_dir = Path(archive_dir).resolve()
@@ -2791,7 +2813,8 @@ def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=
           str(out / 'test-gate-owner.py.xml')], 'gate-owner', 'preflight', env=child_env)
 
     inventory_path = _safe_archive_path(archive_dir, manifest['inventory']['path'])
-    entries = partition(read(inventory_path))
+    held = quarantine(cat)
+    entries = partition(read(inventory_path), cat=cat, held=held)
     write(out / 'inventory.json', entries)
     expected_tests = {(b, t) for b, t in shard['tests']}
     expression = filterset_for_identities(entries, expected_tests)
@@ -2847,17 +2870,12 @@ def run_shard(plan, kind, shard_id, out, threads, *, archive_dir, manifest_path=
                 feat_meta = manifest['feature_archives'].get(label)
                 if not feat_meta:
                     raise ValueError(f'missing feature archive {label!r} in archive manifest')
+                features, feat_expr = variant_map[label]
+                if feat_meta['features'] != features:
+                    raise ValueError(f'invalid feature-{label} metadata in archive manifest')
                 feat_archive = _safe_archive_path(archive_dir, feat_meta['archive']['path'])
                 feat_list = _safe_archive_path(archive_dir, feat_meta['inventory']['path'])
-                feat_entries = partition(read(feat_list))
-                binary, pattern = FEATURE_SELECTORS[label]
-                feat_expected = {(e['binary'], e['test']) for e in feat_entries
-                                 if e['binary'] == binary and pattern in e['test'] and not e['ignored']}
-                if not feat_expected:
-                    raise ValueError(f'feature-{label}: no runnable tests')
-                if any(e['class'] != 'perf' for e in feat_entries if (e['binary'], e['test']) in feat_expected):
-                    raise ValueError(f'feature-{label}: selector crosses the primary class catalog')
-                _, feat_expr = variant_map[label]
+                feat_expected = feature_archive_tests(read(feat_list), label, cat, held)
                 observed_features[label] = archive_rust_run(
                     feat_archive, feat_expr, f'feature-{label}',
                     out / f'feature-{label}.xml', feat_expected)
@@ -2976,7 +2994,8 @@ def verify_shards(plan, directory, platforms, *, shard_overrides=None):
         if actual_inv_sha != inv_sha:
             raise ValueError(f'archive inventory digest mismatch for {platform}: '
                              f'expected {inv_sha}, actual {actual_inv_sha}')
-        inv_entries = partition(read(inv_path))
+        held = quarantine(cat)
+        inv_entries = partition(read(inv_path), cat=cat, held=held)
 
         feature_archives = manifest['feature_archives']
         if not isinstance(feature_archives, dict):
@@ -3008,16 +3027,7 @@ def verify_shards(plan, directory, platforms, *, shard_overrides=None):
                 if actual_feat_sha != feat_inv_sha:
                     raise ValueError(f'feature-{label} inventory digest mismatch for {platform}: '
                                      f'expected {feat_inv_sha}, actual {actual_feat_sha}')
-                feat_entries = partition(read(feat_inv_path))
-                binary, pattern = FEATURE_SELECTORS[label]
-                feat_expected = {(e['binary'], e['test']) for e in feat_entries
-                                 if e['binary'] == binary and pattern in e['test'] and not e['ignored']}
-                if not feat_expected:
-                    raise ValueError(f'feature-{label}: no runnable tests in archive inventory for {platform}')
-                if any(e['class'] != 'perf' for e in feat_entries
-                       if (e['binary'], e['test']) in feat_expected):
-                    raise ValueError(f'feature-{label}: selector crosses the primary class catalog')
-                expected_feature_tests[label] = feat_expected
+                expected_feature_tests[label] = feature_archive_tests(read(feat_inv_path), label, cat, held)
 
         if not isinstance(sp.get('classes'), dict) or set(sp['classes']) != set(plan['selected']):
             raise ValueError(f'shard plan classes differ from selected plan on {platform}')

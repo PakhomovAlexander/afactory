@@ -762,6 +762,7 @@ def main():
         assert 'the figures were not compared' in result.stdout, result.stdout
     workflow_cases = workflow_contract()
     refreshes = refreshing(pipeline)
+    local_preflight()
     quarantine_cases = quarantine()
     section_cases = sections()
     afl_cases = verified_afl()
@@ -809,6 +810,55 @@ def commit(repo, tests, message):
     git(repo, 'add', '-A')
     git(repo, 'commit', '-qm', message, '--allow-empty')
     return git(repo, 'rev-parse', 'HEAD')
+
+
+def local_preflight():
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        git(repo, 'init', '-q')
+        base = commit(repo, None, 'base')
+        git(repo, 'update-ref', 'refs/remotes/origin/main', base)
+        head = commit(repo, {'af::it example::flaky': entry(['T1', 'T2'])}, 'head')
+        (repo / 'scripts').symlink_to(ROOT / 'scripts', target_is_directory=True)
+        quarantine = load('pr_quarantine', QUARANTINE)
+        block = quarantine.block(quarantine.render(base, head, repo))
+        name = '-body $(shell touch EXPANDED); $HOME "quotes" #.md'
+        source = repo / name
+
+        def run(body, expected=None, extra=()):
+            supplied = body.replace('\n', '\r\n').encode()
+            source.write_bytes(supplied)
+            result = subprocess.run(
+                ['make', '-s', '-f', ROOT / 'Makefile', 'pr-preflight', f'BODY={name}', *extra],
+                cwd=repo, env={**GIT_ENV, 'TMPDIR': tmp}, capture_output=True, text=True)
+            assert source.read_bytes() == supplied and not (repo / 'EXPANDED').exists()
+            copies = list(repo.glob('af-pr-preflight-*/body.md'))
+            if expected is not None:
+                assert result.returncode and expected in result.stderr and not copies, result
+                return None
+            assert result.returncode == 0 and len(copies) == 1, result
+            assert f'validated copy at {copies[0]}' in result.stdout, result
+            assert 'the figures match' in result.stdout and 'it matches' in result.stdout, result
+            prepared = copies[0].read_bytes()
+            copies[0].unlink()
+            copies[0].parent.rmdir()
+            return prepared
+
+        valid = description(BLOCK) + '\n' + block
+        prepared = run(valid)
+        assert b'**Lines added: none**' not in prepared and b'\r\n' in prepared
+        inserted = run(valid.replace(LINES, ''))
+        assert b'<!-- af-pr-lines:v1 -->' in inserted
+        assert run(prepared.decode().replace('\r\n', '\n'),
+                   extra=(f'BASE={base}', f'HEAD={head}')) == prepared
+        run(valid.replace('Paginate the listing.', ''), 'What')
+        run(valid.replace('Large listings time out.', ''), 'Why')
+        run(valid.replace(BLOCK, ''), 'af task report:')
+        run(valid.replace(BLOCK, '<!-- af-task-report:v1 -->\n'), 'af task report:')
+        run(valid.replace('<!-- /af-pr-lines -->', ''), 'lines added:')
+        run(valid.replace(block, ''), 'test quarantine:')
+        run(valid.replace('flaky in 2', 'flaky in 3'), 'test quarantine:')
+        run(valid, 'BASE must resolve to a local commit', extra=('BASE=bad-ref',))
 
 
 def quarantine():

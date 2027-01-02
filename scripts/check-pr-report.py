@@ -86,6 +86,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 BEGIN = '<!-- af-task-report:v1 -->'
 END = '<!-- /af-task-report -->'
@@ -989,6 +990,47 @@ def exemption(event):
     return None
 
 
+def preflight(body, repo, refs):
+    """Validate a private copy against pinned local commits and leave the passing copy for use."""
+    env = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='')
+    commits = []
+    for label, ref in zip(('BASE', 'HEAD'), refs):
+        result = subprocess.run(
+            ['git', '-C', str(repo), 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}'],
+            env=env, capture_output=True, text=True, check=False)
+        if result.returncode:
+            print(f'PR preflight: {label} must resolve to a local commit', file=sys.stderr)
+            return 1
+        commits.append(result.stdout.strip())
+
+    data = body.read_bytes()
+    directory = Path(tempfile.mkdtemp(prefix='af-pr-preflight-'))
+    original = directory / 'input.md'
+    prepared = directory / 'body.md'
+    passed = False
+    checker = [sys.executable, '-IB', str(Path(__file__).resolve()),
+               '--repo', str(repo), '--diff', *commits]
+    try:
+        original.write_bytes(data)
+        refresh_run = subprocess.run(
+            [*checker, f'--body={original}', '--refresh-into', str(prepared)],
+            env=env, stdout=subprocess.PIPE, check=False)
+        if refresh_run.returncode:
+            return refresh_run.returncode
+        if not prepared.exists():
+            original.replace(prepared)
+        strict_run = subprocess.run([*checker, f'--body={prepared}'], env=env, check=False)
+        passed = strict_run.returncode == 0
+        if passed:
+            print(f'PR preflight: validated copy at {prepared}')
+        return strict_run.returncode
+    finally:
+        original.unlink(missing_ok=True)
+        if not passed:
+            prepared.unlink(missing_ok=True)
+            directory.rmdir()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     source = parser.add_mutually_exclusive_group()
@@ -1008,7 +1050,18 @@ def main(argv=None):
     parser.add_argument('--refresh-into', type=Path, metavar='FILE',
                         help='when the lines added block is stale or absent, write the '
                              'description with the block of the commits to FILE and pass')
+    parser.add_argument('--preflight', action='store_true',
+                        help='prepare and strictly validate a separate local body copy')
     args = parser.parse_args(argv)
+    if args.preflight:
+        if args.body is None or not args.body.is_file():
+            parser.error('--preflight needs --body FILE naming an existing file')
+        if not args.diff or args.no_diff or args.afl_verified or args.refresh_into:
+            parser.error('--preflight needs --diff BASE HEAD and uses only local body evidence')
+        try:
+            return preflight(args.body, args.repo, args.diff)
+        except (OSError, ValueError) as error:
+            parser.exit(1, f'PR preflight: {error}\n')
     if args.refresh_into and args.no_diff:
         parser.error('--refresh-into renders the block from the commits: drop --no-diff')
     if args.refresh_into and args.body is not None and not args.diff:

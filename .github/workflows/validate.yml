@@ -124,6 +124,9 @@ jobs:
         run: python3 -I scripts/ci-disk.py
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
+      - name: Check telemetry artifacts and child reaping policy
+        if: runner.os == 'Linux'
+        run: make -k telemetry-artifact-policy child-reap-policy
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         if: env.AF_ENABLE_SCCACHE != 'false'
         with:
@@ -582,10 +585,10 @@ jobs:
             echo 'Pin validation code differs from the reviewed PR base. Use ordinary validation.' >&2
             exit 1
           fi
-          checker="$(mktemp -d)"
+          checker="$(mktemp -d "${TMPDIR:-/tmp}/af-pin-checker.XXXXXXXXXX")"
           trap 'rm -rf "$checker"' EXIT
-          git archive --format=tar "$AF_PIN_TARGET_BASE" -- "${checker_paths[@]}" \
-            | tar -xf - -C "$checker"
+          git archive --format=tar "$AF_PIN_TARGET_BASE" -- "${checker_paths[@]}" > "$checker/reviewed.tar"
+          tar -xf "$checker/reviewed.tar" -C "$checker"
           python3 -I "$checker/scripts/af-pin.py" --check --no-build
           echo 'Build, tests and binary smoke: NOT RUN (nobuild PR exemption).' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -1000,6 +1003,8 @@ jobs:
         run: python3 -I scripts/ci-disk.py
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.88.0 --profile minimal --component clippy,rustfmt
+      - name: Check telemetry artifacts and child reaping policy
+        run: make -k telemetry-artifact-policy child-reap-policy
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         if: env.AF_ENABLE_SCCACHE != 'false'
         with:

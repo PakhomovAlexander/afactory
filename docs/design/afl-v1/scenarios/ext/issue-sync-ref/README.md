@@ -101,10 +101,24 @@ Run `aggregate` with `--manifest` pointing to the approved manifest and its adja
 schemas, `--lock` pointing to the independently approved `afl-lock/1`, and `--verifier` pointing to
 the built `issue-sync-ref-verify` executable. The reference package entry in the lock must bind
 `afl-ext.toml` as an artifact and list exactly the four native targets with their worker digests.
-CI reads the approved lock JSON from the repository variable `AFL_REFERENCE_APPROVED_LOCK`.
-The lead supplies these bytes independently of the qualification matrix. Missing approval prevents
-report publication. Aggregation removes an earlier report at the requested path before checking
-the receipts and atomically publishes the replacement after the Rust verifier accepts it.
+CI reads the independently approved lock JSON from the repository variable
+`AFL_REFERENCE_APPROVED_LOCK`. Missing approval prevents report publication. Aggregation removes
+an earlier report at the requested path before checking receipts and atomically publishes a
+replacement after the Rust verifier accepts it.
+
+For a failed matrix job, inspect the named target job and its `stage5e-<target>` bundle, receipt,
+and command evidence from that revision. The aggregate names missing targets, counts unexpected
+target artifacts, and identifies per-target bundle, locked worker, receipt field, restart,
+RPC/network, and confinement mismatches. A failure in the approval check points to the approved
+lock or reference manifest. Review those inputs separately from the native evidence.
+
+For an intentional reference change, the approving maintainer reviews the exact source revision
+and the proposed `afl-lock/1` closure through the existing lock approval process. Verify the
+reference package selector, the manifest digest, and the worker digests and native evidence for
+Linux GNU, Linux musl, Apple Silicon, and Windows MSVC. Check any digest drift against the reviewed
+source and build inputs before approving. The maintainer updates `AFL_REFERENCE_APPROVED_LOCK`
+through repository settings only after that review, then reruns qualification for the same revision
+and confirms the report was produced. CI and release tooling leave the approval variable intact.
 
 The functional catalog runs `scripts/test-issue-sync-ref.py` with fixture binaries and receipts.
 The [Stage 5E focused evidence](../../../STAGE-5E-FOCUSED-EVIDENCE.md) records local coverage.

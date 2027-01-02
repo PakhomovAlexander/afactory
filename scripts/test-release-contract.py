@@ -220,6 +220,66 @@ sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())
         self.assertIn('labeled, unlabeled', (workflows / 'ci.yml').read_text())
         self.assertNotIn('nobuild', (workflows / 'pr-report.yml').read_text())
 
+    def test_nobuild_extracts_only_a_completed_reviewed_archive(self):
+        jobs = workflow_text.jobs((ROOT / '.github/workflows/validate.yml').read_text())
+        step, = (step for step in workflow_text.steps(jobs['lint'])
+                 if 'Check pin metadata for the nobuild exemption' in step[0])
+        recipe = workflow_text.block(step, 'run')
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            tools = scratch / 'bin'
+            tools.mkdir()
+            temporary = scratch / 'tmp'
+            temporary.mkdir()
+            summary = scratch / 'summary'
+            trace = scratch / 'trace'
+            archive = scratch / 'fixture.tar'
+            checker = scratch / 'af-pin.py'
+            checker.write_text('print("reviewed checker ran")\n')
+            with tarfile.open(archive, 'w') as tar:
+                tar.add(checker, arcname='scripts/af-pin.py')
+            scripts = {
+                'git': '''case "$1" in
+  diff) exit 0 ;;
+  archive)
+    cat "$FIXTURE_ARCHIVE" || exit
+    printf 'archive complete\n' >> "$TRACE"
+    exit "$ARCHIVE_STATUS" ;;
+  *) exit 98 ;;
+esac
+''',
+                'tar': '''printf 'extract\n' >> "$TRACE"
+test "$1" = -xf && test -f "$2" && test "$3" = -C &&
+  test "${2%/*}" = "$4" && cmp -s "$FIXTURE_ARCHIVE" "$2" || exit 98
+test "$TAR_STATUS" = 0 || exit "$TAR_STATUS"
+exec "$REAL_TAR" "$@"
+''',
+            }
+            for name, body in scripts.items():
+                path = tools / name
+                path.write_text('#!/bin/sh\n' + body)
+                path.chmod(0o700)
+            env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                       AF_PIN_TARGET_BASE='reviewed-base', TMPDIR=str(temporary),
+                       FIXTURE_ARCHIVE=str(archive), REAL_TAR=shutil.which('tar'),
+                       TRACE=str(trace), GITHUB_STEP_SUMMARY=str(summary))
+            for archive_status, tar_status in ((0, 0), (141, 0), (0, 2)):
+                with self.subTest(archive_status=archive_status, tar_status=tar_status):
+                    trace.unlink(missing_ok=True)
+                    summary.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ['bash', '-e', '-c', recipe], cwd=scratch, capture_output=True, text=True,
+                        env=dict(env, ARCHIVE_STATUS=str(archive_status),
+                                 TAR_STATUS=str(tar_status)))
+                    self.assertEqual(result.returncode, archive_status or tar_status,
+                                     result.stdout + result.stderr)
+                    events = ['archive complete'] if archive_status else ['archive complete', 'extract']
+                    self.assertEqual(trace.read_text().splitlines(), events)
+                    self.assertEqual(list(temporary.iterdir()), [])
+                    succeeded = archive_status == tar_status == 0
+                    self.assertEqual('reviewed checker ran' in result.stdout, succeeded)
+                    self.assertEqual(summary.is_file(), succeeded)
+
     def test_release_pr_workflow_prevents_opened_labeled_race_and_cancel_deadlock(self):
         workflows = ROOT / '.github/workflows'
         ci = (workflows / 'ci.yml').read_text()
@@ -3031,6 +3091,80 @@ else:
             self.assertEqual(final['uploads'], 7)
             self.assertEqual(final['edits'], 1)
             self.assertFalse(final['release']['draft'])
+
+    def test_native_reference_qualification_refuses_missing_approval_or_failed_matrix(self):
+        source = (ROOT / '.github/workflows/afl-native-reference.yml').read_text(encoding='utf-8')
+        qualify = workflow_text.jobs(source)['qualify']
+        step, = (step for step in workflow_text.steps(qualify)
+                 if 'Check receipt and package matches' in step[0])
+        recipe = workflow_text.block(step, 'run')
+        for native_result, lock, message in [
+            ('success', '', 'Missing AFL_REFERENCE_APPROVED_LOCK'),
+            ('failure', 'fixture-private-value', 'Native reference matrix failed'),
+        ]:
+            with self.subTest(native_result=native_result), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    ['bash', '-c', recipe], cwd=tmp, capture_output=True, text=True,
+                    env={'PATH': tmp, 'AF_REFERENCE_NATIVE_RESULT': native_result,
+                         'AF_REFERENCE_APPROVED_LOCK': lock}, executable=shutil.which('bash'))
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('fixture-private-value', result.stdout + result.stderr)
+                self.assertFalse((Path(tmp) / 'approved-afl.lock').exists())
+
+    def test_reconciler_workflow_checks_dedicated_configuration_before_github(self):
+        source = (ROOT / '.github/workflows/reconcile-checks.yml').read_text(encoding='utf-8')
+        job = workflow_text.jobs(source)['reconcile']
+        steps = [step for step in workflow_text.steps(job)
+                 if 'scripts/attempt-ledger.py reconcile' in '\n'.join(step)]
+        self.assertEqual(len(steps), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            event = root / 'event.json'
+            event.write_text('{}', encoding='utf-8')
+            output = root / 'output'
+            marker = root / 'api-called'
+            gh = root / 'gh'
+            gh.write_text('#!/bin/sh\n[ "$GH_TOKEN" = fixture-app ] || exit 9\n'
+                          'printf called > "$API_MARKER"\nprintf "[]\\n"\n', encoding='utf-8')
+            gh.chmod(0o700)
+            env = {
+                'PATH': os.pathsep.join((tmp, str(Path(sys.executable).parent), '/usr/bin', '/bin')),
+                'GITHUB_REPOSITORY': 'fixture/repo', 'GITHUB_EVENT_PATH': str(event),
+                'GITHUB_OUTPUT': str(output), 'EVENT_NAME': 'workflow_dispatch',
+                'INPUT_HEAD_SHA': '', 'API_MARKER': str(marker),
+                'GITHUB_TOKEN': 'fixture-default-token',
+            }
+            ready = {'GH_TOKEN': 'fixture-app', 'AF_RECONCILER_STATE_KEY': 'fixture-state-key',
+                     'AF_RECONCILER_APP_SLUG': 'fixture-reconciler'}
+            for index, step in enumerate(steps):
+                recipe = workflow_text.block(step, 'run')
+                for overrides, expected in [
+                    ({'GH_TOKEN': ''}, 'secrets.AF_RECONCILER_TOKEN'),
+                    ({'AF_RECONCILER_STATE_KEY': ''}, 'secrets.AF_RECONCILER_STATE_KEY'),
+                    ({'AF_RECONCILER_APP_SLUG': ''}, 'vars.AF_RECONCILER_APP_SLUG'),
+                    ({'AF_RECONCILER_APP_SLUG': 'github-actions'}, 'never github-actions'),
+                    ({'AF_RECONCILER_APP_ID': '15368'}, 'never github-actions'),
+                    ({'AF_RECONCILER_APP_ID': 'fixture-private-value'}, 'vars.AF_RECONCILER_APP_ID'),
+                    ({}, None),
+                    ({'AF_RECONCILER_APP_SLUG': '', 'AF_RECONCILER_APP_ID': '123'}, None),
+                ]:
+                    with self.subTest(step=index, overrides=overrides):
+                        marker.unlink(missing_ok=True)
+                        output.unlink(missing_ok=True)
+                        result = subprocess.run(
+                            ['bash', '-c', recipe], cwd=ROOT, capture_output=True, text=True,
+                            env={**env, **ready, **overrides})
+                        self.assertNotIn('fixture-private-value', result.stderr + result.stdout)
+                        if expected:
+                            self.assertNotEqual(result.returncode, 0, result)
+                            self.assertIn(expected, result.stderr)
+                            self.assertFalse(marker.exists() or output.exists())
+                        else:
+                            self.assertEqual(result.returncode, 0, result)
+                            self.assertTrue(marker.exists())
+                            if index == 0:
+                                self.assertEqual(output.read_text(), 'needs_verification=false\n')
 
     def test_afl_native_reference_determinism_and_no_auto_lock_mutation(self):
         afl_text = (ROOT / '.github/workflows/afl-native-reference.yml').read_text(encoding='utf-8')

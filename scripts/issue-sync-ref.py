@@ -2,6 +2,7 @@
 """Build, install and qualify the manifest-selected native reference extension offline."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -31,11 +32,29 @@ DARWIN_TEST = "confinement::tests::worker_profile_allows_page_size_but_denies_ar
 DARWIN_COMMAND = ["cargo", "test", "--locked", "-p", "af-extension", "--lib",
                   "--target", DARWIN, DARWIN_TEST, "--", "--exact", "--nocapture"]
 MAX_FILE = 32 * 1024 * 1024
+EVIDENCE_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, zipfile.BadZipFile)
+
+
+class ReferenceValidationError(ValueError):
+    """A diagnostic whose text is controlled by the reference verifier."""
 
 
 def require(condition, message):
     if not condition:
-        raise ValueError(message)
+        raise ReferenceValidationError(message)
+
+
+@contextmanager
+def diagnose(category):
+    """Report the failed check without displaying raw lock or artifact input."""
+    try:
+        yield
+    except ReferenceValidationError as error:
+        raise ReferenceValidationError(f"{category}: {error}") from None
+    except FileNotFoundError:
+        raise ReferenceValidationError(f"{category}: required file missing") from None
+    except EVIDENCE_ERRORS:
+        raise ReferenceValidationError(f"{category}: unreadable or malformed input") from None
 
 
 def digest(data):
@@ -323,7 +342,7 @@ def qualify(target, host, directory, revision):
         (directory / f"{name}.stdout").write_bytes(output)
         (directory / f"{name}.stderr").write_bytes(result.stderr)
         require(result.returncode == expectations[name],
-                f"{name} exited with {result.returncode}: {result.stderr!r}")
+                f"{name} exited with {result.returncode}; inspect its command evidence")
         return output
 
     qualified = False
@@ -409,27 +428,31 @@ def qualification_authority(manifest_path, lock_path):
         keys = ("kind", "os", "arch", "libc")
         key = {name: entry[name] for name in keys if name in entry}
         target = next((name for name in TARGETS if target_key(name) == key), None)
-        require(target is not None and target not in locked, "unexpected or repeated locked target")
+        require(target is not None, "unexpected locked target")
+        require(target not in locked, f"repeated locked target {target}")
         artifact = entry["bin_cas_sha256"]
         require(set(entry) == set(key) | {"bin_cas_sha256", "native_deps_cas"}
                 and entry["native_deps_cas"] == []
                 and re.fullmatch(r"sha256:[0-9a-f]{64}", artifact),
                 f"invalid locked artifact for {target}")
         locked[target] = artifact
-    require(locked.keys() == TARGETS.keys(), "approved lock omits a required target")
+    missing = TARGETS.keys() - locked.keys()
+    require(not missing, "approved lock omits required targets: " + ", ".join(sorted(missing)))
     return layouts, manifest_digest, locked
 
 
 def qualified_receipt(root, target, revision, layout, locked_digest):
     directory = root / f"stage5e-{target}"
-    receipt = unique_json(read_bounded(directory / "receipt.json"))
-    data = read_bounded(directory / "bundle.zip")
-    entry, files = bundle_contents(target, data, *layout)
+    with diagnose("bundle"):
+        data = read_bounded(directory / "bundle.zip")
+        entry, files = bundle_contents(target, data, *layout)
     require(digest(files[entry]) == locked_digest, "bundle worker differs from locked artifact")
     canonical = bundle_bytes({**files, "bundle.json": encoded(index(target, entry, files))})
     require(data == canonical, "bundle digest mismatch with canonical locked package")
     package_digest = digest(canonical)
-    require(encoded(receipt) == encoded({
+    with diagnose("restart evidence"):
+        restart_outputs = restart_evidence(directory)
+    expected_receipt = {
         "schema": "afl/reference-native-receipt@2",
         "revision": revision,
         "target": target,
@@ -437,35 +460,53 @@ def qualified_receipt(root, target, revision, layout, locked_digest):
         "worker_digest": locked_digest,
         "manifest_digest": digest(files["afl-ext.toml"]),
         "command_exits": command_expectations(target),
-        "restart_outputs": restart_evidence(directory),
+        "restart_outputs": restart_outputs,
         "qualified": True,
-    }), f"unqualified native receipt for {target}")
-    _, expected = rpc_requests()
-    require(matches_replies(read_bounded(directory / "rpc.stdout"), expected)
-            and list(replies(read_bounded(directory / "network.stdout"))) == [{"target": target}],
-            f"native stdout does not match receipt for {target}")
+    }
+    with diagnose("native receipt"):
+        receipt = unique_json(read_bounded(directory / "receipt.json"))
+        require(isinstance(receipt, dict) and receipt.keys() == expected_receipt.keys(),
+                "unexpected receipt fields")
+        mismatched = [key for key, expected in expected_receipt.items()
+                      if encoded(receipt[key]) != encoded(expected)]
+        require(not mismatched, "mismatched fields: " + ", ".join(mismatched))
+    with diagnose("RPC and network evidence"):
+        _, expected = rpc_requests()
+        require(matches_replies(read_bounded(directory / "rpc.stdout"), expected)
+                and list(replies(read_bounded(directory / "network.stdout"))) == [{"target": target}],
+                "native stdout does not match receipt")
     if target == DARWIN:
-        check_darwin_proof(directory, revision, package_digest)
+        with diagnose("Darwin confinement"):
+            check_darwin_proof(directory, revision, package_digest)
     elif TARGETS[target][0] == "windows":
-        require(matches_replies(read_bounded(directory / "native_windows.stdout"), [WINDOWS_PROBE]),
-                "missing native Windows proof")
+        with diagnose("Windows confinement"):
+            require(matches_replies(read_bounded(directory / "native_windows.stdout"), [WINDOWS_PROBE]),
+                    "missing native Windows proof")
 
 
 def aggregate(root, revision, output, manifest, lock, verifier):
     output.unlink(missing_ok=True)
     require(manifest is not None and lock is not None and verifier is not None,
             "aggregation requires --manifest, --lock and --verifier")
-    layouts, manifest_digest, authority = qualification_authority(manifest, lock)
+    with diagnose("reference approval (AFL_REFERENCE_APPROVED_LOCK and manifest)"):
+        layouts, manifest_digest, authority = qualification_authority(manifest, lock)
     expected_dirs = {f"stage5e-{target}" for target in authority}
-    require({path.name for path in root.glob("stage5e-*")} == expected_dirs,
-            "cross_os_claim_eligible=false: missing or unexpected target directory")
+    actual_dirs = {path.name for path in root.glob("stage5e-*") if path.is_dir()}
+    unexpected = sum(path.name not in expected_dirs for path in root.glob("stage5e-*"))
+    missing = sorted(target for target in authority if f"stage5e-{target}" not in actual_dirs)
     locked = []
     results = {}
     errors = []
+    if missing or unexpected:
+        errors.append("missing or unexpected target directory"
+                      f"; missing: {', '.join(missing) or 'none'}; unexpected: {unexpected}")
     for target, (os_name, _, _, mode) in TARGETS.items():
+        if target in missing:
+            continue
         try:
-            qualified_receipt(root, target, revision, layouts[target], authority[target])
-        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
+            with diagnose("target evidence"):
+                qualified_receipt(root, target, revision, layouts[target], authority[target])
+        except ReferenceValidationError as error:
             errors.append(f"{target}: {error}")
             continue
         locked.append({"target": target_key(target), "artifact_digest": authority[target],

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Selection, inventory, release binding, aggregation and evidence contracts, offline."""
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 import hashlib
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -5156,8 +5158,7 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         self.assertNotIn('GITHUB_TOKEN', reconcile_yml)
         self.assertNotIn('checks: write', reconcile_yml)
         self.assertIn('GH_TOKEN: ${{ secrets.AF_RECONCILER_TOKEN }}', reconcile_yml)
-        self.assertIn('secrets.AF_RECONCILER_TOKEN is required', reconcile_yml)
-        self.assertIn('secrets.AF_RECONCILER_STATE_KEY is required', reconcile_yml)
+        self.assertEqual(reconcile_yml.count('scripts/attempt-ledger.py reconcile'), 2)
 
         st = {
             'schema': al.CANDIDATE_GENERATION_SCHEMA, 'head_sha': sha,
@@ -5431,16 +5432,23 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
                 '  </testsuite>\n'
                 '</testsuites>\n'
             )
-            with mock.patch.object(gate, 'isolated_runner',
-                                   return_value=lambda _test, _sec: True):
-                strict_code = gate.settle_failures(
-                    gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'],
-                    run_dir, junit, strict_flakes=True, diagnostics_dir=out)
-                self.assertEqual(strict_code, 100)
-                non_strict_code = gate.settle_failures(
-                    gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'],
-                    run_dir, junit, strict_flakes=False, diagnostics_dir=out)
-                self.assertEqual(non_strict_code, 0)
+
+            def settle(strict):
+                diagnostics = io.StringIO()
+                with (redirect_stdout(diagnostics), redirect_stderr(diagnostics),
+                      mock.patch.dict(os.environ, {'AF_GATE_TEST_REPORT': str(root / 'fixture.jsonl')}),
+                      mock.patch.object(gate, 'isolated_runner',
+                                        return_value=lambda _test, _sec: True)):
+                    code = gate.settle_failures(
+                        gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'],
+                        run_dir, junit, strict_flakes=strict, diagnostics_dir=out)
+                self.assertIn(f'flaky: {self.held}', diagnostics.getvalue().splitlines())
+                self.assertEqual('strict-flakes: failing gate (exit 100)' in diagnostics.getvalue(),
+                                 strict)
+                return code
+
+            self.assertEqual(settle(strict=True), 100)
+            self.assertEqual(settle(strict=False), 0)
             # First-failure artifacts live under out/diagnostics/first-failure/, never out/*.xml.
             diag_junit = out / 'diagnostics' / 'first-failure' / 'junit.xml'
             diag_evidence = out / 'diagnostics' / 'first-failure' / 'flake-evidence.json'
@@ -5454,13 +5462,7 @@ class StrictFlakesAndOfflineIsolation(unittest.TestCase):
             self.assertEqual(len(reported['junit_runs']), 1)
             self.assertEqual(reported['classes']['uix']['count'], 2)
             # Re-verify strict evidence JSON payload structure.
-            with mock.patch.object(gate, 'isolated_runner',
-                                   return_value=lambda _test, _sec: True):
-                self.assertEqual(
-                    gate.settle_failures(gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'],
-                                         run_dir, junit, strict_flakes=True, diagnostics_dir=out),
-                    100,
-                )
+            self.assertEqual(settle(strict=True), 100)
             evidence = tc.read(diag_evidence)
             self.assertEqual(evidence['schema'], 'af.flake-evidence/1')
             self.assertTrue(evidence['strict_flakes'])
@@ -6804,6 +6806,111 @@ class ArchiveSharding(unittest.TestCase):
             }
         }
 
+    def test_build_archive_limits_perf_targets_after_auditing_full_default_inventory(self):
+        default = self.sample_inventory()
+        variants = {
+            'trace': ('af-contracts', 'perf_trace::feature_only',
+                      ['-p', 'af-contracts', '--lib'], 'af-contracts/perf-trace,af-contracts/perf-calibration'),
+            'calibration': ('af-runtime::perf_probe', 'calibration_build_feature_only',
+                            ['-p', 'af-runtime', '--test', 'perf_probe'], 'af-runtime/perf-calibration'),
+        }
+        cat = tc.catalog()
+        held_id = 'af-process e2e_one'
+        entry = {'state': 'quarantined', 'since': '2026-10-20', 'expires': '2026-11-03',
+                 'evidence': ['gate-flake-1']}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out = root / 'archive'
+            quarantine_path = root / 'quarantine.json'
+            tc.write(quarantine_path, {'schema': 'af.test-quarantine/1', 'tests': {held_id: entry}})
+            built_af = root / 'debug' / 'af'
+            built_af.parent.mkdir()
+            built_af.write_text('candidate af')
+            inventory_by_archive = {'af-tests.tar.zst': default}
+            for label, (binary, feature_only, _, _) in variants.items():
+                # The old workspace list adds feature-gated tests to the default suites.
+                workspace_list = copy.deepcopy(default)
+                suite = workspace_list['rust-suites'][binary]
+                suite['testcases'][feature_only] = {'ignored': False}
+                inventory_by_archive[f'af-tests-feature-{label}.tar.zst'] = {
+                    'rust-suites': {binary: suite},
+                }
+                held = tc.quarantine(cat, today=tc.dt.date(2026, 10, 20), value=tc.read(quarantine_path))
+                old_entries = tc.partition(workspace_list, cat=cat, held=held)
+                _, pattern = tc.FEATURE_SELECTORS[label]
+                old_selected = {(e['binary'], e['test']) for e in old_entries
+                                if e['binary'] == binary and pattern in e['test'] and not e['ignored']}
+                self.assertIn((binary, feature_only), old_selected)
+                self.assertEqual(tc.feature_archive_tests(
+                    inventory_by_archive[f'af-tests-feature-{label}.tar.zst'], label, cat, held),
+                    old_selected)
+
+            def cargo(command, *, check, cwd, stdout=None):
+                if command[1] == 'build':
+                    self.assertEqual(command, ['cargo', 'build', '--locked', '--bin', 'af'])
+                    return
+                archive = Path(command[command.index('--archive-file') + 1])
+                if command[2] == 'list':
+                    self.assertEqual(command, ['cargo', 'nextest', 'list', '--archive-file', str(archive),
+                                               '--workspace-remap', '.', '--message-format', 'json'])
+                    json.dump(inventory_by_archive[archive.name], stdout)
+                else:
+                    archive.write_bytes(archive.name.encode())
+
+            expected_commands = [['cargo', 'nextest', 'archive', '--workspace', '--locked',
+                                  '--archive-file', str(out / 'af-tests.tar.zst')]]
+            for label, (_, _, targets, features) in variants.items():
+                expected_commands.append(['cargo', 'nextest', 'archive', '--locked', *targets,
+                                          '--features', features, '--archive-file',
+                                          str(out / f'af-tests-feature-{label}.tar.zst')])
+
+            fast = tc.resolve(context='pr')
+            full = tc.resolve(['release:full'], 'pr')
+            with (mock.patch.object(tc, 'QUARANTINE', quarantine_path),
+                  mock.patch.dict(os.environ, {'CARGO_TARGET_DIR': str(root),
+                                               'AF_TEST_QUARANTINE_TODAY': '2026-10-20'}),
+                  mock.patch.object(tc, 'catalog', return_value=cat),
+                  mock.patch.object(tc.subprocess, 'run', side_effect=cargo) as run,
+                  mock.patch.object(tc.subprocess, 'check_output', return_value='rustc 1.88.0')):
+                for plan, expected in ((fast, expected_commands[:1]), (full, expected_commands)):
+                    with self.subTest(profile=plan['profile']):
+                        run.reset_mock()
+                        manifest, shards = tc.build_test_archive(plan, out, 'Linux')
+                        archives = [args[0] for args, _ in run.call_args_list if args[0][2] == 'archive']
+                        self.assertEqual(archives, expected)
+                        self.assertEqual(list(manifest['feature_archives']), list(variants) if plan == full else [])
+                        for label, metadata in manifest['feature_archives'].items():
+                            self.assertEqual(metadata['features'], variants[label][3])
+                        self.assertEqual(set(shards['classes']), set(plan['selected']))
+                        self.assertEqual(manifest['af_binary']['sha256'], tc.sha256_file(built_af))
+                        tc.verify_archive_manifest(out / 'archive-manifest.json', out, expected_plan=plan)
+
+                # The supported non-archive fallback still lists the full workspace per variant.
+                with mock.patch.object(tc.subprocess, 'run') as fallback:
+                    tc.build_inventory(full, 'perf', out, 'plan')
+                prefix = ['cargo', 'nextest', 'list', '--workspace', '--locked']
+                self.assertEqual([args[0] for args, _ in fallback.call_args_list], [
+                    prefix + flags + ['--message-format', 'json']
+                    for flags in ([], *(['--features', row[3]] for row in variants.values()))
+                ])
+
+                trace = inventory_by_archive['af-tests-feature-trace.tar.zst']
+                original_cases = trace['rust-suites']['af-contracts']['testcases']
+                for name, refusal in (('alpha', 'no runnable tests'),
+                                      ('perf_unclassified_as_perf', 'crosses the primary class')):
+                    with self.subTest(refusal=refusal):
+                        trace['rust-suites']['af-contracts']['testcases'] = {name: {'ignored': False}}
+                        with self.assertRaisesRegex(ValueError, refusal):
+                            tc.build_test_archive(full, out, 'Linux')
+                trace['rust-suites']['af-contracts']['testcases'] = original_cases
+
+                run.reset_mock()
+                del default['rust-suites']['af-process']['testcases']['e2e_one']
+                with self.assertRaisesRegex(ValueError, 'e2e_one: not in the test inventory'):
+                    tc.build_test_archive(full, out, 'Linux')
+                self.assertEqual([args[0] for args, _ in run.call_args_list if args[0][2] == 'archive'],
+                                 expected_commands[:1])
+
     def test_six_contexts_retain_e2e_on_release_pr_and_merge_group_and_include_perf_on_full(self):
         self.assertEqual(tc.resolve(context='pr')['selected'], ['functional', 'e2e', 'uix'])
         self.assertEqual(tc.resolve(context='release_pr')['selected'], ['functional', 'e2e', 'uix'])
@@ -7277,7 +7384,6 @@ class ArchiveSharding(unittest.TestCase):
     def test_verify_shards_checks_perf_feature_variants_and_python_fixtures_use_verified_override(self):
         plan = tc.resolve(['test:perf'], 'pr', self.sha)
         raw_inventory = self.sample_inventory()
-        entries = tc.partition(raw_inventory)
         trace_inv = {
             'rust-suites': {
                 'af-contracts': {
@@ -7292,8 +7398,16 @@ class ArchiveSharding(unittest.TestCase):
                 },
             },
         }
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(tc, 'QUARANTINE', Path(tmp) / 'quarantine.json'),
+              mock.patch.dict(os.environ, {'AF_TEST_QUARANTINE_TODAY': '2026-10-20'})):
+            root = Path(tmp).resolve()
+            quarantine_path = root / 'quarantine.json'
+            tc.write(quarantine_path, {'schema': 'af.test-quarantine/1', 'tests': {
+                'af-process e2e_one': {'state': 'quarantined', 'since': '2026-10-20',
+                                       'expires': '2026-11-03', 'evidence': ['gate-flake-1']},
+            }})
+            entries = tc.partition(raw_inventory)
             list_path = root / 'archive/nextest-list.json'
             trace_list_path = root / 'archive/feature-trace-list.json'
             cal_list_path = root / 'archive/feature-calibration-list.json'
@@ -7322,6 +7436,17 @@ class ArchiveSharding(unittest.TestCase):
                     },
                 },
             }
+            for key in ('archive', 'af_binary'):
+                entry = fake_manifest[key]
+                path = list_path.parent / entry['path']
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(key.encode())
+                entry['sha256'] = tc.sha256_file(path)
+            for label, metadata in fake_manifest['feature_archives'].items():
+                path = list_path.parent / metadata['archive']['path']
+                path.write_bytes(label.encode())
+                metadata['archive']['sha256'] = tc.sha256_file(path)
+            af_sha = fake_manifest['af_binary']['sha256']
             manifest_path = root / 'archive/archive-manifest.json'
             tc.write(manifest_path, fake_manifest)
             shard_plan = tc.build_shard_plan(
@@ -7352,7 +7477,7 @@ class ArchiveSharding(unittest.TestCase):
                     'shard_count': 1,
                     'shard_plan_sha256': sp_sha,
                     'manifest_sha256': shard['manifest_sha256'],
-                    'executable_sha256': '1' * 64,
+                    'executable_sha256': af_sha,
                     'observed_tests': shard['tests'],
                     'feature_variants': feat_map,
                     'status': 'success',
@@ -7371,6 +7496,53 @@ class ArchiveSharding(unittest.TestCase):
 
             write_good_perf()
             tc.verify_shards(plan, root, ['Linux'])
+
+            junit = root / 'nextest/store/ci/junit.xml'
+            junit.parent.mkdir(parents=True)
+            fake_junit = {f'feature-{label}': (sdir / f'feature-{label}.xml').read_text() for label in feat_map}
+            fake_junit['rust-perf-shard-0'] = (sdir / 'rust.xml').read_text()
+            selectors = {f'feature-{label}': expression for label, _, expression in tc.PERF_VARIANTS}
+
+            def run_with_junit(command, label, stage='tests', *, env):
+                self.assertEqual(env['AF_TEST_BIN_SHA256'], af_sha)
+                if label in selectors:
+                    self.assertEqual(Path(command[-1]).read_text(), selectors[label])
+                if label in fake_junit:
+                    junit.write_text(fake_junit[label])
+
+            with (mock.patch.object(tc, 'call', side_effect=run_with_junit),
+                  mock.patch.dict(os.environ, {'AF_GATE_NEXTEST_RUN': str(root / 'nextest')})):
+                receipt = tc.run_shard(plan, 'perf', 0, sdir, 1, archive_dir=list_path.parent)
+                self.assertEqual(receipt['feature_variants'], feat_map)
+                tc.verify_shards(plan, root, ['Linux'])
+
+                trace_list_path.write_text('{}')
+                with self.assertRaisesRegex(ValueError, 'digest mismatch for feature-trace-inventory'):
+                    tc.run_shard(plan, 'perf', 0, sdir, 1, archive_dir=list_path.parent)
+                with self.assertRaisesRegex(ValueError, 'feature-trace inventory digest mismatch'):
+                    tc.verify_shards(plan, root, ['Linux'])
+                write_good_perf()
+
+                wrong_features = copy.deepcopy(fake_manifest)
+                wrong_features['feature_archives']['trace']['features'] = 'af-contracts/perf-trace'
+                tc.write(manifest_path, wrong_features)
+                tc.write(sp_path, {**shard_plan, 'archive_manifest_sha256': tc.sha256_file(manifest_path)})
+                with self.assertRaisesRegex(ValueError, 'invalid feature-trace metadata'):
+                    tc.run_shard(plan, 'perf', 0, sdir, 1, archive_dir=list_path.parent)
+                with self.assertRaisesRegex(ValueError, 'invalid feature-trace metadata'):
+                    tc.verify_shards(plan, root, ['Linux'])
+                write_good_perf()
+
+                fake_junit['feature-trace'] = '<testsuites/>'
+                with self.assertRaisesRegex(ValueError, 'feature-trace: execution inventory mismatch'):
+                    tc.run_shard(plan, 'perf', 0, sdir, 1, archive_dir=list_path.parent)
+                self.assertFalse((sdir / 'shard-receipt.json').exists())
+                write_good_perf()
+
+            (sdir / 'feature-trace.xml').write_text('<testsuites/>')
+            with self.assertRaisesRegex(ValueError, 'feature-trace.xml disagrees with receipt'):
+                tc.verify_shards(plan, root, ['Linux'])
+            write_good_perf()
 
             # Missing feature JUnit XML fails closed.
             (sdir / 'feature-trace.xml').unlink()
@@ -7402,7 +7574,7 @@ class ArchiveSharding(unittest.TestCase):
                 'shard_count': 1,
                 'shard_plan_sha256': tc.sha256_file(sp_path),
                 'manifest_sha256': s0['manifest_sha256'],
-                'executable_sha256': '1' * 64,
+                'executable_sha256': af_sha,
                 'observed_tests': s0['tests'],
                 'feature_variants': {'trace': feat_map['trace']},
                 'status': 'success',
