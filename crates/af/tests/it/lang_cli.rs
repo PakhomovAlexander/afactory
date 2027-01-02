@@ -1,3 +1,6 @@
+#[path = "lang_cli/tool_cases.rs"]
+mod tool_cases;
+
 #[path = "lang_cli/trust_cases.rs"]
 mod trust_cases;
 
@@ -358,6 +361,10 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
         ("af lang check", Some(json!([]))),
         ("af lang compile", Some(json!([]))),
         ("af lang test", Some(json!([]))),
+        ("af lang tools", None),
+        ("af lang tools list", Some(json!([]))),
+        ("af lang tools inspect", Some(json!([]))),
+        ("af lang tools plan", Some(json!([]))),
         ("af lang dev", Some(json!([]))),
         ("af lang explain", Some(json!([]))),
         ("af lang help", Some(json!([]))),
@@ -448,6 +455,33 @@ fn generated_reference_lists_the_offline_commands_and_their_effects() {
             json!({"tokens": tokens, "charges_when": null, "writes": writes, "human": human})
         });
         assert_eq!(command["effects"], effects, "{name}");
+    }
+    let tools = help(&["help", "lang", "tools", "--json"]);
+    assert_eq!(tools["scope"], "af lang tools");
+    assert_eq!(
+        tools["commands"][0]["subcommands"],
+        json!(["list", "inspect", "plan"])
+    );
+    for (index, name, field, required, takes_value) in [
+        (1, "locked", "long", true, false),
+        (2, "operation", "name", true, true),
+        (3, "file", "name", true, true),
+        (3, "env", "long", false, true),
+        (3, "migration-preview", "long", false, true),
+    ] {
+        let value = if field == "long" {
+            format!("--{name}")
+        } else {
+            name.to_owned()
+        };
+        let arg = tools["commands"][index]["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|argument| argument[field] == value)
+            .unwrap_or_else(|| panic!("missing tool argument {name}"));
+        assert_eq!(arg["required"], required, "{name}");
+        assert_eq!(arg["takes_value"], takes_value, "{name}");
     }
 }
 
@@ -548,6 +582,16 @@ fn run_in_offline_directory(dir: &std::path::Path, args: &[&str]) -> std::proces
         .args(args)
         .output()
         .unwrap()
+}
+
+fn assert_workflow_lock_reproduces(root: &std::path::Path, source: &str) {
+    let lock = root.join(source).with_file_name("afl.lock");
+    let committed = std::fs::read(&lock).unwrap();
+    success(run_in_offline_directory(root, &["pkg", "lock", source]));
+    assert!(
+        std::fs::read(lock).unwrap() == committed,
+        "{source}: shipped afl.lock differs from the candidate compiler's output"
+    );
 }
 
 fn sim_fixtures() -> PathBuf {
@@ -1236,6 +1280,7 @@ fn design_astra_kimi_requires_two_challenges_on_the_same_draft() {
     std::fs::write(root.join("design.afl.sim.json"), suite).unwrap();
     std::fs::write(root.join("afl.lock"), lock).unwrap();
     success(run_in_offline_directory(root, &["check", "design.afl"]));
+    assert_workflow_lock_reproduces(root, "design.afl");
     let report: Value = serde_json::from_str(&success(run_in_offline_directory(
         root,
         &["test", "--json", "design.afl"],
@@ -1628,11 +1673,7 @@ fn backlog_triage_workflows_check_compile_and_simulate_deterministically() {
             assert_eq!(call["operands"]["accepts"], serde_json::json!([]));
             assert_eq!(call["operands"]["tools"], serde_json::json!([]));
         }
-        success(run_in_offline_directory(root, &["pkg", "lock", source]));
-        assert_eq!(
-            std::fs::read_to_string(root.join("afl.lock")).unwrap(),
-            lock
-        );
+        assert_workflow_lock_reproduces(root, source);
 
         let run = || {
             let output = success(run_in_offline_directory(root, &["test", "--json", source]));
@@ -1754,6 +1795,7 @@ fn anomaly_guardian_workflows_check_compile_and_simulate() {
             );
         }
         success(run_in_offline_directory(dir.path(), &["check", source]));
+        assert_workflow_lock_reproduces(dir.path(), source);
         let compiled: Value = serde_json::from_str(&success(run_in_offline_directory(
             dir.path(),
             &["compile", source],
@@ -1876,6 +1918,7 @@ fn implementation_and_bugfix_workflows_check_compile_and_simulate() {
         valid(&lock_schema, &serde_json::from_str(lock).unwrap());
 
         success(run_in_offline_directory(dir.path(), &["check", path]));
+        assert_workflow_lock_reproduces(dir.path(), path);
         let compilation = success(run_in_offline_directory(dir.path(), &["compile", path]));
         valid(
             &compilation_schema,
@@ -2039,12 +2082,8 @@ fn perf_research_workflows_verify_and_simulate() {
         }
         let lock = std::fs::read(fixture.join("afl.lock")).unwrap();
         valid(&lock_schema, &serde_json::from_slice(&lock).unwrap());
-        success(run_in_offline_directory(root, &["pkg", "lock", &source]));
-        assert_eq!(
-            std::fs::read(root.join("afl.lock")).unwrap(),
-            lock,
-            "{name}"
-        );
+        std::fs::write(root.join("afl.lock"), lock).unwrap();
+        assert_workflow_lock_reproduces(root, &source);
 
         success(run_in_offline_directory(root, &["check", &source]));
         let compiled = success(run_in_offline_directory(root, &["compile", &source]));

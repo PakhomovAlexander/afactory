@@ -1610,23 +1610,24 @@ mod tests {
             json!({"executive_summary": "Plan", "steps": [], "risks": []}),
             json!({"approved": true, "blocking_gaps": [], "feedback": "Verified"}),
         ];
-        for removed in [
-            None,
-            Some((0, "")),
-            Some((1, "")),
-            Some((0, "    tools: []\n")),
-            Some((1, "    tools: []\n")),
+        for (remove_draft, remove_audit, replacement) in [
+            (false, false, ""),
+            (true, false, ""),
+            (false, true, ""),
+            (true, true, ""),
+            (true, false, "    tools: []\n"),
+            (false, true, "    tools: []\n"),
         ] {
-            let input = removed.map_or_else(
-                || source.to_owned(),
-                |(index, replacement)| {
-                    let site = sites[index].0;
-                    source.replace(
+            let removed = [remove_draft, remove_audit];
+            let mut input = source.to_owned();
+            for ((site, _, _, _), remove) in sites.into_iter().zip(removed) {
+                if remove {
+                    input = input.replace(
                         &format!("    tools: [{site}_list, {site}_read, {site}_search]\n"),
                         replacement,
-                    )
-                },
-            );
+                    );
+                }
+            }
             let ir = afl_ir::compile("oneshot-readonly-codebase-plan.afl", &input)
                 .unwrap()
                 .ir;
@@ -1655,7 +1656,7 @@ mod tests {
                     operands["accepts"],
                     json!([LIST_FILES_TOOL, READ_FILE_TOOL, SEARCH_TOOL])
                 );
-                let unauthorized = removed.is_some_and(|(removed, _)| removed == index);
+                let unauthorized = removed[index];
                 let selected: &[Value] = if unauthorized { &[] } else { &expected_tools };
                 assert_eq!(tools, selected);
                 let mut inspected = false;

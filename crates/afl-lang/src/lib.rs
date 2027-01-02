@@ -56,5 +56,10 @@ impl std::error::Error for Diagnostic {}
 
 /// Parse the full AFL 1 input, including workflow bodies and deferred syntax.
 pub fn parse(source: &str) -> Result<ast::Program<'_>, Diagnostic> {
-    parser::parse(lex(source)?)
+    parser::parse(lex(source)?, false)
+}
+
+/// Parse earlier tool-list syntax for source comparison only.
+pub fn parse_legacy_tool_preview(source: &str) -> Result<ast::Program<'_>, Diagnostic> {
+    parser::parse(lex(source)?, true)
 }

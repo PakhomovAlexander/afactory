@@ -6,7 +6,10 @@ use std::{
     fmt,
 };
 
-use afl_ir::{Ir, SourceMap, package::Closure};
+use afl_ir::{
+    Compilation, Ir, SourceMap,
+    package::{self, Closure, LoadError, LoadedSource},
+};
 use serde::{
     Deserialize, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -36,6 +39,50 @@ impl Input<'_> {
         serde_json::from_str::<UniqueMembers>(bytes)?;
         serde_json::from_str(bytes)
     }
+
+    pub(super) fn check_lowering(&self, compiled: &Compilation) -> Result<(), &'static str> {
+        if self.ir != compiled.ir {
+            return Err("IR does not match verified identity lowering of the embedded source");
+        }
+        if self.source_map != compiled.source_map {
+            return Err("IR source map does not match the verified source spans");
+        }
+        Ok(())
+    }
+}
+
+pub(super) enum TransportError {
+    Invalid(String),
+    Package(LoadError),
+}
+
+pub(super) fn load_transport(bytes: &str) -> Result<(Input<'_>, LoadedSource), TransportError> {
+    use TransportError::Invalid;
+
+    let mut artifact =
+        Input::parse(bytes).map_err(|error| Invalid(format!("invalid compiled input: {error}")))?;
+    if artifact.schema != SCHEMA {
+        return Err(Invalid(format!("expected {SCHEMA}")));
+    }
+    artifact.ir.check_identity().map_err(Invalid)?;
+    if artifact.source_map.schema != "afl/sourcemap@1"
+        || artifact.source_map.ir_digest != artifact.ir.ir_digest
+    {
+        return Err(Invalid("IR source map does not identify this IR".into()));
+    }
+    if artifact.source_map.source_digest != afl_ir::source_digest(&artifact.source) {
+        return Err(Invalid(
+            "embedded AFL source does not match the source map digest".into(),
+        ));
+    }
+    let loaded = package::load_embedded(
+        std::mem::take(&mut artifact.source).into_owned(),
+        &artifact.closure_digest,
+        &artifact.closure,
+        std::mem::take(&mut artifact.package_files).into_owned(),
+    )
+    .map_err(TransportError::Package)?;
+    Ok((artifact, loaded))
 }
 
 fn closed_closure<'a, 'de, D: de::Deserializer<'de>>(

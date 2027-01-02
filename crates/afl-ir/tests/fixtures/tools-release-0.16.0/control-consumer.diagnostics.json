@@ -1,0 +1,21 @@
+{
+  "schema": "afl/diagnostics@1",
+  "source_digest": "sha256:7c9d84172ac4f028e7f0afdb33763c0d5de98e5eb86cda6c226d62e7fbde36a6",
+  "error_count": 1,
+  "warning_count": 0,
+  "diagnostics": [
+    {
+      "code": "E0102",
+      "severity": "error",
+      "message": "unresolved RC1 package selector",
+      "primary_span": {
+        "file": "control-consumer.afl",
+        "line": 3,
+        "col": 8,
+        "byte_start": 14,
+        "byte_end": 31
+      },
+      "fixes": []
+    }
+  ]
+}

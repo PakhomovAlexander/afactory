@@ -35,6 +35,7 @@ mod host;
 mod local_git;
 pub(crate) mod oneshot;
 mod provider;
+pub(super) use provider::implementer;
 pub(crate) mod provider_profiles;
 mod publication;
 mod readonly_connectors;

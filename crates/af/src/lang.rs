@@ -20,6 +20,7 @@ mod otlp;
 mod run_report;
 mod scaffold;
 mod simulation;
+mod tools;
 mod trust;
 mod watch;
 mod worker;
@@ -41,6 +42,11 @@ pub(crate) enum Command {
     Compile(SourceArgs),
     /// Run AFL simulation suites offline
     Test(simulation::TestArgs),
+    /// Inspect offline agent tool authority
+    Tools {
+        #[command(subcommand)]
+        command: tools::Command,
+    },
     /// Verify source and run its neighboring simulation suite
     Dev {
         /// AFL source file with a neighboring .afl.sim.json suite
@@ -268,6 +274,7 @@ pub(crate) fn run(command: &Command) -> i32 {
             deferred(&args.arg, args.json, feature, "Stage 5")
         }
         Command::Compile(args) => verify(args, "compile"),
+        Command::Tools { command } => tools::run(command),
         Command::OpenPr(args) => run_report::open_pr(args),
         Command::Merge(args) => run_report::merge(args),
         Command::RunReport { command } => run_report::run(command),
@@ -486,32 +493,12 @@ fn verify_ir(args: &SourceArgs, verb: &str, trust: Option<&VerifiedTrust>) -> i3
         }
     };
     let invalid = |message| invalid_ir(args, &bytes, message);
-    let mut artifact = match compiled::Input::parse(&bytes) {
-        Ok(artifact) => artifact,
-        Err(error) => return invalid(format!("invalid compiled input: {error}")),
-    };
-    if artifact.schema != compiled::SCHEMA {
-        return invalid(format!("expected {}", compiled::SCHEMA));
-    }
-    if let Err(error) = artifact.ir.check_identity() {
-        return invalid(error);
-    }
-    if artifact.source_map.schema != "afl/sourcemap@1"
-        || artifact.source_map.ir_digest != artifact.ir.ir_digest
-    {
-        return invalid("IR source map does not identify this IR".into());
-    }
-    if artifact.source_map.source_digest != afl_ir::source_digest(&artifact.source) {
-        return invalid("embedded AFL source does not match the source map digest".into());
-    }
-    let loaded = match package::load_embedded(
-        std::mem::take(&mut artifact.source).into_owned(),
-        &artifact.closure_digest,
-        &artifact.closure,
-        std::mem::take(&mut artifact.package_files).into_owned(),
-    ) {
-        Ok(loaded) => loaded,
-        Err(error) => return load_error(verb, &args.file, args.json, error),
+    let (artifact, loaded) = match compiled::load_transport(&bytes) {
+        Ok(result) => result,
+        Err(compiled::TransportError::Invalid(message)) => return invalid(message),
+        Err(compiled::TransportError::Package(error)) => {
+            return load_error(verb, &args.file, args.json, error);
+        }
     };
     let file = args.file.to_string_lossy();
     verify_loaded(
@@ -545,21 +532,10 @@ fn verify_loaded(
         Ok(compiled) => compiled,
         Err(diagnostics) => return emit_diagnostics(&diagnostics, args.json),
     };
-    if let Some((artifact, bytes)) = expected {
-        if artifact.ir != compiled.ir {
-            return invalid_ir(
-                args,
-                bytes,
-                "IR does not match verified identity lowering of the embedded source".into(),
-            );
-        }
-        if artifact.source_map != compiled.source_map {
-            return invalid_ir(
-                args,
-                bytes,
-                "IR source map does not match the verified source spans".into(),
-            );
-        }
+    if let Some((artifact, bytes)) = expected
+        && let Err(message) = artifact.check_lowering(&compiled)
+    {
+        return invalid_ir(args, bytes, message.into());
     }
     if let Some(trust) = trust
         && let Err(error) = trust.check_program(&compiled.ir, allowed_repos.as_deref())

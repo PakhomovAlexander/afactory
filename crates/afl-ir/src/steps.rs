@@ -21,7 +21,7 @@ pub(crate) const TIMING: &[&str] = &[
     "suspend_timeout",
     "execution_mode",
 ];
-const AGENT_PROPS: &[&str] = &[
+pub(crate) const AGENT_PROPS: &[&str] = &[
     "provider",
     "model",
     "role",
@@ -1337,7 +1337,9 @@ impl<'s> Compiler<'s> {
         };
         let specific = properties(&agent.properties)?;
         only(&specific, AGENT_PROPS)?;
-        if let Some(expr) = specific.get("tools") {
+        if self.legacy_tools.is_none()
+            && let Some(expr) = specific.get("tools")
+        {
             if !self.tools_selected
                 && !matches!(&expr.kind, ExpressionKind::List(items) if items.is_empty())
             {
@@ -1463,7 +1465,11 @@ impl<'s> Compiler<'s> {
                 "accepts belongs on the agent declaration",
             ));
         }
-        let tools = self.tool_choices(path, run.get("tools").copied())?;
+        let tools = if self.legacy_tools.is_some() {
+            Vec::new()
+        } else {
+            self.tool_choices(path, run.get("tools").copied())?
+        };
         let agent_name = required(&run, "agent", span, "E0201")?;
         let name = name_value(agent_name)?;
         let mut prefix = path.rsplit_once('/').map_or("", |(prefix, _)| prefix);
@@ -1488,6 +1494,9 @@ impl<'s> Compiler<'s> {
                     tool.operation
                 ),
             ));
+        }
+        if self.legacy_tools.is_some() {
+            self.capture_legacy_call(path, agent, &run);
         }
         props.extend(run);
         let schema = self.result_schema(required(&props, "result_schema", span, "E0201")?)?;

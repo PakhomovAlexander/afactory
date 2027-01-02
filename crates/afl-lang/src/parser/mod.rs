@@ -7,13 +7,14 @@ use crate::{Diagnostic, DiagnosticKind, Span, Token, TokenKind::*};
 
 type Result<T> = std::result::Result<T, Diagnostic>;
 
-pub(super) fn parse(tokens: Vec<Token<'_>>) -> Result<Program<'_>> {
+pub(super) fn parse(tokens: Vec<Token<'_>>, legacy_tool_preview: bool) -> Result<Program<'_>> {
     Parser {
         tokens,
         cursor: 0,
         depth: 0,
         deferred: Vec::new(),
         tools_selected: false,
+        legacy_tool_preview,
     }
     .program()
 }
@@ -24,6 +25,7 @@ struct Parser<'s> {
     depth: usize,
     deferred: Vec<Node<DeferredFeature>>,
     tools_selected: bool,
+    legacy_tool_preview: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -169,7 +171,7 @@ impl<'s> Parser<'s> {
     }
 
     fn require_tool_contract(&self, prop: &PropertyKind<'_>) -> Result<()> {
-        if !self.tools_selected
+        if !(self.tools_selected || self.legacy_tool_preview && prop.name.kind == "tools")
             && (prop.name.kind == "accepts"
                 || prop.name.kind == "tools"
                     && !matches!(&prop.value.kind, ExpressionKind::List(entries) if entries.is_empty()))
@@ -301,7 +303,7 @@ impl<'s> Parser<'s> {
         let properties = self.properties(LBrace, RBrace, false)?;
         for prop in &properties {
             self.require_tool_contract(&prop.kind)?;
-            if prop.kind.name.kind == "tools" {
+            if prop.kind.name.kind == "tools" && !self.legacy_tool_preview {
                 return Err(Diagnostic {
                     kind: DiagnosticKind::AgentToolDeclaration,
                     span: prop.kind.name.span,
