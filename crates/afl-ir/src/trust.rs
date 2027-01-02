@@ -126,6 +126,48 @@ struct PackagePolicy {
     allowed_attestations: BTreeSet<String>,
 }
 
+const TRUST_V1_SCHEMA: &str = "afl-trust/1";
+const TRUST_V2_SCHEMA: &str = "afl-trust/2";
+const TRUST_V2_DOMAIN: &[u8] = b"af:trust:v2\0";
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollingBudgetPolicy {
+    pub window_secs: u64,
+    pub max_runs: u64,
+    pub max_tokens: u64,
+    pub max_cost_microusd: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CircuitBreakerPolicy {
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub consecutive_rollbacks: u32,
+    pub pause_secs: u64,
+    #[serde(default = "default_true")]
+    pub notify_owner: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StandingAutonomyGrant {
+    pub repositories: BTreeSet<String>,
+    pub allowed_ops: BTreeSet<String>,
+    pub ring0_protected_paths: BTreeSet<String>,
+    pub allow_auto_merge: bool,
+    #[serde(default)]
+    pub allow_ring1_self_edit: bool,
+    pub rolling_budget: RollingBudgetPolicy,
+    pub circuit_breaker: CircuitBreakerPolicy,
+    pub max_token_ttl_secs: u64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantDelegation {
@@ -155,6 +197,9 @@ struct Body {
     // An absent or empty map has no grant authority and keeps the no-grants preimage.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     grants: BTreeMap<String, BTreeMap<String, GrantDelegation>>,
+    // Standing Autonomy Grants are permitted strictly on afl-trust/2 (ADR-0145).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    standing_autonomy: BTreeMap<String, StandingAutonomyGrant>,
 }
 
 pub struct VerifiedTrust {
@@ -182,7 +227,8 @@ enum RepositoryCaptureSchema {
 }
 
 impl VerifiedTrust {
-    /// Return the canonical body used by both signature roles.
+    /// Return the canonical signing preimage used by both signature roles.
+    /// `afl-trust/1` uses raw JCS bytes; `afl-trust/2` domain-separates with `af:trust:v2\0`.
     pub fn signing_bytes(text: &str) -> Result<Vec<u8>> {
         let mut table: toml::Table = toml::from_str(text).map_err(|err| err.to_string())?;
         table.remove("root_signatures");
@@ -190,7 +236,7 @@ impl VerifiedTrust {
         let body: Body = table
             .try_into()
             .map_err(|err: toml::de::Error| err.to_string())?;
-        canonical(&body)
+        signing_preimage(&body)
     }
 
     pub fn verify(
@@ -215,13 +261,17 @@ impl VerifiedTrust {
         let expiry = chrono::DateTime::parse_from_rfc3339(&body.expires_at)
             .map_err(|_| "invalid trust expiry")?
             .timestamp_millis();
-        if body.schema != "afl-trust/1" || body.serial <= 0 || body.serial < anchor.minimum_serial {
+        let supported_schema = matches!(body.schema.as_str(), TRUST_V1_SCHEMA | TRUST_V2_SCHEMA);
+        if !supported_schema || body.serial <= 0 || body.serial < anchor.minimum_serial {
             return Err("invalid trust version or serial".into());
+        }
+        if body.schema == TRUST_V1_SCHEMA && !body.standing_autonomy.is_empty() {
+            return Err("standing_autonomy requires afl-trust/2".into());
         }
         if now_ms < 0 || now_ms >= expiry {
             return Err("trust document expired".into());
         }
-        let bytes = canonical(&body)?;
+        let bytes = signing_preimage(&body)?;
         if anchor
             .roots
             .keys
@@ -254,6 +304,22 @@ impl VerifiedTrust {
     pub fn with_host_repository_captures(mut self, captures: Vec<RepositoryCapture>) -> Self {
         self.simulation_repositories = captures;
         self
+    }
+
+    pub fn schema(&self) -> &str {
+        &self.body.schema
+    }
+
+    pub fn serial(&self) -> i64 {
+        self.body.serial
+    }
+
+    pub fn document_digest(&self) -> &str {
+        &self.document_digest
+    }
+
+    pub fn standing_autonomy(&self, workflow: &str) -> Option<&StandingAutonomyGrant> {
+        self.body.standing_autonomy.get(workflow)
     }
 
     pub fn grant_delegation(&self, workflow: &str, name: &str) -> Option<&GrantDelegation> {
@@ -823,6 +889,45 @@ fn verify_directory(
     for ceiling in body.packages.values() {
         check_paths(&ceiling.protected_paths)?;
     }
+    for (workflow_id, grant) in &body.standing_autonomy {
+        let Some(policy) = body.workflows.get(workflow_id) else {
+            return Err(format!(
+                "standing_autonomy workflow `{workflow_id}` is outside signed workflows"
+            ));
+        };
+        if grant.repositories.is_empty()
+            || !grant.repositories.is_subset(&policy.repositories)
+            || grant.allowed_ops.is_empty()
+            || !grant.allowed_ops.is_subset(&policy.allowed_ops)
+            || grant.ring0_protected_paths.is_empty()
+        {
+            return Err(format!(
+                "invalid standing_autonomy scope or ring0_protected_paths for `{workflow_id}`"
+            ));
+        }
+        check_paths(&grant.ring0_protected_paths)?;
+        let budget = &grant.rolling_budget;
+        if budget.window_secs == 0
+            || budget.max_runs == 0
+            || budget.max_tokens == 0
+            || budget.max_cost_microusd == 0
+        {
+            return Err(format!(
+                "standing_autonomy rolling_budget must be strictly positive for `{workflow_id}`"
+            ));
+        }
+        if grant.circuit_breaker.consecutive_failures == 0 || grant.circuit_breaker.pause_secs == 0
+        {
+            return Err(format!(
+                "standing_autonomy circuit_breaker must be strictly positive for `{workflow_id}`"
+            ));
+        }
+        if grant.max_token_ttl_secs == 0 || grant.max_token_ttl_secs > 3600 {
+            return Err(format!(
+                "standing_autonomy max_token_ttl_secs must be within 1..=3600 for `{workflow_id}`"
+            ));
+        }
+    }
     Ok(body
         .owners
         .iter()
@@ -853,6 +958,18 @@ fn check_paths(patterns: &BTreeSet<String>) -> Result<()> {
         path_glob(pattern)?;
     }
     Ok(())
+}
+
+fn signing_preimage(body: &Body) -> Result<Vec<u8>> {
+    let jcs = canonical(body)?;
+    if body.schema == TRUST_V2_SCHEMA {
+        let mut out = Vec::with_capacity(TRUST_V2_DOMAIN.len() + jcs.len());
+        out.extend_from_slice(TRUST_V2_DOMAIN);
+        out.extend_from_slice(&jcs);
+        Ok(out)
+    } else {
+        Ok(jcs)
+    }
 }
 
 /// The trust wire body contains only integral JSON numbers. JCS uses
@@ -1084,6 +1201,7 @@ mod tests {
                 packages,
                 workflows,
                 grants: BTreeMap::new(),
+                standing_autonomy: BTreeMap::new(),
             },
             document_digest:
                 "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),

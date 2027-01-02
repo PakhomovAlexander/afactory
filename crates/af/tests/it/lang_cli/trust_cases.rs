@@ -42,7 +42,7 @@ pub(super) fn rehash_ir(artifact: &mut Value) {
 }
 
 pub(super) struct TrustFixture {
-    root: ed25519_dalek::SigningKey,
+    pub(super) root: ed25519_dalek::SigningKey,
     pub(super) admin: ed25519_dalek::SigningKey,
     pub(super) owner: ed25519_dalek::SigningKey,
 }

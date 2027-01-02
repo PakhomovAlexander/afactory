@@ -145,3 +145,95 @@ fn offline_trust_accepts_host_admission_with_execution_and_cluster_sections() {
         ],
     ));
 }
+
+#[test]
+fn offline_trust_v2_authenticates_standing_autonomy_and_v1_rejects_it() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::Signer as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let fixture = TrustFixture::new();
+    let host = root.join("host.toml");
+    std::fs::write(&host, fixture.host("", &fixture.admin)).unwrap();
+    std::fs::write(root.join("quick.afl"), QUICKSTART).unwrap();
+    std::fs::write(
+        root.join("policy.toml"),
+        "schema = \"afl/policy@9\"\nallowed_repos = ['example/test-only']\n",
+    )
+    .unwrap();
+
+    let standing_section = r#"
+[standing_autonomy.quick_pr_check]
+repositories = ["example/test-only"]
+allowed_ops = ["@af/git@1.merge@1"]
+ring0_protected_paths = [".af/trust.toml", ".github/workflows/**"]
+allow_auto_merge = true
+max_token_ttl_secs = 900
+[standing_autonomy.quick_pr_check.rolling_budget]
+window_secs = 3600
+max_runs = 10
+max_tokens = 500000
+max_cost_microusd = 5000000
+[standing_autonomy.quick_pr_check.circuit_breaker]
+consecutive_failures = 3
+consecutive_rollbacks = 1
+pause_secs = 1800
+notify_owner = true
+"#;
+
+    let v2_body = format!(
+        "{}{standing_section}",
+        fixture
+            .body()
+            .replace("schema = \"afl-trust/1\"", "schema = \"afl-trust/2\"")
+    );
+    let v2_bytes = afl_ir::trust::VerifiedTrust::signing_bytes(&v2_body).unwrap();
+    assert!(v2_bytes.starts_with(b"af:trust:v2\0"));
+    let sign = |key: &ed25519_dalek::SigningKey, bytes: &[u8]| {
+        URL_SAFE_NO_PAD.encode(key.sign(bytes).to_bytes())
+    };
+    let signed_v2 = format!(
+        "root_signatures = [{{signer = \"test_root\", signature = \"ed25519:{}\"}}]\npolicy_admin_signatures = [{{signer = \"test_admin\", signature = \"ed25519:{}\"}}]\n{v2_body}",
+        sign(&fixture.root, &v2_bytes),
+        sign(&fixture.admin, &v2_bytes),
+    );
+    std::fs::write(root.join("trust-v2.toml"), signed_v2).unwrap();
+    success(run_cli(
+        root,
+        &host,
+        &[
+            "check",
+            "quick.afl",
+            "--trust",
+            "trust-v2.toml",
+            "--policy",
+            "policy.toml",
+        ],
+    ));
+
+    // afl-trust/1 must reject standing_autonomy fail-closed
+    let invalid_v1_body = format!(
+        "root_signatures = [{{signer = \"test_root\", signature = \"ed25519:{}\"}}]\npolicy_admin_signatures = [{{signer = \"test_admin\", signature = \"ed25519:{}\"}}]\n{}{standing_section}",
+        sign(&fixture.root, &v2_bytes),
+        sign(&fixture.admin, &v2_bytes),
+        fixture.body(),
+    );
+    std::fs::write(root.join("trust-v1-bad.toml"), invalid_v1_body).unwrap();
+    refuses(
+        run_cli(
+            root,
+            &host,
+            &[
+                "check",
+                "quick.afl",
+                "--trust",
+                "trust-v1-bad.toml",
+                "--policy",
+                "policy.toml",
+            ],
+        ),
+        3,
+        "standing_autonomy requires afl-trust/2",
+    );
+}

@@ -1,6 +1,6 @@
 use super::encoding::{canonical, hash, identifier, principal};
 use super::{Error, Result};
-use afl_ir::trust::{EffectClass, effect_class};
+use afl_ir::trust::{EffectClass, StandingAutonomyGrant, effect_class};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -9,6 +9,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use globset::{GlobBuilder, GlobMatcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+const TRUST_V1_SCHEMA: &str = "afl-trust/1";
+const TRUST_V2_SCHEMA: &str = "afl-trust/2";
+const TRUST_V2_DOMAIN: &[u8] = b"af:trust:v2\0";
 
 /// Root of admission provisioned by the host independently of the Pin and repository.
 #[derive(Serialize, Deserialize)]
@@ -90,6 +94,9 @@ struct Body {
     // An absent or empty map has no grant authority and keeps the no-grants preimage.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     grants: BTreeMap<String, BTreeMap<String, afl_ir::trust::GrantDelegation>>,
+    // Standing Autonomy Grants are permitted strictly on afl-trust/2 (ADR-0145).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    standing_autonomy: BTreeMap<String, StandingAutonomyGrant>,
 }
 
 #[derive(Clone)]
@@ -97,8 +104,10 @@ pub struct VerifiedTrust {
     body: Body,
     pub(super) digest: String,
     expires_at_ms: i64,
+    verified_signers: BTreeSet<String>,
     protected: BTreeMap<String, Vec<GlobMatcher>>,
     package_protected: BTreeMap<String, Vec<GlobMatcher>>,
+    ring0_protected: BTreeMap<String, Vec<GlobMatcher>>,
 }
 
 fn decode_document(toml: &str) -> Result<(Body, Vec<Proof>, Vec<Proof>)> {
@@ -129,7 +138,7 @@ impl VerifiedTrust {
         value.remove("root_signatures");
         value.remove("policy_admin_signatures");
         let body: Body = toml::Value::Table(value).try_into()?;
-        canonical(&body)
+        signing_preimage(&body)
     }
 
     pub fn verify(toml: &str, anchor: &TrustAnchor, now_ms: i64) -> Result<Self> {
@@ -137,7 +146,8 @@ impl VerifiedTrust {
         let expiry = chrono::DateTime::parse_from_rfc3339(&body.expires_at)
             .map_err(|_| Error::Trust("invalid trust expiry"))?
             .timestamp_millis();
-        if body.schema != "afl-trust/1"
+        let supported_schema = matches!(body.schema.as_str(), TRUST_V1_SCHEMA | TRUST_V2_SCHEMA);
+        if !supported_schema
             || body.serial < anchor.minimum_serial
             || body.serial <= 0
             || now_ms < 0
@@ -145,9 +155,18 @@ impl VerifiedTrust {
         {
             return Err(Error::Trust("invalid trust version, serial or expiry"));
         }
-        let bytes = canonical(&body)?;
-        root_quorum(&anchor.roots, &root_proofs, &bytes)?;
-        root_quorum(&anchor.policy_admins, &admin_proofs, &bytes)?;
+        if body.schema == TRUST_V1_SCHEMA && !body.standing_autonomy.is_empty() {
+            return Err(Error::Trust("standing_autonomy requires afl-trust/2"));
+        }
+        let bytes = signing_preimage(&body)?;
+        let mut verified_signers = BTreeSet::new();
+        root_quorum(&anchor.roots, &root_proofs, &bytes, &mut verified_signers)?;
+        root_quorum(
+            &anchor.policy_admins,
+            &admin_proofs,
+            &bytes,
+            &mut verified_signers,
+        )?;
         let mut keys = BTreeSet::new();
         for (name, identity) in &body.principals {
             principal(name)?;
@@ -212,13 +231,47 @@ impl VerifiedTrust {
             .iter()
             .map(|(name, policy)| Ok((name.clone(), compile_paths(&policy.protected_paths)?)))
             .collect::<Result<_>>()?;
+        let mut ring0_protected = BTreeMap::new();
+        for (workflow, grant) in &body.standing_autonomy {
+            let Some(policy) = body.workflows.get(workflow) else {
+                return Err(Error::Trust(
+                    "standing_autonomy workflow outside signed workflows",
+                ));
+            };
+            if grant.repositories.is_empty()
+                || !grant.repositories.is_subset(&policy.repositories)
+                || grant.allowed_ops.is_empty()
+                || !grant.allowed_ops.is_subset(&policy.allowed_ops)
+                || grant.ring0_protected_paths.is_empty()
+                || grant.rolling_budget.window_secs == 0
+                || grant.rolling_budget.max_runs == 0
+                || grant.rolling_budget.max_tokens == 0
+                || grant.rolling_budget.max_cost_microusd == 0
+                || grant.circuit_breaker.consecutive_failures == 0
+                || grant.circuit_breaker.pause_secs == 0
+                || grant.max_token_ttl_secs == 0
+                || grant.max_token_ttl_secs > 3600
+            {
+                return Err(Error::Trust("invalid standing_autonomy grant policy"));
+            }
+            ring0_protected.insert(
+                workflow.clone(),
+                compile_paths(&grant.ring0_protected_paths)?,
+            );
+        }
         Ok(Self {
             digest: hash(&bytes),
             body,
             expires_at_ms: expiry,
+            verified_signers,
             protected,
             package_protected,
+            ring0_protected,
         })
+    }
+
+    pub fn schema(&self) -> &str {
+        &self.body.schema
     }
 
     pub fn digest(&self) -> &str {
@@ -226,6 +279,61 @@ impl VerifiedTrust {
     }
     pub fn serial(&self) -> i64 {
         self.body.serial
+    }
+
+    pub fn expires_at_ms(&self) -> i64 {
+        self.expires_at_ms
+    }
+
+    pub fn verified_signers(&self) -> &BTreeSet<String> {
+        &self.verified_signers
+    }
+
+    pub fn standing_autonomy(&self, workflow: &str) -> Option<&StandingAutonomyGrant> {
+        self.body.standing_autonomy.get(workflow)
+    }
+
+    pub fn standing_grant_digest(&self, workflow: &str) -> Result<Option<String>> {
+        let Some(grant) = self.body.standing_autonomy.get(workflow) else {
+            return Ok(None);
+        };
+        let payload = serde_json::json!({
+            "schema": "afl/standing-grant-subject@1",
+            "trust_digest": self.digest,
+            "trust_serial": self.body.serial,
+            "workflow": workflow,
+            "grant": grant,
+        });
+        Ok(Some(hash(&canonical(&payload)?)))
+    }
+
+    pub fn touches_ring0_paths(
+        &self,
+        workflow: &str,
+        paths: &[String],
+    ) -> Result<BTreeSet<String>> {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let ring0_globs = self
+            .ring0_protected
+            .get(workflow)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let workflow_globs = self
+            .protected
+            .get(workflow)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        Ok(paths
+            .iter()
+            .filter(|path| {
+                let decoded = af_contracts::decode_path(path);
+                ring0_globs
+                    .iter()
+                    .chain(workflow_globs.iter())
+                    .any(|glob| glob.is_match(OsStr::from_bytes(&decoded)))
+            })
+            .cloned()
+            .collect())
     }
 
     pub fn owners(&self) -> &afl_ir::OwnerGroups {
@@ -440,7 +548,24 @@ fn compile_paths(patterns: &BTreeSet<String>) -> Result<Vec<GlobMatcher>> {
         .collect()
 }
 
-fn root_quorum(quorum: &KeyQuorum, proofs: &[Proof], bytes: &[u8]) -> Result<()> {
+fn signing_preimage(body: &Body) -> Result<Vec<u8>> {
+    let jcs = canonical(body)?;
+    if body.schema == TRUST_V2_SCHEMA {
+        let mut out = Vec::with_capacity(TRUST_V2_DOMAIN.len() + jcs.len());
+        out.extend_from_slice(TRUST_V2_DOMAIN);
+        out.extend_from_slice(&jcs);
+        Ok(out)
+    } else {
+        Ok(jcs)
+    }
+}
+
+fn root_quorum(
+    quorum: &KeyQuorum,
+    proofs: &[Proof],
+    bytes: &[u8],
+    verified_signers: &mut BTreeSet<String>,
+) -> Result<()> {
     let distinct = quorum
         .keys
         .values()
@@ -462,6 +587,7 @@ fn root_quorum(quorum: &KeyQuorum, proofs: &[Proof], bytes: &[u8]) -> Result<()>
             return Err(Error::Trust("duplicate trust signer"));
         }
         verify_signature(key, &proof.signature, bytes)?;
+        verified_signers.insert(proof.signer.clone());
     }
     if seen.len() < quorum.threshold {
         return Err(Error::Trust("trust signature threshold not met"));

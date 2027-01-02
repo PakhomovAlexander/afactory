@@ -3,6 +3,7 @@
 
 pub(crate) mod encoding;
 pub(crate) mod requester;
+pub mod standing;
 pub(crate) mod trust;
 
 pub use crate::subrun::local::RecordedSubrunStatus;
@@ -11,6 +12,12 @@ pub use requester::{
     AuthChallenge, RunContext, admit_local_actor, admit_requester, admitted_root_id, check_run,
     inspect_auth_challenge, issue_auth_challenge, prepare_migrated_local_actor, read_run,
     recorded_root_id, recorded_run, recorded_run_challenge, recorded_subrun_status,
+};
+pub use standing::{
+    AUTHORITY_LEDGER_SCHEMA, AuthorityLedger, AuthorizationProof, AutonomyRing,
+    CircuitBreakerState, DualClockDeadline, DualClockNow, MintStandingAuthRequest,
+    REVOCATION_FLOOR_SCHEMA, RevocationFloorSnapshot, RevocationFloorUpdate,
+    STANDING_GRANT_AUTH_SCHEMA, StandingError, StandingGrantAuth, StandingResult, TriggerOutcome,
 };
 pub use trust::{KeyQuorum, Proof, TrustAnchor, VerifiedTrust, WorkflowPolicy};
 
