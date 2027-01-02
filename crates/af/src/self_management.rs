@@ -5438,7 +5438,7 @@ pub(crate) fn install_command(version: &str) -> Result<(), String> {
     let version = version.trim_start_matches('v');
     parse_version(version)?;
     let existing_default = default_version(&paths);
-    if existing_default.is_none() && version != running_version() {
+    if existing_default.is_none() {
         active_work::guard_transition(
             &paths,
             running_version(),
@@ -5471,14 +5471,12 @@ pub(crate) fn install_command(version: &str) -> Result<(), String> {
                 Some(current)
             } else {
                 require_self_managed(version)?;
-                if version != running_version() {
-                    active_work::guard_transition(
-                        &paths,
-                        running_version(),
-                        version,
-                        active_work::TransitionKind::FirstDefault,
-                    )?;
-                }
+                active_work::guard_transition(
+                    &paths,
+                    running_version(),
+                    version,
+                    active_work::TransitionKind::FirstDefault,
+                )?;
                 set_default_locked(&paths, version)?;
                 None
             }
@@ -5625,14 +5623,17 @@ pub(crate) fn uninstall(purge: bool) -> Result<(), String> {
         None,
     )?;
     let active_report = active_work::scan_active_work(&paths);
-    if purge && !active_report.is_empty() {
-        return Err(active_work::format_purge_refusal(&active_report));
-    }
-    if !purge && active_report.has_live_lock() {
-        return Err(
-            "a running af process holds a Store lock now — fix: wait for it to finish, then run `af self uninstall` again"
-                .to_string(),
-        );
+    if !active_report.is_empty() {
+        if purge {
+            return Err(active_work::format_purge_refusal(&active_report));
+        }
+        if active_report.has_live_lock() {
+            return Err(
+                "a running af process holds a Store lock now — fix: wait for it to finish, then run `af self uninstall` again"
+                    .to_string(),
+            );
+        }
+        return Err(active_work::format_uninstall_refusal(&active_report));
     }
     if purge {
         // A purge also visits registered Stores and overlapping configured roots. Once
@@ -5715,12 +5716,6 @@ pub(crate) fn uninstall(purge: bool) -> Result<(), String> {
         }
     } else {
         println!("kept config, state, and cache (add --purge to remove them)");
-        if !active_report.is_empty() {
-            println!(
-                "{}",
-                active_work::format_uninstall_preserved_notice(&active_report)
-            );
-        }
         // This af is gone now, so what it leaves is named with the command that removes it.
         let mut left: Vec<String> = Vec::new();
         for (shell, path) in &shell.completions {

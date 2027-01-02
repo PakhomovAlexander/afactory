@@ -2215,8 +2215,7 @@ fn uninstall_preserves_stores_by_default_and_purge_refuses_while_unfinished_work
     );
     assert!(
         err(&refused_purge).contains("purge refused:")
-            && err(&refused_purge).contains("uninstall-afl-1")
-            && err(&refused_purge).contains("without --purge"),
+            && err(&refused_purge).contains("uninstall-afl-1"),
         "{}",
         err(&refused_purge)
     );
@@ -2257,7 +2256,67 @@ fn uninstall_preserves_stores_by_default_and_purge_refuses_while_unfinished_work
     drop(_held);
     std::fs::remove_file(&lock_path).unwrap();
 
-    // Plain `af self uninstall` removes binaries & symlink while preserving ALL Stores untouched.
+    // Plain `af self uninstall` (without `--purge`) MUST ALSO refuse while unfinished work,
+    // foreign-writer Stores, or unreadable/corrupt Stores exist (even with no live lock), because
+    // deleting `versions/` would remove the runtime required to resume or resolve them!
+    let refused_unfinished = sandbox
+        .command(&real)
+        .args(["self", "uninstall"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_unfinished.status.code(),
+        Some(1),
+        "non-purge uninstall must refuse while unfinished work exists: {}",
+        out(&refused_unfinished)
+    );
+    assert!(
+        err(&refused_unfinished).contains("uninstall refused:")
+            && err(&refused_unfinished).contains("uninstall-afl-1"),
+        "{}",
+        err(&refused_unfinished)
+    );
+    assert!(sandbox.versions().join(VERSION).join("af").is_file());
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert_eq!(sha256_path(&afl_db), afl_before);
+    assert_eq!(sha256_path(&foreign_db), foreign_before);
+
+    // Replace with a corrupt Store (no live lock) -> non-purge `af self uninstall` still refuses!
+    std::fs::remove_file(&afl_db).unwrap();
+    std::fs::remove_dir_all(&foreign_store).unwrap();
+    let corrupt_store = sandbox.path("state/af/task/local/corrupt-uninstall");
+    std::fs::create_dir_all(&corrupt_store).unwrap();
+    std::fs::write(corrupt_store.join("events.sqlite"), b"corrupt-bytes").unwrap();
+    let refused_corrupt = sandbox
+        .command(&real)
+        .args(["self", "uninstall"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_corrupt.status.code(),
+        Some(1),
+        "non-purge uninstall must refuse on corrupt Store: {}",
+        out(&refused_corrupt)
+    );
+    assert!(
+        err(&refused_corrupt).contains("uninstall refused:"),
+        "{}",
+        err(&refused_corrupt)
+    );
+    assert!(sandbox.versions().join(VERSION).join("af").is_file());
+    std::fs::remove_dir_all(&corrupt_store).unwrap();
+
+    // Once only clean/idle Stores remain, plain `af self uninstall` removes binaries & symlink
+    // while preserving config, state, cache, and completed Stores untouched.
+    let idle_store = sandbox.path("state/af/task/local/idle-preserved");
+    std::fs::create_dir_all(idle_store.join("cas/objects")).unwrap();
+    drop(af_store::EventStore::open(idle_store.join("events.sqlite")).unwrap());
+    let _ = std::fs::remove_file(idle_store.join("events.sqlite-wal"));
+    let _ = std::fs::remove_file(idle_store.join("events.sqlite-shm"));
+    let idle_before = sha256_path(&idle_store.join("events.sqlite"));
+
     let uninstalled = sandbox
         .command(&real)
         .args(["self", "uninstall"])
@@ -2266,16 +2325,13 @@ fn uninstall_preserves_stores_by_default_and_purge_refuses_while_unfinished_work
         .unwrap();
     assert!(uninstalled.status.success(), "{}", err(&uninstalled));
     assert!(
-        out(&uninstalled).contains("kept config, state, and cache")
-            && out(&uninstalled).contains("preserved 2 unfinished item(s)")
-            && out(&uninstalled).contains("af self install"),
+        out(&uninstalled).contains("kept config, state, and cache"),
         "{}",
         out(&uninstalled)
     );
     assert!(!sandbox.versions().exists());
     assert!(std::fs::symlink_metadata(sandbox.path("bin/af")).is_err());
-    assert_eq!(sha256_path(&afl_db), afl_before);
-    assert_eq!(sha256_path(&foreign_db), foreign_before);
+    assert_eq!(sha256_path(&idle_store.join("events.sqlite")), idle_before);
 }
 
 #[test]
@@ -6192,5 +6248,265 @@ fn transition_synchronization_prevents_toctou_between_scan_and_activation() {
     assert!(
         !sandbox.path("state/af/project").exists(),
         "refused old-version writer must not create any Project Store"
+    );
+}
+
+#[test]
+fn scenario_result_views_drift_and_generated_columns_block_transitions() {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    let newer = next_release_version();
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+    let inst_newer = sandbox
+        .command(&real)
+        .args(["self", "install", &newer])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(inst_newer.status.success(), "{}", err(&inst_newer));
+
+    // Create and complete a genuine canonical Scenario run so the Store is idle while retaining
+    // its transactionally derived `result_views` row.
+    let sc = ScenarioFixture::start_waiting(&sandbox, &real, "sc-views-check");
+    sc.complete(&sandbox, &real, "sc-views-check");
+
+    let clean_st = sandbox
+        .command(&real)
+        .current_dir(sandbox.path("home"))
+        .args(["self", "status", "--json"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(clean_st.status.success(), "{}", err(&clean_st));
+    let clean_doc: serde_json::Value = serde_json::from_slice(&clean_st.stdout).unwrap();
+    assert!(
+        clean_doc["active_work"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "completed canonical Scenario Store must be clean: {clean_doc}"
+    );
+
+    let (orig_doc, orig_digest): (String, String) = {
+        let conn = rusqlite::Connection::open(&sc.db).unwrap();
+        conn.query_row(
+            "SELECT document, digest FROM result_views WHERE kind = 'run' AND label = 'sc-views-check'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+
+    let assert_all_blocked = |label: &str, needle: &str| {
+        let st = sandbox
+            .command(&real)
+            .current_dir(sandbox.path("home"))
+            .args(["self", "status", "--json"])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{label}: {}", err(&st));
+        let doc: serde_json::Value = serde_json::from_slice(&st.stdout).unwrap();
+        assert!(
+            doc["active_work"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["kind"] == "unreadable_store"
+                    && item["id"] == "scenarios.sqlite"
+                    && item["writer_release"].is_null()
+                    && item["state"].as_str().is_some_and(|s| s.contains(needle))),
+            "{label}: {doc}"
+        );
+        for (args, expected) in [
+            (
+                &["self", "update", "--version", newer.as_str()][..],
+                "refusing update",
+            ),
+            (
+                &["self", "remove", newer.as_str()][..],
+                "unproven writer ownership",
+            ),
+            (&["self", "uninstall"][..], "uninstall refused:"),
+            (&["self", "uninstall", "--purge"][..], "purge refused:"),
+        ] {
+            let res = sandbox
+                .command(&real)
+                .current_dir(sandbox.path("home"))
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{label} {args:?}: {}",
+                out(&res)
+            );
+            assert!(
+                err(&res).contains(expected),
+                "{label} {args:?}: {}",
+                err(&res)
+            );
+        }
+    };
+
+    // (a) Delete the retained run's `result_views` row -> MUST fail closed!
+    {
+        let conn = rusqlite::Connection::open(&sc.db).unwrap();
+        conn.execute(
+            "DELETE FROM result_views WHERE kind = 'run' AND label = 'sc-views-check'",
+            [],
+        )
+        .unwrap();
+    }
+    assert_all_blocked(
+        "deleted result_views row",
+        "missing derived `run/sc-views-check` view",
+    );
+
+    // (b) Insert a canonical, validly-digested STALE `Recorded` view -> MUST fail closed!
+    let mut stale: af_scenario::presentation::Recorded = serde_json::from_str(&orig_doc).unwrap();
+    stale.status = "failed".to_string();
+    stale.error = Some("stale-projection".to_string());
+    let stale_doc = serde_json::to_string(&stale).unwrap();
+    let stale_digest = af_scenario::contract::digest(stale_doc.as_bytes());
+    {
+        let conn = rusqlite::Connection::open(&sc.db).unwrap();
+        conn.execute(
+            "INSERT INTO result_views VALUES ('run', 'sc-views-check', ?1, ?2)",
+            rusqlite::params![stale_doc, stale_digest],
+        )
+        .unwrap();
+    }
+    assert_all_blocked(
+        "stale canonical result_views row",
+        "stale or inconsistent `run/sc-views-check` view",
+    );
+
+    // Restore valid row, then add a VIRTUAL generated column (invisible to `PRAGMA table_info`,
+    // detected by `PRAGMA table_xinfo`) -> MUST fail closed!
+    {
+        let conn = rusqlite::Connection::open(&sc.db).unwrap();
+        conn.execute(
+            "UPDATE result_views SET document = ?1, digest = ?2 WHERE kind = 'run' AND label = 'sc-views-check'",
+            rusqlite::params![orig_doc, orig_digest],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE journal ADD COLUMN sneak_gen INTEGER GENERATED ALWAYS AS (length(document)) VIRTUAL;",
+        )
+        .unwrap();
+    }
+    assert_all_blocked(
+        "virtual generated column on journal",
+        "generated or hidden column `sneak_gen`",
+    );
+}
+
+#[test]
+fn first_default_install_matching_running_version_and_uninstalled_managed_binary_fail_closed() {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    sandbox.publish(VERSION, false);
+    sandbox.sign(VERSION, &signer, None);
+
+    // (a) With NO existing default (`default == None`) and a foreign-writer Store present,
+    // `af self install <VERSION>` (matching `running_version()`!) MUST still scan Stores and
+    // refuse BEFORE activating `<VERSION>` as the default!
+    let foreign_store = sandbox.path("state/af/task/local/foreign-before-first-default");
+    make_foreign_task_store(&foreign_store, Some("0.8.1"));
+    let refused_first = sandbox
+        .command(common::af_binary())
+        .current_dir(sandbox.path("home"))
+        .args(["self", "install", VERSION])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_first.status.code(),
+        Some(1),
+        "first-default install matching running_version() must fail closed on foreign Store: {}",
+        out(&refused_first)
+    );
+    assert!(
+        err(&refused_first).contains("af 0.8.1")
+            && err(&refused_first).contains("no default was activated"),
+        "{}",
+        err(&refused_first)
+    );
+    assert!(
+        sandbox.default_target().is_none(),
+        "default symlink must remain absent after refused first-default install"
+    );
+
+    // Also verify unreadable/corrupt Store blocks first-default `af self install <VERSION>`.
+    std::fs::remove_dir_all(&foreign_store).unwrap();
+    let corrupt_store = sandbox.path("state/af/task/local/corrupt-before-first-default");
+    std::fs::create_dir_all(&corrupt_store).unwrap();
+    std::fs::write(corrupt_store.join("events.sqlite"), b"corrupt-db").unwrap();
+    let refused_corrupt = sandbox
+        .command(common::af_binary())
+        .current_dir(sandbox.path("home"))
+        .args(["self", "install", VERSION])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_corrupt.status.code(),
+        Some(1),
+        "{}",
+        out(&refused_corrupt)
+    );
+    assert!(sandbox.default_target().is_none());
+    std::fs::remove_dir_all(&corrupt_store).unwrap();
+
+    // (b) Managed binary whose receipt was removed by `uninstall` BEFORE `acquire_shared_admission`
+    // runs MUST NOT fall back to "unmanaged": it refuses admission and creates ZERO Store files!
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+
+    // Delete receipt.toml (simulating uninstall teardown racing ahead of shared lock lookup).
+    std::fs::remove_file(sandbox.versions().join(VERSION).join("receipt.toml")).unwrap();
+    let repo = sandbox.path("repo-missing-receipt");
+    init_empty_git_repo(&repo);
+    let refused_writer = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["project", "show"])
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused_writer.status.code(),
+        Some(1),
+        "managed binary with deleted receipt must refuse Store admission: {}",
+        out(&refused_writer)
+    );
+    assert!(
+        err(&refused_writer).contains("uninstalled or removed"),
+        "{}",
+        err(&refused_writer)
+    );
+    assert!(
+        !sandbox.path("state/af/project").exists(),
+        "refused uninstalled managed binary must not create any Project Store"
     );
 }

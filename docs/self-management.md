@@ -98,7 +98,9 @@ to detect unfinished or blocked state:
   pending decision approvals, reserved or ambiguous effects, suspended waits, and active migrations.
 - Active Scenario runs (`$XDG_STATE_HOME/af/scenarios/runs/scenarios.sqlite` or registered Scenario
   Stores) in `ready`, `running`, or `waiting` state, including pending decision approvals, plus
-  immutable schema and canonical encoding checks across `journal`, `result_views`, and `scheduler`.
+  immutable schema (`PRAGMA table_xinfo` rejecting generated or hidden columns, views, triggers,
+  and unexpected indexes), canonical journal encoding, and complete 1:1 `result_views` parity
+  checks across `journal`, `result_views`, and `scheduler`.
 - Foreign-writer Task and Project Stores written by another release (whose finished state cannot
   be proven without opening them under a newer runtime), symlinked Store directories (checked
   before canonicalization across default roots, `stores.toml`, `workspaces.toml`, and pin-guard
@@ -407,17 +409,19 @@ af self uninstall           # every installed version and the default link
 af self uninstall --purge   # also config, state, cache, Stores, completions and man pages
 ```
 
-Without `--purge`, `uninstall` keeps af's config, state, cache, and all Stores (Task, Review,
-Project, Scenario, and AFL) untouched, and names the completion files and man pages
+Without `--purge`, `uninstall` keeps af's config, state, cache, and all completed Stores (Task,
+Review, Project, Scenario, and AFL) untouched, and names the completion files and man pages
 `setup-shell --write` installed, with the `rm` line that removes them: af itself is gone once it
-finishes. If unfinished work exists in those Stores, `uninstall` prints a preservation notice
-naming the `af self install <version>` command that restores the original runtime; if a running
-`af` process currently holds a live Store lock, `uninstall` refuses before mutation.
+finishes. Both `af self uninstall` and `af self uninstall --purge` refuse fail-closed before
+removing the default link, the `versions` directory, or any Store whenever unfinished work
+(in-flight Tasks, AFL runs, Scenario runs, pending approvals, or pending Project Workspace
+removals/Survey publications), held or unreadable Store locks, foreign-writer Stores, or
+unreadable/corrupt Stores exist in configured Stores, because removing installed versions would
+remove the runtime required to resume or resolve that state.
 
-`--purge` removes those directories too, with every registered Store and the Claude history af's
-Workers left in each registered Claude config directory
+`--purge` removes those directories too (once configured Stores are idle), with every registered
+Store and the Claude history af's Workers left in each registered Claude config directory
 ([ADR-0144](adr/0144-hold-afs-disk-use-to-a-machine-budget.md)), except reserved OS-account wake
-authority. `--purge` refuses before removing any binary or Store whenever unfinished work (in-flight
-Tasks, AFL runs, Scenario runs, pending approvals, held Store locks, or incompatible Stores) exists
-in configured Stores; finish or cancel that work first, or run `af self uninstall` without
-`--purge` to keep user state intact.
+authority. Finish or cancel unfinished work and resolve any unreadable or corrupt Stores first,
+then rerun `af self uninstall` (to preserve config, state, cache, and completed Stores) or
+`af self uninstall --purge`.

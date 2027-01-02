@@ -28,8 +28,8 @@ use nix::fcntl::{Flock, FlockArg, OFlag};
 use nix::sys::stat::Mode;
 
 use super::{
-    DISPATCHED_ENV, Paths, VERSION_ENV, default_version, onboard_af_from_argv, read_pinned,
-    repo_from_argv, running_binary_present, running_receipt, running_version,
+    DISPATCHED_ENV, Paths, Receipt, TARGET, VERSION_ENV, default_version, onboard_af_from_argv,
+    read_pinned, read_receipt, repo_from_argv, running_version,
 };
 
 /// Held machine-level transition coordination lock (`$XDG_STATE_HOME/af/transition.lock`).
@@ -265,16 +265,103 @@ pub(crate) fn acquire_shared_admission_current() -> Result<TransitionGuard, Stri
     acquire_shared_admission(&argv)
 }
 
+/// Strip Linux's `/proc/self/exe` `" (deleted)"` suffix when the running binary was unlinked.
+fn strip_deleted_suffix(path: &Path) -> (PathBuf, bool) {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    const DELETED: &[u8] = b" (deleted)";
+    let bytes = path.as_os_str().as_bytes();
+    if let Some(stripped) = bytes.strip_suffix(DELETED) {
+        (PathBuf::from(std::ffi::OsStr::from_bytes(stripped)), true)
+    } else {
+        (path.to_path_buf(), false)
+    }
+}
+
+/// Normalize `path` via its longest surviving ancestor (resolving OS symlinks such as macOS
+/// `/var -> /private/var` even after `af self uninstall` deleted `versions/` and the binary).
+fn canonical_managed_path(path: &Path) -> PathBuf {
+    let (stripped, _) = strip_deleted_suffix(path);
+    crate::config::canonical_root(&stripped)
+}
+
+/// Determine whether the running process belongs to `af self`'s managed installation layout purely
+/// from executable / `argv[0]` path identity — NEVER from whether `receipt.toml` still exists on
+/// disk — so an `af self uninstall` or `remove` racing ahead of lock acquisition cannot downgrade
+/// a managed binary to "unmanaged".
+fn exe_in_managed_layout(paths: &Paths, argv: &[String], exe: &Path) -> bool {
+    let canon_versions = crate::config::canonical_root(&paths.versions);
+    let canon_bin = crate::config::canonical_root(&paths.bin);
+    let canon_exe = canonical_managed_path(exe);
+    if canon_exe.starts_with(&canon_versions) || canon_exe == canon_bin {
+        return true;
+    }
+    if let Some(arg0) = argv.first()
+        && arg0.contains('/')
+    {
+        let canon_arg0 = canonical_managed_path(Path::new(arg0));
+        if canon_arg0.starts_with(&canon_versions) || canon_arg0 == canon_bin {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read the install receipt for `exe` (called strictly under the held shared transition lock, or
+/// only to detect an already-completed purge without recreating state).
+fn receipt_for_exe(paths: &Paths, exe: &Path) -> Option<Receipt> {
+    let canon_versions = crate::config::canonical_root(&paths.versions);
+    let canon_exe = canonical_managed_path(exe);
+    let relative = canon_exe.strip_prefix(&canon_versions).ok()?;
+    let version = relative.components().next()?.as_os_str().to_str()?;
+    read_receipt(paths, version)
+}
+
+/// Whether `exe` still exists on disk as a regular file and was not unlinked (`" (deleted)"`).
+fn binary_present_at(exe: &Path) -> bool {
+    let (_, was_deleted) = strip_deleted_suffix(exe);
+    if was_deleted {
+        return false;
+    }
+    std::fs::symlink_metadata(exe)
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+}
+
 pub(crate) fn acquire_shared_admission_with_paths(
     paths: &Paths,
     argv: &[String],
 ) -> Result<TransitionGuard, String> {
+    let exe = std::env::current_exe().map_err(|error| {
+        format!("cannot determine running executable for Store admission: {error}")
+    })?;
+    acquire_shared_admission_for_exe(paths, argv, &exe)
+}
+
+fn acquire_shared_admission_for_exe(
+    paths: &Paths,
+    argv: &[String],
+    exe: &Path,
+) -> Result<TransitionGuard, String> {
     let path = lock_path(paths);
     let running = running_version();
-    let had_receipt = running_receipt(paths).is_some();
+    let exe_managed = exe_in_managed_layout(paths, argv, exe);
     let simulated_managed =
         cfg!(debug_assertions) && std::env::var_os("AF_TEST_RUNNING_VERSION").is_some();
-    let is_managed = had_receipt || simulated_managed;
+
+    // If a managed binary starts AFTER `af self uninstall --purge` already removed both the
+    // installation (`versions/` + receipt) and `$XDG_STATE_HOME/af/transition.lock`, refuse
+    // immediately without recreating `$XDG_STATE_HOME/af/`.
+    if exe_managed
+        && matches!(
+            std::fs::symlink_metadata(&path),
+            Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+        && receipt_for_exe(paths, exe).is_none()
+    {
+        return Err(format!(
+            "af {running} was uninstalled before this command started; refusing to start or mutate Store work"
+        ));
+    }
 
     let mut acquired: Option<Flock<File>> = None;
     for _ in 0..16 {
@@ -287,9 +374,9 @@ pub(crate) fn acquire_shared_admission_with_paths(
             .map_err(|error| format!("cannot stat transition lock {}: {error}", path.display()))?;
         if held.nlink() == 0 {
             // An `af self uninstall --purge` unlinked `$XDG_STATE_HOME/af` while we waited.
-            // Refuse without recreating `$XDG_STATE_HOME/af/transition.lock` if our managed
-            // installation was removed.
-            if had_receipt && (running_receipt(paths).is_none() || !running_binary_present()) {
+            // Refuse without recreating `$XDG_STATE_HOME/af/transition.lock` if this managed
+            // binary's installation was removed.
+            if exe_managed && (receipt_for_exe(paths, exe).is_none() || !binary_present_at(exe)) {
                 return Err(format!(
                     "af {running} was uninstalled while this command was starting; refusing to start or mutate Store work"
                 ));
@@ -310,11 +397,20 @@ pub(crate) fn acquire_shared_admission_with_paths(
         ));
     };
 
+    // Perform ALL receipt, binary-presence, and default-version verification strictly INSIDE the
+    // held shared transition lock so concurrent transitions/removals/uninstalls are serialized.
+    let receipt = receipt_for_exe(paths, exe);
+    let is_managed = exe_managed || simulated_managed || receipt.is_some();
     if is_managed {
-        if had_receipt && (running_receipt(paths).is_none() || !running_binary_present()) {
-            return Err(format!(
-                "af {running} was removed while this command was starting; refusing to start or mutate Store work"
-            ));
+        if exe_managed {
+            let valid_receipt = receipt
+                .as_ref()
+                .is_some_and(|r| r.version == running && r.target == TARGET);
+            if !valid_receipt || !binary_present_at(exe) {
+                return Err(format!(
+                    "af {running} was uninstalled or removed while this command was starting; refusing to start or mutate Store work"
+                ));
+            }
         }
         if !explicitly_authorized_for_version(argv, running)
             && let Some(current_default) = default_version(paths)
@@ -582,6 +678,56 @@ mod tests {
             acquire_shared_admission_with_paths(&paths, &["af".into()])
                 .err()
                 .is_some_and(|error| error.contains("symlink"))
+        );
+    }
+
+    #[test]
+    fn managed_binary_refuses_admission_when_receipt_or_versions_removed_before_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        install_dummy(&paths, VERSION);
+        set_default(&paths, VERSION).unwrap();
+        let managed_exe = version_binary(&paths, VERSION);
+        let argv = vec!["af".to_string(), "task".to_string(), "start".to_string()];
+
+        // Positive control: intact receipt + binary + matching default succeeds.
+        assert!(acquire_shared_admission_for_exe(&paths, &argv, &managed_exe).is_ok());
+
+        // Case 1: Receipt removed BEFORE lock acquisition (binary & transition.lock still exist)
+        // MUST NOT treat the managed binary as unmanaged -> fails closed!
+        let receipt_path = version_dir(&paths, VERSION).join("receipt.toml");
+        let saved_receipt = std::fs::read(&receipt_path).unwrap();
+        std::fs::remove_file(&receipt_path).unwrap();
+        let missing_receipt_err = acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+            .err()
+            .expect("managed binary without receipt must fail closed");
+        assert!(
+            missing_receipt_err.contains("uninstalled or removed"),
+            "{missing_receipt_err}"
+        );
+        std::fs::write(&receipt_path, &saved_receipt).unwrap();
+
+        // Case 2: Linux `/proc/self/exe` `" (deleted)"` suffix fails closed even if receipt exists.
+        let deleted_exe = PathBuf::from(format!("{} (deleted)", managed_exe.display()));
+        let deleted_err = acquire_shared_admission_for_exe(&paths, &argv, &deleted_exe)
+            .err()
+            .expect("unlinked managed binary must fail closed");
+        assert!(
+            deleted_err.contains("uninstalled or removed"),
+            "{deleted_err}"
+        );
+
+        // Case 3: Entire `versions/` AND `$XDG_STATE_HOME/af` removed by `uninstall --purge`
+        // BEFORE lock acquisition -> refuses fail-closed AND does NOT recreate `state/af`!
+        std::fs::remove_dir_all(&paths.versions).unwrap();
+        std::fs::remove_dir_all(paths.state_file.parent().unwrap()).unwrap();
+        let purged_err = acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+            .err()
+            .expect("purged managed binary must fail closed");
+        assert!(purged_err.contains("uninstalled"), "{purged_err}");
+        assert!(
+            !paths.state_file.parent().unwrap().exists(),
+            "refused purged binary must not recreate state/af"
         );
     }
 }

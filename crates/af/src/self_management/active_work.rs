@@ -222,10 +222,11 @@ pub(crate) fn evaluate_preflight(
     paths: &Paths,
     current: &str,
     target: &str,
-    _kind: TransitionKind,
+    kind: TransitionKind,
 ) -> UpgradePreflight {
-    let same_version =
-        same_release_target(target, current) && same_release_target(target, running_version());
+    let same_version = kind != TransitionKind::FirstDefault
+        && same_release_target(target, current)
+        && same_release_target(target, running_version());
     if same_version {
         return UpgradePreflight {
             current_version: current.to_string(),
@@ -237,7 +238,11 @@ pub(crate) fn evaluate_preflight(
         };
     }
     let report = scan_active_work(paths);
-    let blocked = !report.blocking_for_target(target).is_empty();
+    let blocked = if kind == TransitionKind::FirstDefault {
+        !report.is_empty()
+    } else {
+        !report.blocking_for_target(target).is_empty()
+    };
     UpgradePreflight {
         current_version: current.to_string(),
         target_version: target.to_string(),
@@ -849,11 +854,20 @@ pub(crate) fn guard_transition(
     if !preflight.blocked {
         return Ok(());
     }
-    let blocking = preflight.active_work.blocking_for_target(target);
+    let blocking: Vec<&ActiveWorkItem> = if kind == TransitionKind::FirstDefault {
+        preflight.active_work.items.iter().collect()
+    } else {
+        preflight.active_work.blocking_for_target(target)
+    };
     let summary = format_refusal(current, target, kind, &blocking);
-    Err(format!(
-        "{summary}\nnothing was changed; af {current} remains the default and all Stores are untouched"
-    ))
+    let tail = if kind == TransitionKind::FirstDefault {
+        "nothing was changed; no default was activated and all Stores are untouched".to_string()
+    } else {
+        format!(
+            "nothing was changed; af {current} remains the default and all Stores are untouched"
+        )
+    };
+    Err(format!("{summary}\n{tail}"))
 }
 
 /// Format the refusal diagnostic listing active/unfinished items and all three safe choices.
@@ -937,33 +951,51 @@ pub(crate) fn format_purge_refusal(report: &ActiveWorkReport) -> String {
         ));
     }
     lines.push(
-        "fix: finish or cancel unfinished work first, or run `af self uninstall` without --purge to remove binaries while preserving all Stores and state"
+        "fix: finish or cancel unfinished work and resolve any unreadable or corrupt Stores first, then rerun `af self uninstall --purge` (or `af self uninstall` once idle to remove binaries while keeping config, state, and cache)"
             .to_string(),
     );
     lines.join("\n")
 }
 
-/// Format the preservation notice printed by `af self uninstall` (without `--purge`) when Stores
-/// holding unfinished work are left intact on disk.
-pub(crate) fn format_uninstall_preserved_notice(report: &ActiveWorkReport) -> String {
-    let writers: BTreeSet<&str> = report
-        .items
-        .iter()
-        .filter_map(|item| item.writer_release.as_deref())
-        .collect();
-    let restore = if writers.is_empty() {
-        format!("af self install {}", running_version())
+/// Format the refusal for `af self uninstall` (without `--purge`) when unfinished work, pending
+/// state, foreign-writer Stores, or unreadable/corrupt Stores exist in configured Stores: removing
+/// the `versions` directory would remove the runtime required to resume or resolve that state.
+pub(crate) fn format_uninstall_refusal(report: &ActiveWorkReport) -> String {
+    let pending = report.pending_approvals();
+    let pending_note = if pending > 0 {
+        format!(", {pending} pending approval(s)")
     } else {
-        writers
-            .into_iter()
-            .map(|release| format!("af self install {release}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        String::new()
     };
-    format!(
-        "preserved {} unfinished item(s) in existing Store(s) untouched; reinstall the original release ({restore}) to continue them",
+    let mut lines = vec![format!(
+        "uninstall refused: {} unfinished or blocking item(s) exist in configured Stores{pending_note}; removing installed versions would remove the runtime needed to resume or resolve them; nothing was removed:",
         report.items.len()
-    )
+    )];
+    for item in report.items.iter().take(MAX_SHOWN_ITEMS) {
+        let writer = item
+            .writer_release
+            .as_deref()
+            .map(|release| format!(" [writer: af {release}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  - {} `{}` ({}) in {}{writer}",
+            item.kind.label(),
+            item.id,
+            item.state,
+            item.store.display()
+        ));
+    }
+    if report.items.len() > MAX_SHOWN_ITEMS {
+        lines.push(format!(
+            "  - ... and {} more item(s)",
+            report.items.len() - MAX_SHOWN_ITEMS
+        ));
+    }
+    lines.push(
+        "fix: finish or cancel unfinished work and resolve any unreadable or corrupt Stores first, then run `af self uninstall` again"
+            .to_string(),
+    );
+    lines.join("\n")
 }
 
 /// Format the concise `active work:` row printed by `af self status` when unfinished work exists.
@@ -2953,43 +2985,70 @@ const SCENARIO_STORE_SCHEMA: &str = "af/scenario-store@18";
 
 /// Strictly immutable read and canonical validation of a Scenario Store SQLite database
 /// (matching `crates/af-scenario/src/store.rs`):
-/// - exact required tables (`journal`, `result_views`, `scheduler`), zero views, zero unexpected
-///   user tables (ignoring only SQLite's own `sqlite_*` internal tables)
-/// - exact required columns on all three tables via `PRAGMA table_info(...)`
+/// - exact required tables (`journal`, `result_views`, `scheduler`), zero views, zero triggers,
+///   zero explicit user indexes, and zero unexpected user tables (ignoring only SQLite's own
+///   `sqlite_*` internal objects)
+/// - exact required normal columns (`hidden == 0`, rejecting virtual/stored generated or hidden
+///   columns) on all three tables via `PRAGMA table_xinfo(...)`
 /// - `journal` row count == 1 (`id = 1`), byte bound, SHA-256 digest, canonical
 ///   `af_scenario::store::World` deserialization, `World::validate(&AfHost)`, AND exact canonical
 ///   byte spelling (`serde_json::to_string(&world) == document`)
 /// - readable `scheduler` table (at most 1 row, `id = 1`, `stop` in `0..=1`)
-/// - verified `result_views` rows (valid `kind`, byte bound, SHA-256 digest, canonical
-///   `af_scenario::presentation::Recorded` JSON spelling, and membership in `world`)
+/// - exact 1:1 parity between stored `result_views` rows and
+///   `af_scenario::store::Store::expected_result_views(&world)` (validating count, keys, byte
+///   bounds, SHA-256 digests, and exact canonical `Recorded` JSON bytes — rejecting missing,
+///   extra, duplicate, or stale/inconsistent views)
 ///
 /// Never creates `-wal`/`-shm` sidecars or modifies any file.
 fn read_verified_scenario_world(db: &Path) -> Result<af_scenario::store::World, String> {
     let conn = open_sqlite_immutable(db)?;
 
-    // 1. Validate exact user table set (`journal`, `result_views`, `scheduler`) and reject views
-    //    or unexpected user tables.
+    // 1. Validate exact user table set (`journal`, `result_views`, `scheduler`) and reject views,
+    //    triggers, explicit user indexes, or unexpected user tables.
     let mut table_stmt = conn
-        .prepare(
-            "SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'view') ORDER BY name ASC",
-        )
+        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type ASC, name ASC")
         .map_err(|error| format!("unreadable Scenario Store schema: {error}"))?;
     let schema_rows = table_stmt
         .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(|error| format!("unreadable Scenario Store schema: {error}"))?;
     let mut user_tables = BTreeSet::new();
     for entry in schema_rows {
-        let (kind, name) =
+        let (kind, name, sql) =
             entry.map_err(|error| format!("unreadable Scenario Store schema: {error}"))?;
-        if kind == "view" {
-            return Err(format!("corrupt Scenario Store: unexpected view `{name}`"));
+        match kind.as_str() {
+            "table" => {
+                if is_sqlite_internal_table(&name) {
+                    continue;
+                }
+                user_tables.insert(name);
+            }
+            "index" => {
+                // Only SQLite's implicit autoindex (`sql IS NULL`, `sqlite_autoindex_*`) is created
+                // for `PRIMARY KEY(kind, label)` on `result_views`.
+                if sql.is_some() || !is_sqlite_internal_table(&name) {
+                    return Err(format!("corrupt Scenario Store: unexpected index `{name}`"));
+                }
+            }
+            "view" => {
+                return Err(format!("corrupt Scenario Store: unexpected view `{name}`"));
+            }
+            "trigger" => {
+                return Err(format!(
+                    "corrupt Scenario Store: unexpected trigger `{name}`"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "corrupt Scenario Store: unexpected schema object `{other}` `{name}`"
+                ));
+            }
         }
-        if is_sqlite_internal_table(&name) {
-            continue;
-        }
-        user_tables.insert(name);
     }
     const REQUIRED_TABLES: [&str; 3] = ["journal", "result_views", "scheduler"];
     for required in REQUIRED_TABLES {
@@ -3011,20 +3070,28 @@ fn read_verified_scenario_world(db: &Path) -> Result<af_scenario::store::World, 
         ));
     }
 
-    // 2. Validate exact columns on all three required tables.
+    // 2. Validate exact normal columns on all three required tables via `PRAGMA table_xinfo` so
+    //    generated (`VIRTUAL`/`STORED`, hidden = 2|3) and hidden (hidden = 1) columns cannot hide.
     let table_columns = |table: &str| -> Result<Vec<String>, String> {
-        let pragma = format!("PRAGMA table_info('{table}')");
+        let pragma = format!("PRAGMA table_xinfo('{table}')");
         let mut stmt = conn
             .prepare(&pragma)
             .map_err(|error| format!("unreadable Scenario Store `{table}` columns: {error}"))?;
         let rows = stmt
-            .query_map([], |row| row.get::<_, String>(1))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(6)?))
+            })
             .map_err(|error| format!("unreadable Scenario Store `{table}` columns: {error}"))?;
         let mut cols = Vec::new();
         for col in rows {
-            cols.push(col.map_err(|error| {
-                format!("unreadable Scenario Store `{table}` columns: {error}")
-            })?);
+            let (name, hidden) = col
+                .map_err(|error| format!("unreadable Scenario Store `{table}` columns: {error}"))?;
+            if hidden != 0 {
+                return Err(format!(
+                    "corrupt Scenario Store: `{table}` contains generated or hidden column `{name}`"
+                ));
+            }
+            cols.push(name);
         }
         Ok(cols)
     };
@@ -3110,7 +3177,11 @@ fn read_verified_scenario_world(db: &Path) -> Result<af_scenario::store::World, 
         }
     }
 
-    // 5. Validate `result_views` integrity, digests, canonical `Recorded` spelling, and membership.
+    // 5. Validate COMPLETE `result_views` table 1:1 against the producer's transactional
+    //    derivation (`af_scenario::store::Store::expected_result_views(&world)`): every expected
+    //    run/ant view must be present with exact canonical bytes and matching SHA-256 digest, and
+    //    zero missing, extra, duplicate, or stale views are permitted.
+    let expected_views = af_scenario::store::Store::expected_result_views(&world);
     let mut views_stmt = conn
         .prepare("SELECT kind, label, document, digest FROM result_views")
         .map_err(|error| format!("unreadable Scenario result_views table: {error}"))?;
@@ -3124,23 +3195,10 @@ fn read_verified_scenario_world(db: &Path) -> Result<af_scenario::store::World, 
             ))
         })
         .map_err(|error| format!("unreadable Scenario result_views table: {error}"))?;
+    let mut actual_views: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
     for row in view_rows {
         let (kind, label, view_doc, view_digest) =
             row.map_err(|error| format!("corrupt Scenario result_views row: {error}"))?;
-        let known_member = match kind.as_str() {
-            "run" => world.runs.contains_key(&label),
-            "ant" => world.ants.contains_key(&label),
-            _ => {
-                return Err(format!(
-                    "corrupt Scenario result_views: unrecognized kind `{kind}`"
-                ));
-            }
-        };
-        if !known_member {
-            return Err(format!(
-                "corrupt Scenario result_views: orphaned `{kind}` view `{label}`"
-            ));
-        }
         if (view_doc.len() as u64) > af_scenario::contract::MAX_BYTES
             || af_scenario::contract::digest(view_doc.as_bytes()) != view_digest
         {
@@ -3157,6 +3215,48 @@ fn read_verified_scenario_world(db: &Path) -> Result<af_scenario::store::World, 
             return Err(format!(
                 "corrupt Scenario result_views: non-canonical encoding for `{kind}/{label}`"
             ));
+        }
+        let key = (kind, label);
+        if !expected_views.contains_key(&key) {
+            return Err(format!(
+                "corrupt Scenario result_views: unexpected `{}/{}` view",
+                key.0, key.1
+            ));
+        }
+        if actual_views
+            .insert(key.clone(), (view_doc, view_digest))
+            .is_some()
+        {
+            return Err(format!(
+                "corrupt Scenario result_views: duplicate `{}/{}` view",
+                key.0, key.1
+            ));
+        }
+    }
+    for (key, expected_view) in &expected_views {
+        let expected_doc = serde_json::to_string(expected_view).map_err(|error| {
+            format!(
+                "cannot canonicalize expected Scenario result_views `{}/{}`: {error}",
+                key.0, key.1
+            )
+        })?;
+        let expected_digest = af_scenario::contract::digest(expected_doc.as_bytes());
+        match actual_views.get(key) {
+            None => {
+                return Err(format!(
+                    "corrupt Scenario result_views: missing derived `{}/{}` view",
+                    key.0, key.1
+                ));
+            }
+            Some((actual_doc, actual_digest))
+                if actual_doc != &expected_doc || actual_digest != &expected_digest =>
+            {
+                return Err(format!(
+                    "corrupt Scenario result_views: stale or inconsistent `{}/{}` view",
+                    key.0, key.1
+                ));
+            }
+            Some(_) => {}
         }
     }
 
@@ -3870,6 +3970,15 @@ mod tests {
             rusqlite::params![doc, expected],
         )
         .unwrap();
+        for ((kind, label), view) in af_scenario::store::Store::expected_result_views(&world) {
+            let view_doc = serde_json::to_string(&view).unwrap();
+            let view_digest = af_scenario::contract::digest(view_doc.as_bytes());
+            conn.execute(
+                "INSERT INTO result_views VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![kind, label, view_doc, view_digest],
+            )
+            .unwrap();
+        }
         db
     }
 
@@ -5472,5 +5581,178 @@ mod tests {
         );
         assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
         assert!(!evaluate_preflight(&paths, VERSION, "0.8.1", TransitionKind::Rollback).blocked);
+    }
+
+    #[test]
+    fn scenario_missing_stale_result_views_and_generated_columns_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let scenario_dir = paths.state_file.parent().unwrap().join("scenarios");
+
+        // Build a canonical idle Scenario Store retaining one completed run (`sc-done`).
+        let db = make_canonical_scenario_store(&scenario_dir, &[], &["sc-done"]);
+        assert!(
+            scan_active_work(&paths).is_empty(),
+            "canonical idle Scenario Store with exact derived result_views must pass"
+        );
+        assert!(inspect_scenario_store_for_pin_world(&scenario_dir, true).is_ok());
+
+        // Capture the original valid `result_views` row for restoration.
+        let (orig_doc, orig_digest): (String, String) = {
+            let conn = Connection::open(&db).unwrap();
+            conn.query_row(
+                "SELECT document, digest FROM result_views WHERE kind = 'run' AND label = 'sc-done'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        // 1. Delete the retained run's `result_views` row -> MUST fail closed!
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "DELETE FROM result_views WHERE kind = 'run' AND label = 'sc-done'",
+                [],
+            )
+            .unwrap();
+        }
+        let missing_view = scan_active_work(&paths);
+        assert!(
+            missing_view
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                    && item.id == "scenarios.sqlite"
+                    && item.writer_release.is_none()
+                    && item.state.contains("missing derived `run/sc-done` view")),
+            "{missing_view:?}"
+        );
+        assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
+        assert!(inspect_scenario_store_for_pin_world(&scenario_dir, true).is_err());
+
+        // 2. Replace with a canonical, validly-digested STALE `Recorded` view (wrong status /
+        //    output) -> MUST fail closed!
+        let mut stale: af_scenario::presentation::Recorded =
+            serde_json::from_str(&orig_doc).unwrap();
+        stale.status = "failed".to_string();
+        stale.error = Some("stale-output".to_string());
+        let stale_doc = serde_json::to_string(&stale).unwrap();
+        let stale_digest = af_scenario::contract::digest(stale_doc.as_bytes());
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO result_views VALUES ('run', 'sc-done', ?1, ?2)",
+                rusqlite::params![stale_doc, stale_digest],
+            )
+            .unwrap();
+        }
+        let stale_view = scan_active_work(&paths);
+        assert!(
+            stale_view
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                    && item.id == "scenarios.sqlite"
+                    && item.writer_release.is_none()
+                    && item
+                        .state
+                        .contains("stale or inconsistent `run/sc-done` view")),
+            "{stale_view:?}"
+        );
+        assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
+        assert!(inspect_scenario_store_for_pin_world(&scenario_dir, true).is_err());
+
+        // Restore exact derived view -> passes cleanly again.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE result_views SET document = ?1, digest = ?2 WHERE kind = 'run' AND label = 'sc-done'",
+                rusqlite::params![orig_doc, orig_digest],
+            )
+            .unwrap();
+        }
+        assert!(scan_active_work(&paths).is_empty());
+
+        // 3. Add a VIRTUAL generated column (omitted by `PRAGMA table_info`, exposed by
+        //    `PRAGMA table_xinfo` with `hidden = 2`) to `journal` -> MUST fail closed!
+        let backup = std::fs::read(&db).unwrap();
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE journal ADD COLUMN sneak_len INTEGER GENERATED ALWAYS AS (length(document)) VIRTUAL;",
+            )
+            .unwrap();
+        }
+        let virtual_col = scan_active_work(&paths);
+        assert!(
+            virtual_col
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                    && item.id == "scenarios.sqlite"
+                    && item.writer_release.is_none()
+                    && item
+                        .state
+                        .contains("generated or hidden column `sneak_len`")),
+            "{virtual_col:?}"
+        );
+        assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
+
+        // 4. Add a STORED generated column (`hidden = 3`) to `scheduler` -> MUST fail closed!
+        std::fs::write(&db, &backup).unwrap();
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE scheduler ADD COLUMN sneak_stored INTEGER GENERATED ALWAYS AS (id + 1) STORED;",
+            )
+            .unwrap();
+        }
+        let stored_col = scan_active_work(&paths);
+        assert!(
+            stored_col
+                .items
+                .iter()
+                .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                    && item.id == "scenarios.sqlite"
+                    && item.writer_release.is_none()
+                    && item
+                        .state
+                        .contains("generated or hidden column `sneak_stored`")),
+            "{stored_col:?}"
+        );
+        assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
+    }
+
+    #[test]
+    fn first_default_install_matching_running_version_still_scans_and_blocks_on_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let af_state = paths.state_file.parent().unwrap();
+
+        // Clean state allows FirstDefault for `VERSION`.
+        assert!(
+            !evaluate_preflight(&paths, VERSION, VERSION, TransitionKind::FirstDefault).blocked
+        );
+
+        // Foreign-writer Store blocks FirstDefault even when target == running_version().
+        let foreign_task = af_state.join("task/local/foreign-first-default");
+        make_foreign_task_store(&foreign_task, Some("0.8.1"));
+        let pre = evaluate_preflight(&paths, VERSION, VERSION, TransitionKind::FirstDefault);
+        assert!(pre.blocked, "{pre:?}");
+        assert!(!pre.same_version_continuation);
+        let err =
+            guard_transition(&paths, VERSION, VERSION, TransitionKind::FirstDefault).unwrap_err();
+        assert!(
+            err.contains("af 0.8.1") && err.contains("no default was activated"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(&foreign_task).unwrap();
+
+        // Corrupt/unreadable Store also blocks FirstDefault for `VERSION`.
+        let corrupt = af_state.join("task/local/corrupt-first-default");
+        std::fs::create_dir_all(&corrupt).unwrap();
+        std::fs::write(corrupt.join("events.sqlite"), b"not-sqlite").unwrap();
+        assert!(guard_transition(&paths, VERSION, VERSION, TransitionKind::FirstDefault).is_err());
     }
 }
