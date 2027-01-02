@@ -256,7 +256,18 @@ dependencies = [
 name = "af-provider-api"
 version = "0.16.0"
 dependencies = [
+ "serde",
  "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "af-provider-custody"
+version = "0.16.0"
+dependencies = [
+ "af-contracts",
+ "af-provider-api",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
