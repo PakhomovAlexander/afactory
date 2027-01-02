@@ -788,7 +788,7 @@ fn run_oneshot_inner(args: &RunArgs) -> Result<()> {
     let started_at_ms = now()?;
     let workflow = fs::canonicalize(&args.file)
         .map_err(|err| refused(format!("opening `{}`: {err}", args.file.display())))?;
-    let state = State::locate(true)?;
+    let (state, _admission) = State::locate_writable(true)?;
     let mut rand_res = [0u8; 16];
     getrandom::fill(&mut rand_res).map_err(refused)?;
     let initial_res_id = format!("run-res-{}", af_contracts::hex::encode(&rand_res));

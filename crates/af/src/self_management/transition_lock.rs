@@ -1,0 +1,587 @@
+//! Machine-level coordination lock between Store admission/writers and self-management
+//! transitions (`update`, `rollback`, `channel`, `install` first default, background
+//! `auto_update = "always"`, `remove`, `prune`, `uninstall`, and Storage Budget version eviction).
+//!
+//! # Lock Ordering (Deadlock Freedom)
+//!
+//! Every process MUST follow this strict global acquisition order:
+//! 1. `check.lock` (`$XDG_CACHE_HOME/af/self/latest.lock`) — non-blocking `try_lock` only.
+//! 2. `transition.lock` (`$XDG_STATE_HOME/af/transition.lock`):
+//!    - Guarded transitions and destructive release operations acquire `LockExclusiveNonblock`
+//!      and hold it continuously from before authoritative active-work discovery through
+//!      activation (`set_default_locked`) or release removal/teardown.
+//!    - Store-mutating / work-admitting commands acquire blocking `LockShared`, verify under the
+//!      lock that this binary is still authorized to admit work (failing closed if a transition
+//!      switched the default away or uninstalled this release while waiting), and hold the shared
+//!      lock across Store mutation / admission.
+//! 3. `versions/.lock` (`$XDG_DATA_HOME/af/versions/.lock`, `install_lock`).
+//! 4. Per-Store locks (`af-running.lock`, `project.lock`, `scenario-init.lock`, `runs/*.lock`,
+//!    `runs.sqlite-afl-subrun`) — transition scans ONLY probe these non-blockingly and inspect
+//!    SQLite strictly immutably (`?immutable=1`), so they never block on any per-Store lock.
+
+use std::fs::File;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg, OFlag};
+use nix::sys::stat::Mode;
+
+use super::{
+    DISPATCHED_ENV, Paths, VERSION_ENV, default_version, onboard_af_from_argv, read_pinned,
+    repo_from_argv, running_binary_present, running_receipt, running_version,
+};
+
+/// Held machine-level transition coordination lock (`$XDG_STATE_HOME/af/transition.lock`).
+pub(crate) struct TransitionGuard {
+    _flock: Flock<File>,
+}
+
+/// Path to the machine-level transition coordination lock derived from `paths.state_file`
+/// (`$XDG_STATE_HOME/af/transition.lock`), keeping test-isolated `Paths` strictly inside their
+/// own sandbox directory.
+pub(crate) fn lock_path(paths: &Paths) -> PathBuf {
+    paths
+        .state_file
+        .parent()
+        .map(|parent| parent.join("transition.lock"))
+        .unwrap_or_else(|| PathBuf::from("transition.lock"))
+}
+
+fn ensure_private_lock_parent(path: &Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(format!(
+                "transition lock directory {} is a symlink or not a directory",
+                parent.display()
+            ));
+        }
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect transition lock directory {}: {error}",
+                parent.display()
+            ));
+        }
+    }
+    af_store::local_fs::create_private_dir_all(parent).map_err(|error| {
+        format!(
+            "cannot create transition lock directory {}: {error}",
+            parent.display()
+        )
+    })
+}
+
+fn open_lock_file_nofollow(path: &Path) -> Result<File, String> {
+    ensure_private_lock_parent(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!(
+                "transition lock {} is a symlink or not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect transition lock {}: {error}",
+                path.display()
+            ));
+        }
+    }
+    let fd = nix::fcntl::open(
+        path,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|errno| {
+        if errno == Errno::ELOOP {
+            format!("transition lock {} is a symlink", path.display())
+        } else {
+            format!("cannot open transition lock {}: {errno}", path.display())
+        }
+    })?;
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("cannot stat transition lock {}: {error}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "transition lock {} is not a regular file",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+fn flock_matches_live_path(file: &File, path: &Path) -> Result<bool, String> {
+    let held = file
+        .metadata()
+        .map_err(|error| format!("cannot stat transition lock {}: {error}", path.display()))?;
+    if held.nlink() == 0 {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(named) if named.file_type().is_symlink() || !named.is_file() => Err(format!(
+            "transition lock {} was replaced by a symlink or non-regular file",
+            path.display()
+        )),
+        Ok(named) => Ok(named.dev() == held.dev() && named.ino() == held.ino()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "cannot inspect transition lock {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Acquire the exclusive machine-level transition lock without blocking. Returns `Ok(None)` when
+/// another Store-mutating command or version transition currently holds the lock, `Ok(Some(_))`
+/// when acquired exclusively, or `Err(_)` on filesystem/symlink/permission failure.
+pub(crate) fn try_lock_exclusive(paths: &Paths) -> Result<Option<TransitionGuard>, String> {
+    let path = lock_path(paths);
+    for _ in 0..16 {
+        let file = open_lock_file_nofollow(&path)?;
+        let flock = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+            Ok(flock) => flock,
+            Err((_, errno)) if errno == Errno::EAGAIN || errno == Errno::EWOULDBLOCK => {
+                return Ok(None);
+            }
+            Err((_, errno)) => {
+                return Err(format!(
+                    "cannot lock transition lock {}: {errno}",
+                    path.display()
+                ));
+            }
+        };
+        if flock_matches_live_path(&flock, &path)? {
+            return Ok(Some(TransitionGuard { _flock: flock }));
+        }
+    }
+    Err(format!(
+        "transition lock {} changed repeatedly while locking",
+        path.display()
+    ))
+}
+
+/// Acquire the exclusive machine-level transition lock for a guarded `af self` transition or
+/// destructive release operation, returning an actionable refusal if another `af` command or
+/// version transition is running now.
+pub(crate) fn acquire_exclusive(
+    paths: &Paths,
+    operation: &str,
+    target: Option<&str>,
+) -> Result<TransitionGuard, String> {
+    if let Some(guard) = try_lock_exclusive(paths)? {
+        return Ok(guard);
+    }
+    let target_hint = target.map_or_else(
+        || "wait for active af command(s) to finish before retrying".to_string(),
+        |target| {
+            format!(
+                "wait for active af command(s) to finish before switching to af {target}, or install alongside without changing the default (`af self install {target}`)"
+            )
+        },
+    );
+    Err(format!(
+        "cannot complete `af self {operation}`: another af command or version transition is actively running now (machine transition lock {} is held); nothing was changed — fix: {target_hint}",
+        lock_path(paths).display()
+    ))
+}
+
+/// Acquire the shared machine-level transition lock without blocking (used by Storage Budget
+/// non-version sweeps so they never race an active transition or uninstall).
+pub(crate) fn try_lock_shared(paths: &Paths) -> Result<Option<TransitionGuard>, String> {
+    let path = lock_path(paths);
+    for _ in 0..16 {
+        let file = open_lock_file_nofollow(&path)?;
+        let flock = match Flock::lock(file, FlockArg::LockSharedNonblock) {
+            Ok(flock) => flock,
+            Err((_, errno)) if errno == Errno::EAGAIN || errno == Errno::EWOULDBLOCK => {
+                return Ok(None);
+            }
+            Err((_, errno)) => {
+                return Err(format!(
+                    "cannot lock transition lock {}: {errno}",
+                    path.display()
+                ));
+            }
+        };
+        if flock_matches_live_path(&flock, &path)? {
+            return Ok(Some(TransitionGuard { _flock: flock }));
+        }
+    }
+    Err(format!(
+        "transition lock {} changed repeatedly while locking",
+        path.display()
+    ))
+}
+
+/// Whether `argv` / environment explicitly authorizes `running` regardless of the machine's
+/// current default symlink (`AF_DISPATCHED_FROM`, explicit `AF_VERSION`, `af onboard --af`, or
+/// the repository's `.af/af.lock` pinning `running`).
+fn explicitly_authorized_for_version(argv: &[String], running: &str) -> bool {
+    if std::env::var_os(DISPATCHED_ENV).is_some() {
+        return true;
+    }
+    if std::env::var(VERSION_ENV)
+        .ok()
+        .map(|value| value.trim().trim_start_matches('v').to_string())
+        .is_some_and(|version| version == running)
+    {
+        return true;
+    }
+    if onboard_af_from_argv(argv).is_some_and(|version| version == running) {
+        return true;
+    }
+    read_pinned(&repo_from_argv(argv))
+        .ok()
+        .flatten()
+        .is_some_and(|pinned| pinned.pin.version == running)
+}
+
+/// Acquire the shared machine-level transition lock before admitting or mutating Store work.
+///
+/// Blocks only while an exclusive `af self` transition / destructive release operation is in its
+/// critical section, then verifies under the shared lock that this process's release was neither
+/// removed nor superseded as the default while waiting. Fails closed on any lock error, symlink,
+/// removal, or superseded default.
+pub(crate) fn acquire_shared_admission(argv: &[String]) -> Result<TransitionGuard, String> {
+    let paths = super::paths()?;
+    acquire_shared_admission_with_paths(&paths, argv)
+}
+
+/// Convenience wrapper for Store-mutating subpaths (such as AFL `State::locate_writable`) that
+/// acquire the shared machine transition lock after validating CLI/authority inputs.
+pub(crate) fn acquire_shared_admission_current() -> Result<TransitionGuard, String> {
+    let argv: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    acquire_shared_admission(&argv)
+}
+
+pub(crate) fn acquire_shared_admission_with_paths(
+    paths: &Paths,
+    argv: &[String],
+) -> Result<TransitionGuard, String> {
+    let path = lock_path(paths);
+    let running = running_version();
+    let had_receipt = running_receipt(paths).is_some();
+    let simulated_managed =
+        cfg!(debug_assertions) && std::env::var_os("AF_TEST_RUNNING_VERSION").is_some();
+    let is_managed = had_receipt || simulated_managed;
+
+    let mut acquired: Option<Flock<File>> = None;
+    for _ in 0..16 {
+        let file = open_lock_file_nofollow(&path)?;
+        let flock = Flock::lock(file, FlockArg::LockShared).map_err(|(_, errno)| {
+            format!("cannot lock transition lock {}: {errno}", path.display())
+        })?;
+        let held = flock
+            .metadata()
+            .map_err(|error| format!("cannot stat transition lock {}: {error}", path.display()))?;
+        if held.nlink() == 0 {
+            // An `af self uninstall --purge` unlinked `$XDG_STATE_HOME/af` while we waited.
+            // Refuse without recreating `$XDG_STATE_HOME/af/transition.lock` if our managed
+            // installation was removed.
+            if had_receipt && (running_receipt(paths).is_none() || !running_binary_present()) {
+                return Err(format!(
+                    "af {running} was uninstalled while this command was starting; refusing to start or mutate Store work"
+                ));
+            }
+            drop(flock);
+            continue;
+        }
+        if flock_matches_live_path(&flock, &path)? {
+            acquired = Some(flock);
+            break;
+        }
+        drop(flock);
+    }
+    let Some(flock) = acquired else {
+        return Err(format!(
+            "transition lock {} changed repeatedly while waiting for Store admission",
+            path.display()
+        ));
+    };
+
+    if is_managed {
+        if had_receipt && (running_receipt(paths).is_none() || !running_binary_present()) {
+            return Err(format!(
+                "af {running} was removed while this command was starting; refusing to start or mutate Store work"
+            ));
+        }
+        if !explicitly_authorized_for_version(argv, running)
+            && let Some(current_default) = default_version(paths)
+            && current_default != running
+        {
+            return Err(format!(
+                "the default af release changed to af {current_default} while this af {running} command was starting; refusing to start or mutate Store work on the superseded binary — rerun the command to use af {current_default}, or pass `{VERSION_ENV}={running}` explicitly"
+            ));
+        }
+    }
+
+    Ok(TransitionGuard { _flock: flock })
+}
+
+/// Exhaustive classification of every `cli::Command` variant that can create, lock, adopt,
+/// lazily register, or mutate any Task, Review, Project, Scenario, or AFL Store.
+pub(crate) fn command_mutates_store(command: &crate::cli::Command) -> bool {
+    use crate::cli::{Command as C, ReviewCommand, SelfCommand, TaskCommand};
+    use crate::scenario::{AntCommand, RoadmapCommand, ScenarioCommand, SchedulerCommand};
+
+    match command {
+        C::Task { command } => match command {
+            TaskCommand::Start { .. }
+            | TaskCommand::Plan { .. }
+            | TaskCommand::Run { .. }
+            | TaskCommand::Wake { .. }
+            | TaskCommand::Refresh { .. }
+            | TaskCommand::Approve { .. }
+            | TaskCommand::Reject { .. }
+            | TaskCommand::Cancel { .. }
+            | TaskCommand::Deliver { .. }
+            | TaskCommand::Gc { .. }
+            | TaskCommand::ObserveAdoption { .. } => true,
+            TaskCommand::Eligibility(_)
+            | TaskCommand::DecisionPayload { .. }
+            | TaskCommand::Output { .. }
+            | TaskCommand::Explain { .. }
+            | TaskCommand::Export { .. }
+            | TaskCommand::List { .. }
+            | TaskCommand::Show { .. }
+            | TaskCommand::Report { .. }
+            | TaskCommand::Wait { .. }
+            | TaskCommand::Status { .. }
+            | TaskCommand::Findings { .. }
+            | TaskCommand::Materialize { .. }
+            | TaskCommand::Diff { .. }
+            | TaskCommand::Events { .. } => false,
+        },
+        C::Review(review) => match &review.command {
+            ReviewCommand::Run(_)
+            | ReviewCommand::Plan(_)
+            | ReviewCommand::Resume { .. }
+            | ReviewCommand::Continue { .. }
+            | ReviewCommand::Decide { .. } => true,
+            ReviewCommand::Inspect { .. }
+            | ReviewCommand::Show { .. }
+            | ReviewCommand::Ledger { .. }
+            | ReviewCommand::Report { .. }
+            | ReviewCommand::Export { .. }
+            | ReviewCommand::DecisionContext { .. } => false,
+        },
+        // `af project`, `af backlog`, and `af report` adopt/open Project Stores (`project.lock`).
+        C::Project { .. } | C::Backlog { .. } | C::Report { .. } => true,
+        C::Scenario { command } => match command {
+            ScenarioCommand::Start { .. }
+            | ScenarioCommand::Resume { .. }
+            | ScenarioCommand::Drive { .. }
+            | ScenarioCommand::Cancel { .. }
+            | ScenarioCommand::Decide { .. }
+            | ScenarioCommand::Prepare { .. }
+            | ScenarioCommand::TemplatePin { .. }
+            | ScenarioCommand::EvidenceSource { .. }
+            | ScenarioCommand::ImplementationProof { .. }
+            | ScenarioCommand::PerformanceProof { .. }
+            | ScenarioCommand::CandidateSource { .. }
+            | ScenarioCommand::ExperimentSource { .. } => true,
+            ScenarioCommand::Roadmap { command } => matches!(
+                command,
+                RoadmapCommand::Create { .. } | RoadmapCommand::Revise { .. }
+            ),
+            ScenarioCommand::Validate { .. }
+            | ScenarioCommand::Output { .. }
+            | ScenarioCommand::Show { .. }
+            | ScenarioCommand::List { .. }
+            | ScenarioCommand::DriverStatus { .. }
+            | ScenarioCommand::DecisionPayload { .. } => false,
+        },
+        C::Ant { command } => match command {
+            AntCommand::Add { .. }
+            | AntCommand::Enable { .. }
+            | AntCommand::Pause { .. }
+            | AntCommand::Disable { .. }
+            | AntCommand::CancelActive { .. }
+            | AntCommand::Tick { .. } => true,
+            AntCommand::Scheduler { command } => matches!(
+                command,
+                SchedulerCommand::Run { .. } | SchedulerCommand::Stop { .. }
+            ),
+            AntCommand::Backlog { command, .. } => matches!(
+                command,
+                crate::scenario::backlog::Command::Enroll { .. }
+                    | crate::scenario::backlog::Command::Pause { .. }
+                    | crate::scenario::backlog::Command::Resume { .. }
+            ),
+            AntCommand::Validate { .. }
+            | AntCommand::Output { .. }
+            | AntCommand::Show { .. }
+            | AntCommand::List { .. } => false,
+        },
+        C::Onboard(args) => args.apply,
+        C::Fleet(_) => true,
+        // `af lang` acquires the shared transition lock inside `lang::lifecycle` and
+        // `lang::run_report` strictly AFTER CLI/authority validation and BEFORE opening or
+        // creating any AFL Store so rejected inputs never create `$XDG_STATE_HOME/af`.
+        C::Lang { .. } => false,
+        C::SelfCmd { command } => matches!(command, SelfCommand::Optimize { .. }),
+        // `af storage` coordinates per-entry inside `storage.rs` (exclusive for `Kind::Version`,
+        // shared for Store sweeps) to avoid self-contention during version eviction.
+        C::Storage { .. }
+        | C::Provider { .. }
+        | C::Auth(_)
+        | C::Worker(_)
+        | C::Infra(_)
+        | C::Cluster(_)
+        | C::Catalog { .. }
+        | C::Telemetry { .. }
+        | C::Config { .. }
+        | C::Completions { .. }
+        | C::Doctor(_)
+        | C::Setup { .. }
+        | C::Help { .. }
+        | C::Schema { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::self_management::{
+        Receipt, TARGET, VERSION, default_version, prune_versions, remove_version, set_default,
+        version_binary, version_dir,
+    };
+
+    fn test_paths(root: &Path) -> Paths {
+        Paths {
+            versions: root.join("data/af/versions"),
+            bin: root.join("bin/af"),
+            state_file: root.join("state/af/self.toml"),
+            cache_file: root.join("cache/af/self/latest.toml"),
+        }
+    }
+
+    fn install_dummy(paths: &Paths, version: &str) {
+        let dir = version_dir(paths, version);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = version_binary(paths, version);
+        std::fs::write(&bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        let receipt = Receipt {
+            version: version.to_string(),
+            target: TARGET.to_string(),
+            source: "test".to_string(),
+            asset: format!("af-{version}.tar.gz"),
+            sha256: "0".repeat(64),
+            verified_by: "sha256sums".to_string(),
+            installed_at: "2026-12-29T00:00:00Z".to_string(),
+            tag: None,
+            channel: None,
+            commit: None,
+        };
+        std::fs::write(
+            dir.join("receipt.toml"),
+            toml::to_string_pretty(&receipt).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shared_transition_lock_blocks_exclusive_transitions_remove_and_prune() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        install_dummy(&paths, "0.9.0");
+        install_dummy(&paths, "0.9.1");
+        set_default(&paths, "0.9.0").unwrap();
+
+        let shared = try_lock_shared(&paths).unwrap().unwrap();
+        assert!(try_lock_exclusive(&paths).unwrap().is_none());
+
+        let update_err = acquire_exclusive(&paths, "update", Some("0.9.2"))
+            .err()
+            .expect("exclusive lock must refuse while shared admission is held");
+        assert!(
+            update_err.contains("machine transition lock")
+                && update_err.contains("af self install 0.9.2"),
+            "{update_err}"
+        );
+
+        let rm_err = remove_version(&paths, "0.9.1").unwrap_err();
+        assert!(rm_err.contains("machine transition lock"), "{rm_err}");
+        assert!(version_binary(&paths, "0.9.1").is_file());
+
+        let prune_err = prune_versions(&paths, 0).unwrap_err();
+        assert!(prune_err.contains("machine transition lock"), "{prune_err}");
+        assert!(version_binary(&paths, "0.9.1").is_file());
+
+        drop(shared);
+        assert!(try_lock_exclusive(&paths).unwrap().is_some());
+        remove_version(&paths, "0.9.1").unwrap();
+        assert!(!version_dir(&paths, "0.9.1").exists());
+    }
+
+    #[test]
+    fn exclusive_transition_blocks_delayed_admission_and_symlinked_lock_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        install_dummy(&paths, VERSION);
+        install_dummy(&paths, "9.9.9");
+        set_default(&paths, VERSION).unwrap();
+
+        // Hold exclusive transition lock, start a Store-admission thread that blocks on shared
+        // lock, switch default to `9.9.9` while holding the lock, then release.
+        let exclusive = acquire_exclusive(&paths, "update", Some("9.9.9")).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread_root = root.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let thread_paths = test_paths(&thread_root);
+            started_tx.send(()).unwrap();
+            let argv = vec!["af".to_string(), "task".to_string(), "start".to_string()];
+            let guard = acquire_shared_admission_with_paths(&thread_paths, &argv);
+            done_tx.send(guard.is_ok()).unwrap();
+            guard.map(|_| ())
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "admission must block while exclusive transition lock is held"
+        );
+        // Simulate activation inside exclusive lock.
+        set_default(&paths, "9.9.9").unwrap();
+        assert_eq!(default_version(&paths).as_deref(), Some("9.9.9"));
+        drop(exclusive);
+
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok(),
+            "admission thread should unblock once exclusive transition lock drops"
+        );
+        assert!(handle.join().unwrap().is_ok());
+
+        // Symlinked `transition.lock` fails closed on both exclusive and shared paths.
+        let lock = lock_path(&paths);
+        let target = root.path().join("decoy-lock");
+        std::fs::write(&target, b"").unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(
+            acquire_exclusive(&paths, "update", Some("9.9.9"))
+                .err()
+                .is_some_and(|error| error.contains("symlink"))
+        );
+        assert!(
+            acquire_shared_admission_with_paths(&paths, &["af".into()])
+                .err()
+                .is_some_and(|error| error.contains("symlink"))
+        );
+    }
+}

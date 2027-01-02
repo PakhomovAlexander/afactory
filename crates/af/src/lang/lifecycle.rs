@@ -412,6 +412,19 @@ impl State {
         Ok(Self(path))
     }
 
+    fn locate_writable(create: bool) -> Result<(Self, crate::self_management::TransitionGuard)> {
+        let root = crate::xdg_state_root().map_err(refused)?;
+        if !create {
+            // Preserve zero-creation refusal when `$XDG_STATE_HOME/afl` does not exist.
+            let candidate = root.join("afl");
+            fs::symlink_metadata(&candidate).map_err(refused)?;
+        }
+        let admission =
+            crate::self_management::acquire_shared_admission_current().map_err(refused)?;
+        let path = admit_afl_state_dir(&root, create).map_err(refused)?;
+        Ok((Self(path), admission))
+    }
+
     fn store_path(&self) -> PathBuf {
         self.0.join("runs.sqlite")
     }
@@ -723,7 +736,7 @@ pub(super) fn pin(args: &PinArgs) -> i32 {
             None,
             |trust| host.verify(trust, args.allow_unsafe_local_trust, now()?),
         )?;
-        let state = State::locate(true)?;
+        let (state, _admission) = State::locate_writable(true)?;
         let encoded = serde_json::to_vec(&pin.pin).map_err(invalid)?;
         let id = digest(&encoded);
         if !pin.unsafe_local
@@ -905,7 +918,10 @@ fn start_run(args: &Start, host: &host::Host, state: &State) -> Result<()> {
 }
 
 pub(super) fn start(args: &Start) -> i32 {
-    let run = || start_run(args, &host::Host::load()?, &State::locate(false)?);
+    let run = || {
+        let (state, _admission) = State::locate_writable(false)?;
+        start_run(args, &host::Host::load()?, &state)
+    };
     finish("start", &args.pin, args.json, run())
 }
 
@@ -1332,7 +1348,7 @@ fn reconcile_revoked(state: &State, store: &mut Store, id: &str, host: &host::Ho
 
 pub(super) fn resume(args: &Resume) -> i32 {
     let run = || {
-        let state = State::locate(false)?;
+        let (state, _admission) = State::locate_writable(false)?;
         let mut store = state.store(false)?;
         let export = super::otlp::Export::observe(&mut store);
         let mut host = host::Host::load()?;

@@ -97,15 +97,30 @@ to detect unfinished or blocked state:
 - In-flight AFL runs (`$XDG_STATE_HOME/afl/runs.sqlite`) without a terminal checkpoint, including
   pending decision approvals, reserved or ambiguous effects, suspended waits, and active migrations.
 - Active Scenario runs (`$XDG_STATE_HOME/af/scenarios/runs/scenarios.sqlite` or registered Scenario
-  Stores) in `ready`, `running`, or `waiting` state, including pending decision approvals.
-- Live or unreadable/symlinked Store locks (`*.lock`, plus AFL's `runs.sqlite-afl-subrun`
-  execution lease), uncheckpointed WAL files (`*-wal`) detected strictly immutably
-  (`?immutable=1`, never creating `-shm` sidecars even under concurrent WAL writes), unreadable
-  or corrupt Task, Project, Scenario, or AFL Stores, or Store discovery failures (`stores.toml` /
-  Project `workspaces.toml`).
+  Stores) in `ready`, `running`, or `waiting` state, including pending decision approvals, plus
+  immutable schema and canonical encoding checks across `journal`, `result_views`, and `scheduler`.
+- Foreign-writer Task and Project Stores written by another release (whose finished state cannot
+  be proven without opening them under a newer runtime), symlinked Store directories (checked
+  before canonicalization across default roots, `stores.toml`, `workspaces.toml`, and pin-guard
+  selectors), live or unreadable/symlinked Store locks (`*.lock`, plus AFL's
+  `runs.sqlite-afl-subrun` execution lease), uncheckpointed WAL files (`*-wal`) detected strictly
+  immutably (`?immutable=1`, never creating `-shm` sidecars even under concurrent WAL writes),
+  unreadable or corrupt Task, Project, Scenario, or AFL Stores, or Store discovery failures
+  (`stores.toml` / Project `workspaces.toml`).
+- **Transition synchronization (`$XDG_STATE_HOME/af/transition.lock`):** guarded transitions
+  (`update`, `channel`, `rollback`, first-default `install`, background `auto_update = "always"`)
+  and destructive release operations (`remove`, `prune`, `uninstall`, and Storage Budget version
+  eviction) hold the exclusive machine-level transition lock continuously from before authoritative
+  Store discovery through activation or teardown (never across network downloads). Store-mutating
+  and work-admitting commands acquire the shared transition lock before opening or locking Stores
+  and verify under the lock that the default binary has not changed away from the running release,
+  preventing new work from starting between discovery and default retargeting. Installing a newer
+  release alongside an existing default (`af self install <new>`) does not retarget the default and
+  remains available while active work runs.
 
-When unfinished work or any blocking Store condition exists for the outgoing release, an upgrade
-or channel switch **always refuses fail-closed before any mutation (exit 1)** — on both
+When unfinished work or any blocking Store condition exists (including any discovered foreign-writer
+Task or Project Store whose finished state cannot be proven without running its owning release), an
+upgrade or channel switch **always refuses fail-closed before any mutation (exit 1)** — on both
 non-interactive runs and interactive terminals (never prompting to bypass the guard), leaving
 binaries, symlinks, configuration, and all Stores untouched. The refusal lists the blocking items
 and pending approvals and states the three safe choices:

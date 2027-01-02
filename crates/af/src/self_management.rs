@@ -35,6 +35,12 @@ use crate::cli::{Af, Shell};
 use crate::config::{self, AutoUpdate, Channel, InstallPins, SelfPolicy};
 
 mod active_work;
+mod transition_lock;
+
+pub(crate) use transition_lock::{
+    TransitionGuard, acquire_shared_admission, acquire_shared_admission_current,
+    command_mutates_store,
+};
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const TARGET: &str = env!("AF_TARGET");
@@ -494,17 +500,49 @@ fn protection(
 }
 
 /// Why `version` may not be removed now, read afresh: for the Storage Budget immediately before
-/// it removes an installed version or a staging directory, under [`try_lock_versions`].
+/// it removes an installed version or a staging directory, under
+/// [`try_lock_transition_for_storage`] + [`try_lock_versions`].
 pub(crate) fn protected_now(paths: &Paths, version: &str) -> Option<&'static str> {
     if staging_name(version) {
         return staging_in_use(&paths.versions.join(version)).then_some(STAGING_IN_USE);
     }
-    protection(
+    if let Some(why) = protection(
         paths,
         default_version(paths).as_deref(),
         &pinned_everywhere_locked(paths),
         version,
-    )
+    ) {
+        return Some(why);
+    }
+    let active = active_work::active_release_protection(paths);
+    if active.writers.contains(version) {
+        Some("owning unfinished work in configured Store(s)")
+    } else if active.has_unknown_owner {
+        Some("needed while unfinished work or unreadable Store(s) have unproven ownership")
+    } else {
+        None
+    }
+}
+
+/// Non-blocking exclusive transition lock for Storage Budget `Kind::Version` eviction (taken
+/// strictly before [`try_lock_versions`] to preserve the global lock order).
+pub(crate) fn try_lock_transition_for_storage(
+    paths: &Paths,
+) -> Result<transition_lock::TransitionGuard, String> {
+    transition_lock::try_lock_exclusive(paths)?.ok_or_else(|| {
+        "another af command or version transition holds the transition lock now; the next sweep tries again"
+            .to_string()
+    })
+}
+
+/// Non-blocking shared transition lock for Storage Budget Store sweeps so collection never races
+/// a concurrent version transition or `af self uninstall`.
+pub(crate) fn try_lock_transition_shared_for_storage(
+    paths: &Paths,
+) -> Result<transition_lock::TransitionGuard, String> {
+    transition_lock::try_lock_shared(paths)?.ok_or_else(|| {
+        "a version transition holds the transition lock now; the next sweep tries again".to_string()
+    })
 }
 
 /// The versions lock without waiting, for the Storage Budget: an `af self` that holds it now
@@ -1904,6 +1942,7 @@ fn publish(
 }
 
 /// Retarget the default symlink atomically and record the activation.
+#[cfg(test)]
 fn set_default(paths: &Paths, version: &str) -> Result<(), String> {
     require_self_managed(version)?;
     // No sweep removes a version while it becomes the default.
@@ -1953,6 +1992,7 @@ fn default_mark(paths: &Paths) -> DefaultMark {
 /// operator's choice and stands, even one that ends at the version read. The comparison and the
 /// retargeting are one critical section under the versions lock. Returns the mark the
 /// activation left, `None` when `version` did not become the default.
+#[cfg(test)]
 fn set_default_unless_changed(
     paths: &Paths,
     version: &str,
@@ -2786,11 +2826,20 @@ fn resolve_scenario_store_path_for_pin(
     subcommand_argv: &[String],
 ) -> Result<(PathBuf, bool), String> {
     match flag_path_in_slice(subcommand_argv, "--state") {
-        Some(explicit) => crate::resolve_filesystem_path(&explicit)
-            .map(|dir| (dir, false))
-            .map_err(|error| format!("could not safely determine Scenario Store ({error})")),
+        Some(explicit) => {
+            active_work::reject_symlink_store_path(&explicit)
+                .map_err(|reason| format!("Scenario {reason}"))?;
+            crate::resolve_filesystem_path(&explicit)
+                .map(|dir| (dir, false))
+                .map_err(|error| format!("could not safely determine Scenario Store ({error})"))
+        }
         None => crate::xdg_state_root()
-            .and_then(|xdg| crate::resolve_filesystem_path(&xdg.join("af/scenarios")))
+            .and_then(|xdg| {
+                let raw = xdg.join("af/scenarios");
+                active_work::reject_symlink_store_path(&raw)
+                    .map_err(|reason| format!("Scenario {reason}"))?;
+                crate::resolve_filesystem_path(&raw)
+            })
             .map(|dir| (dir, true))
             .map_err(|error| format!("could not safely determine Scenario Store ({error})")),
     }
@@ -2806,6 +2855,9 @@ fn inspect_absolute_task_store_for_pin(
             "could not safely determine {label} Task Store (path {} is not absolute)",
             state.display()
         ));
+    }
+    if let Err(reason) = active_work::reject_symlink_store_path(state) {
+        return Some(format!("{label} Task {reason}"));
     }
     match crate::resolve_filesystem_path(state) {
         Ok(dir) => active_work::inspect_store_for_pin(&dir, pinned_version),
@@ -3173,6 +3225,12 @@ fn inspect_enrolled_projects_for_scenario_store(
             ));
         };
         let enrolled_store = PathBuf::from(enrolled_store_str);
+        if let Err(reason) = active_work::reject_symlink_store_path(&enrolled_store) {
+            return Some(format!(
+                "backlog enrollment {} scenario_state {reason}",
+                enrollment_path.display()
+            ));
+        }
         let enrolled_resolved = match crate::resolve_filesystem_path(&enrolled_store) {
             Ok(path) => path,
             Err(error) => {
@@ -3258,6 +3316,9 @@ fn inspect_scenario_and_task_for_pin(
     };
     scenario_conflict.or_else(|| {
         let task_state = flag_path_in_slice(subcommand_argv, "--task-state")?;
+        if let Err(reason) = active_work::reject_symlink_store_path(&task_state) {
+            return Some(format!("referenced Task {reason}"));
+        }
         match crate::resolve_filesystem_path(&task_state) {
             Ok(dir) => active_work::inspect_store_for_pin(&dir, pinned_version),
             Err(error) => Some(format!(
@@ -3359,15 +3420,18 @@ fn resolve_task_store_for_pin(
     pinned_version: &str,
 ) -> Result<PathBuf, String> {
     if let Some(state) = selector.state {
+        active_work::reject_symlink_store_path(state)?;
         return crate::resolve_filesystem_path(state);
     }
     if let Some(workspace) = selector.workspace {
-        return resolve_workspace_store_for_pin(
+        let resolved = resolve_workspace_store_for_pin(
             selector.repo,
             workspace,
             selector.lazy_register,
             pinned_version,
-        );
+        )?;
+        active_work::reject_symlink_store_path(&resolved)?;
+        return Ok(resolved);
     }
     let canonical = std::fs::canonicalize(selector.repo)
         .map_err(|error| format!("resolving repository {}: {error}", selector.repo.display()))?;
@@ -3517,7 +3581,8 @@ fn refuse_if_pin_store_conflicts(
                         command: WorkspaceCommand::Add { path, state, .. },
                     }) => {
                         let target = if let Some(explicit) = state {
-                            crate::resolve_filesystem_path(explicit)
+                            active_work::reject_symlink_store_path(explicit)
+                                .and_then(|()| crate::resolve_filesystem_path(explicit))
                         } else {
                             std::fs::canonicalize(path)
                                 .map_err(|error| format!("resolving {}: {error}", path.display()))
@@ -3626,7 +3691,8 @@ fn refuse_if_pin_store_conflicts(
                     }
                     | ScenarioCommand::ExperimentSource {
                         repo, task_state, ..
-                    } => crate::resolve_filesystem_path(task_state)
+                    } => active_work::reject_symlink_store_path(task_state)
+                        .and_then(|()| crate::resolve_filesystem_path(task_state))
                         .map_or_else(
                             |error| {
                                 Some(format!(
@@ -4388,15 +4454,35 @@ fn run_check(paths: &Paths, policy: &SelfPolicy, cache: &mut CheckCache) -> Resu
             }
             latest.clone()
         };
-        // Only an activation that happened is announced, bound to the default it left; a failed
-        // one is retried when the next check is due, not by every command until then.
-        if let Some(default) = set_default_unless_changed(paths, &latest, &observed)? {
-            cache.auto_updated = Some(AutoUpdated {
-                from: observed.version.unwrap_or_else(|| VERSION.to_string()),
-                to: latest,
-                default,
-            });
+        // Authoritative critical section: acquire the exclusive transition lock and versions
+        // lock in global order, re-verify the observed default mark AND active work, and activate
+        // atomically so no concurrent Store writer can start between discovery and `set_default`.
+        let Ok(Some(_transition)) = transition_lock::try_lock_exclusive(paths) else {
+            return Ok(());
+        };
+        require_self_managed(&latest)?;
+        let _versions = install_lock(paths)?;
+        if default_mark(paths) != observed {
+            return Ok(());
         }
+        let current_now = default_version(paths).unwrap_or_else(|| VERSION.to_string());
+        if active_work::evaluate_preflight(
+            paths,
+            &current_now,
+            &latest,
+            active_work::TransitionKind::Update,
+        )
+        .blocked
+        {
+            return Ok(());
+        }
+        set_default_locked(paths, &latest)?;
+        let default = default_mark(paths);
+        cache.auto_updated = Some(AutoUpdated {
+            from: observed.version.unwrap_or_else(|| VERSION.to_string()),
+            to: latest,
+            default,
+        });
     }
     Ok(())
 }
@@ -4485,12 +4571,11 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
     let default = default_version(&paths);
     let stalled = check_held_since(&paths).filter(|since| stalled_check(&paths, *since).is_some());
     let receipt = running_receipt(&paths);
-    let active_work = active_work::scan_active_work(&paths, true);
-    let prerelease_blocked = cache.latest_prerelease.as_deref().is_some_and(|pre| {
-        !active_work::scan_active_work(&paths, false)
-            .blocking_for_target(pre)
-            .is_empty()
-    });
+    let active_work = active_work::scan_active_work(&paths);
+    let prerelease_blocked = cache
+        .latest_prerelease
+        .as_deref()
+        .is_some_and(|pre| !active_work.blocking_for_target(pre).is_empty());
     let view = StatusView {
         schema: STATUS_SCHEMA,
         version: running_version(),
@@ -4869,7 +4954,7 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
     if check {
         if target > running {
             let target_str = target.to_string();
-            let active = active_work::scan_active_work(&paths, false);
+            let active = active_work::scan_active_work(&paths);
             if !active.blocking_for_target(&target_str).is_empty() {
                 eprintln!(
                     "af self: unfinished work detected; finish on af {VERSION} before updating, or install alongside with `af self install {target}`"
@@ -4883,7 +4968,7 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
             && !running.pre.is_empty()
         {
             let pre_str = prerelease.to_string();
-            let active = active_work::scan_active_work(&paths, false);
+            let active = active_work::scan_active_work(&paths);
             if !active.blocking_for_target(&pre_str).is_empty() {
                 eprintln!(
                     "af self: unfinished work detected; finish on af {VERSION} before updating, or install alongside with `af self install {prerelease}`"
@@ -4905,11 +4990,12 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
     let target = target.to_string();
     require_self_managed(&target)?;
     require_receipt(&paths)?;
-    let pinned_here = check_project_pin_conflict(&paths, &target)?;
-    let current = default_version(&paths).unwrap_or_else(|| running_version().to_string());
+    // Fast-fail preflight before any network download (exclusive lock is NOT held across download).
+    let _ = check_project_pin_conflict(&paths, &target)?;
+    let current_before = default_version(&paths).unwrap_or_else(|| running_version().to_string());
     active_work::guard_transition(
         &paths,
-        &current,
+        &current_before,
         &target,
         active_work::TransitionKind::Update,
     )?;
@@ -4917,7 +5003,23 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
         install(&paths, &policy, &target, None)
             .map_err(|error| update_failed(&error.to_string(), &target))?;
     }
-    set_default(&paths, &target)?;
+    // Authoritative critical section: hold the exclusive machine-level transition lock and
+    // versions lock continuously from before discovery through activation so no Store writer can
+    // start between `guard_transition` and `set_default_locked`.
+    let pinned_here = {
+        let _transition = transition_lock::acquire_exclusive(&paths, "update", Some(&target))?;
+        let _versions = install_lock(&paths)?;
+        let pinned_here = check_project_pin_conflict(&paths, &target)?;
+        let current = default_version(&paths).unwrap_or_else(|| running_version().to_string());
+        active_work::guard_transition(
+            &paths,
+            &current,
+            &target,
+            active_work::TransitionKind::Update,
+        )?;
+        set_default_locked(&paths, &target)?;
+        pinned_here
+    };
     println!("af {target} is now the default ({})", paths.bin.display());
     note_pinned_project_retained(pinned_here.as_ref(), &target);
     Ok(())
@@ -4983,46 +5085,67 @@ pub(crate) fn channel(choice: Option<Channel>, no_update: bool) -> Result<(), St
     };
     let previous = policy.channel;
     policy.channel = channel;
-    let current = default_version(&paths).unwrap_or_else(|| running_version().to_string());
+    let current_before = default_version(&paths).unwrap_or_else(|| running_version().to_string());
     let (latest, prerelease) =
         resolve_channel_latest(&paths, &policy, channel).map_err(unchanged)?;
-    let pinned_here = check_project_pin_conflict(&paths, &latest)?;
+    // Fast-fail preflight before any network download (exclusive lock is NOT held across download).
+    let _ = check_project_pin_conflict(&paths, &latest)?;
     active_work::guard_transition(
         &paths,
-        &current,
+        &current_before,
         &latest,
         active_work::TransitionKind::Channel,
     )?;
     let staged =
         install_channel_latest(&paths, &policy, channel, latest, prerelease).map_err(unchanged)?;
-    let written = config::set_user_string("self", "channel", channel.name()).map_err(unchanged)?;
-    let before = default_version(&paths);
-    if let Err(error) = set_default(&paths, &staged.version) {
-        let default_as_it_was = default_version(&paths) == before;
-        return Err(match (default_as_it_was, written.undo()) {
-            (true, Ok(())) => unchanged(error),
-            (true, Err(undo)) => format!(
-                "{error}\nthe default is as it was, but {} could not be put back ({undo}) and records [self] channel = \"{}\" — fix: `af self channel {} --no-update` records the channel you had",
-                written.path.display(),
-                channel.name(),
-                previous.name()
-            ),
-            (false, Ok(())) => format!(
-                "{error}\n[self] channel is {} as it was, but the default now points at af {} — fix: once that is repaired, `af self channel {}` finishes the switch and `af self channel {}` moves back",
-                previous.name(),
-                staged.version,
-                channel.name(),
-                previous.name()
-            ),
-            (false, Err(undo)) => format!(
-                "{error}\nthe default now points at af {}, and {} could not be put back ({undo}), so it records [self] channel = \"{}\" — fix: once that is repaired, `af self channel {}` finishes the switch",
-                staged.version,
-                written.path.display(),
-                channel.name(),
-                channel.name()
-            ),
-        });
-    }
+    // Authoritative critical section: hold the exclusive transition lock and versions lock from
+    // before discovery through `[self] channel` write and `set_default_locked`.
+    let (pinned_here, written, before) = {
+        let _transition =
+            transition_lock::acquire_exclusive(&paths, "channel", Some(&staged.version))?;
+        let _versions = install_lock(&paths)?;
+        require_self_managed(&staged.version)?;
+        let pinned_here = check_project_pin_conflict(&paths, &staged.version)?;
+        let before = default_version(&paths);
+        let current = before
+            .clone()
+            .unwrap_or_else(|| running_version().to_string());
+        active_work::guard_transition(
+            &paths,
+            &current,
+            &staged.version,
+            active_work::TransitionKind::Channel,
+        )?;
+        let written =
+            config::set_user_string("self", "channel", channel.name()).map_err(unchanged)?;
+        if let Err(error) = set_default_locked(&paths, &staged.version) {
+            let default_as_it_was = default_version(&paths) == before;
+            return Err(match (default_as_it_was, written.undo()) {
+                (true, Ok(())) => unchanged(error),
+                (true, Err(undo)) => format!(
+                    "{error}\nthe default is as it was, but {} could not be put back ({undo}) and records [self] channel = \"{}\" — fix: `af self channel {} --no-update` records the channel you had",
+                    written.path.display(),
+                    channel.name(),
+                    previous.name()
+                ),
+                (false, Ok(())) => format!(
+                    "{error}\n[self] channel is {} as it was, but the default now points at af {} — fix: once that is repaired, `af self channel {}` finishes the switch and `af self channel {}` moves back",
+                    previous.name(),
+                    staged.version,
+                    channel.name(),
+                    previous.name()
+                ),
+                (false, Err(undo)) => format!(
+                    "{error}\nthe default now points at af {}, and {} could not be put back ({undo}), so it records [self] channel = \"{}\" — fix: once that is repaired, `af self channel {}` finishes the switch",
+                    staged.version,
+                    written.path.display(),
+                    channel.name(),
+                    channel.name()
+                ),
+            });
+        }
+        (pinned_here, written, before)
+    };
     println!(
         "channel: {} (written to {})",
         channel.name(),
@@ -5170,9 +5293,15 @@ fn update_nightly(paths: &Paths, policy: &SelfPolicy, check: bool) -> Result<(),
         }
         return Ok(());
     }
-    let current = default_version(paths).unwrap_or_else(|| running.to_string());
-    let pinned_here = check_project_pin_conflict(paths, &tag)?;
-    active_work::guard_transition(paths, &current, &tag, active_work::TransitionKind::Update)?;
+    let current_before = default_version(paths).unwrap_or_else(|| running.to_string());
+    // Fast-fail preflight before network download.
+    let _ = check_project_pin_conflict(paths, &tag)?;
+    active_work::guard_transition(
+        paths,
+        &current_before,
+        &tag,
+        active_work::TransitionKind::Update,
+    )?;
     let (version, _) = install_nightly(paths, policy, &tag, None)
         .map_err(|error| update_failed(&error.to_string(), &tag))?;
     if !Version::parse(&version).is_ok_and(|version| version > running) {
@@ -5180,7 +5309,21 @@ fn update_nightly(paths: &Paths, policy: &SelfPolicy, check: bool) -> Result<(),
             "the newest nightly {tag} is af {version}, older than the running af {running}; `af self update` never moves the default backwards — fix: `af self channel nightly` switches to it"
         ));
     }
-    set_default(paths, &version)?;
+    let pinned_here = {
+        let _transition = transition_lock::acquire_exclusive(paths, "update", Some(&version))?;
+        let _versions = install_lock(paths)?;
+        require_self_managed(&version)?;
+        let pinned_here = check_project_pin_conflict(paths, &version)?;
+        let current = default_version(paths).unwrap_or_else(|| running.to_string());
+        active_work::guard_transition(
+            paths,
+            &current,
+            &version,
+            active_work::TransitionKind::Update,
+        )?;
+        set_default_locked(paths, &version)?;
+        pinned_here
+    };
     println!(
         "af {version} ({tag}) is now the default ({})",
         paths.bin.display()
@@ -5247,33 +5390,39 @@ fn update_failed(error: &str, target: &str) -> String {
 pub(crate) fn rollback() -> Result<(), String> {
     let paths = paths()?;
     require_receipt(&paths)?;
-    let state = read_state(&paths);
-    let current = default_version(&paths);
-    let previous = state
-        .activations
-        .iter()
-        .rev()
-        .map(|activation| activation.version.clone())
-        .find(|version| Some(version) != current.as_ref())
-        .ok_or("nothing to roll back to: only one version was ever activated")?;
-    if installed(&paths, &previous).is_none() {
-        return Err(format!(
-            "af {previous} is not installed — fix: af self install {previous}"
-        ));
-    }
-    let from = current.unwrap_or_else(|| running_version().to_string());
-    active_work::guard_transition(
-        &paths,
-        &from,
-        &previous,
-        active_work::TransitionKind::Rollback,
-    )?;
-    // Count items owned by `previous` before `set_default` appends a new activation and replaces
-    // `$XDG_BIN_HOME/af`'s mtime.
-    let restored_count = active_work::scan_active_work(&paths, true)
-        .owned_by(&previous)
-        .len();
-    set_default(&paths, &previous)?;
+    let (previous, restored_count) = {
+        let _transition = transition_lock::acquire_exclusive(&paths, "rollback", None)?;
+        let _versions = install_lock(&paths)?;
+        let state = read_state(&paths);
+        let current = default_version(&paths);
+        let previous = state
+            .activations
+            .iter()
+            .rev()
+            .map(|activation| activation.version.clone())
+            .find(|version| Some(version) != current.as_ref())
+            .ok_or("nothing to roll back to: only one version was ever activated")?;
+        if installed(&paths, &previous).is_none() {
+            return Err(format!(
+                "af {previous} is not installed — fix: af self install {previous}"
+            ));
+        }
+        require_self_managed(&previous)?;
+        let from = current.unwrap_or_else(|| running_version().to_string());
+        active_work::guard_transition(
+            &paths,
+            &from,
+            &previous,
+            active_work::TransitionKind::Rollback,
+        )?;
+        // Count items owned by `previous` before `set_default_locked` appends a new activation and
+        // replaces `$XDG_BIN_HOME/af`'s mtime.
+        let restored_count = active_work::scan_active_work(&paths)
+            .owned_by(&previous)
+            .len();
+        set_default_locked(&paths, &previous)?;
+        (previous, restored_count)
+    };
     println!("af {previous} is the default again");
     if restored_count > 0 {
         println!(
@@ -5303,8 +5452,10 @@ pub(crate) fn install_command(version: &str) -> Result<(), String> {
     };
     println!("af {version} installed at {}", binary.display());
     if let Some(current) = existing_default {
+        // Installing alongside an existing default never mutates the default symlink or deletes
+        // anything, so it remains permitted even while active work holds the shared transition lock.
         if version != current
-            && !active_work::scan_active_work(&paths, false)
+            && !active_work::scan_active_work(&paths)
                 .blocking_for_target(version)
                 .is_empty()
         {
@@ -5313,8 +5464,38 @@ pub(crate) fn install_command(version: &str) -> Result<(), String> {
             );
         }
     } else {
-        set_default(&paths, version)?;
-        println!("af {version} is the default ({})", paths.bin.display());
+        let activated = {
+            let _transition = transition_lock::acquire_exclusive(&paths, "install", Some(version))?;
+            let _versions = install_lock(&paths)?;
+            if let Some(current) = default_version(&paths) {
+                Some(current)
+            } else {
+                require_self_managed(version)?;
+                if version != running_version() {
+                    active_work::guard_transition(
+                        &paths,
+                        running_version(),
+                        version,
+                        active_work::TransitionKind::FirstDefault,
+                    )?;
+                }
+                set_default_locked(&paths, version)?;
+                None
+            }
+        };
+        if let Some(current) = activated {
+            if version != current
+                && !active_work::scan_active_work(&paths)
+                    .blocking_for_target(version)
+                    .is_empty()
+            {
+                println!(
+                    "default remains af {current}; existing Store(s) and unfinished work are untouched (run the new version with `AF_VERSION={version} af ...` against fresh state)"
+                );
+            }
+        } else {
+            println!("af {version} is the default ({})", paths.bin.display());
+        }
     }
     Ok(())
 }
@@ -5332,9 +5513,10 @@ pub(crate) fn remove(version: &str) -> Result<(), String> {
 
 /// Remove the installed `version` unless it is the default, a project pins it, or it owns
 /// unfinished work in configured Stores. The check and the removal are one critical section under
-/// the versions lock, which every activation holds: a version a background check makes the
-/// default meanwhile is never deleted from under it.
+/// the exclusive transition lock and versions lock, which every Store writer and activation
+/// coordinates with.
 fn remove_version(paths: &Paths, version: &str) -> Result<(), String> {
+    let _transition = transition_lock::acquire_exclusive(paths, "remove", Some(version))?;
     let _versions = install_lock(paths)?;
     if installed(paths, version).is_none() {
         return Err(format!("af {version} is not installed"));
@@ -5385,9 +5567,10 @@ pub(crate) fn prune() -> Result<(), String> {
 }
 
 /// Remove the installed versions beyond the newest `keep`, never the default, a pinned one, or
-/// one owning unfinished work, all read and removed under the versions lock as [`remove_version`]
-/// does. Returns how many were removed.
+/// one owning unfinished work, all read and removed under the exclusive transition lock and
+/// versions lock as [`remove_version`] does. Returns how many were removed.
 fn prune_versions(paths: &Paths, keep: usize) -> Result<usize, String> {
+    let _transition = transition_lock::acquire_exclusive(paths, "prune", None)?;
     let _versions = install_lock(paths)?;
     let default = default_version(paths);
     let pinned = pinned_everywhere_locked(paths);
@@ -5417,7 +5600,31 @@ fn prune_versions(paths: &Paths, keep: usize) -> Result<usize, String> {
 pub(crate) fn uninstall(purge: bool) -> Result<(), String> {
     let paths = paths()?;
     require_receipt(&paths)?;
-    let active_report = active_work::scan_active_work(&paths, true);
+    // Refuse unsafe configured installation roots before taking locks or removing files.
+    config::protect_wake_authority(&paths.versions)?;
+    config::protect_wake_authority(&paths.bin)?;
+    // A detached check may be fetching a release to install into the versions about to go: refuse
+    // rather than wait for its release source. Taken first (non-blocking) to preserve the global
+    // lock order (`check.lock` -> `transition.lock` -> `versions/.lock`).
+    let Some(_check) = try_lock_check(&paths)? else {
+        return Err(
+            "a background update check is running now, and it may install a release — fix: run `af self uninstall` again in a minute"
+                .to_string(),
+        );
+    };
+    // Hold the exclusive machine-level transition lock continuously from before authoritative
+    // active-work discovery through teardown (and purge when requested) so no Store writer can
+    // start between discovery and removal.
+    let _transition = transition_lock::acquire_exclusive(
+        &paths,
+        if purge {
+            "uninstall --purge"
+        } else {
+            "uninstall"
+        },
+        None,
+    )?;
+    let active_report = active_work::scan_active_work(&paths);
     if purge && !active_report.is_empty() {
         return Err(active_work::format_purge_refusal(&active_report));
     }
@@ -5440,18 +5647,6 @@ pub(crate) fn uninstall(purge: bool) -> Result<(), String> {
             }
         }
     }
-    // Refuse unsafe configured installation roots before removing the executable/link.
-    config::protect_wake_authority(&paths.versions)?;
-    config::protect_wake_authority(&paths.bin)?;
-    // A detached check may be fetching a release to install into the versions about to go: refuse
-    // rather than wait for its release source. Held to the end, the lock keeps a check scheduled
-    // meanwhile from starting, and one that starts after finds this binary gone.
-    let Some(_check) = try_lock_check(&paths)? else {
-        return Err(
-            "a background update check is running now, and it may install a release — fix: run `af self uninstall` again in a minute"
-                .to_string(),
-        );
-    };
     // The versions lock serializes the teardown with every publication: an installer that began
     // in these versions finds them gone and installs nothing. One that is staging now keeps its
     // directory. The lock is held only here, never across the purge below.
@@ -5508,11 +5703,13 @@ pub(crate) fn uninstall(purge: bool) -> Result<(), String> {
                 shell.man_dir.display()
             );
         }
+        // Purge `$XDG_STATE_HOME/af` LAST so `transition.lock` stays live on disk until binaries,
+        // outside roots, config, cache, and data are already removed.
         for dir in [
             config::config_home()?.join("af"),
-            config::state_home()?.join("af"),
             config::cache_home()?.join("af"),
             config::data_home()?.join("af"),
+            config::state_home()?.join("af"),
         ] {
             purge_root(&dir)?;
         }

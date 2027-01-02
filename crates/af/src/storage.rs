@@ -3047,12 +3047,18 @@ fn evict_with_recency(
                 .map_err(partly)
         }
         Kind::Campaign => {
+            let _transition =
+                crate::self_management::try_lock_transition_shared_for_storage(&roots.installs)
+                    .map_err(failed)?;
             still_measured(entry).map_err(failed)?;
             // Held exclusively until it is gone: no `af review run` starts on it in between.
             let _held = hold_campaign_for_removal(&entry.path).map_err(failed)?;
             remove_entry(roots, entry).map_err(partly)
         }
         Kind::UnreadableStore => {
+            let _transition =
+                crate::self_management::try_lock_transition_shared_for_storage(&roots.installs)
+                    .map_err(failed)?;
             if let Some(why) = unreadable_in_use(&entry.path) {
                 return Err(failed(why).into());
             }
@@ -3064,9 +3070,12 @@ fn evict_with_recency(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| failed("names no version".into()))?;
-            // Under the lock `af self` holds while it changes the default or a pin, the
-            // protection is read again: what became the default, a pin or the running binary
-            // since inventory stays.
+            // Under the machine transition lock and versions lock `af self` holds while changing
+            // the default or a pin, protection is read again: what became the default, a pin,
+            // the running binary, or an active-work owner since inventory stays.
+            let _transition =
+                crate::self_management::try_lock_transition_for_storage(&roots.installs)
+                    .map_err(failed)?;
             let _versions =
                 crate::self_management::try_lock_versions(&roots.installs).map_err(failed)?;
             if let Some(why) = crate::self_management::protected_now(&roots.installs, version) {
@@ -3078,6 +3087,9 @@ fn evict_with_recency(
             remove_entry(roots, entry).map_err(partly)
         }
         Kind::Task => {
+            let _transition =
+                crate::self_management::try_lock_transition_shared_for_storage(&roots.installs)
+                    .map_err(failed)?;
             let task_id = entry
                 .task_id
                 .clone()
