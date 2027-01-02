@@ -440,6 +440,29 @@ heartbeat lease (above the 180-minute class timeout). All current `validate.yml`
 producers are wired in Phase 2 (`B2`/`B7`). Disposable Git remotes and offline API fixtures
 exercise these paths; tests strip runner identity/credentials and always install a fake `gh`.
 
+### Reconciler readiness
+
+The repository operator verifies that `secrets.AF_RECONCILER_TOKEN` comes from the dedicated
+GitHub App installation for this repository and that `secrets.AF_RECONCILER_STATE_KEY` is
+available to the trusted workflow. Set `vars.AF_RECONCILER_APP_SLUG` or a positive numeric
+`vars.AF_RECONCILER_APP_ID` to that same App. If both are configured, both must match.
+`github-actions` is refused. Use the shared configuration diagnostic from
+`scripts/attempt-ledger.py reconcile` to identify which setting needs attention.
+
+Once those settings are available, an authorized operator can manually dispatch **Reconcile
+Checks** from the default branch with the exact head SHA of a controlled open PR. This invocation
+can reconcile that PR's checks. Confirm the configuration and ledger preflight passes, then confirm
+the reconciliation result and inspect `ci / gate-verdict` on that SHA for the dedicated App
+publisher and the expected conclusion. A successful sweep with zero candidates only shows that
+the sweep ran. Keep cutover pending if the App, token, state key or authenticated verdict is
+unavailable.
+
+Offline tests exercise both workflow steps with synthetic settings and a fixture `gh`. They cover
+missing token, key and identity, invalid and built-in App IDs, the built-in App slug, and success
+with either identity field. The operator's live check establishes repository readiness.
+
+### Release selection evidence
+
 The retained `release-test-selection` plan, check summary and release notes record the selection
 and its reasons. Release notes also name the exact version/SHA and link to workflow evidence.
 Publication joins all selected OS gates and all build/smoke/signature jobs.

@@ -1,10 +1,22 @@
-.PHONY: prereqs release-check preflight-check check fmt lint test-build test test-repeat stress-proof release review-kernel-container-probes
+.PHONY: prereqs release-check preflight-check pr-preflight check fmt lint test-build test test-repeat stress-proof release review-kernel-container-probes
 
 # What this machine needs before `make check`, one line per tool with the command that installs
 # a missing one (issue #161): python3, git 2.30+, the rustup toolchain rust-toolchain.toml pins,
 # cargo-nextest, cc, Node >=22.19, npx, minisign and 30 GiB free where target/ builds. It changes nothing.
 prereqs:
 	@python3 -I scripts/prereqs.py
+
+# Freeze these arguments as literal data before Make exports command-line variables.
+ifneq ($(filter pr-preflight,$(MAKECMDGOALS)),)
+BASE ?= origin/main
+HEAD ?= HEAD
+override BODY := $(value BODY)
+override BASE := $(value BASE)
+override HEAD := $(value HEAD)
+export BODY BASE HEAD
+endif
+pr-preflight:
+	@python3 -I scripts/check-pr-report.py --preflight --body="$$BODY" --diff "$$BASE" "$$HEAD"
 
 # nextest is the gate (ADR-0124): one process per test, scheduled across every test binary.
 # `TEST_RUNNER=cargo` keeps the sequential libtest path for comparison. TEST_THREADS bounds

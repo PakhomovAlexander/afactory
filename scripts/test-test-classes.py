@@ -5158,8 +5158,7 @@ class AttemptLedgerAndReconciliation(unittest.TestCase):
         self.assertNotIn('GITHUB_TOKEN', reconcile_yml)
         self.assertNotIn('checks: write', reconcile_yml)
         self.assertIn('GH_TOKEN: ${{ secrets.AF_RECONCILER_TOKEN }}', reconcile_yml)
-        self.assertIn('secrets.AF_RECONCILER_TOKEN is required', reconcile_yml)
-        self.assertIn('secrets.AF_RECONCILER_STATE_KEY is required', reconcile_yml)
+        self.assertEqual(reconcile_yml.count('scripts/attempt-ledger.py reconcile'), 2)
 
         st = {
             'schema': al.CANDIDATE_GENERATION_SCHEMA, 'head_sha': sha,

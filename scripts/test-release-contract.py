@@ -3032,6 +3032,80 @@ else:
             self.assertEqual(final['edits'], 1)
             self.assertFalse(final['release']['draft'])
 
+    def test_native_reference_qualification_refuses_missing_approval_or_failed_matrix(self):
+        source = (ROOT / '.github/workflows/afl-native-reference.yml').read_text(encoding='utf-8')
+        qualify = workflow_text.jobs(source)['qualify']
+        step, = (step for step in workflow_text.steps(qualify)
+                 if 'Check receipt and package matches' in step[0])
+        recipe = workflow_text.block(step, 'run')
+        for native_result, lock, message in [
+            ('success', '', 'Missing AFL_REFERENCE_APPROVED_LOCK'),
+            ('failure', 'fixture-private-value', 'Native reference matrix failed'),
+        ]:
+            with self.subTest(native_result=native_result), tempfile.TemporaryDirectory() as tmp:
+                result = subprocess.run(
+                    ['bash', '-c', recipe], cwd=tmp, capture_output=True, text=True,
+                    env={'PATH': tmp, 'AF_REFERENCE_NATIVE_RESULT': native_result,
+                         'AF_REFERENCE_APPROVED_LOCK': lock}, executable=shutil.which('bash'))
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn('fixture-private-value', result.stdout + result.stderr)
+                self.assertFalse((Path(tmp) / 'approved-afl.lock').exists())
+
+    def test_reconciler_workflow_checks_dedicated_configuration_before_github(self):
+        source = (ROOT / '.github/workflows/reconcile-checks.yml').read_text(encoding='utf-8')
+        job = workflow_text.jobs(source)['reconcile']
+        steps = [step for step in workflow_text.steps(job)
+                 if 'scripts/attempt-ledger.py reconcile' in '\n'.join(step)]
+        self.assertEqual(len(steps), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            event = root / 'event.json'
+            event.write_text('{}', encoding='utf-8')
+            output = root / 'output'
+            marker = root / 'api-called'
+            gh = root / 'gh'
+            gh.write_text('#!/bin/sh\n[ "$GH_TOKEN" = fixture-app ] || exit 9\n'
+                          'printf called > "$API_MARKER"\nprintf "[]\\n"\n', encoding='utf-8')
+            gh.chmod(0o700)
+            env = {
+                'PATH': os.pathsep.join((tmp, str(Path(sys.executable).parent), '/usr/bin', '/bin')),
+                'GITHUB_REPOSITORY': 'fixture/repo', 'GITHUB_EVENT_PATH': str(event),
+                'GITHUB_OUTPUT': str(output), 'EVENT_NAME': 'workflow_dispatch',
+                'INPUT_HEAD_SHA': '', 'API_MARKER': str(marker),
+                'GITHUB_TOKEN': 'fixture-default-token',
+            }
+            ready = {'GH_TOKEN': 'fixture-app', 'AF_RECONCILER_STATE_KEY': 'fixture-state-key',
+                     'AF_RECONCILER_APP_SLUG': 'fixture-reconciler'}
+            for index, step in enumerate(steps):
+                recipe = workflow_text.block(step, 'run')
+                for overrides, expected in [
+                    ({'GH_TOKEN': ''}, 'secrets.AF_RECONCILER_TOKEN'),
+                    ({'AF_RECONCILER_STATE_KEY': ''}, 'secrets.AF_RECONCILER_STATE_KEY'),
+                    ({'AF_RECONCILER_APP_SLUG': ''}, 'vars.AF_RECONCILER_APP_SLUG'),
+                    ({'AF_RECONCILER_APP_SLUG': 'github-actions'}, 'never github-actions'),
+                    ({'AF_RECONCILER_APP_ID': '15368'}, 'never github-actions'),
+                    ({'AF_RECONCILER_APP_ID': 'fixture-private-value'}, 'vars.AF_RECONCILER_APP_ID'),
+                    ({}, None),
+                    ({'AF_RECONCILER_APP_SLUG': '', 'AF_RECONCILER_APP_ID': '123'}, None),
+                ]:
+                    with self.subTest(step=index, overrides=overrides):
+                        marker.unlink(missing_ok=True)
+                        output.unlink(missing_ok=True)
+                        result = subprocess.run(
+                            ['bash', '-c', recipe], cwd=ROOT, capture_output=True, text=True,
+                            env={**env, **ready, **overrides})
+                        self.assertNotIn('fixture-private-value', result.stderr + result.stdout)
+                        if expected:
+                            self.assertNotEqual(result.returncode, 0, result)
+                            self.assertIn(expected, result.stderr)
+                            self.assertFalse(marker.exists() or output.exists())
+                        else:
+                            self.assertEqual(result.returncode, 0, result)
+                            self.assertTrue(marker.exists())
+                            if index == 0:
+                                self.assertEqual(output.read_text(), 'needs_verification=false\n')
+
     def test_afl_native_reference_determinism_and_no_auto_lock_mutation(self):
         afl_text = (ROOT / '.github/workflows/afl-native-reference.yml').read_text(encoding='utf-8')
         jobs = workflow_text.jobs(afl_text)

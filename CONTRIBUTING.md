@@ -317,8 +317,9 @@ Either is fine; the prefixes are used but not required. Domain terms keep their 
   report verified in the same workflow run also satisfies the report requirement. Any legacy
   block present must be well formed. The workflow requires visible prose under both `## What`
   and `## Why`. Dependabot and this repository's `release/` pull requests are exempt from
-  the native description check. `python3 scripts/check-pr-report.py --body FILE` checks the
-  description locally with the legacy report requirement.
+  the native description check. `make pr-preflight BODY='pr-body.md'` checks the draft locally
+  with the native Task report requirement. Hosted AFL verification and exemptions need the
+  hosted workflow's evidence.
   [Hosted AFL reports](docs/afl-publication.md#hosted-pull-request-verification)
 - The description states additions and deletions per area in the template's `Lines added`
   section ([ADR-0195](docs/adr/0195-state-the-lines-a-pull-request-adds-per-directory-and-check-them.md)).
@@ -379,9 +380,10 @@ Either is fine; the prefixes are used but not required. Domain terms keep their 
   description, printing the block to paste, only when it cannot write it: two blocks, a marker
   without its pair, or a write GitHub refuses. The `af task report` block is still yours to
   paste and keep.
-  `python3 scripts/check-pr-report.py --body FILE --diff origin/main HEAD` runs the same
-  comparison locally; with `--refresh-into OUT` it writes the description with the block
-  refreshed to `OUT`.
+  `make pr-preflight BODY='pr-body.md'` compares the locally available `origin/main` and
+  `HEAD` commits. Override them with `BASE=<ref> HEAD=<ref>`. It refreshes the lines block
+  in a separate copy, validates that copy against the commits, and prints its path. The draft
+  stays intact.
 - A pull request that adds entries to `.config/test-quarantine.json` also names the tests it
   quarantines
   ([ADR-0268](docs/adr/0268-quarantine-flaky-tests-on-gate-evidence-and-confirm-them-on-claw.md)):
@@ -391,7 +393,7 @@ Either is fine; the prefixes are used but not required. Domain terms keep their 
   When the script says no block is needed, delete that section. The `PR report` workflow renders
   the block again from the pull request's commits and refuses a description whose block is
   missing or differs, printing the block to paste, and one that holds a block when no
-  quarantined test is added; the same `--diff` run checks it locally.
+  quarantined test is added. `make pr-preflight` applies the same quarantine check to the draft.
 - One topic per PR. Split unrelated fixes even when they are small.
 - Run full `make check` before the PR and say so in the PR template checklist. The local Task
   gate and every pull request default to the fast profile. `make check` and ordinary main

@@ -19,6 +19,12 @@
 <!-- af-task-report:v1 -->
 <!-- /af-task-report -->
 
+<!-- Save the draft description locally and run `make pr-preflight BODY='pr-body.md'`.
+     It checks the local origin/main and HEAD commits by default. For another pair, pass
+     BASE=<local-ref> HEAD=<local-ref>. Use the validated copy at the printed path for
+     the PR description. The command preserves the draft and requires a native Task
+     report block. Hosted AFL verification and PR exemptions require hosted evidence. -->
+
 ## Lines added
 
 <!-- The lines this pull request adds, per directory, as a title with the total and a table
