@@ -74,6 +74,14 @@ pub struct TaskCheckReceiptV2 {
         deserialize_with = "nonempty_stops"
     )]
     pub stopped: BTreeMap<String, TaskCheckStopV2>,
+    /// Bounded execution summary for each check in `checks` so read-only evaluators and reviewers
+    /// receive direct execution proof inline without CAS access; absent when unrecorded.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "nonempty_summaries"
+    )]
+    pub summaries: BTreeMap<String, TaskCheckSummaryV2>,
     /// The Task's `af/TaskAcceptance@1` items the checks ran under; absent for a Task file that
     /// states none.
     #[serde(
@@ -103,6 +111,13 @@ impl TaskCheckReceiptV2 {
             )?;
             stop.validate()?;
         }
+        for (name, summary) in &self.summaries {
+            require(
+                self.checks.contains_key(name),
+                "Check receipt summarizes a check it has no result for",
+            )?;
+            summary.validate()?;
+        }
         if let Some(acceptance) = &self.acceptance {
             acceptance.validate()?;
         }
@@ -122,6 +137,70 @@ fn nonempty_stops<'de, D: serde::Deserializer<'de>>(
         ));
     }
     Ok(stops)
+}
+
+/// `summaries` is absent or summarizes at least one check in `checks`.
+fn nonempty_summaries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, TaskCheckSummaryV2>, D::Error> {
+    let summaries = BTreeMap::<String, TaskCheckSummaryV2>::deserialize(deserializer)?;
+    if summaries.is_empty() {
+        return Err(serde::de::Error::custom(
+            "`summaries` is absent or summarizes a check",
+        ));
+    }
+    Ok(summaries)
+}
+
+/// Bounded check execution status carried inline on `af/TaskCheckReceipt@2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCheckStatusV2 {
+    Passed,
+    Failed,
+    NotRun,
+}
+
+/// Bounded inline execution proof for one check in `af/TaskCheckReceipt@2`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCheckSummaryV2 {
+    pub status: TaskCheckStatusV2,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present_option"
+    )]
+    pub exit_code: Option<i32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present_option"
+    )]
+    pub duration_ms: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::present_option"
+    )]
+    pub reason: Option<String>,
+}
+impl TaskCheckSummaryV2 {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(duration_ms) = self.duration_ms {
+            require(
+                super::safe_number(duration_ms),
+                "Check summary duration must be a safe JSON integer",
+            )?;
+        }
+        if let Some(reason) = &self.reason {
+            require(
+                !reason.is_empty() && reason.len() <= 512,
+                "Check summary reason must be 1..=512 bytes",
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Why the kernel stopped a check that had started.

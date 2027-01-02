@@ -50,6 +50,17 @@
         "$ref": "#/$defs/stop"
       }
     },
+    "summaries": {
+      "description": "Bounded execution summary for each check in `checks` so read-only evaluators and reviewers receive direct execution proof inline without CAS access; absent when unrecorded.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "$ref": "urn:af:schema:task-primitives:1#/$defs/name"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/summary"
+      }
+    },
     "acceptance": {
       "description": "The Task's `af/TaskAcceptance@1` record and its items, verbatim; absent for a Task file that states no `acceptance`.",
       "type": "object",
@@ -95,6 +106,35 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "passed",
+            "failed",
+            "not_run"
+          ]
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
         }
       }
     }

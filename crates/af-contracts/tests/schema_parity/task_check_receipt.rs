@@ -41,6 +41,26 @@ fn receipt() -> TaskCheckReceiptV2 {
                 elapsed_ms: 5_400_012,
             },
         )]),
+        summaries: BTreeMap::from([
+            (
+                "kernel".into(),
+                TaskCheckSummaryV2 {
+                    status: TaskCheckStatusV2::Failed,
+                    exit_code: None,
+                    duration_ms: Some(5_400_012),
+                    reason: Some("wall exceeded".into()),
+                },
+            ),
+            (
+                "lint".into(),
+                TaskCheckSummaryV2 {
+                    status: TaskCheckStatusV2::Passed,
+                    exit_code: Some(0),
+                    duration_ms: Some(4_200),
+                    reason: None,
+                },
+            ),
+        ]),
         acceptance: Some(TaskReceiptAcceptanceV2 {
             record_id: id('6'),
             items: items(),
@@ -54,19 +74,26 @@ fn task_check_receipt_v2_schema_and_type_agree() {
     record.validate().unwrap();
     let value = serde_json::to_value(&record).unwrap();
     assert_eq!(value["stopped"]["kernel"]["cause"], "wall");
+    assert_eq!(value["summaries"]["lint"]["status"], "passed");
+    assert_eq!(value["summaries"]["lint"]["exit_code"], 0);
     assert_valid("task-check-receipt-v2.json", &value);
     assert_eq!(
         serde_json::from_value::<TaskCheckReceiptV2>(value.clone()).unwrap(),
         record
     );
-    // Without a stopped check or acceptance, neither field is written.
+    // Without a stopped check, summaries or acceptance, none of those fields is written.
     let plain = TaskCheckReceiptV2 {
         stopped: BTreeMap::new(),
+        summaries: BTreeMap::new(),
         acceptance: None,
         ..record
     };
     let plain_value = serde_json::to_value(&plain).unwrap();
-    assert!(plain_value.get("stopped").is_none() && plain_value.get("acceptance").is_none());
+    assert!(
+        plain_value.get("stopped").is_none()
+            && plain_value.get("summaries").is_none()
+            && plain_value.get("acceptance").is_none()
+    );
     assert_valid("task-check-receipt-v2.json", &plain_value);
 
     let refused = |mutate: &dyn Fn(&mut serde_json::Value), why: &str| {
@@ -96,6 +123,18 @@ fn task_check_receipt_v2_schema_and_type_agree() {
     refused(
         &|v| v["stopped"] = json!({}),
         "an empty set has one spelling: absent",
+    );
+    refused(
+        &|v| v["summaries"] = json!({}),
+        "an empty summaries map has one spelling: absent",
+    );
+    refused(
+        &|v| v["summaries"]["lint"]["status"] = json!("skipped"),
+        "summary status is a closed vocabulary",
+    );
+    refused(
+        &|v| v["summaries"]["lint"]["reason"] = json!(""),
+        "summary reason is non-empty when present",
     );
     refused(&|v| v["acceptance"] = json!(null), "absent, never null");
     refused(
