@@ -345,8 +345,10 @@ perf is selected. The smoke job uses the same resolver output; fast/no-perf skip
 and cancellation fail. Class exclusion appears as **NOT RUN**, with its reason, never as a passed test.
 An empty or invalid plan cannot form a self-approving green gate. Releases also aggregate macOS.
 On a `nobuild` PR, the same required names report builds, tests and smoke as **NOT RUN**.
-The `lint` job still runs the direct pin metadata check and can fail on an invalid pin. The
-PR report remains active. Performance reports an exemption and skips all measurement work.
+The `lint` job still runs the direct pin metadata check and can fail on an invalid pin. It writes
+the reviewed-base checker archive to a private temporary directory before extracting and running
+the checker. The PR report remains active. Performance reports an exemption and skips all
+measurement work.
 
 ## Release binding
 

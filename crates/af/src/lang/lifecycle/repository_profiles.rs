@@ -145,6 +145,23 @@ fn resolve_macos_system_alias(
     Ok(None)
 }
 
+fn validate_root_ancestor(path: &Path, uid: u32, mode: u32) -> Result<()> {
+    if uid != 0 {
+        return Err(refused(format!(
+            "system repository profiles ancestor `{}` is owned by uid {uid}, expected uid 0",
+            path.display()
+        )));
+    }
+    if mode & 0o022 != 0 {
+        return Err(refused(format!(
+            "system repository profiles ancestor `{}` has mode {:04o} (must not be group/world-writable)",
+            path.display(),
+            mode & 0o7777
+        )));
+    }
+    Ok(())
+}
+
 /// Validate the configured directory and its entire original ancestor chain BEFORE
 /// canonicalization. Returns `Ok(None)` ONLY when the optional directory (or a
 /// genuinely absent real parent directory) does not exist (`ErrorKind::NotFound`).
@@ -244,20 +261,7 @@ fn resolve_admitted_dir(dir: &Path, policy: OwnershipPolicy) -> Result<Option<Pa
                 )));
             }
         } else if policy.check_ancestors_root {
-            if meta.uid() != 0 {
-                return Err(refused(format!(
-                    "system repository profiles ancestor `{}` is owned by uid {}, expected uid 0",
-                    candidate.display(),
-                    meta.uid()
-                )));
-            }
-            if meta.mode() & 0o022 != 0 {
-                return Err(refused(format!(
-                    "system repository profiles ancestor `{}` has mode {:04o} (must not be group/world-writable)",
-                    candidate.display(),
-                    meta.mode() & 0o7777
-                )));
-            }
+            validate_root_ancestor(&candidate, meta.uid(), meta.mode())?;
         }
 
         walked = candidate;
@@ -635,7 +639,23 @@ git = "/usr/bin/git"
 
         // 9. EACCES on unreadable parent directory fails closed (not treated as absent),
         //    and production OwnershipPolicy::root() enforces uid 0 on dir & file.
-        if !nix::unistd::geteuid().is_root() {
+        let root = OwnershipPolicy::root();
+        assert_eq!(root.required_uid, 0);
+        assert!(root.check_ancestors_root);
+        let parent = temp.path().canonicalize().unwrap();
+        // Exercise the ancestor check with a root-owned sticky, world-writable mode
+        // even when the host places its temporary directory under a private parent.
+        let err = validate_root_ancestor(&parent, 0, 0o1777).unwrap_err();
+        assert_eq!(
+            err.message,
+            format!(
+                "system repository profiles ancestor `{}` has mode 1777 (must not be group/world-writable)",
+                parent.display()
+            )
+        );
+
+        let uid = nix::unistd::geteuid().as_raw();
+        if uid != 0 {
             let locked_parent = temp.path().join("locked-parent");
             fs::create_dir(&locked_parent).unwrap();
             fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o000)).unwrap();
@@ -645,14 +665,55 @@ git = "/usr/bin/git"
             assert!(err.message.contains("cannot inspect"), "{}", err.message);
             fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o700)).unwrap();
 
-            // Production root ownership policy refuses non-root directory and file.
-            let dir_err = load_repositories_at(&writable_dir, OwnershipPolicy::root())
+            // The full root policy refuses the first untrusted ancestor. A sticky
+            // temporary directory can precede the fixture's non-root owner.
+            let subject = parent.join("writable.d");
+            let ancestors: Vec<_> = parent.ancestors().collect();
+            let expected = ancestors
+                .into_iter()
+                .rev()
+                .find_map(|ancestor| {
+                    let metadata = fs::symlink_metadata(ancestor).unwrap();
+                    let owner = metadata.uid();
+                    let mode = metadata.mode() & 0o7777;
+                    if ancestor == Path::new("/") && (owner != 0 || mode & 0o022 != 0) {
+                        Some("system repository profiles root `/` must be root-owned and non-group/world-writable".to_owned())
+                    } else if owner != 0 {
+                        Some(format!(
+                            "system repository profiles ancestor `{}` is owned by uid {owner}, expected uid 0",
+                            ancestor.display()
+                        ))
+                    } else if mode & 0o022 != 0 {
+                        Some(format!(
+                            "system repository profiles ancestor `{}` has mode {mode:04o} (must not be group/world-writable)",
+                            ancestor.display()
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .expect("a non-root fixture must have an untrusted ancestor");
+            let err = load_repositories_at(&subject, root)
                 .err()
-                .expect("production root policy must refuse non-root directory");
-            assert!(
-                dir_err.message.contains("expected uid 0"),
-                "{}",
-                dir_err.message
+                .expect("production root policy must refuse an untrusted ancestor");
+            assert_eq!(err.message, expected);
+
+            // Isolate the subject check while retaining the production uid requirement.
+            let dir_err = load_repositories_at(
+                &subject,
+                OwnershipPolicy {
+                    check_ancestors_root: false,
+                    ..root
+                },
+            )
+            .err()
+            .expect("root uid requirement must refuse a non-root directory");
+            assert_eq!(
+                dir_err.message,
+                format!(
+                    "system repository profiles directory `{}` is owned by uid {uid}, expected uid 0",
+                    subject.display()
+                )
             );
             let file_path = write_profile(
                 &writable_dir,
@@ -664,12 +725,14 @@ repository = "/tmp/nonroot"
 git = "/usr/bin/git"
 "#,
             );
-            let file_err = open_owned_regular_file(&file_path, OwnershipPolicy::root())
+            let file_err = open_owned_regular_file(&file_path, root)
                 .expect_err("production root policy must refuse non-root file");
-            assert!(
-                file_err.message.contains("expected uid 0"),
-                "{}",
-                file_err.message
+            assert_eq!(
+                file_err.message,
+                format!(
+                    "repository profile `{}` is owned by uid {uid}, expected uid 0",
+                    file_path.display()
+                )
             );
         }
     }

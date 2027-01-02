@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the real gate entry on a tiny sealed-source Rust project, offline: its private
 JUnit store, the isolation rerun of failed tests and the report a Task check reads."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -25,11 +27,62 @@ MAKE_FIXTURE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MAKE_FIXTURE)
 
 
+def print_fixture_output(output, stream):
+    # The Task reporter treats unprefixed Nextest status and `flaky:` lines as evidence.
+    for line in output.splitlines():
+        print(f'[nested fixture] {line}', file=stream)
+
+
+@contextmanager
+def fixture_diagnostics():
+    stdout, stderr = StringIO(), StringIO()
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            yield
+    finally:
+        print_fixture_output(stdout.getvalue(), sys.stdout)
+        print_fixture_output(stderr.getvalue(), sys.stderr)
+
+
 def run(command, repo, env):
     result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True)
-    print(result.stdout, end='')
-    print(result.stderr, end='')
+    print_fixture_output(result.stdout, sys.stdout)
+    print_fixture_output(result.stderr, sys.stderr)
     return result
+
+
+def check_fixture_output_boundary():
+    # Cover every line shape recognized by af_contracts::task::state::failing_tests.
+    synthetic = '\n'.join([
+        'flaky: af::it demo::flaky_case',
+        *(f'    {status} [0.001s] af::it demo::case_{status.lower()}'
+          for status in ('FAIL', 'FLAKY', 'TIMEOUT', 'SIGABRT', 'SIGSEGV', 'SIGKILL')),
+        'test demo::libtest ... FAILED',
+    ])
+    code = ('import sys; print(sys.argv[1]); print(sys.argv[1], file=sys.stderr); '
+            'sys.exit(int(sys.argv[2]))')
+    expected = ''.join(f'[nested fixture] {line}{NL}' for line in synthetic.splitlines())
+    for exit_code in (0, 100):
+        stdout, stderr = StringIO(), StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            result = run([sys.executable, '-c', code, synthetic, str(exit_code)],
+                         ROOT, os.environ)
+        assert result.returncode == exit_code, result
+        assert result.stdout == result.stderr == synthetic + NL, result
+        assert stdout.getvalue() == stderr.getvalue() == expected
+
+    stdout, stderr = StringIO(), StringIO()
+    failure = AssertionError('fixture assertion failed')
+    try:
+        with redirect_stdout(stdout), redirect_stderr(stderr), fixture_diagnostics():
+            print(synthetic)
+            print(synthetic, file=sys.stderr)
+            raise failure
+    except AssertionError as err:
+        assert err is failure
+    else:
+        raise AssertionError('fixture diagnostics suppressed an assertion failure')
+    assert stdout.getvalue() == stderr.getvalue() == expected
 
 
 def manifest(repo):
@@ -192,14 +245,15 @@ def check_rerun_bounds():
         original_runner = gate.isolated_runner
         gate.isolated_runner = lambda _args, _run, **_kw: (lambda _test, _sec: True)
         try:
-            normal_code = gate.settle_failures(
-                gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'], run_dir, junit,
-                strict_flakes=False, diagnostics_dir=out)
-            assert normal_code == 0, normal_code
-            strict_code = gate.settle_failures(
-                gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'], run_dir, junit,
-                strict_flakes=True, diagnostics_dir=out)
-            assert strict_code == gate.TESTS_FAILED == 100, strict_code
+            with fixture_diagnostics():
+                normal_code = gate.settle_failures(
+                    gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'], run_dir, junit,
+                    strict_flakes=False, diagnostics_dir=out)
+                assert normal_code == 0, normal_code
+                strict_code = gate.settle_failures(
+                    gate.TESTS_FAILED, ['--profile', 'ci', '--test-threads', '4'], run_dir, junit,
+                    strict_flakes=True, diagnostics_dir=out)
+                assert strict_code == gate.TESTS_FAILED == 100, strict_code
         finally:
             gate.isolated_runner = original_runner
         # First-failure artifacts live strictly under diagnostics/first-failure/, never out/*.xml.
@@ -594,6 +648,7 @@ def check_chunked_evidence(repo, base, env):
 
 
 def main():
+    check_fixture_output_boundary()
     check_rerun_bounds()
     check_nested_fixture_and_diagnostics_isolation()
     with tempfile.TemporaryDirectory(prefix='af gate space " ') as tmp:
