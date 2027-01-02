@@ -4547,10 +4547,11 @@ sys.exit(subprocess.call([{str(fake_af)!r}, *args]))
         with self.assertRaisesRegex(ValueError, "JSON nesting depth exceeds maximum"):
             HARNESS.parse_json_strict(deep_200, "deep-200")
 
-        # Explicitly exercise RecursionError from json.loads regardless of Python's C stack depth.
-        with mock.patch("json.loads", side_effect=RecursionError("maximum recursion depth exceeded")):
-            with self.assertRaisesRegex(ValueError, "malformed JSON"):
-                HARNESS.parse_json_strict("[]", "rec-err")
+        # Strictly iterative parse_json_strict never delegates to recursive json.loads.
+        with mock.patch("json.loads", side_effect=AssertionError("json.loads must not be called")):
+            self.assertEqual(HARNESS.parse_json_strict("[]", "iter-ok"), [])
+            with self.assertRaisesRegex(ValueError, "JSON nesting depth exceeds maximum"):
+                HARNESS.parse_json_strict("[" * 5000 + "1" + "]" * 5000, "deep-5000")
 
         # Iterative _strict_json_equal handles deep nested lists cleanly without RecursionError.
         a: Any = 1
@@ -6389,6 +6390,380 @@ sys.exit(proc.returncode)
         self.assertIsInstance(
             HARNESS._format_bounded_value(deep_400, max_depth=300), str
         )
+
+    def test_simulation_report_verifies_expect_quorum_dropped_signers_events_and_derived_for_batch(self):
+        sc01 = HARNESS.SCENARIOS[0]
+        _, valid_ir_digest = _make_valid_identity_ir(sc01.afl)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "suite"
+            _copy_writable_tree(GOLDEN_DIR, work_dir)
+            sim_path = work_dir / sc01.sim
+            base_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+
+            # 1. Fixture specifying valid_quorum_count, audited_dropped_signers, and events_observed.
+            doc = copy.deepcopy(base_doc)
+            doc["cases"][0]["expect"]["valid_quorum_count"] = 2
+            doc["cases"][0]["expect"]["audited_dropped_signers"] = {
+                "gate": ["principal:bob@afactory.example"]
+            }
+            doc["cases"][0]["expect"]["events_observed"] = ["call_started"]
+            sim_path.write_text(json.dumps(doc), encoding="utf-8")
+            suite, summ = HARNESS.load_expected_suite(work_dir, sc01, 1)
+            self.assertIsNotNone(suite, summ)
+            self.assertEqual(suite.cases[0].valid_quorum_count, 2)
+            self.assertEqual(
+                suite.cases[0].audited_dropped_signers,
+                {"gate": ["principal:bob@afactory.example"]},
+            )
+            self.assertEqual(suite.cases[0].events_observed_names, ("call_started",))
+
+            # Matching report PASSES.
+            rep_ok = _make_sim_report(sc01, suite, seeds=1, ir_digest=valid_ir_digest)
+            rep_ok["suites"][0]["cases"][0]["valid_quorum_count"] = 2
+            rep_ok["suites"][0]["cases"][0]["audited_dropped_signers"] = {
+                "gate": ["principal:bob@afactory.example"]
+            }
+            res_ok = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(rep_ok)), sc01, suite, 1, valid_ir_digest
+            )
+            self.assertTrue(res_ok["passed"], res_ok)
+
+            # Mismatched valid_quorum_count while report claims passed=True FAILS CLOSED.
+            rep_bad_vqc = copy.deepcopy(rep_ok)
+            rep_bad_vqc["suites"][0]["cases"][0]["valid_quorum_count"] = 1
+            res_bad_vqc = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(rep_bad_vqc)), sc01, suite, 1, valid_ir_digest
+            )
+            self.assertFalse(res_bad_vqc["passed"], res_bad_vqc)
+            self.assertTrue(
+                any("valid_quorum_count mismatch" in e for e in res_bad_vqc["errors"]),
+                res_bad_vqc["errors"],
+            )
+
+            # Mismatched audited_dropped_signers while report claims passed=True FAILS CLOSED.
+            rep_bad_ads = copy.deepcopy(rep_ok)
+            rep_bad_ads["suites"][0]["cases"][0]["audited_dropped_signers"] = {}
+            res_bad_ads = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(rep_bad_ads)), sc01, suite, 1, valid_ir_digest
+            )
+            self.assertFalse(res_bad_ads["passed"], res_bad_ads)
+            self.assertTrue(
+                any("audited_dropped_signers mismatch" in e for e in res_bad_ads["errors"]),
+                res_bad_ads["errors"],
+            )
+
+            # Missing expected event kind while report claims passed=True FAILS CLOSED.
+            rep_bad_ev = copy.deepcopy(rep_ok)
+            rep_bad_ev["suites"][0]["cases"][0]["events"][0]["kind"] = "step_completed"
+            res_bad_ev = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(rep_bad_ev)), sc01, suite, 1, valid_ir_digest
+            )
+            self.assertFalse(res_bad_ev["passed"], res_bad_ev)
+            self.assertTrue(
+                any("events_observed mismatch" in e for e in res_bad_ev["errors"]),
+                res_bad_ev["errors"],
+            )
+
+            # 2. Non-null expect.derived_for_batch: fixture parses, but report claiming passed=True FAILS.
+            doc_dfb = copy.deepcopy(base_doc)
+            doc_dfb["cases"][0]["expect"]["derived_for_batch"] = {}
+            sim_path.write_text(json.dumps(doc_dfb), encoding="utf-8")
+            suite_dfb, _ = HARNESS.load_expected_suite(work_dir, sc01, 1)
+            self.assertIsNotNone(suite_dfb)
+            self.assertTrue(suite_dfb.cases[0].derived_for_batch_present)
+            rep_dfb = _make_sim_report(sc01, suite_dfb, seeds=1, ir_digest=valid_ir_digest)
+            res_dfb = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(rep_dfb)), sc01, suite_dfb, 1, valid_ir_digest
+            )
+            self.assertFalse(res_dfb["passed"], res_dfb)
+            self.assertTrue(
+                any("derived_for_batch" in e for e in res_dfb["errors"]),
+                res_dfb["errors"],
+            )
+
+            # 3. Explicit null for optional expect fields preserves Rust None semantics (matches any valid value).
+            doc_null = copy.deepcopy(base_doc)
+            doc_null["cases"][0]["expect"].update(
+                {
+                    "valid_quorum_count": None,
+                    "audited_dropped_signers": None,
+                    "events_observed": None,
+                    "derived_for_batch": None,
+                }
+            )
+            sim_path.write_text(json.dumps(doc_null), encoding="utf-8")
+            suite_null, _ = HARNESS.load_expected_suite(work_dir, sc01, 1)
+            self.assertIsNotNone(suite_null)
+            self.assertIsNone(suite_null.cases[0].valid_quorum_count)
+            self.assertIsNone(suite_null.cases[0].audited_dropped_signers)
+            rep_null = _make_sim_report(sc01, suite_null, seeds=1, ir_digest=valid_ir_digest)
+            rep_null["suites"][0]["cases"][0]["valid_quorum_count"] = 7
+            rep_null["suites"][0]["cases"][0]["audited_dropped_signers"] = {
+                "gate": ["principal:eve@afactory.example"]
+            }
+            res_null = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(rep_null)), sc01, suite_null, 1, valid_ir_digest
+            )
+            self.assertTrue(res_null["passed"], res_null)
+
+    def test_bounded_diagnostics_on_huge_expect_error_code_mismatch(self):
+        sc01 = HARNESS.SCENARIOS[0]
+        _, valid_ir_digest = _make_valid_identity_ir(sc01.afl)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "suite"
+            _copy_writable_tree(GOLDEN_DIR, work_dir)
+            sim_path = work_dir / sc01.sim
+            doc = json.loads(sim_path.read_text(encoding="utf-8"))
+            huge_code = "E" + ("9" * 10_000)
+            doc["cases"][0]["expect"]["status"] = "failed"
+            doc["cases"][0]["expect"]["error_code"] = huge_code
+            doc["cases"][0]["expect"].pop("outputs", None)
+            sim_path.write_text(json.dumps(doc), encoding="utf-8")
+
+            suite, summ = HARNESS.load_expected_suite(work_dir, sc01, 1)
+            self.assertIsNotNone(suite, summ)
+            rep = _make_sim_report(sc01, suite, seeds=1, ir_digest=valid_ir_digest)
+            rep["suites"][0]["cases"][0]["error_code"] = "E0999"
+
+            res = HARNESS.validate_simulation_report(
+                _make_cmd_result(json.dumps(rep)), sc01, suite, 1, valid_ir_digest
+            )
+            self.assertFalse(res["passed"])
+            self.assertTrue(any("error_code mismatch" in e for e in res["errors"]), res["errors"])
+            self.assertTrue(
+                all(len(e) <= HARNESS.MAX_ERROR_CHARS for e in res["errors"]),
+                [len(e) for e in res["errors"]],
+            )
+            self.assertLessEqual(len(res["error"] or ""), 750)
+            self.assertNotIn("9" * 500, res["error"] or "")
+            serialized = HARNESS._dumps_ascii_json(res, indent=2)
+            self.assertLess(len(serialized), 4_000)
+
+    def test_json_negative_zero_token_parses_as_neg_zero_float_matching_serde_json(self):
+        # 1. Raw JSON token `-0` parses as float(-0.0) while `0` parses as int(0).
+        parsed = HARNESS.parse_json_strict('{"neg_zero_tok": -0, "pos_zero": 0, "neg_zero_flt": -0.0}', "neg0")
+        self.assertIs(type(parsed["neg_zero_tok"]), float)
+        self.assertEqual(math.copysign(1.0, parsed["neg_zero_tok"]), -1.0)
+        self.assertIs(type(parsed["pos_zero"]), int)
+        self.assertEqual(parsed["pos_zero"], 0)
+        self.assertIs(type(parsed["neg_zero_flt"]), float)
+        self.assertEqual(math.copysign(1.0, parsed["neg_zero_flt"]), -1.0)
+        self.assertEqual(HARNESS._dumps_serde_json(parsed), '{"neg_zero_tok":-0.0,"pos_zero":0,"neg_zero_flt":-0.0}')
+
+        # 2. End-to-end compile validation starting directly from raw JSON text containing `-0`
+        #    in an IR operand, paired with the exact Rust serde_json digest computed over `-0.0`!
+        sc01 = HARNESS.SCENARIOS[0]
+        suite01, _ = HARNESS.load_expected_suite(GOLDEN_DIR, sc01, 1)
+        self.assertIsNotNone(suite01)
+        rust_ir_empty_digest_json = (
+            '{"schema":"afl/ir@7","afl_version":1,"workflow_id":"golden_01_parallel_research",'
+            '"ir_digest":"","inputs":[],"outputs":[],"opcodes":[{"path":"outputs","op":"outputs",'
+            '"operands":[{"neg_zero":-0.0,"pos_zero":0}]}],"edges":[],"opt_mode":"none"}'
+        )
+        rust_digest = HARNESS.sha256_bytes(rust_ir_empty_digest_json.encode("utf-8"))
+        closure, closure_digest = _make_valid_lock_closure(suite01.workflow_sha256)
+        raw_compile_json = (
+            '{"schema":' + json.dumps(HARNESS.EXPECTED_COMPILATION_SCHEMA)
+            + ',"ir":{"schema":"afl/ir@7","afl_version":1,"workflow_id":"golden_01_parallel_research",'
+            + '"ir_digest":' + json.dumps(rust_digest)
+            + ',"inputs":[],"outputs":[],"opcodes":[{"path":"outputs","op":"outputs",'
+            + '"operands":[{"neg_zero":-0,"pos_zero":0}]}],"edges":[],"opt_mode":"none"}'
+            + ',"source_map":{"schema":' + json.dumps(HARNESS.EXPECTED_SOURCEMAP_SCHEMA)
+            + ',"source_digest":' + json.dumps(suite01.workflow_sha256)
+            + ',"ir_digest":' + json.dumps(rust_digest)
+            + ',"spans":{}}'
+            + ',"source":' + json.dumps(suite01.workflow_source)
+            + ',"closure":' + json.dumps(closure)
+            + ',"package_files":{}'
+            + ',"closure_digest":' + json.dumps(closure_digest)
+            + '}'
+        )
+        self.assertIn('"neg_zero":-0,', raw_compile_json)
+        res = HARNESS.validate_compile_output(_make_cmd_result(raw_compile_json), suite01)
+        self.assertTrue(res["passed"], res)
+        self.assertEqual(res["ir_digest"], rust_digest)
+
+    def test_chrono_rfc3339_parity_and_started_by_principal_validation(self):
+        from datetime import datetime, timezone
+
+        # 1. Cross-check UTC epoch millis against stdlib datetime for standard & offset timestamps.
+        for ts in (
+            "1970-01-01T00:00:00Z",
+            "2000-02-29T12:34:56.789Z",
+            "2026-01-01T00:00:00+05:30",
+            "2026-07-15T23:59:59.999-07:00",
+        ):
+            expected_ms = int(datetime.fromisoformat(ts).timestamp() * 1000)
+            self.assertEqual(HARNESS._parse_chrono_rfc3339(ts, "ts"), expected_ms)
+
+        # 2. Fixture run_meta.start_time accepts all valid chrono::DateTime::parse_from_rfc3339 forms.
+        sc01 = HARNESS.SCENARIOS[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / "suite"
+            _copy_writable_tree(GOLDEN_DIR, work_dir)
+            sim_path = work_dir / sc01.sim
+            base_doc = json.loads(sim_path.read_text(encoding="utf-8"))
+
+            for valid_ts in (
+                "2026-01-01T00:00:00z",
+                "2026-01-01t00:00:00z",
+                "2026-01-01 00:00:00Z",
+                "2016-12-31T23:59:60Z",
+                "2016-12-31T23:59:60.123456789012Z",
+                "2024-02-29T12:34:56+23:59",
+                "2026-01-01T00:00:00\u221205:00",
+                "0000-01-01T00:00:00Z",
+            ):
+                with self.subTest(valid_ts=valid_ts):
+                    mutated = copy.deepcopy(base_doc)
+                    mutated["cases"][0]["run_meta"]["start_time"] = valid_ts
+                    sim_path.write_text(json.dumps(mutated), encoding="utf-8")
+                    s_ok, summ_ok = HARNESS.load_expected_suite(work_dir, sc01, 1)
+                    self.assertIsNotNone(s_ok, summ_ok)
+                    self.assertTrue(summ_ok["passed"], summ_ok)
+
+            # 3. Invalid dates/times/offsets/digits are rejected.
+            for invalid_ts in (
+                "2026-02-30T00:00:00Z",
+                "2026-02-29T00:00:00Z",
+                "2016-12-31T23:59:61Z",
+                "2026-01-01T24:00:00Z",
+                "2026-01-01T00:60:00Z",
+                "2026-01-01T00:00:00+24:00",
+                "2026-01-01T00:00:00+00:60",
+                "2026-01-01T00:00:00",
+                "2026-01-01T00:00:00.Z",
+                "\u0662\u0660\u0662\u0666-01-01T00:00:00Z",
+            ):
+                with self.subTest(invalid_ts=invalid_ts):
+                    mutated = copy.deepcopy(base_doc)
+                    mutated["cases"][0]["run_meta"]["start_time"] = invalid_ts
+                    sim_path.write_text(json.dumps(mutated), encoding="utf-8")
+                    s_bad, summ_bad = HARNESS.load_expected_suite(work_dir, sc01, 1)
+                    self.assertIsNone(s_bad, f"{invalid_ts} unexpectedly passed")
+                    self.assertFalse(summ_bad["passed"])
+
+            # 4. run_meta.started_by enforces simulator principal format (`principal:[a-z0-9_.@+-]+`).
+            for bad_principal in ("alice", "principal:", "principal:Alice", "principal:a b", ""):
+                with self.subTest(bad_started_by=bad_principal):
+                    mutated = copy.deepcopy(base_doc)
+                    mutated["cases"][0]["run_meta"]["started_by"] = bad_principal
+                    sim_path.write_text(json.dumps(mutated), encoding="utf-8")
+                    s_bad, summ_bad = HARNESS.load_expected_suite(work_dir, sc01, 1)
+                    self.assertIsNone(s_bad, f"{bad_principal!r} unexpectedly passed")
+                    self.assertFalse(summ_bad["passed"])
+                    self.assertIn("started_by", summ_bad["error"] or "")
+
+    def test_iterative_json_parser_and_emit_report_avoid_stdlib_json_recursion(self):
+        # 1. Verify _dumps_ascii_json matches json.dumps(..., indent=2, ensure_ascii=True, allow_nan=False)
+        #    and compact json.dumps(..., ensure_ascii=True, allow_nan=False) byte-for-byte on rich reports.
+        sample = {
+            "passed": False,
+            "count": 42,
+            "ratio": -0.25,
+            "empty_list": [],
+            "empty_dict": {},
+            "unicode": "caf\u00e9 \U0001f600",
+            "nested": [{"k": [True, False, None, "a\"b\\c\n"]}],
+        }
+        self.assertEqual(
+            HARNESS._dumps_ascii_json(sample, indent=2),
+            json.dumps(sample, indent=2, ensure_ascii=True, allow_nan=False),
+        )
+        self.assertEqual(
+            HARNESS._dumps_ascii_json(sample),
+            json.dumps(sample, ensure_ascii=True, allow_nan=False),
+        )
+
+        # 2. Prove BOTH parse_json_strict and _emit_report_and_stderr NEVER call recursive
+        #    json.loads / json.dumps, enforce MAX_JSON_DEPTH=128 (including empty containers),
+        #    and handle hostile 5000-deep JSON and 200-deep report dicts without RecursionError!
+        def _nest_list(depth: int) -> Any:
+            v: Any = []
+            for _ in range(depth - 1):
+                v = [v]
+            return v
+
+        def _nest_dict(depth: int) -> Any:
+            v: Any = {}
+            for _ in range(depth - 1):
+                v = {"a": v}
+            return v
+
+        d = HARNESS.MAX_JSON_DEPTH
+        with (
+            mock.patch("json.loads", side_effect=AssertionError("json.loads must not be called")),
+            mock.patch("json.dumps", side_effect=AssertionError("json.dumps must not be called")),
+        ):
+            # Parser: depth 128 empty [] and {} pass; depth 129 and depth 5000 fail cleanly.
+            self.assertEqual(HARNESS.parse_json_strict("[" * d + "]" * d, "l128"), _nest_list(d))
+            self.assertEqual(
+                HARNESS.parse_json_strict('{"a":' * (d - 1) + "{}" + "}" * (d - 1), "d128"),
+                _nest_dict(d),
+            )
+            for bad_raw, needle in (
+                ("[" * (d + 1) + "]" * (d + 1), "JSON nesting depth exceeds maximum"),
+                ('{"a":' * d + "{}" + "}" * d, "JSON nesting depth exceeds maximum"),
+                ("[" * 5000 + "]" * 5000, "JSON nesting depth exceeds maximum"),
+                ('{"a": 1, "a": 2}', "duplicate JSON object key"),
+                ("[1,]", "malformed JSON"),
+                ('{"a": 1,}', "malformed JSON"),
+                ("01", "malformed JSON"),
+                ("-01", "malformed JSON"),
+                ("NaN", "non-finite JSON constant"),
+                ("Infinity", "non-finite JSON constant"),
+                ("-Infinity", "non-finite JSON constant"),
+                ('"\n"', "unescaped control character"),
+                ('"\\ud800"', "unpaired UTF-16 surrogate"),
+            ):
+                with self.subTest(bad_json=bad_raw[:32]):
+                    with self.assertRaisesRegex(ValueError, needle):
+                        HARNESS.parse_json_strict(bad_raw, "neg")
+
+            # Serializer: depth 128 empty [] and {} pass; depth 129 fails cleanly.
+            self.assertEqual(HARNESS._dumps_ascii_json(_nest_list(d)), "[" * d + "]" * d)
+            self.assertEqual(
+                HARNESS._dumps_ascii_json(_nest_dict(d)),
+                '{"a": ' * (d - 1) + "{}" + "}" * (d - 1),
+            )
+            with self.assertRaisesRegex(ValueError, "JSON nesting depth exceeds maximum"):
+                HARNESS._dumps_ascii_json(_nest_list(d + 1))
+            with self.assertRaisesRegex(ValueError, "JSON nesting depth exceeds maximum"):
+                HARNESS._dumps_ascii_json(_nest_dict(d + 1))
+
+            # _emit_report_and_stderr on a 200-deep hostile report dict emits pure-ASCII JSON
+            # to stdout, --out, AND stderr without touching json.dumps or hitting RecursionError!
+            with tempfile.TemporaryDirectory() as tmp:
+                out_file = Path(tmp) / "deep-emit.json"
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                deep_report = {
+                    "mode": "offline",
+                    "passed": False,
+                    "errors": ["deep-check"],
+                    "payload": _nest_list(200),
+                }
+                with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                    rc = HARNESS._emit_report_and_stderr(
+                        deep_report,
+                        out_path_str=str(out_file),
+                        redact=True,
+                        failure_exit_code=1,
+                    )
+                self.assertEqual(rc, 1)
+                self.assertTrue(out_file.is_file())
+                out_text = out_file.read_text(encoding="ascii")
+                self.assertTrue(stdout_buf.getvalue().isascii())
+                self.assertTrue(stderr_buf.getvalue().isascii())
+                parsed_out = HARNESS.parse_json_strict(out_text, "--out")
+                self.assertEqual(
+                    HARNESS.parse_json_strict(stdout_buf.getvalue(), "stdout"), parsed_out
+                )
+                parsed_err = HARNESS.parse_json_strict(stderr_buf.getvalue(), "stderr")
+                self.assertEqual(parsed_err["error"], "golden e2e harness failed")
+                self.assertFalse(parsed_out["passed"])
 
 
 if __name__ == "__main__":

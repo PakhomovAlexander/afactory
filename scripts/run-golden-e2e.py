@@ -22,7 +22,6 @@ import argparse
 import base64
 import hashlib
 import heapq
-import json
 import math
 import os
 import platform
@@ -35,7 +34,7 @@ import time
 import tomllib
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from json.encoder import encode_basestring, encode_basestring_ascii
 from pathlib import Path
 from typing import Any
 
@@ -379,7 +378,11 @@ ED25519_SIG_RE = re.compile(r"\Aed25519:[A-Za-z0-9_-]{86}\Z")
 PRINCIPAL_RE = re.compile(r"\Aprincipal:[a-z0-9_.@+-]+\Z")
 IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
 RFC3339_RE = re.compile(
-    r"\A\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})\Z"
+    r"\A(?P<year>[0-9]{4})-(?P<month>[0-9]{2})-(?P<day>[0-9]{2})"
+    r"[Tt ]"
+    r"(?P<hour>[0-9]{2}):(?P<minute>[0-9]{2}):(?P<second>[0-9]{2})"
+    r"(?:\.(?P<frac>[0-9]+))?"
+    r"(?P<tz>[Zz]|[+\-\u2212][0-9]{2}:[0-9]{2})\Z"
 )
 GIT_OBJECT_ID_RE = re.compile(r"\A(?:sha1:[0-9a-f]{40}|sha256:[0-9a-f]{64})\Z")
 URLSAFE_B64_CHARS_RE = re.compile(r"\A[A-Za-z0-9_-]*\Z")
@@ -411,6 +414,10 @@ class ExpectedCase:
     reason: str | None
     error_code: str | None
     outputs: dict[str, Any]
+    audited_dropped_signers: dict[str, list[str]] | None = None
+    valid_quorum_count: int | None = None
+    events_observed_names: tuple[str, ...] | None = None
+    derived_for_batch_present: bool = False
 
 
 @dataclass(frozen=True)
@@ -945,7 +952,7 @@ def _dumps_serde_json(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> str:
         elif isinstance(v, str):
             if SURROGATE_RE.search(v):
                 raise ValueError("JSON string contains unpaired UTF-16 surrogate")
-            out.append(json.dumps(v, ensure_ascii=False))
+            out.append(encode_basestring(v))
         elif isinstance(v, list):
             if len(frames) + 1 > max_depth:
                 raise ValueError(f"JSON nesting depth exceeds maximum ({max_depth})")
@@ -989,30 +996,354 @@ def _dumps_serde_json(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> str:
                 out.append(",")
             else:
                 frame[2] = False
-            out.append(json.dumps(k, ensure_ascii=False))
+            out.append(encode_basestring(k))
             out.append(":")
             _emit_scalar_or_push(child, frames)
     return "".join(out)
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, val in pairs:
-        if key in obj:
-            raise ValueError(f"duplicate JSON object key {_format_bounded_value(key, max_chars=MAX_DIAG_KEY_CHARS)}")
-        obj[key] = val
-    return obj
+def _dumps_ascii_json(
+    value: Any,
+    *,
+    indent: int | None = None,
+    max_depth: int = MAX_JSON_DEPTH,
+) -> str:
+    """Iteratively serialize a JSON value as pure-ASCII RFC 8259 JSON (allow_nan=False).
+
+    Uses explicit iterator frames (zero Python recursion) and enforces max_depth before
+    entering every array or object, including empty containers `[]` / `{}`.
+    """
+    out: list[str] = []
+    item_sep = "," if indent is not None else ", "
+
+    def _emit_or_push(v: Any, frames: list[list[Any]]) -> None:
+        if v is None:
+            out.append("null")
+        elif type(v) is bool:
+            out.append("true" if v else "false")
+        elif isinstance(v, int):
+            out.append(str(v))
+        elif isinstance(v, float):
+            if not math.isfinite(v):
+                raise ValueError(f"non-finite float cannot be serialized to JSON: {v!r}")
+            out.append(repr(v))
+        elif isinstance(v, str):
+            out.append(encode_basestring_ascii(v))
+        elif isinstance(v, list):
+            if len(frames) + 1 > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum ({max_depth})")
+            if not v:
+                out.append("[]")
+            else:
+                out.append("[")
+                frames.append(["list", iter(v), True])
+        elif isinstance(v, dict):
+            if len(frames) + 1 > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum ({max_depth})")
+            if not v:
+                out.append("{")
+                out.append("}")
+            else:
+                out.append("{")
+                frames.append(["dict", iter(v.items()), True])
+        else:
+            raise ValueError(f"unsupported JSON value type: {type(v).__name__}")
+
+    frames: list[list[Any]] = []
+    _emit_or_push(value, frames)
+    while frames:
+        frame = frames[-1]
+        kind, it, first = frame
+        if kind == "list":
+            try:
+                child = next(it)
+            except StopIteration:
+                frames.pop()
+                if indent is not None:
+                    out.append("\n" + (" " * (indent * len(frames))))
+                out.append("]")
+                continue
+            if not first:
+                out.append(item_sep)
+            else:
+                frame[2] = False
+            if indent is not None:
+                out.append("\n" + (" " * (indent * len(frames))))
+            _emit_or_push(child, frames)
+        else:
+            try:
+                k, child = next(it)
+            except StopIteration:
+                frames.pop()
+                if indent is not None:
+                    out.append("\n" + (" " * (indent * len(frames))))
+                out.append("}")
+                continue
+            if not isinstance(k, str):
+                raise ValueError(f"JSON object key must be string, got {type(k).__name__}")
+            if not first:
+                out.append(item_sep)
+            else:
+                frame[2] = False
+            if indent is not None:
+                out.append("\n" + (" " * (indent * len(frames))))
+            out.append(encode_basestring_ascii(k))
+            out.append(": ")
+            _emit_or_push(child, frames)
+    return "".join(out)
 
 
-def _reject_nonfinite_constant(token: str) -> Any:
-    raise ValueError(f"non-finite JSON constant {_format_bounded_value(token, max_chars=48)}")
+_JSON_WS_RE = re.compile(r"[ \t\r\n]*")
+_JSON_STR_CHUNK_RE = re.compile(r'[^"\\\x00-\x1f\ud800-\udfff]*')
+_JSON_HEX4_RE = re.compile(r"[0-9A-Fa-f]{4}")
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_JSON_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
 
 
-def _parse_finite_float(token: str) -> float:
-    val = float(token)
-    if not math.isfinite(val):
-        raise ValueError(f"non-finite JSON float literal {_format_bounded_value(token, max_chars=48)}")
-    return val
+def _parse_json_string(raw: str, pos: int, label: str) -> tuple[str, int]:
+    """Parse an RFC 8259 JSON string at raw[pos] == '\"', rejecting lone surrogates and raw controls."""
+    n = len(raw)
+    pos += 1
+    parts: list[str] = []
+    while True:
+        m = _JSON_STR_CHUNK_RE.match(raw, pos)
+        assert m is not None
+        end = m.end()
+        if end > pos:
+            parts.append(raw[pos:end])
+            pos = end
+        if pos >= n:
+            raise ValueError(f"{label}: malformed JSON: unterminated string")
+        ch = raw[pos]
+        if ch == '"':
+            return ("".join(parts) if len(parts) > 1 else (parts[0] if parts else "")), pos + 1
+        if ch == "\\":
+            pos += 1
+            if pos >= n:
+                raise ValueError(f"{label}: malformed JSON: unterminated escape sequence")
+            esc = raw[pos]
+            pos += 1
+            mapped = _JSON_ESCAPES.get(esc)
+            if mapped is not None:
+                parts.append(mapped)
+                continue
+            if esc == "u":
+                hex4 = raw[pos : pos + 4]
+                if len(hex4) != 4 or _JSON_HEX4_RE.fullmatch(hex4) is None:
+                    raise ValueError(f"{label}: malformed JSON: invalid \\uXXXX escape")
+                code = int(hex4, 16)
+                pos += 4
+                if 0xD800 <= code <= 0xDBFF:
+                    if raw[pos : pos + 2] == "\\u":
+                        low_hex = raw[pos + 2 : pos + 6]
+                        if len(low_hex) == 4 and _JSON_HEX4_RE.fullmatch(low_hex) is not None:
+                            low = int(low_hex, 16)
+                            if 0xDC00 <= low <= 0xDFFF:
+                                pos += 6
+                                cp = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                                parts.append(chr(cp))
+                                continue
+                    raise ValueError(
+                        f"{label}: unpaired UTF-16 surrogate code point in JSON string"
+                    )
+                if 0xDC00 <= code <= 0xDFFF:
+                    raise ValueError(
+                        f"{label}: unpaired UTF-16 surrogate code point in JSON string"
+                    )
+                parts.append(chr(code))
+                continue
+            raise ValueError(f"{label}: malformed JSON: invalid escape sequence")
+        code_pt = ord(ch)
+        if 0xD800 <= code_pt <= 0xDFFF:
+            raise ValueError(f"{label}: unpaired UTF-16 surrogate code point in JSON string")
+        raise ValueError(f"{label}: malformed JSON: unescaped control character in string")
+
+
+def _parse_json_number(raw: str, pos: int, label: str) -> tuple[int | float, int]:
+    """Parse an RFC 8259 JSON number, mapping `-0` to IEEE-754 `-0.0` matching serde_json 1.0.151."""
+    if raw.startswith("-Infinity", pos):
+        raise ValueError(f"{label}: malformed JSON: non-finite JSON constant '-Infinity'")
+    m = _JSON_NUMBER_RE.match(raw, pos)
+    if m is None:
+        raise ValueError(f"{label}: malformed JSON: invalid number at offset {pos}")
+    token = m.group(0)
+    end = m.end()
+    if "." in token or "e" in token or "E" in token:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(
+                f"{label}: malformed JSON: non-finite JSON float literal "
+                f"{_format_bounded_value(token, max_chars=48)}"
+            )
+        return val, end
+    if token == "-0":
+        return -0.0, end
+    try:
+        return int(token), end
+    except ValueError as exc:
+        raise ValueError(
+            f"{label}: malformed JSON: invalid integer literal: "
+            f"{_bound_error_text(str(exc), max_chars=200)}"
+        ) from exc
+
+
+def _parse_json_iterative(raw: str, label: str, *, max_depth: int = MAX_JSON_DEPTH) -> Any:
+    """Strictly iterative RFC 8259 JSON parser (zero recursion, pre-entry depth cap, no dup keys).
+
+    Matches serde_json 1.0.151 `-0` -> `-0.0` decoding and rejects unpaired surrogates,
+    non-finite constants/floats, duplicate keys, and nesting > max_depth (including empty containers).
+    """
+    n = len(raw)
+    pos = _JSON_WS_RE.match(raw, 0).end()  # type: ignore[union-attr]
+    if pos >= n:
+        raise ValueError(f"{label}: empty JSON output")
+
+    frames: list[list[Any]] = []
+    root: Any = None
+    has_root = False
+
+    def _parse_value_into(
+        cur_pos: int, parent: list[Any] | None, key: str | None = None
+    ) -> int:
+        nonlocal root, has_root
+        ch = raw[cur_pos]
+        if ch == "[":
+            if len(frames) + 1 > max_depth:
+                raise ValueError(
+                    f"{label}: JSON nesting depth exceeds maximum ({max_depth})"
+                )
+            new_list: list[Any] = []
+            if parent is None:
+                root = new_list
+                has_root = True
+            elif parent[0] == "list":
+                parent[1].append(new_list)
+            else:
+                parent[1][key] = new_list
+            frames.append(["list", new_list, 0])
+            return cur_pos + 1
+        if ch == "{":
+            if len(frames) + 1 > max_depth:
+                raise ValueError(
+                    f"{label}: JSON nesting depth exceeds maximum ({max_depth})"
+                )
+            new_dict: dict[str, Any] = {}
+            if parent is None:
+                root = new_dict
+                has_root = True
+            elif parent[0] == "list":
+                parent[1].append(new_dict)
+            else:
+                parent[1][key] = new_dict
+            frames.append(["dict", new_dict, 0])
+            return cur_pos + 1
+        if ch == '"':
+            val: Any
+            val, next_pos = _parse_json_string(raw, cur_pos, label)
+        elif ch == "t" and raw.startswith("true", cur_pos):
+            val, next_pos = True, cur_pos + 4
+        elif ch == "f" and raw.startswith("false", cur_pos):
+            val, next_pos = False, cur_pos + 5
+        elif ch == "n" and raw.startswith("null", cur_pos):
+            val, next_pos = None, cur_pos + 4
+        elif ch == "N" and raw.startswith("NaN", cur_pos):
+            raise ValueError(f"{label}: malformed JSON: non-finite JSON constant 'NaN'")
+        elif ch == "I" and raw.startswith("Infinity", cur_pos):
+            raise ValueError(f"{label}: malformed JSON: non-finite JSON constant 'Infinity'")
+        elif ch == "-" or ("0" <= ch <= "9"):
+            val, next_pos = _parse_json_number(raw, cur_pos, label)
+        else:
+            raise ValueError(f"{label}: malformed JSON: unexpected token at offset {cur_pos}")
+
+        if parent is None:
+            root = val
+            has_root = True
+        elif parent[0] == "list":
+            parent[1].append(val)
+        else:
+            parent[1][key] = val
+        return next_pos
+
+    pos = _parse_value_into(pos, None)
+    while frames:
+        pos = _JSON_WS_RE.match(raw, pos).end()  # type: ignore[union-attr]
+        if pos >= n:
+            raise ValueError(f"{label}: malformed JSON: unexpected end of input")
+        frame = frames[-1]
+        ch = raw[pos]
+        if frame[0] == "list":
+            state = frame[2]
+            if state == 0 and ch == "]":
+                pos += 1
+                frames.pop()
+                continue
+            if state == 1:
+                if ch == "]":
+                    pos += 1
+                    frames.pop()
+                    continue
+                if ch == ",":
+                    pos += 1
+                    frame[2] = 2
+                    continue
+                raise ValueError(
+                    f"{label}: malformed JSON: expected ',' or ']' in array at offset {pos}"
+                )
+            frame[2] = 1
+            pos = _parse_value_into(pos, frame)
+        else:
+            state = frame[2]
+            if state == 0 and ch == "}":
+                pos += 1
+                frames.pop()
+                continue
+            if state == 1:
+                if ch == "}":
+                    pos += 1
+                    frames.pop()
+                    continue
+                if ch == ",":
+                    pos += 1
+                    frame[2] = 2
+                    continue
+                raise ValueError(
+                    f"{label}: malformed JSON: expected ',' or '}}' in object at offset {pos}"
+                )
+            if ch != '"':
+                raise ValueError(
+                    f"{label}: malformed JSON: expected string key in object at offset {pos}"
+                )
+            key, pos = _parse_json_string(raw, pos, label)
+            if key in frame[1]:
+                raise ValueError(
+                    f"{label}: malformed JSON: duplicate JSON object key "
+                    f"{_format_bounded_value(key, max_chars=MAX_DIAG_KEY_CHARS)}"
+                )
+            pos = _JSON_WS_RE.match(raw, pos).end()  # type: ignore[union-attr]
+            if pos >= n or raw[pos] != ":":
+                raise ValueError(
+                    f"{label}: malformed JSON: expected ':' after object key at offset {pos}"
+                )
+            pos += 1
+            pos = _JSON_WS_RE.match(raw, pos).end()  # type: ignore[union-attr]
+            if pos >= n:
+                raise ValueError(f"{label}: malformed JSON: unexpected end of input after ':'")
+            frame[2] = 1
+            pos = _parse_value_into(pos, frame, key=key)
+
+    pos = _JSON_WS_RE.match(raw, pos).end()  # type: ignore[union-attr]
+    if pos != n or not has_root:
+        raise ValueError(f"{label}: malformed JSON: unexpected trailing data at offset {pos}")
+    return root
 
 
 SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
@@ -1161,19 +1492,76 @@ def _write_stderr_line(message: str) -> None:
 def parse_json_strict(raw: str, label: str) -> Any:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"{label}: empty JSON output")
-    try:
-        parsed = json.loads(
-            raw,
-            object_pairs_hook=_reject_duplicate_keys,
-            parse_constant=_reject_nonfinite_constant,
-            parse_float=_parse_finite_float,
-        )
-    except (ValueError, RecursionError) as exc:
+    return _parse_json_iterative(raw, label, max_depth=MAX_JSON_DEPTH)
+
+
+def _parse_chrono_rfc3339(text: Any, label: str) -> int:
+    """Parse an RFC 3339 timestamp matching Rust `chrono::DateTime::parse_from_rfc3339` exactly.
+
+    Accepts `T`/`t`/` ` date-time separator, `Z`/`z` or `(+|-|\u2212)HH:MM` offset (`-23:59..=+23:59`),
+    any positive count of ASCII fractional digits, and leap second `:60`, returning UTC epoch millis.
+    """
+    if not isinstance(text, str):
         raise ValueError(
-            f"{label}: malformed JSON: {_bound_error_text(str(exc), max_chars=300)}"
-        ) from exc
-    _reject_surrogates(parsed, label)
-    return parsed
+            f"{label}: must be RFC 3339 timestamp string, got {_format_bounded_value(text)}"
+        )
+    m = RFC3339_RE.fullmatch(text)
+    if m is None:
+        raise ValueError(
+            f"{label}: must be RFC 3339 timestamp string, got {_format_bounded_value(text)}"
+        )
+    year = int(m.group("year"))
+    month = int(m.group("month"))
+    day = int(m.group("day"))
+    hour = int(m.group("hour"))
+    minute = int(m.group("minute"))
+    second = int(m.group("second"))
+    if month < 1 or month > 12:
+        raise ValueError(f"{label}: invalid RFC 3339 month in {_format_bounded_value(text)}")
+    is_leap = (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0)
+    max_day = (
+        31,
+        29 if is_leap else 28,
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    )[month - 1]
+    if day < 1 or day > max_day:
+        raise ValueError(f"{label}: invalid RFC 3339 date in {_format_bounded_value(text)}")
+    if hour > 23 or minute > 59 or second > 60:
+        raise ValueError(f"{label}: invalid RFC 3339 time in {_format_bounded_value(text)}")
+    frac = m.group("frac")
+    nanos = int(frac[:9].ljust(9, "0")) if frac else 0
+    tz = m.group("tz")
+    if tz in ("Z", "z"):
+        offset_sec = 0
+    else:
+        sign = -1 if tz[0] in ("-", "\u2212") else 1
+        tz_hour = int(tz[1:3])
+        tz_min = int(tz[4:6])
+        if tz_hour > 23 or tz_min > 59:
+            raise ValueError(
+                f"{label}: invalid RFC 3339 timezone offset in {_format_bounded_value(text)}"
+            )
+        offset_sec = sign * (tz_hour * 3600 + tz_min * 60)
+
+    y = year - (1 if month <= 2 else 0)
+    era = y // 400
+    yoe = y - era * 400
+    doy = (153 * (month + (9 if month <= 2 else -3)) + 2) // 5 + day - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    days_since_epoch = era * 146097 + doe - 719468
+    eff_sec = 59 if second == 60 else second
+    utc_sec = days_since_epoch * 86400 + hour * 3600 + minute * 60 + eff_sec - offset_sec
+    total_nanos = nanos + (1_000_000_000 if second == 60 else 0)
+    return utc_sec * 1000 + (total_nanos // 1_000_000)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -1359,24 +1747,12 @@ def _validate_fixture_run_meta(run_meta: Any, label: str) -> None:
             f"{label}: run_meta keys mismatch "
             f"{_format_key_mismatch(run_meta, SUITE_FIXTURE_RUN_META_REQ_KEYS, SUITE_FIXTURE_RUN_META_REQ_KEYS | SUITE_FIXTURE_RUN_META_OPT_KEYS)}"
         )
-    if not isinstance(run_meta["started_by"], str):
+    started_by = run_meta["started_by"]
+    if not isinstance(started_by, str) or not PRINCIPAL_RE.fullmatch(started_by):
         raise ValueError(
-            f"{label}: run_meta.started_by must be a string, got {_format_bounded_value(run_meta['started_by'])}"
+            f"{label}: run_meta.started_by must be a valid principal, got {_format_bounded_value(started_by)}"
         )
-    start_time = run_meta["start_time"]
-    if not isinstance(start_time, str) or not RFC3339_RE.fullmatch(start_time):
-        raise ValueError(
-            f"{label}: run_meta.start_time must be RFC 3339 timestamp string, got {_format_bounded_value(start_time)}"
-        )
-    try:
-        parsed_st = datetime.fromisoformat(start_time)
-    except ValueError as exc:
-        raise ValueError(
-            f"{label}: run_meta.start_time invalid RFC 3339 timestamp: "
-            f"{_bound_error_text(str(exc), max_chars=200)}"
-        ) from exc
-    if parsed_st.tzinfo is None:
-        raise ValueError(f"{label}: run_meta.start_time must include timezone offset")
+    _parse_chrono_rfc3339(run_meta["start_time"], f"{label}: run_meta.start_time")
     if (
         "requested_by" in run_meta
         and run_meta["requested_by"] is not None
@@ -1740,6 +2116,7 @@ def load_expected_suite(
                         f"got {_format_bounded_value(raw_outputs)}"
                     )
                 outputs = raw_outputs
+            audited_dropped_signers: dict[str, list[str]] | None = None
             if "audited_dropped_signers" in expect and expect["audited_dropped_signers"] is not None:
                 ads = expect["audited_dropped_signers"]
                 if not isinstance(ads, dict) or not all(
@@ -1752,15 +2129,17 @@ def load_expected_suite(
                         f"{case_label}: invalid expect.audited_dropped_signers "
                         f"{_format_bounded_value(ads)}"
                     )
-            if (
-                "valid_quorum_count" in expect
-                and expect["valid_quorum_count"] is not None
-                and not _is_u64(expect["valid_quorum_count"])
-            ):
-                raise ValueError(
-                    f"{case_label}: expect.valid_quorum_count must be u64 or null, "
-                    f"got {_format_bounded_value(expect['valid_quorum_count'])}"
-                )
+                audited_dropped_signers = ads
+            valid_quorum_count: int | None = None
+            if "valid_quorum_count" in expect and expect["valid_quorum_count"] is not None:
+                raw_vqc = expect["valid_quorum_count"]
+                if not _is_u64(raw_vqc):
+                    raise ValueError(
+                        f"{case_label}: expect.valid_quorum_count must be u64 or null, "
+                        f"got {_format_bounded_value(raw_vqc)}"
+                    )
+                valid_quorum_count = raw_vqc
+            events_observed_names: tuple[str, ...] | None = None
             if "events_observed" in expect and expect["events_observed"] is not None:
                 eo = expect["events_observed"]
                 valid_eo = _is_u64(eo) or (
@@ -1771,15 +2150,16 @@ def load_expected_suite(
                         f"{case_label}: expect.events_observed must be u64, list of strings, or null, "
                         f"got {_format_bounded_value(eo)}"
                     )
-            if (
-                "derived_for_batch" in expect
-                and expect["derived_for_batch"] is not None
-                and not isinstance(expect["derived_for_batch"], dict)
-            ):
-                raise ValueError(
-                    f"{case_label}: expect.derived_for_batch must be an object or null, "
-                    f"got {_format_bounded_value(expect['derived_for_batch'])}"
-                )
+                if isinstance(eo, list):
+                    events_observed_names = tuple(eo)
+            derived_for_batch_present = False
+            if "derived_for_batch" in expect and expect["derived_for_batch"] is not None:
+                if not isinstance(expect["derived_for_batch"], dict):
+                    raise ValueError(
+                        f"{case_label}: expect.derived_for_batch must be an object or null, "
+                        f"got {_format_bounded_value(expect['derived_for_batch'])}"
+                    )
+                derived_for_batch_present = True
             if "within_grant_limit" in expect and expect["within_grant_limit"] is not None:
                 wgl = expect["within_grant_limit"]
                 if not (type(wgl) is bool or _is_u64(wgl)):
@@ -1794,6 +2174,10 @@ def load_expected_suite(
                     reason=reason,
                     error_code=error_code,
                     outputs=outputs,
+                    audited_dropped_signers=audited_dropped_signers,
+                    valid_quorum_count=valid_quorum_count,
+                    events_observed_names=events_observed_names,
+                    derived_for_batch_present=derived_for_batch_present,
                 )
             )
 
@@ -3077,7 +3461,7 @@ def validate_simulation_report(
         if not isinstance(status, str) or status != exp.status:
             _case_err(
                 lambda: (
-                    f"{ctx}: outcome status mismatch: expected {exp.status!r}, "
+                    f"{ctx}: outcome status mismatch: expected {_format_bounded_value(exp.status)}, "
                     f"got {_format_bounded_value(status)}"
                 )
             )
@@ -3088,7 +3472,7 @@ def validate_simulation_report(
         if exp.reason is not None and reason != exp.reason:
             _case_err(
                 lambda: (
-                    f"{ctx}: outcome reason mismatch: expected {exp.reason!r}, "
+                    f"{ctx}: outcome reason mismatch: expected {_format_bounded_value(exp.reason)}, "
                     f"got {_format_bounded_value(reason)}"
                 )
             )
@@ -3103,7 +3487,7 @@ def validate_simulation_report(
         if exp.error_code is not None and error_code != exp.error_code:
             _case_err(
                 lambda: (
-                    f"{ctx}: error_code mismatch: expected {exp.error_code!r}, "
+                    f"{ctx}: error_code mismatch: expected {_format_bounded_value(exp.error_code)}, "
                     f"got {_format_bounded_value(error_code)}"
                 )
             )
@@ -3141,15 +3525,59 @@ def validate_simulation_report(
                 _case_err(
                     lambda fn=field_name: f"{ctx}: invalid {fn}={_format_bounded_value(case[fn])}"
                 )
+        if (
+            exp.valid_quorum_count is not None
+            and _is_u64(case["valid_quorum_count"])
+            and case["valid_quorum_count"] != exp.valid_quorum_count
+        ):
+            _case_err(
+                lambda: (
+                    f"{ctx}: valid_quorum_count mismatch: expected {exp.valid_quorum_count}, "
+                    f"got {_format_bounded_value(case['valid_quorum_count'])}"
+                )
+            )
         if not _is_i64(case["utc_ms"]):
             _case_err(lambda: f"{ctx}: invalid utc_ms={_format_bounded_value(case['utc_ms'])}")
-        if not isinstance(case["audited_dropped_signers"], dict) or not all(
+        valid_ads = isinstance(case["audited_dropped_signers"], dict) and all(
             isinstance(k, str)
             and isinstance(v, list)
             and all(isinstance(item, str) for item in v)
             for k, v in case["audited_dropped_signers"].items()
-        ):
+        )
+        if not valid_ads:
             _case_err(f"{ctx}: invalid audited_dropped_signers")
+        elif exp.audited_dropped_signers is not None and not _strict_json_equal(
+            case["audited_dropped_signers"], exp.audited_dropped_signers
+        ):
+            _case_err(
+                lambda: (
+                    f"{ctx}: audited_dropped_signers mismatch: "
+                    f"expected {_format_bounded_value(exp.audited_dropped_signers)}, "
+                    f"got {_format_bounded_value(case['audited_dropped_signers'])}"
+                )
+            )
+        if exp.events_observed_names is not None and isinstance(case["events"], list):
+            observed_kinds = {
+                ev.get("kind")
+                for ev in case["events"]
+                if isinstance(ev, dict) and isinstance(ev.get("kind"), str)
+            }
+            missing_ev_names = [
+                ev_name
+                for ev_name in exp.events_observed_names
+                if ev_name not in observed_kinds
+            ]
+            if missing_ev_names:
+                _case_err(
+                    lambda mn=missing_ev_names: (
+                        f"{ctx}: events_observed mismatch: missing "
+                        f"{_format_bounded_value(mn)}"
+                    )
+                )
+        if exp.derived_for_batch_present:
+            _case_err(
+                f"{ctx}: expect.derived_for_batch is non-null (unsupported beyond RC1), case cannot pass"
+            )
 
         cost = case["cost"]
         if not isinstance(cost, dict) or not _keys_match_exact(cost, COST_KEYS):
@@ -3335,6 +3763,7 @@ def validate_simulation_report(
         all_errors.append(f"simulation: {omitted} additional per-case {err_word} omitted")
     all_errors.extend(aggregate_errors)
 
+    all_errors = [_bound_error_text(e) for e in all_errors]
     summary["unique_passes"] = len(passed_unique_pairs)
     summary["duplicate_pairs"] = duplicate_count
     summary["missing_pairs"] = missing_count
@@ -3344,9 +3773,10 @@ def validate_simulation_report(
     summary["recovery_seed_8"] = recovery_seed_8
     summary["errors"] = all_errors
     if all_errors:
-        summary["error"] = "; ".join(all_errors[:5])
+        joined = "; ".join(all_errors[:5])
         if len(all_errors) > 5:
-            summary["error"] += f" (+{len(all_errors) - 5} more)"
+            joined += f" (+{len(all_errors) - 5} more)"
+        summary["error"] = _bound_error_text(joined, max_chars=750)
     else:
         summary["passed"] = True
 
@@ -4138,7 +4568,7 @@ def _canonical_json_bytes(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> byt
         elif isinstance(v, str):
             if SURROGATE_RE.search(v):
                 raise ValueError("canonical JSON string contains unpaired UTF-16 surrogate")
-            out.append(json.dumps(v, ensure_ascii=False).encode("utf-8"))
+            out.append(encode_basestring(v).encode("utf-8"))
         elif isinstance(v, list):
             if len(frames) + 1 > max_depth:
                 raise ValueError(
@@ -4190,7 +4620,7 @@ def _canonical_json_bytes(value: Any, *, max_depth: int = MAX_JSON_DEPTH) -> byt
                 out.append(b",")
             else:
                 frame[2] = False
-            out.append(json.dumps(k, ensure_ascii=False).encode("utf-8"))
+            out.append(encode_basestring(k).encode("utf-8"))
             out.append(b":")
             _emit_or_push(child, frames)
     return b"".join(out)
@@ -4430,18 +4860,8 @@ def validate_trust_dev_init_output(
                 f"trust-dev-init: embedded serial {_format_bounded_value(serial)} must be >= {min_serial}"
             )
         expires_at = inner["expires_at"]
-        if not isinstance(expires_at, str) or not RFC3339_RE.fullmatch(expires_at):
-            raise ValueError("trust-dev-init: embedded expires_at must be valid RFC 3339 string")
-        try:
-            parsed_expiry = datetime.fromisoformat(expires_at)
-        except ValueError as exc:
-            raise ValueError(
-                f"trust-dev-init: embedded expires_at invalid RFC 3339 timestamp: "
-                f"{_bound_error_text(str(exc), max_chars=200)}"
-            ) from exc
-        if parsed_expiry.tzinfo is None:
-            raise ValueError("trust-dev-init: embedded expires_at must include timezone offset")
-        if parsed_expiry <= datetime.now(timezone.utc):
+        expiry_ms = _parse_chrono_rfc3339(expires_at, "trust-dev-init: embedded expires_at")
+        if expiry_ms <= int(time.time() * 1000):
             raise ValueError(
                 f"trust-dev-init: embedded trust document expired at {_format_bounded_value(expires_at)}"
             )
@@ -5203,7 +5623,7 @@ def _emit_report_and_stderr(
     """Emit pure-ASCII RFC 8259 JSON to --out (when writable), stdout, and (on failure) stderr."""
     if out_path_str:
         safe_pre = _sanitize_report_value(result)
-        encoded_pre = json.dumps(safe_pre, indent=2, ensure_ascii=True, allow_nan=False)
+        encoded_pre = _dumps_ascii_json(safe_pre, indent=2)
         try:
             out_path = Path(out_path_str)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -5220,7 +5640,7 @@ def _emit_report_and_stderr(
                 result["errors"] = [write_err]
 
     safe_result = _sanitize_report_value(result)
-    encoded = json.dumps(safe_result, indent=2, ensure_ascii=True, allow_nan=False)
+    encoded = _dumps_ascii_json(safe_result, indent=2)
     print(encoded)
 
     if not result.get("passed"):
@@ -5270,9 +5690,7 @@ def _emit_report_and_stderr(
                 "errors": bounded_reasons,
             }
         )
-        _write_stderr_line(
-            json.dumps(stderr_payload, ensure_ascii=True, allow_nan=False)
-        )
+        _write_stderr_line(_dumps_ascii_json(stderr_payload))
         return failure_exit_code
     return 0
 
