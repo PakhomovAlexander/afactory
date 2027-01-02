@@ -1869,15 +1869,29 @@ fn update_refuses_before_mutation_when_unfinished_work_exists_and_allows_safe_ch
     assert!(!afl_db.with_file_name("runs.sqlite-wal").exists());
     assert!(!afl_db.with_file_name("runs.sqlite-shm").exists());
 
-    // Same-version continuation (`--version VERSION`) is allowed and leaves the Task usable.
-    let same = sandbox
+    // Same-version `af self update --version <VERSION>` MUST also run authoritative Store
+    // discovery and refuse fail-closed while unfinished work exists!
+    let same_refused = sandbox
         .command(&real)
         .args(["self", "update", "--version", VERSION])
         .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(same.status.success(), "{}", err(&same));
+    assert_eq!(
+        same_refused.status.code(),
+        Some(1),
+        "same-version update must refuse while unfinished work exists: {}",
+        out(&same_refused)
+    );
+    assert!(
+        err(&same_refused).contains("refusing update")
+            && err(&same_refused).contains("nothing was changed"),
+        "{}",
+        err(&same_refused)
+    );
     assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+    assert_eq!(sha256_path(&task_db), task_before);
 
     // Safe Choice (2): `af self install <newer>` installs alongside without moving the default.
     let alongside = sandbox
@@ -1920,7 +1934,16 @@ fn update_refuses_before_mutation_when_unfinished_work_exists_and_allows_safe_ch
     complete_afl_run(&afl_db, "afl-pending-1");
     scenario.complete(&sandbox, &real, "sc-waiting-1");
 
-    // Once all unfinished work is terminal, `af self update` succeeds cleanly.
+    // Once all unfinished work is terminal, same-version update AND upgrade both succeed cleanly.
+    let same_idle = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(same_idle.status.success(), "{}", err(&same_idle));
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
     let updated = sandbox
         .command(&real)
         .args(["self", "update"])
@@ -2101,7 +2124,7 @@ fn rollback_restores_prior_runtime_for_its_store_and_guards_active_current_work(
     let old_db = old_store.join("events.sqlite");
     let old_before = sha256_path(&old_db);
 
-    // `remove` and `prune` protect 0.8.1 while 0.8.1 owns state in configured Stores.
+    // `remove` and `prune` refuse while 0.8.1 owns state in configured Stores.
     let refused_remove = sandbox
         .command(&real)
         .args(["self", "remove", "0.8.1"])
@@ -2110,7 +2133,7 @@ fn rollback_restores_prior_runtime_for_its_store_and_guards_active_current_work(
         .unwrap();
     assert!(!refused_remove.status.success());
     assert!(
-        err(&refused_remove).contains("owns unfinished work"),
+        err(&refused_remove).contains("refusing to remove af 0.8.1"),
         "{}",
         err(&refused_remove)
     );
@@ -2124,10 +2147,15 @@ fn rollback_restores_prior_runtime_for_its_store_and_guards_active_current_work(
         .current_dir(sandbox.path("home"))
         .output()
         .unwrap();
-    assert!(prune.status.success(), "{}", err(&prune));
+    assert_eq!(prune.status.code(), Some(1), "{}", out(&prune));
+    assert!(
+        err(&prune).contains("refusing to prune installed releases"),
+        "{}",
+        err(&prune)
+    );
     assert!(
         sandbox.versions().join("0.8.1/af").is_file(),
-        "prune must keep version owning unfinished Store"
+        "prune must refuse and keep 0.8.1 while foreign Store exists"
     );
 
     // Add active unfinished work owned by CURRENT (VERSION): rollback AWAY from VERSION must
@@ -2473,7 +2501,7 @@ fn wal_present_foreign_stores_never_create_shm_on_status_or_update() {
     );
     assert!(
         !refused_remove.status.success()
-            && err(&refused_remove).contains("unproven writer ownership"),
+            && err(&refused_remove).contains("refusing to remove af 0.14.0"),
         "0.14.0 must remain protected while WAL-bearing Store exists: {}",
         err(&refused_remove)
     );
@@ -2606,7 +2634,7 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         out(&refused_remove)
     );
     assert!(
-        err(&refused_remove).contains("unproven writer ownership"),
+        err(&refused_remove).contains(&format!("refusing to remove af {VERSION}")),
         "{}",
         err(&refused_remove)
     );
@@ -2623,10 +2651,15 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         .env("AF_TEST_RUNNING_VERSION", &newer)
         .output()
         .unwrap();
-    assert!(prune.status.success(), "{}", err(&prune));
+    assert_eq!(prune.status.code(), Some(1), "{}", out(&prune));
+    assert!(
+        err(&prune).contains("refusing to prune installed releases"),
+        "{}",
+        err(&prune)
+    );
     assert!(
         sandbox.versions().join(VERSION).join("af").is_file(),
-        "prune must conservatively keep {VERSION} while unproven-writer AFL work exists"
+        "prune must refuse and keep {VERSION} while unproven-writer AFL work exists"
     );
 
     let refused_2a = sandbox
@@ -2700,7 +2733,7 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         out(&refused_2b_rm)
     );
     assert!(
-        err(&refused_2b_rm).contains("unproven writer ownership"),
+        err(&refused_2b_rm).contains(&format!("refusing to remove af {VERSION}")),
         "{}",
         err(&refused_2b_rm)
     );
@@ -2711,10 +2744,15 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
         .env("AF_TEST_RUNNING_VERSION", &newer)
         .output()
         .unwrap();
-    assert!(prune_2b.status.success(), "{}", err(&prune_2b));
+    assert_eq!(prune_2b.status.code(), Some(1), "{}", out(&prune_2b));
+    assert!(
+        err(&prune_2b).contains("refusing to prune installed releases"),
+        "{}",
+        err(&prune_2b)
+    );
     assert!(
         sandbox.versions().join(VERSION).join("af").is_file(),
-        "prune must protect {VERSION} when foreign AFL Store exists"
+        "prune must refuse and protect {VERSION} when foreign AFL Store exists"
     );
     assert_eq!(sandbox.default_target().as_deref(), Some(newer.as_str()));
     assert_eq!(sha256_path(&afl_db), old_afl_before);
@@ -2849,7 +2887,7 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
             out(&refused_rm)
         );
         assert!(
-            err(&refused_rm).contains("unproven writer ownership"),
+            err(&refused_rm).contains(&format!("refusing to remove af {VERSION}")),
             "{case_name}: {}",
             err(&refused_rm)
         );
@@ -2861,10 +2899,15 @@ fn real_rollback_from_newer_binary_handles_prior_afl_and_scenario_stores() {
             .env("AF_TEST_RUNNING_VERSION", &newer)
             .output()
             .unwrap();
-        assert!(prune_res.status.success(), "{}", err(&prune_res));
+        assert_eq!(prune_res.status.code(), Some(1), "{}", out(&prune_res));
+        assert!(
+            err(&prune_res).contains("refusing to prune installed releases"),
+            "{case_name}: {}",
+            err(&prune_res)
+        );
         assert!(
             sandbox.versions().join(VERSION).join("af").is_file(),
-            "{case_name}: prune must retain {VERSION}"
+            "{case_name}: prune must refuse and retain {VERSION}"
         );
     }
 
@@ -3277,9 +3320,10 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
             "refusing update",
         ),
         (&["self", "rollback"][..], "refusing rollback"),
+        (&["self", "remove", "0.8.1"][..], "refusing to remove"),
         (
-            &["self", "remove", "0.8.1"][..],
-            "unproven writer ownership",
+            &["self", "prune"][..],
+            "refusing to prune installed releases",
         ),
         (&["self", "uninstall", "--purge"][..], "purge refused:"),
     ] {
@@ -3302,16 +3346,9 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
             err(&out_res)
         );
     }
-    let prune = sandbox
-        .command(&real)
-        .args(["self", "prune"])
-        .current_dir(sandbox.path("home"))
-        .output()
-        .unwrap();
-    assert!(prune.status.success(), "{}", err(&prune));
     assert!(
         sandbox.versions().join("0.8.1/af").is_file(),
-        "prune must retain 0.8.1 while corrupt Scenario Store exists"
+        "prune must refuse and retain 0.8.1 while corrupt Scenario Store exists"
     );
     assert_eq!(sha256_path(&sc_db), sc_before);
 
@@ -3426,9 +3463,10 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
                 "refusing update",
             ),
             (&["self", "rollback"][..], "refusing rollback"),
+            (&["self", "remove", "0.8.1"][..], "refusing to remove"),
             (
-                &["self", "remove", "0.8.1"][..],
-                "unproven writer ownership",
+                &["self", "prune"][..],
+                "refusing to prune installed releases",
             ),
             (&["self", "uninstall", "--purge"][..], "purge refused:"),
         ] {
@@ -3451,20 +3489,9 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
                 err(&res)
             );
         }
-        let prune_res = sandbox
-            .command(&real)
-            .args(["self", "prune"])
-            .current_dir(sandbox.path("home"))
-            .output()
-            .unwrap();
-        assert!(
-            prune_res.status.success(),
-            "{case_name}: {}",
-            err(&prune_res)
-        );
         assert!(
             sandbox.versions().join("0.8.1/af").is_file(),
-            "{case_name}: prune must retain 0.8.1"
+            "{case_name}: prune must refuse and retain 0.8.1"
         );
     }
 
@@ -3484,9 +3511,10 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
             _ => unreachable!(),
         }
         for (args, expected) in [
+            (&["self", "remove", "0.8.1"][..], "refusing to remove"),
             (
-                &["self", "remove", "0.8.1"][..],
-                "unproven writer ownership",
+                &["self", "prune"][..],
+                "refusing to prune installed releases",
             ),
             (&["self", "uninstall", "--purge"][..], "purge refused:"),
         ] {
@@ -3509,20 +3537,9 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
                 err(&res)
             );
         }
-        let prune_res = sandbox
-            .command(&real)
-            .args(["self", "prune"])
-            .current_dir(sandbox.path("home"))
-            .output()
-            .unwrap();
-        assert!(
-            prune_res.status.success(),
-            "{case_name}: {}",
-            err(&prune_res)
-        );
         assert!(
             sandbox.versions().join("0.8.1/af").is_file(),
-            "{case_name}: prune must retain 0.8.1"
+            "{case_name}: prune must refuse and retain 0.8.1"
         );
     }
     std::fs::remove_dir_all(sandbox.path("state/af/scenarios")).unwrap();
@@ -3540,9 +3557,10 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
                 &["self", "update", "--version", newer.as_str()][..],
                 "workspaces.toml",
             ),
+            (&["self", "remove", "0.8.1"][..], "refusing to remove"),
             (
-                &["self", "remove", "0.8.1"][..],
-                "unproven writer ownership",
+                &["self", "prune"][..],
+                "refusing to prune installed releases",
             ),
             (&["self", "uninstall", "--purge"][..], "purge refused:"),
         ] {
@@ -3598,7 +3616,7 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
         out(&refused_multi_remove)
     );
     assert!(
-        err(&refused_multi_remove).contains("unproven writer ownership"),
+        err(&refused_multi_remove).contains("refusing to remove af 0.8.1"),
         "{}",
         err(&refused_multi_remove)
     );
@@ -3608,10 +3626,15 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
         .current_dir(sandbox.path("home"))
         .output()
         .unwrap();
-    assert!(prune_multi.status.success(), "{}", err(&prune_multi));
+    assert_eq!(prune_multi.status.code(), Some(1), "{}", out(&prune_multi));
+    assert!(
+        err(&prune_multi).contains("refusing to prune installed releases"),
+        "{}",
+        err(&prune_multi)
+    );
     assert!(
         sandbox.versions().join("0.8.1/af").is_file(),
-        "prune must protect earlier writer 0.8.1 of a multi-writer Store"
+        "prune must refuse and protect earlier writer 0.8.1 of a multi-writer Store"
     );
     std::fs::remove_dir_all(&multi_dir).unwrap();
 
@@ -3688,7 +3711,7 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
         out(&refused_sym_remove)
     );
     assert!(
-        err(&refused_sym_remove).contains("unproven writer ownership"),
+        err(&refused_sym_remove).contains("refusing to remove af 0.8.1"),
         "{}",
         err(&refused_sym_remove)
     );
@@ -3747,9 +3770,10 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
             "stores.toml",
         ),
         (&["self", "rollback"][..], "stores.toml"),
+        (&["self", "remove", "0.8.1"][..], "refusing to remove"),
         (
-            &["self", "remove", "0.8.1"][..],
-            "unproven writer ownership",
+            &["self", "prune"][..],
+            "refusing to prune installed releases",
         ),
         (&["self", "uninstall", "--purge"][..], "purge refused:"),
     ] {
@@ -3772,16 +3796,9 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
             err(&out_res)
         );
     }
-    let prune_disc = sandbox
-        .command(&real)
-        .args(["self", "prune"])
-        .current_dir(sandbox.path("home"))
-        .output()
-        .unwrap();
-    assert!(prune_disc.status.success(), "{}", err(&prune_disc));
     assert!(
         sandbox.versions().join("0.8.1/af").is_file(),
-        "prune must retain 0.8.1 while Store discovery fails"
+        "prune must refuse and retain 0.8.1 while Store discovery fails"
     );
 }
 
@@ -3789,6 +3806,13 @@ fn corrupt_scenario_journal_and_discovery_failures_block_mutations_and_purge() {
 fn pinned_fallback_resolves_workspace_selector_and_refuses_older_workspace_store() {
     let sandbox = Sandbox::new();
     let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
 
     // Create a real git repository + linked worktree so Project Workspace registration works.
     let repo = sandbox.path("ws-repo");
@@ -5454,9 +5478,10 @@ fn project_store_locks_wal_corrupt_db_and_pending_state_block_transitions_and_st
             ),
             (&["self", "channel", "rc"][..], "refusing channel switch"),
             (&["self", "rollback"][..], "refusing rollback"),
+            (&["self", "remove", "0.8.1"][..], "refusing to remove"),
             (
-                &["self", "remove", "0.8.1"][..],
-                "unproven writer ownership",
+                &["self", "prune"][..],
+                "refusing to prune installed releases",
             ),
             (&["self", "uninstall", "--purge"][..], "purge refused:"),
         ] {
@@ -5480,16 +5505,9 @@ fn project_store_locks_wal_corrupt_db_and_pending_state_block_transitions_and_st
             );
         }
 
-        let prune = sandbox
-            .command(&real)
-            .current_dir(sandbox.path("home"))
-            .args(["self", "prune"])
-            .output()
-            .unwrap();
-        assert!(prune.status.success(), "{label}: {}", err(&prune));
         assert!(
             sandbox.versions().join("0.8.1/af").is_file(),
-            "{label}: prune must protect 0.8.1 while Project Store is blocked"
+            "{label}: prune must refuse and protect 0.8.1 while Project Store is blocked"
         );
         assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
         assert!(
@@ -5724,7 +5742,7 @@ fn symlinked_workspace_store_and_pin_guard_store_fail_closed() {
         ),
         (
             &["self", "remove", newer.as_str()][..],
-            "unproven writer ownership",
+            "refusing to remove",
         ),
         (&["self", "uninstall", "--purge"][..], "purge refused:"),
     ] {
@@ -5921,7 +5939,7 @@ fn scenario_missing_result_views_and_non_canonical_journal_fail_closed() {
             ),
             (
                 &["self", "remove", newer.as_str()][..],
-                "unproven writer ownership",
+                "refusing to remove",
             ),
             (&["self", "uninstall", "--purge"][..], "purge refused:"),
         ] {
@@ -6335,7 +6353,7 @@ fn scenario_result_views_drift_and_generated_columns_block_transitions() {
             ),
             (
                 &["self", "remove", newer.as_str()][..],
-                "unproven writer ownership",
+                "refusing to remove",
             ),
             (&["self", "uninstall"][..], "uninstall refused:"),
             (&["self", "uninstall", "--purge"][..], "purge refused:"),
@@ -6508,5 +6526,411 @@ fn first_default_install_matching_running_version_and_uninstalled_managed_binary
     assert!(
         !sandbox.path("state/af/project").exists(),
         "refused uninstalled managed binary must not create any Project Store"
+    );
+}
+
+#[test]
+fn round_10_same_version_update_channel_rollback_exemption_and_release_removal_refusals() {
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    // Publish 0.8.1 and 0.8.2 (`0.8.2` is newest stable tag in this release source, so
+    // `af self channel stable` targets 0.8.2).
+    sandbox.publish("0.8.1", false);
+    sandbox.sign("0.8.1", &signer, None);
+    sandbox.publish("0.8.2", false);
+    sandbox.sign("0.8.2", &signer, None);
+
+    // Install 0.8.1 as first default, adopt VERSION and activate VERSION (so rollback target is
+    // 0.8.1), and install 0.8.2 alongside.
+    let install_owner = sandbox
+        .command(common::af_binary())
+        .args(["self", "install", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(install_owner.status.success(), "{}", err(&install_owner));
+    let real = sandbox.adopt_real_binary();
+    let activate_version = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(
+        activate_version.status.success(),
+        "{}",
+        err(&activate_version)
+    );
+    let install_unrelated = sandbox
+        .command(&real)
+        .args(["self", "install", "0.8.2"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(
+        install_unrelated.status.success(),
+        "{}",
+        err(&install_unrelated)
+    );
+    write(
+        &sandbox.path("config/af/config.toml"),
+        "[self]\nkeep_versions = 1\n",
+    );
+
+    // Create a foreign-writer Task Store owned solely by `0.8.1`.
+    let foreign_store = sandbox.path("state/af/task/local/sole-owner-081");
+    make_foreign_task_store(&foreign_store, Some("0.8.1"));
+
+    // Item 1: `af self update --version <VERSION>` (same-version) MUST scan and refuse!
+    let same_ver_refused = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        same_ver_refused.status.code(),
+        Some(1),
+        "same-version update must refuse when foreign Store exists: {}",
+        out(&same_ver_refused)
+    );
+    assert!(
+        err(&same_ver_refused).contains("refusing update"),
+        "{}",
+        err(&same_ver_refused)
+    );
+
+    // Item 2: `af self update --version 0.8.1` AND `af self channel stable` MUST refuse even
+    // though `0.8.1` is the sole Store owner!
+    let update_to_owner = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", "0.8.1"])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        update_to_owner.status.code(),
+        Some(1),
+        "update targeting sole owner must still refuse: {}",
+        out(&update_to_owner)
+    );
+    assert!(
+        err(&update_to_owner).contains("refusing update"),
+        "{}",
+        err(&update_to_owner)
+    );
+
+    let channel_refused = sandbox
+        .command(&real)
+        .args(["self", "channel", "stable"])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        channel_refused.status.code(),
+        Some(1),
+        "channel switch must refuse while foreign-writer Store exists: {}",
+        out(&channel_refused)
+    );
+    assert!(
+        err(&channel_refused).contains("refusing channel switch"),
+        "{}",
+        err(&channel_refused)
+    );
+
+    // Item 3: `af self remove 0.8.2` (unrelated unpinned non-default release!) AND `af self prune`
+    // MUST BOTH refuse while `0.8.1`'s foreign Store exists!
+    let remove_unrelated = sandbox
+        .command(&real)
+        .args(["self", "remove", "0.8.2"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        remove_unrelated.status.code(),
+        Some(1),
+        "remove of unrelated release must refuse while blocking Store exists: {}",
+        out(&remove_unrelated)
+    );
+    assert!(
+        err(&remove_unrelated).contains("refusing to remove af 0.8.2"),
+        "{}",
+        err(&remove_unrelated)
+    );
+    assert!(sandbox.versions().join("0.8.2/af").is_file());
+
+    let prune_refused = sandbox
+        .command(&real)
+        .args(["self", "prune"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        prune_refused.status.code(),
+        Some(1),
+        "prune must refuse while blocking Store exists: {}",
+        out(&prune_refused)
+    );
+    assert!(
+        err(&prune_refused).contains("refusing to prune installed releases"),
+        "{}",
+        err(&prune_refused)
+    );
+    assert!(sandbox.versions().join("0.8.1/af").is_file());
+    assert!(sandbox.versions().join("0.8.2/af").is_file());
+
+    // Item 2 positive control: `af self rollback` TO sole owner `0.8.1` SUCCEEDS!
+    let rollback_ok = sandbox
+        .command(&real)
+        .args(["self", "rollback"])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        rollback_ok.status.success(),
+        "rollback to sole owner 0.8.1 must succeed: {}",
+        err(&rollback_ok)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some("0.8.1"));
+
+    // Also test `af self channel stable` targeting `0.8.2` when `0.8.2` itself is the sole owner:
+    // switch default back to VERSION, recreate foreign Store owned solely by `0.8.2`, and verify
+    // `af self channel stable` (whose newest stable is `0.8.2`!) REFUSES!
+    std::fs::remove_dir_all(&foreign_store).unwrap();
+    let reactivate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(reactivate.status.success(), "{}", err(&reactivate));
+    make_foreign_task_store(&foreign_store, Some("0.8.2"));
+    let channel_to_owner = sandbox
+        .command(&real)
+        .args(["self", "channel", "stable"])
+        .current_dir(sandbox.path("home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        channel_to_owner.status.code(),
+        Some(1),
+        "channel switch targeting sole owner 0.8.2 must refuse: {}",
+        out(&channel_to_owner)
+    );
+    assert!(
+        err(&channel_to_owner).contains("refusing channel switch"),
+        "{}",
+        err(&channel_to_owner)
+    );
+    assert_eq!(sandbox.default_target().as_deref(), Some(VERSION));
+
+    // Clean Stores: `remove 0.8.2`, `prune`, and same-version `update --version <VERSION>` all
+    // succeed once idle!
+    std::fs::remove_dir_all(&foreign_store).unwrap();
+    let remove_ok = sandbox
+        .command(&real)
+        .args(["self", "remove", "0.8.2"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(remove_ok.status.success(), "{}", err(&remove_ok));
+    assert!(!sandbox.versions().join("0.8.2").exists());
+
+    let prune_ok = sandbox
+        .command(&real)
+        .args(["self", "prune"])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(prune_ok.status.success(), "{}", err(&prune_ok));
+    assert!(!sandbox.versions().join("0.8.1").exists());
+}
+
+#[test]
+fn round_10_dot_and_parent_dir_symlink_store_paths_and_missing_dangling_default_admission() {
+    let newer = next_release_version();
+    let keys = tempfile::tempdir().unwrap();
+    let signer = Signer::new(keys.path());
+    let sandbox = Sandbox::new().with_key(&signer);
+    sandbox.publish(&newer, false);
+    sandbox.sign(&newer, &signer, None);
+
+    let real = sandbox.adopt_real_binary();
+    let activate = sandbox
+        .command(&real)
+        .args(["self", "update", "--version", VERSION])
+        .current_dir(sandbox.path("home"))
+        .output()
+        .unwrap();
+    assert!(activate.status.success(), "{}", err(&activate));
+
+    // Item 4: Symlinked Store directory spelled with `/.`, `/./`, and `/sub/..` in
+    // `workspaces.toml`, `stores.toml`, and pin-guard `--state` MUST fail closed!
+    let repo = sandbox.path("repo-dot-symlink");
+    init_empty_git_repo(&repo);
+    let real_target = sandbox.path("real-target-dir");
+    std::fs::create_dir_all(real_target.join("sub")).unwrap();
+    let sym_store = sandbox.path("sym-store-link");
+    std::os::unix::fs::symlink(&real_target, &sym_store).unwrap();
+
+    let dot_spelling = format!("{}/.", sym_store.display());
+    let dot_slash_spelling = format!("{}/./", sym_store.display());
+    let sub_parent_spelling = format!("{}/sub/..", sym_store.display());
+
+    // 4a. `workspaces.toml` entries with `/.`, `/./`, and `/sub/..`.
+    let proj_dir = sandbox.path("state/af/project/0123456789abcdef");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    drop(af_store::EventStore::open(proj_dir.join("events.sqlite")).unwrap());
+    for bad_path in [&dot_spelling, &dot_slash_spelling, &sub_parent_spelling] {
+        write(
+            &proj_dir.join("workspaces.toml"),
+            &format!(
+                "version = 1\n\n[[workspaces]]\nid = \"ws-1\"\nlabel = \"dot-ws\"\npath = \"{}\"\nstate = \"{bad_path}\"\n",
+                repo.display()
+            ),
+        );
+        let refused = sandbox
+            .command(&real)
+            .args(["self", "update", "--version", &newer])
+            .current_dir(sandbox.path("home"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "workspaces.toml {bad_path} must block update: {}",
+            out(&refused)
+        );
+        assert!(
+            err(&refused).contains("workspaces.toml"),
+            "{bad_path}: {}",
+            err(&refused)
+        );
+    }
+    std::fs::remove_dir_all(sandbox.path("state/af/project")).unwrap();
+
+    // 4b. `stores.toml` entries with `/.`, `/./`, and `/sub/..`.
+    for bad_path in [&dot_spelling, &dot_slash_spelling, &sub_parent_spelling] {
+        write(
+            &sandbox.path("state/af/stores.toml"),
+            &format!(
+                "version = 2\n\n[[store]]\npath = \"{bad_path}\"\nkind = \"task\"\nfirst_use_unix_ms = 1\nlast_use_unix_ms = 1\n"
+            ),
+        );
+        let refused = sandbox
+            .command(&real)
+            .args(["self", "update", "--version", &newer])
+            .current_dir(sandbox.path("home"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "stores.toml {bad_path} must block update: {}",
+            out(&refused)
+        );
+        assert!(
+            err(&refused).contains("stores.toml"),
+            "{bad_path}: {}",
+            err(&refused)
+        );
+    }
+    std::fs::remove_file(sandbox.path("state/af/stores.toml")).unwrap();
+
+    // 4c. Pin-guard `--state <symlink>/.`, `--state <symlink>/./`, `--state <symlink>/sub/..`.
+    write(
+        &repo.join(".af/af.lock"),
+        "version = 1\n\n[af]\nversion = \"0.8.1\"\n",
+    );
+    for bad_path in [&dot_spelling, &dot_slash_spelling, &sub_parent_spelling] {
+        let refused_pin = sandbox
+            .command(&real)
+            .current_dir(&repo)
+            .args(["task", "plan", "--file", "dummy.toml", "--state", bad_path])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused_pin.status.code(),
+            Some(1),
+            "pin guard must refuse --state {bad_path}: {}",
+            out(&refused_pin)
+        );
+        assert!(
+            err(&refused_pin).contains("symlink"),
+            "--state {bad_path}: {}",
+            err(&refused_pin)
+        );
+    }
+    std::fs::remove_file(repo.join(".af/af.lock")).unwrap();
+
+    // Item 5: Managed binary invoked directly MUST require a valid `bin/af` symlink pointing to
+    // `versions/<running>/af` — missing, dangling, external-target, or non-symlink `bin/af` MUST
+    // all fail closed with zero Store creation!
+    let bin_link = sandbox.path("bin/af");
+    let outside_bin = sandbox.path("outside/af");
+    write(&outside_bin, "#!/bin/sh\nexit 0\n");
+
+    for case in ["missing", "dangling", "external", "regular-file"] {
+        let _ = std::fs::remove_file(&bin_link);
+        match case {
+            "missing" => {}
+            "dangling" => {
+                std::os::unix::fs::symlink(sandbox.path("nowhere/af"), &bin_link).unwrap();
+            }
+            "external" => {
+                std::os::unix::fs::symlink(&outside_bin, &bin_link).unwrap();
+            }
+            "regular-file" => {
+                write(&bin_link, "#!/bin/sh\nexit 0\n");
+            }
+            _ => unreachable!(),
+        }
+        let refused = sandbox
+            .command(&real)
+            .current_dir(&repo)
+            .args(["project", "show"])
+            .env("AF_SELF_OFFLINE", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "managed binary with {case} bin/af must refuse Store admission: {}",
+            out(&refused)
+        );
+        assert!(
+            err(&refused).contains("no valid default"),
+            "{case}: {}",
+            err(&refused)
+        );
+        assert!(
+            !sandbox.path("state/af/project").exists(),
+            "{case}: refused managed binary must create ZERO Project Store files"
+        );
+    }
+
+    // Explicit `AF_VERSION=<VERSION>` still authorizes execution cleanly, and restoring a valid
+    // `bin/af` symlink restores default admission.
+    let explicit_ok = sandbox
+        .command(&real)
+        .current_dir(&repo)
+        .args(["project", "show"])
+        .env("AF_VERSION", VERSION)
+        .env("AF_SELF_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        explicit_ok.status.success(),
+        "AF_VERSION={VERSION} should authorize managed binary: {}",
+        err(&explicit_ok)
     );
 }

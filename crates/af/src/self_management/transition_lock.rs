@@ -29,7 +29,7 @@ use nix::sys::stat::Mode;
 
 use super::{
     DISPATCHED_ENV, Paths, Receipt, TARGET, VERSION_ENV, default_version, onboard_af_from_argv,
-    read_pinned, read_receipt, repo_from_argv, running_version,
+    read_pinned, read_receipt, repo_from_argv, running_version, version_binary,
 };
 
 /// Held machine-level transition coordination lock (`$XDG_STATE_HOME/af/transition.lock`).
@@ -337,7 +337,85 @@ pub(crate) fn acquire_shared_admission_with_paths(
     acquire_shared_admission_for_exe(paths, argv, &exe)
 }
 
-fn acquire_shared_admission_for_exe(
+/// Non-blocking shared machine-level transition admission for Storage Budget Store sweeps so
+/// collection, gate cleanup, Survey collection, and registry updates never race an active
+/// version transition or run on a superseded/uninstalled managed binary.
+pub(crate) fn try_acquire_shared_admission_with_paths(
+    paths: &Paths,
+    argv: &[String],
+) -> Result<Option<TransitionGuard>, String> {
+    let exe = std::env::current_exe().map_err(|error| {
+        format!("cannot determine running executable for Store admission: {error}")
+    })?;
+    try_acquire_shared_admission_for_exe(paths, argv, &exe)
+}
+
+/// Non-blocking exclusive machine-level transition admission for Storage Budget `Kind::Version`
+/// eviction (taken strictly before `versions/.lock`), also verifying managed binary authorization
+/// under the held lock so a superseded or uninstalled managed binary cannot evict versions.
+pub(crate) fn try_acquire_exclusive_for_storage(
+    paths: &Paths,
+    argv: &[String],
+) -> Result<Option<TransitionGuard>, String> {
+    let exe = std::env::current_exe().map_err(|error| {
+        format!("cannot determine running executable for version eviction: {error}")
+    })?;
+    try_acquire_exclusive_for_storage_exe(paths, argv, &exe)
+}
+
+fn verify_managed_authorization(
+    paths: &Paths,
+    argv: &[String],
+    exe: &Path,
+    exe_managed: bool,
+    simulated_managed: bool,
+) -> Result<(), String> {
+    let running = running_version();
+    let receipt = receipt_for_exe(paths, exe);
+    let is_managed = exe_managed || simulated_managed || receipt.is_some();
+    if !is_managed {
+        return Ok(());
+    }
+    if exe_managed {
+        let valid_receipt = receipt
+            .as_ref()
+            .is_some_and(|r| r.version == running && r.target == TARGET);
+        if !valid_receipt || !binary_present_at(exe) {
+            return Err(format!(
+                "af {running} was uninstalled or removed while this command was starting; refusing to start or mutate Store work"
+            ));
+        }
+    }
+    if !explicitly_authorized_for_version(argv, running) {
+        match default_version(paths) {
+            Some(current_default) if current_default == running => {
+                let resolved_default = std::fs::canonicalize(&paths.bin).ok();
+                let expected_binary = std::fs::canonicalize(version_binary(paths, running)).ok();
+                if resolved_default.is_none() || resolved_default != expected_binary {
+                    return Err(format!(
+                        "the default symlink {} does not point to the installed af {running} binary; refusing to start or mutate Store work — repair the default symlink or pass `{VERSION_ENV}={running}` explicitly",
+                        paths.bin.display(),
+                    ));
+                }
+            }
+            Some(current_default) => {
+                return Err(format!(
+                    "the default af release changed to af {current_default} while this af {running} command was starting; refusing to start or mutate Store work on the superseded binary — rerun the command to use af {current_default}, or pass `{VERSION_ENV}={running}` explicitly"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "no valid default af release is active for this managed af {running} binary (default symlink {} is missing, dangling, unreadable, or points outside {}); refusing to start or mutate Store work — repair the default symlink or pass `{VERSION_ENV}={running}` explicitly",
+                    paths.bin.display(),
+                    paths.versions.display(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn acquire_shared_admission_for_exe(
     paths: &Paths,
     argv: &[String],
     exe: &Path,
@@ -399,30 +477,69 @@ fn acquire_shared_admission_for_exe(
 
     // Perform ALL receipt, binary-presence, and default-version verification strictly INSIDE the
     // held shared transition lock so concurrent transitions/removals/uninstalls are serialized.
-    let receipt = receipt_for_exe(paths, exe);
-    let is_managed = exe_managed || simulated_managed || receipt.is_some();
-    if is_managed {
-        if exe_managed {
-            let valid_receipt = receipt
-                .as_ref()
-                .is_some_and(|r| r.version == running && r.target == TARGET);
-            if !valid_receipt || !binary_present_at(exe) {
-                return Err(format!(
-                    "af {running} was uninstalled or removed while this command was starting; refusing to start or mutate Store work"
-                ));
-            }
-        }
-        if !explicitly_authorized_for_version(argv, running)
-            && let Some(current_default) = default_version(paths)
-            && current_default != running
-        {
-            return Err(format!(
-                "the default af release changed to af {current_default} while this af {running} command was starting; refusing to start or mutate Store work on the superseded binary — rerun the command to use af {current_default}, or pass `{VERSION_ENV}={running}` explicitly"
-            ));
-        }
-    }
+    verify_managed_authorization(paths, argv, exe, exe_managed, simulated_managed)?;
 
     Ok(TransitionGuard { _flock: flock })
+}
+
+fn try_acquire_shared_admission_for_exe(
+    paths: &Paths,
+    argv: &[String],
+    exe: &Path,
+) -> Result<Option<TransitionGuard>, String> {
+    let path = lock_path(paths);
+    let running = running_version();
+    let exe_managed = exe_in_managed_layout(paths, argv, exe);
+    let simulated_managed =
+        cfg!(debug_assertions) && std::env::var_os("AF_TEST_RUNNING_VERSION").is_some();
+
+    if exe_managed
+        && matches!(
+            std::fs::symlink_metadata(&path),
+            Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+        && receipt_for_exe(paths, exe).is_none()
+    {
+        return Err(format!(
+            "af {running} was uninstalled before this sweep started; refusing to mutate Store work"
+        ));
+    }
+
+    let Some(guard) = try_lock_shared(paths)? else {
+        return Ok(None);
+    };
+    verify_managed_authorization(paths, argv, exe, exe_managed, simulated_managed)?;
+    Ok(Some(guard))
+}
+
+fn try_acquire_exclusive_for_storage_exe(
+    paths: &Paths,
+    argv: &[String],
+    exe: &Path,
+) -> Result<Option<TransitionGuard>, String> {
+    let path = lock_path(paths);
+    let running = running_version();
+    let exe_managed = exe_in_managed_layout(paths, argv, exe);
+    let simulated_managed =
+        cfg!(debug_assertions) && std::env::var_os("AF_TEST_RUNNING_VERSION").is_some();
+
+    if exe_managed
+        && matches!(
+            std::fs::symlink_metadata(&path),
+            Err(ref error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+        && receipt_for_exe(paths, exe).is_none()
+    {
+        return Err(format!(
+            "af {running} was uninstalled before this sweep started; refusing to evict versions"
+        ));
+    }
+
+    let Some(guard) = try_lock_exclusive(paths)? else {
+        return Ok(None);
+    };
+    verify_managed_authorization(paths, argv, exe, exe_managed, simulated_managed)?;
+    Ok(Some(guard))
 }
 
 /// Exhaustive classification of every `cli::Command` variant that can create, lock, adopt,
@@ -688,7 +805,15 @@ mod tests {
         install_dummy(&paths, VERSION);
         set_default(&paths, VERSION).unwrap();
         let managed_exe = version_binary(&paths, VERSION);
-        let argv = vec!["af".to_string(), "task".to_string(), "start".to_string()];
+        let unpinned_repo = root.path().join("unpinned-repo");
+        std::fs::create_dir_all(&unpinned_repo).unwrap();
+        let argv = vec![
+            "af".to_string(),
+            "task".to_string(),
+            "start".to_string(),
+            "--repo".to_string(),
+            unpinned_repo.display().to_string(),
+        ];
 
         // Positive control: intact receipt + binary + matching default succeeds.
         assert!(acquire_shared_admission_for_exe(&paths, &argv, &managed_exe).is_ok());
@@ -728,6 +853,112 @@ mod tests {
         assert!(
             !paths.state_file.parent().unwrap().exists(),
             "refused purged binary must not recreate state/af"
+        );
+    }
+
+    #[test]
+    fn managed_binary_requires_valid_matching_default_symlink_across_all_admission_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        install_dummy(&paths, VERSION);
+        install_dummy(&paths, "9.9.9");
+        let managed_exe = version_binary(&paths, VERSION);
+        let unpinned_repo = root.path().join("unpinned-repo");
+        std::fs::create_dir_all(&unpinned_repo).unwrap();
+        let argv = vec![
+            "af".to_string(),
+            "task".to_string(),
+            "start".to_string(),
+            "--repo".to_string(),
+            unpinned_repo.display().to_string(),
+        ];
+
+        // 1. Missing default symlink (`paths.bin` absent) MUST fail closed!
+        let missing_err = acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+            .err()
+            .expect("missing bin/af must fail closed");
+        assert!(missing_err.contains("no valid default"), "{missing_err}");
+        assert!(
+            try_acquire_shared_admission_for_exe(&paths, &argv, &managed_exe).is_err(),
+            "non-blocking sweep admission must also reject missing default"
+        );
+        assert!(
+            try_acquire_exclusive_for_storage_exe(&paths, &argv, &managed_exe).is_err(),
+            "storage version eviction admission must also reject missing default"
+        );
+
+        // 2. Dangling default symlink MUST fail closed!
+        std::fs::create_dir_all(paths.bin.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(root.path().join("nonexistent/af"), &paths.bin).unwrap();
+        let dangling_err = acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+            .err()
+            .expect("dangling bin/af must fail closed");
+        assert!(dangling_err.contains("no valid default"), "{dangling_err}");
+
+        // 3. Default symlink pointing outside `paths.versions` MUST fail closed!
+        let outside = root.path().join("outside-af");
+        std::fs::write(&outside, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::remove_file(&paths.bin).unwrap();
+        std::os::unix::fs::symlink(&outside, &paths.bin).unwrap();
+        let external_err = acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+            .err()
+            .expect("external bin/af target must fail closed");
+        assert!(external_err.contains("no valid default"), "{external_err}");
+
+        // 4. Non-symlink regular file at `paths.bin` MUST fail closed!
+        std::fs::remove_file(&paths.bin).unwrap();
+        std::fs::write(&paths.bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        let regular_err = acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+            .err()
+            .expect("non-symlink bin/af must fail closed");
+        assert!(regular_err.contains("no valid default"), "{regular_err}");
+
+        // 5. Default symlink pointing to a non-binary file (`receipt.toml`) inside
+        //    `versions/<running>/` MUST fail closed!
+        std::fs::remove_file(&paths.bin).unwrap();
+        std::os::unix::fs::symlink(
+            version_dir(&paths, VERSION).join("receipt.toml"),
+            &paths.bin,
+        )
+        .unwrap();
+        let wrong_file_err = acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+            .err()
+            .expect("default symlink to receipt.toml must fail closed");
+        assert!(
+            wrong_file_err.contains("does not point to the installed"),
+            "{wrong_file_err}"
+        );
+
+        // 6. Default symlink pointing to a different version (`9.9.9`) MUST fail closed!
+        set_default(&paths, "9.9.9").unwrap();
+        let other_err = acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+            .err()
+            .expect("superseded default must fail closed");
+        assert!(other_err.contains("changed to af 9.9.9"), "{other_err}");
+
+        // 7. Explicit authorization (`af onboard --af <running>`) succeeds even while default
+        //    points elsewhere (so installing alongside / onboarding works), while intact receipt
+        //    is still required.
+        let onboard_argv = vec![
+            "af".to_string(),
+            "onboard".to_string(),
+            "--af".to_string(),
+            VERSION.to_string(),
+        ];
+        assert!(acquire_shared_admission_for_exe(&paths, &onboard_argv, &managed_exe).is_ok());
+
+        // 8. Positive control: valid default symlink pointing to `versions/<VERSION>/af` passes!
+        set_default(&paths, VERSION).unwrap();
+        assert!(acquire_shared_admission_for_exe(&paths, &argv, &managed_exe).is_ok());
+        assert!(
+            try_acquire_shared_admission_for_exe(&paths, &argv, &managed_exe)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            try_acquire_exclusive_for_storage_exe(&paths, &argv, &managed_exe)
+                .unwrap()
+                .is_some()
         );
     }
 }

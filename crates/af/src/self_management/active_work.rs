@@ -218,6 +218,12 @@ pub(crate) fn safe_choices(from: &str, target: &str) -> Vec<SafeChoice> {
 }
 
 /// Evaluate structured upgrade preflight for switching from `current` to `target`.
+///
+/// Always runs authoritative Store discovery across all configured Stores — even when `target`
+/// equals `current` and `running_version()` — so same-version updates never bypass unfinished
+/// work, held locks, foreign-writer Stores, or corrupt state. Only `TransitionKind::Rollback`
+/// allows returning to the sole durable owning release of unfinished work; every other
+/// transition fails closed whenever any blocking Store condition exists.
 pub(crate) fn evaluate_preflight(
     paths: &Paths,
     current: &str,
@@ -227,26 +233,17 @@ pub(crate) fn evaluate_preflight(
     let same_version = kind != TransitionKind::FirstDefault
         && same_release_target(target, current)
         && same_release_target(target, running_version());
-    if same_version {
-        return UpgradePreflight {
-            current_version: current.to_string(),
-            target_version: target.to_string(),
-            same_version_continuation: true,
-            blocked: false,
-            active_work: ActiveWorkReport::default(),
-            safe_choices: Vec::new(),
-        };
-    }
     let report = scan_active_work(paths);
-    let blocked = if kind == TransitionKind::FirstDefault {
-        !report.is_empty()
-    } else {
-        !report.blocking_for_target(target).is_empty()
+    let blocked = match kind {
+        TransitionKind::Rollback => !report.blocking_for_target(target).is_empty(),
+        TransitionKind::Update | TransitionKind::Channel | TransitionKind::FirstDefault => {
+            !report.is_empty()
+        }
     };
     UpgradePreflight {
         current_version: current.to_string(),
         target_version: target.to_string(),
-        same_version_continuation: false,
+        same_version_continuation: same_version && !blocked,
         blocked,
         active_work: report,
         safe_choices: if blocked {
@@ -290,34 +287,6 @@ pub(crate) fn scan_active_work(paths: &Paths) -> ActiveWorkReport {
     report
 }
 
-/// Active-work protection summary for release removal and pruning.
-///
-/// Whenever unfinished work, live locks, unreadable Stores, or Store discovery failures exist
-/// without durable writer provenance (`writer_release: None`), `has_unknown_owner` is `true` so
-/// `remove` and `prune` conservatively protect every installed release rather than guessing which
-/// binary can resume that work.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ActiveReleaseProtection {
-    pub(crate) writers: BTreeSet<String>,
-    pub(crate) has_unknown_owner: bool,
-}
-
-/// Protection summary across all configured Stores for `af self remove` and `af self prune`.
-pub(crate) fn active_release_protection(paths: &Paths) -> ActiveReleaseProtection {
-    let mut protection = ActiveReleaseProtection::default();
-    for item in scan_active_work(paths).items {
-        match item.writer_release {
-            Some(writer) => {
-                protection.writers.insert(writer);
-            }
-            None => {
-                protection.has_unknown_owner = true;
-            }
-        }
-    }
-    protection
-}
-
 /// Derive `(state_home, af_state)` strictly from `paths.state_file` so both production runs
 /// (`$XDG_STATE_HOME/af/self.toml`) and isolated `Paths` fixtures stay strictly inside their own
 /// state root and never inspect any ambient host home.
@@ -334,42 +303,135 @@ fn state_roots_from_paths(paths: &Paths) -> Option<(PathBuf, PathBuf)> {
     Some((state_home, af_state))
 }
 
-/// Strip trailing `/` bytes (preserving root `/`) so POSIX `lstat` (`symlink_metadata`) never
-/// silently follows a symlink named with a trailing slash (e.g. `/path/to/link/`).
-fn trim_trailing_slashes(path: &Path) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    let bytes = path.as_os_str().as_bytes();
-    let trimmed = match bytes.iter().rposition(|&byte| byte != b'/') {
-        Some(last) => &bytes[..=last],
-        None if !bytes.is_empty() => b"/",
-        None => b"",
-    };
-    PathBuf::from(std::ffi::OsStr::from_bytes(trimmed))
+fn build_path(components: &[std::path::Component<'_>]) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in components {
+        out.push(component.as_os_str());
+    }
+    out
 }
 
-/// Reject any Store path whose original (uncanonicalized) named target is a symbolic link, a
-/// non-directory (when present), or cannot be inspected via `symlink_metadata`. `NotFound` is
-/// permitted for absent/uninitialized Stores.
-pub(crate) fn reject_symlink_store_path(path: &Path) -> Result<(), String> {
-    let trimmed = trim_trailing_slashes(path);
-    if trimmed.as_os_str().is_empty() {
+/// Normalize a Store path lexically (eliminating trailing slashes, redundant separators,
+/// `.` segments such as `/path/store-link/.`, and verified `dir/..` segments) while strictly
+/// forbidding symbolic links at the Store target or along any `..` traversal.
+///
+/// Returns the normalized path so callers inspect the exact verified target via `symlink_metadata`
+/// without following symlinks. `NotFound` is permitted only for the final absent/uninitialized
+/// Store target, never for a traversed `..` segment. OS-level ancestor symlinks outside `..`
+/// traversal (such as macOS `/var -> /private/var` or `/tmp -> /private/tmp`) are preserved so
+/// legitimate Stores under platform temp/data roots remain valid.
+pub(crate) fn validate_store_path_no_symlink(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    if path.as_os_str().is_empty() {
         return Err("Store path is empty".to_string());
     }
-    match std::fs::symlink_metadata(&trimmed) {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                stack.push(component);
+            }
+            Component::CurDir => {
+                // Skip redundant `.` segments (including trailing `/.` and interior `/./`) so
+                // `/path/store-link/.` and `/path/store-link/./` normalize to `/path/store-link`
+                // before `symlink_metadata` inspects the target.
+            }
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    let before_pop = build_path(&stack);
+                    match std::fs::symlink_metadata(&before_pop) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(format!(
+                                "Store path {} traverses symlink {}",
+                                path.display(),
+                                before_pop.display()
+                            ));
+                        }
+                        Ok(meta) if !meta.is_dir() => {
+                            return Err(format!(
+                                "Store path {} traverses non-directory {}",
+                                path.display(),
+                                before_pop.display()
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            return Err(format!(
+                                "cannot inspect traversed directory {} in Store path {}: {error}",
+                                before_pop.display(),
+                                path.display()
+                            ));
+                        }
+                    }
+                    stack.pop();
+                    if matches!(stack.last(), Some(Component::Normal(_))) {
+                        let after_pop = build_path(&stack);
+                        match std::fs::symlink_metadata(&after_pop) {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                return Err(format!(
+                                    "Store path {} traverses symlink {}",
+                                    path.display(),
+                                    after_pop.display()
+                                ));
+                            }
+                            Ok(meta) if !meta.is_dir() => {
+                                return Err(format!(
+                                    "Store path {} traverses non-directory {}",
+                                    path.display(),
+                                    after_pop.display()
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                return Err(format!(
+                                    "cannot inspect traversed directory {} in Store path {}: {error}",
+                                    after_pop.display(),
+                                    path.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+                Some(Component::RootDir) => {
+                    // POSIX `/..` remains `/`.
+                }
+                None
+                | Some(Component::ParentDir)
+                | Some(Component::Prefix(_))
+                | Some(Component::CurDir) => {
+                    stack.push(Component::ParentDir);
+                }
+            },
+        }
+    }
+    if stack.is_empty() {
+        stack.push(Component::CurDir);
+    }
+    let normalized = build_path(&stack);
+    match std::fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(format!("Store path {} is a symlink", path.display()))
         }
         Ok(meta) if !meta.is_dir() => {
             Err(format!("Store path {} is not a directory", path.display()))
         }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(normalized),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(normalized),
         Err(error) => Err(format!(
             "cannot inspect Store path {}: {error}",
             path.display()
         )),
     }
+}
+
+/// Reject any Store path whose original (uncanonicalized) named target — after normalizing
+/// trailing slashes, `.`, and `..` segments without following symlinks — is a symbolic link, a
+/// non-directory (when present), or cannot be inspected via `symlink_metadata`. `NotFound` is
+/// permitted for absent/uninitialized Stores.
+#[cfg(test)]
+pub(crate) fn reject_symlink_store_path(path: &Path) -> Result<(), String> {
+    validate_store_path_no_symlink(path).map(|_| ())
 }
 
 /// Inspect a single Task/Review Store strictly read-only to decide whether falling back to a newer
@@ -389,9 +451,8 @@ fn inspect_task_store_header_for_pin_with_after_read(
     store_dir: &Path,
     after_header_read: impl FnOnce(),
 ) -> Result<bool, String> {
-    reject_symlink_store_path(store_dir)?;
-    let trimmed = trim_trailing_slashes(store_dir);
-    match std::fs::symlink_metadata(&trimmed) {
+    let normalized = validate_store_path_no_symlink(store_dir)?;
+    match std::fs::symlink_metadata(&normalized) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => {
             return Err(format!(
@@ -407,7 +468,7 @@ fn inspect_task_store_header_for_pin_with_after_read(
         }
         Ok(_) => {}
     }
-    match scan_standard_locks_in(store_dir) {
+    match scan_standard_locks_in(&normalized) {
         LockScan::None => {}
         LockScan::Held(lock_name) => {
             return Err(format!(
@@ -422,7 +483,7 @@ fn inspect_task_store_header_for_pin_with_after_read(
             ));
         }
     }
-    let events_db = store_dir.join("events.sqlite");
+    let events_db = normalized.join("events.sqlite");
     match std::fs::symlink_metadata(&events_db) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return match inspect_wal(&events_db) {
@@ -607,11 +668,11 @@ fn inspect_project_store_header_with_after_read(
     project_dir: &Path,
     after_header_read: impl FnOnce(),
 ) -> Option<String> {
-    if let Err(reason) = reject_symlink_store_path(project_dir) {
-        return Some(format!("Project {reason}"));
-    }
-    let trimmed = trim_trailing_slashes(project_dir);
-    match std::fs::symlink_metadata(&trimmed) {
+    let normalized = match validate_store_path_no_symlink(project_dir) {
+        Ok(normalized) => normalized,
+        Err(reason) => return Some(format!("Project {reason}")),
+    };
+    match std::fs::symlink_metadata(&normalized) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
             return Some(format!(
@@ -627,7 +688,7 @@ fn inspect_project_store_header_with_after_read(
         }
         Ok(_) => {}
     }
-    match scan_standard_locks_in(project_dir) {
+    match scan_standard_locks_in(&normalized) {
         LockScan::None => {}
         LockScan::Held(lock_name) => {
             return Some(format!(
@@ -642,7 +703,7 @@ fn inspect_project_store_header_with_after_read(
             ));
         }
     }
-    let events_db = project_dir.join("events.sqlite");
+    let events_db = normalized.join("events.sqlite");
     let meta = match std::fs::symlink_metadata(&events_db) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -731,9 +792,9 @@ pub(crate) fn inspect_scenario_store_for_pin_world(
     store_dir: &Path,
     is_default_scenarios: bool,
 ) -> Result<Option<af_scenario::store::World>, String> {
-    reject_symlink_store_path(store_dir).map_err(|reason| format!("Scenario {reason}"))?;
-    let trimmed = trim_trailing_slashes(store_dir);
-    match std::fs::symlink_metadata(&trimmed) {
+    let normalized =
+        validate_store_path_no_symlink(store_dir).map_err(|reason| format!("Scenario {reason}"))?;
+    match std::fs::symlink_metadata(&normalized) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(format!(
@@ -749,7 +810,7 @@ pub(crate) fn inspect_scenario_store_for_pin_world(
         }
         Ok(_) => {}
     }
-    match scan_standard_locks_in(store_dir) {
+    match scan_standard_locks_in(&normalized) {
         LockScan::None => {}
         LockScan::Held(lock_name) => {
             return Err(format!(
@@ -764,10 +825,10 @@ pub(crate) fn inspect_scenario_store_for_pin_world(
             ));
         }
     }
-    let runs_path = store_dir.join("runs");
+    let runs_path = normalized.join("runs");
     match std::fs::symlink_metadata(&runs_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return match std::fs::symlink_metadata(store_dir.join("events.sqlite")) {
+            return match std::fs::symlink_metadata(normalized.join("events.sqlite")) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 _ => Err(format!(
                     "Scenario Store {} is incomplete (runs directory is missing)",
@@ -790,7 +851,8 @@ pub(crate) fn inspect_scenario_store_for_pin_world(
         Ok(_) => {}
     }
     let mut items = Vec::new();
-    let world = inspect_scenario_store_returning_world(store_dir, is_default_scenarios, &mut items);
+    let world =
+        inspect_scenario_store_returning_world(&normalized, is_default_scenarios, &mut items);
     if let Some(item) = items.first() {
         return Err(format!(
             "Scenario Store {} has {} `{}` ({})",
@@ -805,11 +867,11 @@ pub(crate) fn inspect_scenario_store_for_pin_world(
 
 /// Inspect a single AFL state directory strictly immutably for pinned-version fallback checks.
 pub(crate) fn inspect_afl_store_for_pin(afl_dir: &Path) -> Option<String> {
-    if let Err(reason) = reject_symlink_store_path(afl_dir) {
-        return Some(format!("AFL {reason}"));
-    }
-    let trimmed = trim_trailing_slashes(afl_dir);
-    match std::fs::symlink_metadata(&trimmed) {
+    let normalized = match validate_store_path_no_symlink(afl_dir) {
+        Ok(normalized) => normalized,
+        Err(reason) => return Some(format!("AFL {reason}")),
+    };
+    match std::fs::symlink_metadata(&normalized) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
             return Some(format!(
@@ -826,7 +888,7 @@ pub(crate) fn inspect_afl_store_for_pin(afl_dir: &Path) -> Option<String> {
         Ok(_) => {}
     }
     let mut items = Vec::new();
-    inspect_afl_dir(afl_dir, &mut items);
+    inspect_afl_dir(&normalized, &mut items);
     items.first().map(|item| {
         format!(
             "AFL Store {} has {} `{}` ({})",
@@ -854,10 +916,11 @@ pub(crate) fn guard_transition(
     if !preflight.blocked {
         return Ok(());
     }
-    let blocking: Vec<&ActiveWorkItem> = if kind == TransitionKind::FirstDefault {
-        preflight.active_work.items.iter().collect()
-    } else {
-        preflight.active_work.blocking_for_target(target)
+    let blocking: Vec<&ActiveWorkItem> = match kind {
+        TransitionKind::Rollback => preflight.active_work.blocking_for_target(target),
+        TransitionKind::Update | TransitionKind::Channel | TransitionKind::FirstDefault => {
+            preflight.active_work.items.iter().collect()
+        }
     };
     let summary = format_refusal(current, target, kind, &blocking);
     let tail = if kind == TransitionKind::FirstDefault {
@@ -952,6 +1015,46 @@ pub(crate) fn format_purge_refusal(report: &ActiveWorkReport) -> String {
     }
     lines.push(
         "fix: finish or cancel unfinished work and resolve any unreadable or corrupt Stores first, then rerun `af self uninstall --purge` (or `af self uninstall` once idle to remove binaries while keeping config, state, and cache)"
+            .to_string(),
+    );
+    lines.join("\n")
+}
+
+/// Format the refusal for `af self remove` and `af self prune` whenever any unfinished work,
+/// pending state, active lock, foreign-writer state, or unreadable/corrupt Store exists.
+pub(crate) fn format_release_removal_refusal(action: &str, report: &ActiveWorkReport) -> String {
+    let pending = report.pending_approvals();
+    let pending_note = if pending > 0 {
+        format!(", {pending} pending approval(s)")
+    } else {
+        String::new()
+    };
+    let mut lines = vec![format!(
+        "refusing to {action}: {} unfinished or blocking item(s) exist in configured Store(s){pending_note}; nothing was removed:",
+        report.items.len()
+    )];
+    for item in report.items.iter().take(MAX_SHOWN_ITEMS) {
+        let writer = item
+            .writer_release
+            .as_deref()
+            .map(|release| format!(" [writer: af {release}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  - {} `{}` ({}) in {}{writer}",
+            item.kind.label(),
+            item.id,
+            item.state,
+            item.store.display()
+        ));
+    }
+    if report.items.len() > MAX_SHOWN_ITEMS {
+        lines.push(format!(
+            "  - ... and {} more item(s)",
+            report.items.len() - MAX_SHOWN_ITEMS
+        ));
+    }
+    lines.push(
+        "fix: inspect `af self status`, finish or cancel unfinished work, and resolve any foreign-writer or unreadable/corrupt Store(s) before removing or pruning installed releases"
             .to_string(),
     );
     lines.join("\n")
@@ -1116,17 +1219,18 @@ fn discover_stores(
             for entry in registered {
                 match entry.kind {
                     StoreKind::Task | StoreKind::Review => {
-                        if let Err(reason) = reject_symlink_store_path(&entry.path) {
-                            failures.push(ActiveWorkItem {
+                        match validate_store_path_no_symlink(&entry.path) {
+                            Ok(normalized) => {
+                                task_stores.insert(config::canonical_root(&normalized));
+                            }
+                            Err(reason) => failures.push(ActiveWorkItem {
                                 kind: ActiveWorkKind::UnreadableStore,
                                 store: entry.path,
                                 id: "stores.toml".to_string(),
                                 state: format!("registered {reason}"),
                                 pending_approval: false,
                                 writer_release: None,
-                            });
-                        } else {
-                            task_stores.insert(config::canonical_root(&entry.path));
+                            }),
                         }
                     }
                     StoreKind::ReviewRoot => match child_dirs(&entry.path) {
@@ -1144,20 +1248,19 @@ fn discover_stores(
                             writer_release: None,
                         }),
                     },
-                    StoreKind::Project => {
-                        if let Err(reason) = reject_symlink_store_path(&entry.path) {
-                            failures.push(ActiveWorkItem {
-                                kind: ActiveWorkKind::UnreadableStore,
-                                store: entry.path,
-                                id: "stores.toml".to_string(),
-                                state: format!("registered Project {reason}"),
-                                pending_approval: false,
-                                writer_release: None,
-                            });
-                        } else {
-                            project_stores.insert(config::canonical_root(&entry.path));
+                    StoreKind::Project => match validate_store_path_no_symlink(&entry.path) {
+                        Ok(normalized) => {
+                            project_stores.insert(config::canonical_root(&normalized));
                         }
-                    }
+                        Err(reason) => failures.push(ActiveWorkItem {
+                            kind: ActiveWorkKind::UnreadableStore,
+                            store: entry.path,
+                            id: "stores.toml".to_string(),
+                            state: format!("registered Project {reason}"),
+                            pending_approval: false,
+                            writer_release: None,
+                        }),
+                    },
                 }
             }
         }
@@ -1175,17 +1278,18 @@ fn discover_stores(
         match workspace_states_of(project_dir) {
             Ok(states) => {
                 for workspace_state in states {
-                    if let Err(reason) = reject_symlink_store_path(&workspace_state) {
-                        failures.push(ActiveWorkItem {
+                    match validate_store_path_no_symlink(&workspace_state) {
+                        Ok(normalized) => {
+                            task_stores.insert(config::canonical_root(&normalized));
+                        }
+                        Err(reason) => failures.push(ActiveWorkItem {
                             kind: ActiveWorkKind::UnreadableStore,
                             store: workspace_state,
                             id: "workspaces.toml".to_string(),
                             state: format!("Workspace Task {reason}"),
                             pending_approval: false,
                             writer_release: None,
-                        });
-                    } else {
-                        task_stores.insert(config::canonical_root(&workspace_state));
+                        }),
                     }
                 }
             }
@@ -1331,8 +1435,8 @@ fn discover_stores(
 }
 
 fn child_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let trimmed = trim_trailing_slashes(root);
-    match std::fs::symlink_metadata(&trimmed) {
+    let normalized = validate_store_path_no_symlink(root)?;
+    match std::fs::symlink_metadata(&normalized) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.to_string()),
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -1343,7 +1447,7 @@ fn child_dirs(root: &Path) -> Result<Vec<PathBuf>, String> {
         }
         Ok(_) => {}
     }
-    let entries = match std::fs::read_dir(root) {
+    let entries = match std::fs::read_dir(&normalized) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.to_string()),
@@ -4380,10 +4484,12 @@ mod tests {
                 .any(|item| item.id == "scenarios.sqlite"),
             "{report:?}"
         );
-        let protection = active_release_protection(&paths);
         assert!(
-            protection.has_unknown_owner,
-            "unknown-ownership blockers must protect all installed releases: {protection:?}"
+            report
+                .items
+                .iter()
+                .any(|item| item.writer_release.is_none()),
+            "unknown-ownership blockers must remain unresolved: {report:?}"
         );
     }
 
@@ -4615,10 +4721,9 @@ mod tests {
             1,
             "rollback to the claimed release must still be blocked"
         );
-        let protection = active_release_protection(&paths);
         assert!(
-            protection.has_unknown_owner,
-            "remove/prune must conservatively protect all installed releases: {protection:?}"
+            !scan_active_work(&paths).is_empty(),
+            "remove/prune must conservatively refuse while foreign AFL Store exists"
         );
     }
 
@@ -5177,7 +5282,10 @@ mod tests {
             guard_err.contains("project.lock") && guard_err.contains("nothing was changed"),
             "{guard_err}"
         );
-        assert!(active_release_protection(&paths).has_unknown_owner);
+        assert!(
+            !scan_active_work(&paths).is_empty(),
+            "held project.lock must block release removals"
+        );
         drop(lock_guard);
         std::fs::remove_file(&lock_path).unwrap();
 
@@ -5400,7 +5508,7 @@ mod tests {
             "{report:?}"
         );
         assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
-        assert!(active_release_protection(&paths).has_unknown_owner);
+        assert!(!scan_active_work(&paths).is_empty());
     }
 
     #[test]
@@ -5754,5 +5862,176 @@ mod tests {
         std::fs::create_dir_all(&corrupt).unwrap();
         std::fs::write(corrupt.join("events.sqlite"), b"not-sqlite").unwrap();
         assert!(guard_transition(&paths, VERSION, VERSION, TransitionKind::FirstDefault).is_err());
+    }
+
+    #[test]
+    fn same_version_update_still_scans_and_blocks_on_unfinished_or_corrupt_stores() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let af_state = paths.state_file.parent().unwrap();
+
+        // Idle state allows same-version Update and marks `same_version_continuation = true`.
+        let idle = evaluate_preflight(&paths, VERSION, VERSION, TransitionKind::Update);
+        assert!(!idle.blocked, "{idle:?}");
+        assert!(idle.same_version_continuation, "{idle:?}");
+        assert!(guard_transition(&paths, VERSION, VERSION, TransitionKind::Update).is_ok());
+
+        // Corrupt Store blocks `af self update --version <running-version>`.
+        let corrupt = af_state.join("task/local/corrupt-same-version");
+        std::fs::create_dir_all(&corrupt).unwrap();
+        std::fs::write(corrupt.join("events.sqlite"), b"corrupt-bytes").unwrap();
+        let corrupt_pre = evaluate_preflight(&paths, VERSION, VERSION, TransitionKind::Update);
+        assert!(corrupt_pre.blocked, "{corrupt_pre:?}");
+        assert!(!corrupt_pre.same_version_continuation, "{corrupt_pre:?}");
+        assert!(
+            guard_transition(&paths, VERSION, VERSION, TransitionKind::Update).is_err(),
+            "same-version update must refuse on corrupt Store"
+        );
+        std::fs::remove_dir_all(&corrupt).unwrap();
+
+        // Foreign-writer Store also blocks same-version Update & Channel switch.
+        let foreign = af_state.join("task/local/foreign-same-version");
+        make_foreign_task_store(&foreign, Some("0.8.1"));
+        assert!(evaluate_preflight(&paths, VERSION, VERSION, TransitionKind::Update).blocked);
+        assert!(evaluate_preflight(&paths, VERSION, VERSION, TransitionKind::Channel).blocked);
+        assert!(guard_transition(&paths, VERSION, VERSION, TransitionKind::Update).is_err());
+        assert!(guard_transition(&paths, VERSION, VERSION, TransitionKind::Channel).is_err());
+    }
+
+    #[test]
+    fn target_owned_exemption_applies_only_to_rollback_never_update_or_channel() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let af_state = paths.state_file.parent().unwrap();
+
+        // A Task Store written solely by `0.8.1` (foreign release).
+        let foreign = af_state.join("task/local/owned-by-081");
+        make_foreign_task_store(&foreign, Some("0.8.1"));
+
+        // Rollback TO sole owner `0.8.1` is permitted.
+        let rollback = evaluate_preflight(&paths, VERSION, "0.8.1", TransitionKind::Rollback);
+        assert!(!rollback.blocked, "{rollback:?}");
+        assert!(guard_transition(&paths, VERSION, "0.8.1", TransitionKind::Rollback).is_ok());
+
+        // Update or Channel switch targeting `0.8.1` MUST still refuse fail-closed!
+        let update_to_owner = evaluate_preflight(&paths, VERSION, "0.8.1", TransitionKind::Update);
+        assert!(update_to_owner.blocked, "{update_to_owner:?}");
+        assert!(guard_transition(&paths, VERSION, "0.8.1", TransitionKind::Update).is_err());
+
+        let channel_to_owner =
+            evaluate_preflight(&paths, VERSION, "0.8.1", TransitionKind::Channel);
+        assert!(channel_to_owner.blocked, "{channel_to_owner:?}");
+        assert!(guard_transition(&paths, VERSION, "0.8.1", TransitionKind::Channel).is_err());
+
+        let first_to_owner =
+            evaluate_preflight(&paths, VERSION, "0.8.1", TransitionKind::FirstDefault);
+        assert!(first_to_owner.blocked, "{first_to_owner:?}");
+        assert!(guard_transition(&paths, VERSION, "0.8.1", TransitionKind::FirstDefault).is_err());
+    }
+
+    #[test]
+    fn dot_and_parent_dir_components_cannot_bypass_symlinked_store_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = test_paths(root.path());
+        let af_state = paths.state_file.parent().unwrap();
+
+        let real_store = root.path().join("real-store");
+        let real_sub = real_store.join("sub");
+        let other_dir = root.path().join("other-dir");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let store_link = root.path().join("store-link");
+        std::os::unix::fs::symlink(&real_store, &store_link).unwrap();
+        let sub_link = real_store.join("sub-link");
+        std::os::unix::fs::symlink(&other_dir, &sub_link).unwrap();
+
+        // Every dot / trailing-slash / parent-traversal spelling pointing through a symlink
+        // MUST fail closed!
+        let dot_link = PathBuf::from(format!("{}/.", store_link.display()));
+        let double_dot_slash = PathBuf::from(format!("{}/./.", store_link.display()));
+        let slash_dot_slash = PathBuf::from(format!("{}///./", store_link.display()));
+        let sub_parent = PathBuf::from(format!("{}/sub/..", store_link.display()));
+        let sub_parent_dot = PathBuf::from(format!("{}/sub/../.", store_link.display()));
+        let sub_parent_other = PathBuf::from(format!("{}/sub/../other-dir", store_link.display()));
+        let link_parent = PathBuf::from(format!("{}/..", store_link.display()));
+        let real_sub_link_parent = PathBuf::from(format!("{}/sub-link/..", real_store.display()));
+        let missing_sub_parent = PathBuf::from(format!("{}/missing-sub/..", real_store.display()));
+
+        for bad in [
+            &dot_link,
+            &double_dot_slash,
+            &slash_dot_slash,
+            &sub_parent,
+            &sub_parent_dot,
+            &sub_parent_other,
+            &link_parent,
+            &real_sub_link_parent,
+            &missing_sub_parent,
+        ] {
+            assert!(
+                reject_symlink_store_path(bad).is_err(),
+                "expected rejection for {}",
+                bad.display()
+            );
+            assert!(
+                inspect_store_for_pin(bad, "0.8.1").is_some(),
+                "pin guard must refuse {}",
+                bad.display()
+            );
+        }
+
+        // Legitimate real directories (including macOS `/var/folders/...`) with `/.` or
+        // `sub/..` where no symlink is traversed remain valid.
+        let real_dot = PathBuf::from(format!("{}/.", real_store.display()));
+        let real_sub_parent = PathBuf::from(format!("{}/sub/..", real_store.display()));
+        assert!(reject_symlink_store_path(&real_store).is_ok());
+        assert!(reject_symlink_store_path(&real_dot).is_ok());
+        assert!(reject_symlink_store_path(&real_sub_parent).is_ok());
+
+        // Discovery through `workspaces.toml` and `stores.toml` MUST reject `/path/store-link/.`,
+        // `/path/store-link/./`, and `/path/store-link/sub/..`.
+        let proj_dir = af_state.join("project/abcdef0123456789");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        drop(EventStore::open(proj_dir.join("events.sqlite")).unwrap());
+        for bad_state in [&dot_link, &double_dot_slash, &sub_parent] {
+            let ws_toml = format!(
+                "version = 1\n\n[[workspaces]]\nid = \"ws-1\"\nlabel = \"main\"\npath = \"{}\"\nstate = \"{}\"\n",
+                root.path().join("worktree").display(),
+                bad_state.display()
+            );
+            std::fs::write(proj_dir.join("workspaces.toml"), ws_toml).unwrap();
+            let report = scan_active_work(&paths);
+            assert!(
+                report
+                    .items
+                    .iter()
+                    .any(|item| item.kind == ActiveWorkKind::UnreadableStore
+                        && item.id == "workspaces.toml"
+                        && item.writer_release.is_none()),
+                "workspaces.toml entry {} must fail closed: {report:?}",
+                bad_state.display()
+            );
+            assert!(guard_transition(&paths, VERSION, "9.9.9", TransitionKind::Update).is_err());
+        }
+        std::fs::remove_dir_all(&proj_dir).unwrap();
+
+        // Registered `stores.toml` Task entry and ReviewRoot entry with `/.` and `/sub/..`.
+        for (kind_name, bad_path) in [
+            ("task", &dot_link),
+            ("task", &sub_parent),
+            ("review_root", &dot_link),
+        ] {
+            let stores_toml = format!(
+                "version = 2\n\n[[store]]\npath = \"{}\"\nkind = \"{kind_name}\"\nfirst_use_unix_ms = 1\nlast_use_unix_ms = 1\n",
+                bad_path.display()
+            );
+            std::fs::write(af_state.join("stores.toml"), stores_toml).unwrap();
+            let report = scan_active_work(&paths);
+            assert!(
+                !report.is_empty() && report.items.iter().all(|i| i.writer_release.is_none()),
+                "stores.toml {kind_name} entry {} must fail closed: {report:?}",
+                bad_path.display()
+            );
+        }
     }
 }

@@ -37,9 +37,11 @@ use crate::config::{self, AutoUpdate, Channel, InstallPins, SelfPolicy};
 mod active_work;
 mod transition_lock;
 
+#[cfg(test)]
+pub(crate) use transition_lock::acquire_shared_admission_for_exe;
 pub(crate) use transition_lock::{
     TransitionGuard, acquire_shared_admission, acquire_shared_admission_current,
-    command_mutates_store,
+    acquire_shared_admission_with_paths, command_mutates_store,
 };
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -336,8 +338,13 @@ pub(crate) fn installed_for_storage(
         Err(error) => return Err(reading(error)),
     };
     let current = root == paths.versions;
-    let protection_context =
-        (current && !admission).then(|| (default_version(paths), pinned_everywhere(paths)));
+    let protection_context = (current && !admission).then(|| {
+        (
+            default_version(paths),
+            pinned_everywhere(paths),
+            !active_work::scan_active_work(paths).is_empty(),
+        )
+    });
     let mut versions = Vec::new();
     for entry in entries {
         let entry = entry.map_err(reading)?;
@@ -392,9 +399,15 @@ pub(crate) fn installed_for_storage(
         } else if staging {
             (!admission && staging_in_use(&directory)).then_some(STAGING_IN_USE)
         } else {
-            protection_context.as_ref().and_then(|(default, pinned)| {
-                protection(paths, default.as_deref(), pinned, version)
-            })
+            protection_context
+                .as_ref()
+                .and_then(|(default, pinned, active_blocks)| {
+                    protection(paths, default.as_deref(), pinned, version).or_else(|| {
+                        (*active_blocks).then_some(
+                            "blocked while unfinished work, foreign-writer state, or unreadable Store(s) exist",
+                        )
+                    })
+                })
         };
         versions.push(InstalledVersion {
             directory,
@@ -514,33 +527,41 @@ pub(crate) fn protected_now(paths: &Paths, version: &str) -> Option<&'static str
     ) {
         return Some(why);
     }
-    let active = active_work::active_release_protection(paths);
-    if active.writers.contains(version) {
-        Some("owning unfinished work in configured Store(s)")
-    } else if active.has_unknown_owner {
-        Some("needed while unfinished work or unreadable Store(s) have unproven ownership")
-    } else {
-        None
+    if !active_work::scan_active_work(paths).is_empty() {
+        return Some(
+            "blocked while unfinished work, foreign-writer state, or unreadable Store(s) exist",
+        );
     }
+    None
+}
+
+fn current_process_argv() -> Vec<String> {
+    std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Non-blocking exclusive transition lock for Storage Budget `Kind::Version` eviction (taken
-/// strictly before [`try_lock_versions`] to preserve the global lock order).
+/// strictly before [`try_lock_versions`] to preserve the global lock order), verifying managed
+/// binary authorization under the lock.
 pub(crate) fn try_lock_transition_for_storage(
     paths: &Paths,
 ) -> Result<transition_lock::TransitionGuard, String> {
-    transition_lock::try_lock_exclusive(paths)?.ok_or_else(|| {
+    let argv = current_process_argv();
+    transition_lock::try_acquire_exclusive_for_storage(paths, &argv)?.ok_or_else(|| {
         "another af command or version transition holds the transition lock now; the next sweep tries again"
             .to_string()
     })
 }
 
 /// Non-blocking shared transition lock for Storage Budget Store sweeps so collection never races
-/// a concurrent version transition or `af self uninstall`.
+/// a concurrent version transition or `af self uninstall`, verifying managed binary authorization
+/// under the lock.
 pub(crate) fn try_lock_transition_shared_for_storage(
     paths: &Paths,
 ) -> Result<transition_lock::TransitionGuard, String> {
-    transition_lock::try_lock_shared(paths)?.ok_or_else(|| {
+    let argv = current_process_argv();
+    transition_lock::try_acquire_shared_admission_with_paths(paths, &argv)?.ok_or_else(|| {
         "a version transition holds the transition lock now; the next sweep tries again".to_string()
     })
 }
@@ -2827,18 +2848,18 @@ fn resolve_scenario_store_path_for_pin(
 ) -> Result<(PathBuf, bool), String> {
     match flag_path_in_slice(subcommand_argv, "--state") {
         Some(explicit) => {
-            active_work::reject_symlink_store_path(&explicit)
+            let normalized = active_work::validate_store_path_no_symlink(&explicit)
                 .map_err(|reason| format!("Scenario {reason}"))?;
-            crate::resolve_filesystem_path(&explicit)
+            crate::resolve_filesystem_path(&normalized)
                 .map(|dir| (dir, false))
                 .map_err(|error| format!("could not safely determine Scenario Store ({error})"))
         }
         None => crate::xdg_state_root()
             .and_then(|xdg| {
                 let raw = xdg.join("af/scenarios");
-                active_work::reject_symlink_store_path(&raw)
+                let normalized = active_work::validate_store_path_no_symlink(&raw)
                     .map_err(|reason| format!("Scenario {reason}"))?;
-                crate::resolve_filesystem_path(&raw)
+                crate::resolve_filesystem_path(&normalized)
             })
             .map(|dir| (dir, true))
             .map_err(|error| format!("could not safely determine Scenario Store ({error})")),
@@ -2856,10 +2877,11 @@ fn inspect_absolute_task_store_for_pin(
             state.display()
         ));
     }
-    if let Err(reason) = active_work::reject_symlink_store_path(state) {
-        return Some(format!("{label} Task {reason}"));
-    }
-    match crate::resolve_filesystem_path(state) {
+    let normalized = match active_work::validate_store_path_no_symlink(state) {
+        Ok(normalized) => normalized,
+        Err(reason) => return Some(format!("{label} Task {reason}")),
+    };
+    match crate::resolve_filesystem_path(&normalized) {
         Ok(dir) => active_work::inspect_store_for_pin(&dir, pinned_version),
         Err(error) => Some(format!(
             "could not safely determine {label} Task Store ({error})"
@@ -3225,13 +3247,17 @@ fn inspect_enrolled_projects_for_scenario_store(
             ));
         };
         let enrolled_store = PathBuf::from(enrolled_store_str);
-        if let Err(reason) = active_work::reject_symlink_store_path(&enrolled_store) {
-            return Some(format!(
-                "backlog enrollment {} scenario_state {reason}",
-                enrollment_path.display()
-            ));
-        }
-        let enrolled_resolved = match crate::resolve_filesystem_path(&enrolled_store) {
+        let enrolled_normalized = match active_work::validate_store_path_no_symlink(&enrolled_store)
+        {
+            Ok(normalized) => normalized,
+            Err(reason) => {
+                return Some(format!(
+                    "backlog enrollment {} scenario_state {reason}",
+                    enrollment_path.display()
+                ));
+            }
+        };
+        let enrolled_resolved = match crate::resolve_filesystem_path(&enrolled_normalized) {
             Ok(path) => path,
             Err(error) => {
                 return Some(format!(
@@ -3316,10 +3342,11 @@ fn inspect_scenario_and_task_for_pin(
     };
     scenario_conflict.or_else(|| {
         let task_state = flag_path_in_slice(subcommand_argv, "--task-state")?;
-        if let Err(reason) = active_work::reject_symlink_store_path(&task_state) {
-            return Some(format!("referenced Task {reason}"));
-        }
-        match crate::resolve_filesystem_path(&task_state) {
+        let normalized = match active_work::validate_store_path_no_symlink(&task_state) {
+            Ok(normalized) => normalized,
+            Err(reason) => return Some(format!("referenced Task {reason}")),
+        };
+        match crate::resolve_filesystem_path(&normalized) {
             Ok(dir) => active_work::inspect_store_for_pin(&dir, pinned_version),
             Err(error) => Some(format!(
                 "could not safely determine referenced Task Store ({error})"
@@ -3420,8 +3447,8 @@ fn resolve_task_store_for_pin(
     pinned_version: &str,
 ) -> Result<PathBuf, String> {
     if let Some(state) = selector.state {
-        active_work::reject_symlink_store_path(state)?;
-        return crate::resolve_filesystem_path(state);
+        let normalized = active_work::validate_store_path_no_symlink(state)?;
+        return crate::resolve_filesystem_path(&normalized);
     }
     if let Some(workspace) = selector.workspace {
         let resolved = resolve_workspace_store_for_pin(
@@ -3430,8 +3457,8 @@ fn resolve_task_store_for_pin(
             selector.lazy_register,
             pinned_version,
         )?;
-        active_work::reject_symlink_store_path(&resolved)?;
-        return Ok(resolved);
+        let normalized = active_work::validate_store_path_no_symlink(&resolved)?;
+        return Ok(normalized);
     }
     let canonical = std::fs::canonicalize(selector.repo)
         .map_err(|error| format!("resolving repository {}: {error}", selector.repo.display()))?;
@@ -3581,8 +3608,8 @@ fn refuse_if_pin_store_conflicts(
                         command: WorkspaceCommand::Add { path, state, .. },
                     }) => {
                         let target = if let Some(explicit) = state {
-                            active_work::reject_symlink_store_path(explicit)
-                                .and_then(|()| crate::resolve_filesystem_path(explicit))
+                            active_work::validate_store_path_no_symlink(explicit)
+                                .and_then(|normalized| crate::resolve_filesystem_path(&normalized))
                         } else {
                             std::fs::canonicalize(path)
                                 .map_err(|error| format!("resolving {}: {error}", path.display()))
@@ -3691,8 +3718,8 @@ fn refuse_if_pin_store_conflicts(
                     }
                     | ScenarioCommand::ExperimentSource {
                         repo, task_state, ..
-                    } => active_work::reject_symlink_store_path(task_state)
-                        .and_then(|()| crate::resolve_filesystem_path(task_state))
+                    } => active_work::validate_store_path_no_symlink(task_state)
+                        .and_then(|normalized| crate::resolve_filesystem_path(&normalized))
                         .map_or_else(
                             |error| {
                                 Some(format!(
@@ -4572,10 +4599,7 @@ pub(crate) fn status(json: bool, refresh: bool) -> Result<(), String> {
     let stalled = check_held_since(&paths).filter(|since| stalled_check(&paths, *since).is_some());
     let receipt = running_receipt(&paths);
     let active_work = active_work::scan_active_work(&paths);
-    let prerelease_blocked = cache
-        .latest_prerelease
-        .as_deref()
-        .is_some_and(|pre| !active_work.blocking_for_target(pre).is_empty());
+    let prerelease_blocked = cache.latest_prerelease.is_some() && !active_work.is_empty();
     let view = StatusView {
         schema: STATUS_SCHEMA,
         version: running_version(),
@@ -4953,9 +4977,8 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
     };
     if check {
         if target > running {
-            let target_str = target.to_string();
             let active = active_work::scan_active_work(&paths);
-            if !active.blocking_for_target(&target_str).is_empty() {
+            if !active.is_empty() {
                 eprintln!(
                     "af self: unfinished work detected; finish on af {VERSION} before updating, or install alongside with `af self install {target}`"
                 );
@@ -4967,9 +4990,8 @@ pub(crate) fn update(check: bool, version: Option<String>, rc: bool) -> Result<(
             && channel != Channel::Rc
             && !running.pre.is_empty()
         {
-            let pre_str = prerelease.to_string();
             let active = active_work::scan_active_work(&paths);
-            if !active.blocking_for_target(&pre_str).is_empty() {
+            if !active.is_empty() {
                 eprintln!(
                     "af self: unfinished work detected; finish on af {VERSION} before updating, or install alongside with `af self install {prerelease}`"
                 );
@@ -5454,11 +5476,7 @@ pub(crate) fn install_command(version: &str) -> Result<(), String> {
     if let Some(current) = existing_default {
         // Installing alongside an existing default never mutates the default symlink or deletes
         // anything, so it remains permitted even while active work holds the shared transition lock.
-        if version != current
-            && !active_work::scan_active_work(&paths)
-                .blocking_for_target(version)
-                .is_empty()
-        {
+        if version != current && !active_work::scan_active_work(&paths).is_empty() {
             println!(
                 "default remains af {current}; existing Store(s) and unfinished work are untouched (run the new version with `AF_VERSION={version} af ...` against fresh state)"
             );
@@ -5482,11 +5500,7 @@ pub(crate) fn install_command(version: &str) -> Result<(), String> {
             }
         };
         if let Some(current) = activated {
-            if version != current
-                && !active_work::scan_active_work(&paths)
-                    .blocking_for_target(version)
-                    .is_empty()
-            {
+            if version != current && !active_work::scan_active_work(&paths).is_empty() {
                 println!(
                     "default remains af {current}; existing Store(s) and unfinished work are untouched (run the new version with `AF_VERSION={version} af ...` against fresh state)"
                 );
@@ -5509,9 +5523,10 @@ pub(crate) fn remove(version: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the installed `version` unless it is the default, a project pins it, or it owns
-/// unfinished work in configured Stores. The check and the removal are one critical section under
-/// the exclusive transition lock and versions lock, which every Store writer and activation
+/// Remove the installed `version` unless it is the default, a project pins it, or any
+/// unfinished work, held/unreadable lock, foreign-writer state, or unreadable/corrupt Store
+/// exists across configured Stores. The check and the removal are one critical section under the
+/// exclusive transition lock and versions lock, which every Store writer and activation
 /// coordinates with.
 fn remove_version(paths: &Paths, version: &str) -> Result<(), String> {
     let _transition = transition_lock::acquire_exclusive(paths, "remove", Some(version))?;
@@ -5529,15 +5544,11 @@ fn remove_version(paths: &Paths, version: &str) -> Result<(), String> {
             "af {version} is pinned by a project this machine has seen (`af self status --json` lists them) — fix: re-pin those projects first"
         ));
     }
-    let protection = active_work::active_release_protection(paths);
-    if protection.writers.contains(version) {
-        return Err(format!(
-            "af {version} owns unfinished work in configured Store(s) — fix: finish that work on af {version} first so its Store remains usable by its original runtime"
-        ));
-    }
-    if protection.has_unknown_owner {
-        return Err(format!(
-            "unfinished work, held Store lock(s), or unreadable Store(s) with unproven writer ownership exist in configured Store(s), so af {version} cannot be removed safely — fix: inspect `af self status` and finish or resolve that work first"
+    let active = active_work::scan_active_work(paths);
+    if !active.is_empty() {
+        return Err(active_work::format_release_removal_refusal(
+            &format!("remove af {version}"),
+            &active,
         ));
     }
     remove_version_dir(paths, version)
@@ -5564,26 +5575,29 @@ pub(crate) fn prune() -> Result<(), String> {
     Ok(())
 }
 
-/// Remove the installed versions beyond the newest `keep`, never the default, a pinned one, or
-/// one owning unfinished work, all read and removed under the exclusive transition lock and
-/// versions lock as [`remove_version`] does. Returns how many were removed.
+/// Remove the installed versions beyond the newest `keep`, never the default or a pinned one,
+/// refusing deletion whenever any unfinished work, held/unreadable lock, foreign-writer state, or
+/// unreadable/corrupt Store exists across configured Stores. All read and removed under the
+/// exclusive transition lock and versions lock as [`remove_version`] does. Returns how many were
+/// removed.
 fn prune_versions(paths: &Paths, keep: usize) -> Result<usize, String> {
     let _transition = transition_lock::acquire_exclusive(paths, "prune", None)?;
     let _versions = install_lock(paths)?;
+    let active = active_work::scan_active_work(paths);
+    if !active.is_empty() {
+        return Err(active_work::format_release_removal_refusal(
+            "prune installed releases",
+            &active,
+        ));
+    }
     let default = default_version(paths);
     let pinned = pinned_everywhere_locked(paths);
-    let protection = active_work::active_release_protection(paths);
-    if protection.has_unknown_owner {
-        return Ok(0);
-    }
     let versions = installed_versions(paths);
     let mut removed = 0;
     let total = versions.len();
     for (index, version) in versions.iter().enumerate() {
         let version = version.to_string();
-        let protected = Some(&version) == default.as_ref()
-            || pinned.contains(&version)
-            || protection.writers.contains(&version);
+        let protected = Some(&version) == default.as_ref() || pinned.contains(&version);
         let within_keep = total - index <= keep;
         if protected || within_keep {
             continue;
@@ -8184,5 +8198,73 @@ mod tests {
             onboard_af_from_argv(&argv(&["af", "review", "--af", "1"])),
             None
         );
+    }
+
+    #[test]
+    fn remove_prune_and_storage_protection_refuse_any_version_when_any_blocking_store_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = installed_releases(root.path(), &["0.8.1", "0.8.2", "0.9.0"]);
+        set_default(&paths, "0.9.0").unwrap();
+
+        // Create a foreign-writer Task Store owned solely by `0.8.1`.
+        let af_state = paths.state_file.parent().unwrap();
+        let foreign_store = af_state.join("task/local/foreign-owner-081");
+        std::fs::create_dir_all(&foreign_store).unwrap();
+        {
+            let conn = rusqlite::Connection::open(foreign_store.join("events.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE store_writers (
+                    af_version TEXT PRIMARY KEY NOT NULL,
+                    first_seen_unix_ms INTEGER NOT NULL,
+                    last_seen_unix_ms INTEGER NOT NULL
+                );
+                CREATE TABLE events (id INTEGER PRIMARY KEY);
+                INSERT INTO store_writers (af_version, first_seen_unix_ms, last_seen_unix_ms)
+                VALUES ('0.8.1', 1000, 1000);
+                INSERT INTO events (id) VALUES (1);",
+            )
+            .unwrap();
+        }
+
+        // Even targeting `0.8.2` (which is neither the default, nor pinned, nor the owner `0.8.1`),
+        // `remove_version`, `prune_versions`, `protected_now`, and `installed_for_storage` MUST
+        // all refuse deletion while `0.8.1`'s foreign-writer Store exists!
+        let rm_err = remove_version(&paths, "0.8.2")
+            .expect_err("remove_version must refuse unrelated release while blocking Store exists");
+        assert!(rm_err.contains("refusing to remove af 0.8.2"), "{rm_err}");
+        assert!(version_binary(&paths, "0.8.2").is_file());
+
+        let prune_err = prune_versions(&paths, 1)
+            .expect_err("prune_versions must refuse while blocking Store exists");
+        assert!(
+            prune_err.contains("refusing to prune installed releases"),
+            "{prune_err}"
+        );
+        assert!(version_binary(&paths, "0.8.1").is_file());
+        assert!(version_binary(&paths, "0.8.2").is_file());
+
+        assert!(
+            protected_now(&paths, "0.8.2").is_some(),
+            "Storage Budget Kind::Version eviction must protect unrelated release while blocking Store exists"
+        );
+        let for_storage = installed_for_storage(&paths, &paths.versions, false).unwrap();
+        assert!(
+            for_storage
+                .iter()
+                .find(|v| v.directory.ends_with("0.8.2"))
+                .unwrap()
+                .protected
+                .is_some(),
+            "Storage Budget preview must also mark 0.8.2 protected"
+        );
+
+        // Once all configured Stores are idle/resolved, `remove_version`, `prune_versions`, and
+        // `protected_now` all succeed cleanly.
+        std::fs::remove_dir_all(&foreign_store).unwrap();
+        assert_eq!(protected_now(&paths, "0.8.2"), None);
+        remove_version(&paths, "0.8.2").unwrap();
+        assert!(!version_dir(&paths, "0.8.2").exists());
+        assert_eq!(prune_versions(&paths, 1).unwrap(), 1);
+        assert!(!version_dir(&paths, "0.8.1").exists());
     }
 }
